@@ -595,10 +595,12 @@ struct RenderGate {
     renderer: Arc<dyn Renderer>,
     /// 最後に `load` が成功した世代。
     loaded: Mutex<Option<NavigationGeneration>>,
-    /// 操作モードの Servo ホストを、次に使う前に止める印。確定結果が操作モードでなくなったときに立ち、ゲートを
-    /// 取れた側（[`Self::drain_released`]・操作モードの読み込み）が止めて下ろす（操作・待機の実行中に CDP の
-    /// navigate を待たせない。操作モードの読み込みは古いホストを使い回さない）。
-    release_pending: std::sync::atomic::AtomicBool,
+    /// 確定結果が操作モードでなくなった世代のうち、まだ止めていない最大のもの（0 は無し）。ゲートを取れた側
+    /// （[`Self::drain_released`]・操作モードの読み込み）が下ろす（操作・待機の実行中に CDP の navigate を待たせない）。
+    release_pending: AtomicU64,
+    /// いまの操作モードの Servo ホストへ読み込んだ世代（0 は無し）。これより古い世代の停止の知らせ（遅れて届いた
+    /// もの）では止めない（新しいページのホストを止めないため）。ゲートの中でだけ書く。
+    interactive_generation: AtomicU64,
 }
 
 impl RenderGate {
@@ -606,31 +608,39 @@ impl RenderGate {
         Self {
             renderer,
             loaded: Mutex::new(None),
-            release_pending: std::sync::atomic::AtomicBool::new(false),
+            release_pending: AtomicU64::new(0),
+            interactive_generation: AtomicU64::new(0),
         }
     }
 
     /// 確定結果が操作モードでなくなった（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。ゲートが空いていればすぐ、使用中なら
     /// 使い終わった時点で、操作モードの Servo ホストを止める（[`Renderer::release_interactive`]）。
     /// [`NavigationState`] のフックから、そのロックの外で呼ばれる。
-    fn release_left_interactive(&self) {
-        self.release_pending.store(true, Ordering::SeqCst);
+    fn release_left_interactive(&self, generation: NavigationGeneration) {
+        self.release_pending
+            .fetch_max(generation.get(), Ordering::SeqCst);
         self.drain_released();
     }
 
-    /// 印が立っていれば、ゲートを取れたときに止める。取れなければ、いまの使用者が使い終わった後に止める。
-    /// 操作モードの読み込みはゲートの中で印を見て、古いホストを止めてから読み込む（後から読み込んだホストは、
-    /// その後に立った印でだけ止まる）。
+    /// 保留中の停止を、ゲートを取れれば行う。取れなければ、いまの使用者が使い終わった後に行う。
     fn drain_released(&self) {
-        while self.release_pending.load(Ordering::SeqCst) {
+        while self.release_pending.load(Ordering::SeqCst) != 0 {
             let _gate = match self.loaded.try_lock() {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
-            if self.release_pending.swap(false, Ordering::SeqCst) {
-                self.renderer.release_interactive();
-            }
+            self.take_release_locked();
+        }
+    }
+
+    /// ゲートを持った状態で保留を取り出し、止めるべきなら止める。保留の世代が、いまのホストを読み込んだ世代以上の
+    /// ときだけ止める（操作モードを抜けたのはそのホストの後。遅れて届いた古い知らせでは、新しいホストを止めない）。
+    fn take_release_locked(&self) {
+        let pending = self.release_pending.swap(0, Ordering::SeqCst);
+        if pending != 0 && pending >= self.interactive_generation.load(Ordering::SeqCst) {
+            self.interactive_generation.store(0, Ordering::SeqCst);
+            self.renderer.release_interactive();
         }
     }
 
@@ -698,14 +708,15 @@ impl RenderGate {
     ) -> Result<(InteractivePageLoad, HostDomSnapshot), InteractiveLoadError> {
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
         *loaded = None;
-        // 操作モードを抜けた後の古いホストを使い回さない（印が立っていれば止めてから読み込む。#1638）。
-        if self.release_pending.swap(false, Ordering::SeqCst) {
-            self.renderer.release_interactive();
-        }
+        // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
+        self.take_release_locked();
         let current = nav.current_generation();
         if generation != current {
             return Err(InteractiveLoadError::Superseded);
         }
+        // 読み込みを始めた時点で、ホストはこの世代のもの（途中で失敗しても、後の停止の知らせで止める対象になる）。
+        self.interactive_generation
+            .store(generation.get(), Ordering::SeqCst);
         let load = self
             .renderer
             .load_interactive(page)
@@ -768,7 +779,7 @@ impl AppState {
         // 新しく作った状態のため、フックは未設定（失敗しない）。
         let _ = navigation
             .left_interactive
-            .set(Box::new(move |_, _| gate.release_left_interactive()));
+            .set(Box::new(move |_, g| gate.release_left_interactive(g)));
         Self {
             navigation,
             interactive_allowed: false,
@@ -812,7 +823,7 @@ impl AppState {
     pub fn release_interactive_if_current(&self, generation: NavigationGeneration) {
         let (current, latest) = self.navigation.snapshot();
         if current == generation && latest.is_none_or(|r| r.mode() != PageMode::Interactive) {
-            self.render.release_left_interactive();
+            self.render.release_left_interactive(generation);
         }
     }
 
@@ -1393,6 +1404,19 @@ mod tests {
         app.load_interactive(g, &PageRef::new("https://b.example/"))
             .unwrap();
         assert_eq!(r.releases(), 2, "the stale host is stopped before reuse");
+
+        // 遅れて届いた古い世代の停止の知らせでは、後から読み込んだ操作モードのホストを止めない。
+        let old = app.navigation().current_generation();
+        let g = commit_interactive_page(&app);
+        assert!(g > old);
+        app.render.release_left_interactive(old);
+        assert_eq!(
+            r.releases(),
+            2,
+            "a newer host survives a stale notification"
+        );
+        app.render.release_left_interactive(g);
+        assert_eq!(r.releases(), 3);
     }
 
     /// TASK-127・`AISNAP-16`: 追い越された世代ではホストへ要求を送らない。読み込んだら静的な読み込みの

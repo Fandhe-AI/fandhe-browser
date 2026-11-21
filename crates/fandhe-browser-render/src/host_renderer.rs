@@ -109,6 +109,9 @@ struct Inner {
     nav_generation: u64,
     /// 直近に成功した `load` の URL。`None` なら描画系は `PageNotLoaded`。
     current: Option<LoadParams>,
+    /// 止めている途中の操作モードのホストのスレッド（[`Renderer::release_interactive`]）。同時に止めるのは 1 つまで
+    /// （前のが終わっていなければ待つ）で、`HostRenderer` の破棄でも終わりを待つ（子の回収・作業ディレクトリの削除）。
+    releasing: Option<std::thread::JoinHandle<()>>,
 }
 
 /// core の [`Renderer`] を Servo ホスト越しに実装する（プロファイルごとに 1 つ作る）。
@@ -135,6 +138,7 @@ impl HostRenderer {
                 interactive_loaded: false,
                 nav_generation: 0,
                 current: None,
+                releasing: None,
             }),
             allow_private_network_access: config.allow_private_network_access,
             load_timeout_ms: config.load_timeout_ms,
@@ -204,6 +208,20 @@ fn validate_final_url(raw: &str, allow_private: bool) -> Result<String, ()> {
         return Err(());
     }
     Ok(url)
+}
+
+impl Drop for HostRenderer {
+    /// 止めている途中の操作モードのホストの終わりを待つ（子の回収・作業ディレクトリの削除まで済ませる。#1638）。
+    fn drop(&mut self) {
+        let handle = self
+            .inner
+            .get_mut()
+            .map(|i| i.releasing.take())
+            .unwrap_or_else(|p| p.into_inner().releasing.take());
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 impl fmt::Debug for HostRenderer {
@@ -363,12 +381,16 @@ impl Renderer for HostRenderer {
         // 止める処理（`shutdown` の猶予つき）で呼び出し元（CDP の navigate の開始など）を待たせないよう、動いている
         // ホストを新しい値と差し替え、古いほうは別のスレッドで落とす（`Drop` が `shutdown` する）。スレッドを作れ
         // なければクロージャごとその場で落ちるため、同期で止まる。
+        // 止めている途中のものがあれば先に終わりを待つ（止める途中のホストを積み上げない。待つのは `shutdown` の猶予まで）。
+        if let Some(prev) = inner.releasing.take() {
+            let _ = prev.join();
+        }
         let fresh = inner.interactive.fresh();
         let old = std::mem::replace(&mut inner.interactive, fresh);
-        drop(inner);
-        let _ = std::thread::Builder::new()
+        inner.releasing = std::thread::Builder::new()
             .name("fandhe-release-interactive".to_owned())
-            .spawn(move || drop(old));
+            .spawn(move || drop(old))
+            .ok();
     }
 
     fn load_interactive(&self, page: &PageRef) -> Result<InteractivePageLoad, RenderError> {
