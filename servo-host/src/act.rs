@@ -78,13 +78,15 @@ return 'ok';}})({},{})",
     )
 }
 
-/// 文書に伏せる対象の入力欄（`dom_snapshot` の第 1 層と同じ判定。`autocomplete` が 1024 文字を超える欄も含める）が
-/// あれば `'refused'` を返す JS の文。selector 系の条件を評価するたびに先に走らせる（`AISNAP-18`・TASK-130 の
-/// 指摘 S-8・MS-11。待機中に欄が増えた・変わった場合も断る）。
-const REFUSE_IF_REDACTED: &str = "var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.localName==='input'&&String(e.type).toLowerCase()==='password')return 'refused';var a=String(e.getAttribute('autocomplete')||'');if(a.length>1024)return 'refused';var t=a.toLowerCase().split(/\\s+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return 'refused';}}";
+/// 文書に伏せる対象の入力欄があれば `'refused'` を返す JS の文（`AISNAP-18`・TASK-130 の指摘 S-8・MS-11）。
+/// `load_complete` 以外の条件を評価するたびに先に走らせる（待機中に欄が増えた・変わった場合も断る）。判定は core の
+/// 第 2 層（`fandhe_browser_core::interactive` の伏せる対象）にそろえる: `autocomplete` は UTF-8 で 1024 バイトを超えれば
+/// 判定できないとして断り（UTF-8 にできない値も断る）、区切りは JS の `\s` に U+0085 を足したもの。
+const REFUSE_IF_REDACTED: &str = "var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.localName==='input'&&String(e.type).toLowerCase()==='password')return 'refused';var a=String(e.getAttribute('autocomplete')||'');var n;try{n=unescape(encodeURIComponent(a)).length;}catch(x){return 'refused';}if(n>1024)return 'refused';var t=a.toLowerCase().split(/[\\s\\u0085]+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return 'refused';}}";
 
 /// 待機の条件を 1 回調べるスクリプト（真偽値を返す。`load_complete` は `page` が読み込みの状態で判定する）。
-/// `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない。S-8）。
+/// `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない。S-8）。伏せる対象の欄がある文書では、
+/// どちらも評価せずに断る。
 pub(crate) fn condition_script(c: &WaitCondition) -> Option<String> {
     Some(match c {
         WaitCondition::SelectorPresent(s) => format!(
@@ -96,7 +98,7 @@ pub(crate) fn condition_script(c: &WaitCondition) -> Option<String> {
             Value::from(s.as_str())
         ),
         WaitCondition::TextPresent(t) => format!(
-            "(function(t){{var b=document.body;return !!b&&String(b.innerText||'').indexOf(t)>=0;}})({})",
+            "(function(t){{{REFUSE_IF_REDACTED}var b=document.body;return !!b&&String(b.innerText||'').indexOf(t)>=0;}})({})",
             Value::from(t.as_str())
         ),
         WaitCondition::LoadComplete => return None,

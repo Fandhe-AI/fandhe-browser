@@ -447,7 +447,7 @@ async fn aisnap18_presync_is_pinned_to_requested_generation() {
 }
 
 /// `AISNAP-18`・TASK-130 の指摘 S-8・MS-11（2026-11-21 の利用者の判断）: 伏せる対象の入力欄がある文書、または全部伏せた
-/// 世代では、selector 系の条件を `unsupported`（409）で断り、ホストへ送らない。`load_complete`・`text_present` は通す。
+/// 世代では、`load_complete` 以外の条件を `unsupported`（409）で断り、ホストへ送らない（2026-11-22 の判断）。
 #[tokio::test]
 async fn s8_selector_conditions_are_refused_on_pages_with_redacted_fields() {
     let dir = TempDir::new();
@@ -458,21 +458,19 @@ async fn s8_selector_conditions_are_refused_on_pages_with_redacted_fields() {
     for cond in [
         PRESENT,
         r##"{"type":"selector_absent","selector":"#done"}"##,
+        r#"{"type":"text_present","text":"Go"}"#,
     ] {
         let res = post(&s, "/ai/wait", &wait_body(g, cond, 100)).await;
         assert_eq!(code(&res), (409, "unsupported".into()), "{cond}");
     }
     assert!(host.waits().is_empty());
-    for cond in [
-        r#"{"type":"load_complete"}"#,
-        r#"{"type":"text_present","text":"Go"}"#,
-    ] {
-        assert_eq!(
-            post(&s, "/ai/wait", &wait_body(g, cond, 100)).await.status,
-            200,
-            "{cond}"
-        );
-    }
+    let res = post(
+        &s,
+        "/ai/wait",
+        &wait_body(g, r#"{"type":"load_complete"}"#, 100),
+    )
+    .await;
+    assert_eq!(res.status, 200);
 
     // 伏せる対象の欄が無い文書でも、全部伏せた世代（`sensitive` の入力の後）では断る。
     host.password.store(false, Ordering::SeqCst);

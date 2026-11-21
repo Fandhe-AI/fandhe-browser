@@ -12,8 +12,8 @@
 //!   `{"type": "load_complete"}`（`/ai/act` の `action` と同じく `type` で選ぶ）
 //! - 成功応答は `{"ok": true, "generation"}`。上限時間までに成立しなければ `timeout`（409。状態によるものと同じ扱い。
 //!   ホストは保つ）、取り直し・ホストへの待機の失敗は `wait_failed`（502）
-//! - 伏せる対象の入力欄がある文書・全部伏せた世代では、selector 系の条件を `unsupported`（409）で断る
-//!   （TASK-130 の指摘 S-8。2026-11-21 の利用者の判断。`load_complete`・`text_present` は通す）
+//! - 伏せる対象の入力欄がある文書・全部伏せた世代では、`load_complete` 以外の条件を `unsupported`（409）で断る
+//!   （TASK-130 の指摘 S-8。2026-11-22 の利用者の判断）
 //! - 待つ前に DOM を取り直す（最小間隔によらない）。直前の `/ai/act` で遷移していても、いまの文書から待てるようにするため
 //!   （ホストは要求の文書番号が現在と違えば `stale` で断る）
 //!
@@ -76,8 +76,8 @@ pub enum WaitError {
     Stale,
     /// 上限時間までに条件が成立しなかった（ホストは保つ）。
     Timeout,
-    /// このページでは使えない条件（伏せる対象の入力欄がある文書・全部伏せた世代での selector 系の条件。TASK-130 の
-    /// 指摘 S-8。2026-11-21 の利用者の判断）。
+    /// このページでは使えない条件（伏せる対象の入力欄がある文書・全部伏せた世代での `load_complete` 以外の条件。
+    /// TASK-130 の指摘 S-8。2026-11-22 の利用者の判断）。
     Unsupported,
     /// 描画層が無効。
     RenderingDisabled,
@@ -239,12 +239,10 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
         return Err(WaitError::Stale);
     }
     let doc = latest.interactive().ok_or(WaitError::Stale)?;
-    // 伏せる対象の入力欄がある文書・全部伏せた世代では、ホストの生の DOM で評価する selector 系の条件を断る
-    // （`AISNAP-18`・TASK-130 の指摘 S-8・2026-11-21 の利用者の判断。`load_complete`・`text_present` は通す）。
-    if matches!(
-        request.condition,
-        WaitCondition::SelectorPresent(_) | WaitCondition::SelectorAbsent(_)
-    ) && (nav.redacts_all(generation) || has_redaction_target(doc))
+    // 伏せる対象の入力欄がある文書・全部伏せた世代では、ホストの生の DOM で評価する条件を断る（`AISNAP-18`・
+    // TASK-130 の指摘 S-8・2026-11-22 の利用者の判断。`load_complete` だけ通す）。
+    if !matches!(request.condition, WaitCondition::LoadComplete)
+        && (nav.redacts_all(generation) || has_redaction_target(doc))
     {
         return Err(WaitError::Unsupported);
     }

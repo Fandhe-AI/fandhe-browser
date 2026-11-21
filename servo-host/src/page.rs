@@ -659,6 +659,7 @@ impl Handler for ServoHandler {
                 self.page = None;
                 return Err(HandlerError(ErrorKind::LoadFailed));
             }
+            let mut refusal = None;
             let met = match &script {
                 None => page.webview.load_status() == LoadStatus::Complete,
                 Some(s) => {
@@ -668,10 +669,12 @@ impl Handler for ServoHandler {
                             ConditionOutcome::Met => true,
                             ConditionOutcome::NotYet => false,
                             ConditionOutcome::Invalid => {
-                                return Err(HandlerError(ErrorKind::InvalidParams));
+                                refusal = Some(ErrorKind::InvalidParams);
+                                false
                             }
                             ConditionOutcome::Refused => {
-                                return Err(HandlerError(ErrorKind::Unsupported));
+                                refusal = Some(ErrorKind::Unsupported);
+                                false
                             }
                         },
                         // 文書の入れ替えの途中は評価できないことがある。文書番号の検査に任せる。
@@ -686,8 +689,12 @@ impl Handler for ServoHandler {
                     }
                 }
             };
+            // 文書が変わったことは、評価の結果（構文の誤り・断り）より先に返す（契約の `stale`）。
             if !matches!(p.condition, WaitCondition::LoadComplete) && self.doc_seq.get() != start {
                 return Err(HandlerError(ErrorKind::Stale));
+            }
+            if let Some(kind) = refusal {
+                return Err(HandlerError(kind));
             }
             if met {
                 return Ok(WaitResult {

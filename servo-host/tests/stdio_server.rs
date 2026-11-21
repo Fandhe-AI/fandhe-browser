@@ -2840,7 +2840,7 @@ fn page_alert_does_not_block_load_or_pollute_stdout() {
 }
 
 /// `AISNAP-18`・TASK-130 の指摘 S-8・MS-11: 伏せる対象の入力欄がある文書では、selector 系の待機の条件を評価するたびに
-/// 断る（`unsupported`）。待機中に欄が増えた場合も時間切れを待たずに断る。`text_present` は本文の表示テキストで判定する。
+/// 断る（`unsupported`。`text_present` も）。待機中に欄が増えた場合も時間切れを待たずに断る。`load_complete` は通す。
 #[test]
 fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
     let (l, port) = bind_loopback();
@@ -2849,42 +2849,91 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
         "/w".to_owned(),
         (
             "text/html",
-            b"<!doctype html><p id=t>hello</p><script>setTimeout(function(){var i=document.createElement('input');i.type='password';document.body.appendChild(i);},500);</script>".to_vec(),
+            b"<!doctype html><p id=t>hello</p><button id=add style=\"display:block;width:200px;height:30px\" onclick=\"setTimeout(function(){var i=document.createElement('input');i.type='password';document.body.appendChild(i);},1500)\">A</button><button id=go style=\"display:block;width:200px;height:30px\" onclick=\"setTimeout(function(){location='/pw'},1000)\">G</button>".to_vec(),
+        ),
+    );
+    m.insert(
+        "/pw".to_owned(),
+        (
+            "text/html",
+            b"<!doctype html><input type=password>".to_vec(),
         ),
     );
     let _stop = serve_routes(l, std::sync::Arc::new(m));
     let (proxy, _pstop) = serve_forwarding_proxy();
     let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/w"), proxy);
     let page = snap["page"].to_string();
-    let mut wait = |h: &mut Host, cond: &str, ms: u64| -> serde_json::Value {
-        id += 1;
+    let send_wait = |h: &mut Host, id: u64, cond: &str, ms: u64| -> serde_json::Value {
         h.send(&format!(
             r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{cond},"timeout_ms":{ms}}}}}"#
         ));
         serde_json::from_str(&h.recv()).unwrap()
     };
-    let r = wait(&mut h, r#"{"kind":"text_present","text":"hello"}"#, 1000);
+    let r = send_wait(
+        &mut h,
+        id,
+        r#"{"kind":"text_present","text":"hello"}"#,
+        1000,
+    );
     assert!(r["result"]["page"].is_object(), "{r}");
-    // 欄が加わる前に始めた待機も、加わった時点で断る（5 秒の時間切れを待たない）。
+    id += 1;
+    // クリックの 1.5 秒後に欄が加わる。その前に始めた待機は評価を繰り返し（すぐには断らない）、加わった時点で断る
+    // （8 秒の時間切れを待たない）。
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "add"),
+        r#"{"tag":"button","id":"add"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    assert!(r["result"]["page"].is_object(), "{r}");
+    id += 1;
     let started = std::time::Instant::now();
-    let r = wait(
+    let r = send_wait(
         &mut h,
+        id,
         r##"{"kind":"selector_present","selector":"#never"}"##,
-        5000,
+        8000,
     );
     assert_eq!(r["error"]["kind"], "unsupported", "{r}");
+    let took = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        started.elapsed()
+        took >= Duration::from_millis(500) && took < Duration::from_secs(7),
+        "{took:?}"
     );
-    let r = wait(
-        &mut h,
+    id += 1;
+    for cond in [
         r##"{"kind":"selector_absent","selector":"#t"}"##,
-        300,
-    );
-    assert_eq!(r["error"]["kind"], "unsupported", "{r}");
-    let r = wait(&mut h, r#"{"kind":"text_present","text":"hello"}"#, 1000);
+        r#"{"kind":"text_present","text":"hello"}"#,
+    ] {
+        let r = send_wait(&mut h, id, cond, 300);
+        assert_eq!(r["error"]["kind"], "unsupported", "{cond}: {r}");
+        id += 1;
+    }
+    let r = send_wait(&mut h, id, r#"{"kind":"load_complete"}"#, 1000);
     assert!(r["result"]["page"].is_object(), "{r}");
+    id += 1;
+    finish_host(h, id);
+
+    // 待機中に、伏せる対象の欄がある文書へ移った: 断り（`unsupported`）より文書の変化（`stale`）を先に返す。
+    let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/w"), proxy);
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "go"),
+        r#"{"tag":"button","id":"go"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    let page = r["result"]["page"].to_string();
+    id += 1;
+    h.send(&format!(
+        r##"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"selector_present","selector":"#never"}},"timeout_ms":8000}}}}"##
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(r["error"]["kind"], "stale", "{r}");
     finish_host(h, id + 1);
 }
