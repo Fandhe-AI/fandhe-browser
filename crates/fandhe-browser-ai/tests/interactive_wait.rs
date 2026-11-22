@@ -57,6 +57,10 @@ struct FakeHost {
     act_gate: Mutex<Gate>,
     /// 立てると `dom_snapshot` の文書にパスワード欄（伏せる対象）を足す。
     password: std::sync::atomic::AtomicBool,
+    /// 置くと、次の `dom_snapshot` は入ったことを知らせ、解放されるまで止まる。
+    dom_gate: Mutex<Gate>,
+    /// 置くと、次の `dom_snapshot` はこのエラーを返す。
+    dom_error: Mutex<Option<RenderError>>,
 }
 
 impl Default for FakeHost {
@@ -70,6 +74,8 @@ impl Default for FakeHost {
             acts: AtomicUsize::new(0),
             act_gate: Mutex::new(None),
             password: Default::default(),
+            dom_gate: Mutex::new(None),
+            dom_error: Mutex::new(None),
         }
     }
 }
@@ -114,6 +120,10 @@ impl Renderer for FakeHost {
     }
     fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
+        pass_gate(&self.dom_gate);
+        if let Some(e) = self.dom_error.lock().unwrap().take() {
+            return Err(e);
+        }
         let (html, count) = if self.password.load(Ordering::SeqCst) {
             (
                 HTML.replace(
@@ -411,6 +421,29 @@ async fn aisnap18_wait_superseded_by_navigation_is_stale() {
         Err(fandhe_browser_ai::wait::WaitError::Stale)
     );
     assert_eq!(host.waits().len(), 1, "the host did run the wait");
+
+    // 待機の前の同期の途中で新しい navigate が始まり、古いページの同期が失敗しても `stale`（`AISNAP-20`）。
+    let g = navigate(&s).await;
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *host.dom_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    *host.dom_error.lock().unwrap() = Some(RenderError::Internal("gone".into()));
+    let waits = host.waits().len();
+    let running = {
+        let s = Arc::clone(&s);
+        let body = wait_body(g, PRESENT, 60_000);
+        std::thread::spawn(move || fandhe_browser_ai::wait::wait(&s, body.as_bytes()))
+    };
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the presync did not reach the host");
+    let _ = s.app().navigation().begin_navigation().unwrap();
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        running.join().unwrap(),
+        Err(fandhe_browser_ai::wait::WaitError::Stale)
+    );
+    assert_eq!(host.waits().len(), waits, "no wait after a failed presync");
 
     // 追い越された待機が失敗（時間切れ）で終わっても、古いページの `timeout` ではなく `stale`。
     let g = navigate(&s).await;

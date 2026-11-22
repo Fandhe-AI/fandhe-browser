@@ -232,8 +232,14 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
     let app = state.app();
     let nav = app.navigation();
     let generation = check_current(state, request.generation)?;
-    sync_interactive_now_at(app, state.sync_tracker(), generation)
-        .map_err(|e| WaitError::from(ActError::from_sync(e)))?;
+    sync_interactive_now_at(app, state.sync_tracker(), generation).map_err(|e| {
+        // 同期の途中で新しい navigate が始まっていたら、古いページの同期の失敗ではなく `stale`（`AISNAP-20`）。
+        if nav.current_generation() != generation {
+            WaitError::Stale
+        } else {
+            WaitError::from(ActError::from_sync(e))
+        }
+    })?;
     let (g, latest) = nav.latest_with_generation().ok_or(WaitError::Stale)?;
     if g != generation {
         return Err(WaitError::Stale);
