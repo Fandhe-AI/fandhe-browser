@@ -410,7 +410,9 @@ impl NavigationState {
     }
 
     /// 操作モードの最初の確定結果を保存する（版 1。世代の判定は [`Self::commit_navigation`] と同じ）。
-    /// 呼び出し元は [`AppState::commit_interactive`]（操作モードが許されているかを確かめる）。
+    /// その世代の結果がまだ無いときだけ保存する。同じ世代に静的な結果が先に入っていたら（ホストは止まっている）
+    /// [`StateError::Superseded`] で断る（#1638）。呼び出し元は [`AppState::commit_interactive`]（操作モードが
+    /// 許されているかを確かめる）。
     fn commit_interactive(
         &self,
         generation: NavigationGeneration,
@@ -421,6 +423,7 @@ impl NavigationState {
             generation,
             Arc::new(NavigationResult::from_sync(sync, 1)),
             false,
+            true,
             || {
                 if let Some(hook) = self.left_interactive.get() {
                     (hook.confirm)(generation);
@@ -564,15 +567,17 @@ impl NavigationState {
         value: Arc<NavigationResult>,
         advance: bool,
     ) -> Result<(), StateError> {
-        self.replace_if_current_then(generation, value, advance, || {})
+        self.replace_if_current_then(generation, value, advance, false, || {})
     }
 
-    /// [`Self::replace_if_current`] と同じで、置き換えた後、同じロックの中で `then` を呼ぶ。
+    /// [`Self::replace_if_current`] と同じで、置き換えた後、同じロックの中で `then` を呼ぶ。`only_if_empty` なら、
+    /// その世代の結果が既にあるときは置き換えずに [`StateError::Superseded`]。
     fn replace_if_current_then(
         &self,
         generation: NavigationGeneration,
         value: Arc<NavigationResult>,
         advance: bool,
+        only_if_empty: bool,
         then: impl FnOnce(),
     ) -> Result<(), StateError> {
         // 世代の判定と置き換えを同じロック内で行い、判定後の割り込みを防ぐ。
@@ -581,7 +586,8 @@ impl NavigationState {
         if generation.get() == 0 {
             return Err(StateError::NotStarted);
         }
-        if generation != current {
+        // `only_if_empty`: その世代の結果が既にあれば（同じ世代に先に保存された）置き換えない。
+        if generation != current || (only_if_empty && guard.is_some()) {
             return Err(StateError::Superseded {
                 attempted: generation,
                 current,
@@ -1783,6 +1789,31 @@ mod tests {
             Err(StateError::NotInteractive)
         );
         assert!(nav.latest().is_some());
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 操作モードの読み込みの後、確定の前に同じ世代へ静的な
+    /// 結果が保存されたら（ホストは止まる）、操作モードの確定は `Superseded` で断り、静的な結果を残す。
+    #[test]
+    fn s1_interactive_commit_is_refused_after_static_commit_in_same_generation() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "commit-after-static");
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        let (_, snap) = app
+            .load_interactive(g, &PageRef::new("https://b.example/"))
+            .unwrap();
+        app.navigation()
+            .commit_navigation(g, NavigationResult::new("https://a.example/", "<p></p>"))
+            .unwrap();
+        let sync = crate::interactive::build_interactive_document(snap).unwrap();
+        assert!(matches!(
+            app.commit_interactive(g, sync),
+            Err(StateError::Superseded { .. })
+        ));
+        let latest = app.navigation().latest().unwrap();
+        assert_eq!(
+            (latest.mode(), latest.url()),
+            (PageMode::Static, "https://a.example/")
+        );
     }
 
     /// TASK-124: 操作モードは許可（テストの入口。本番は TASK-131 の設定キー）が無ければ保存できない。
