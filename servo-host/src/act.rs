@@ -80,9 +80,11 @@ return 'ok';}})({},{})",
 
 /// 文書に伏せる対象の入力欄があれば `'refused'` を返す JS の文（`AISNAP-18`・TASK-130 の指摘 S-8・MS-11）。
 /// `load_complete` 以外の条件を評価するたびに先に走らせる（待機中に欄が増えた・変わった場合も断る）。判定は core の
-/// 第 2 層（`fandhe_browser_core::interactive` の伏せる対象）にそろえる: `autocomplete` は UTF-8 で 1024 バイトを超えれば
-/// 判定できないとして断り（UTF-8 にできない値も断る）、区切りは JS の `\s` に U+0085 を足したもの。
-const REFUSE_IF_REDACTED: &str = "var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.localName==='input'&&String(e.type).toLowerCase()==='password')return 'refused';var a=String(e.getAttribute('autocomplete')||'');var n;try{n=unescape(encodeURIComponent(a)).length;}catch(x){return 'refused';}if(n>1024)return 'refused';var t=a.toLowerCase().split(/[\\s\\u0085]+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return 'refused';}}";
+/// 第 2 層（`fandhe_browser_core::interactive` の伏せる対象）にそろえる: 名前空間によらず `type` 属性で見る。
+/// `autocomplete` は UTF-8 で 1024 バイトを超えれば判定できないとして断る（UTF-16 で 1024 を超える値は展開せずに断り、
+/// UTF-8 にできない値も断る）。区切りは JS の `\s` に U+0085 を足したもの。ページと同じ JS の環境で動くため、ページが
+/// DOM の API を差し替えると見落としうる（既知の制約。本体は直前の取り直しの写しで先に判定する）。
+const REFUSE_IF_REDACTED: &str = "var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.localName==='input'&&String(e.getAttribute('type')||'').toLowerCase()==='password')return 'refused';var a=String(e.getAttribute('autocomplete')||'');if(a.length>1024)return 'refused';var n;try{n=unescape(encodeURIComponent(a)).length;}catch(x){return 'refused';}if(n>1024)return 'refused';var t=a.toLowerCase().split(/[\\s\\u0085]+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return 'refused';}}";
 
 /// 待機の条件を 1 回調べるスクリプト（真偽値を返す。`load_complete` は `page` が読み込みの状態で判定する）。
 /// `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない。S-8）。伏せる対象の欄がある文書では、
