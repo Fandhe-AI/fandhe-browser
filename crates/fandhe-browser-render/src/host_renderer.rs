@@ -407,7 +407,14 @@ impl Renderer for HostRenderer {
         let old = std::mem::replace(&mut inner.interactive, fresh);
         inner.releasing = std::thread::Builder::new()
             .name("fandhe-release-interactive".to_owned())
-            .spawn(move || drop(old))
+            .spawn(move || {
+                // 差し替えの確認の後、止める要求の前に落ちたホストはブレーカーに数えない（止めると決めたホストの
+                // 終了は再起動を生まず、落ちる原因が残れば次の起動の失敗で数えられる）。終了だけを残す。
+                if old.has_exited() {
+                    eprintln!("warning: interactive render host exited before it was stopped");
+                }
+                drop(old)
+            })
             .ok();
     }
 

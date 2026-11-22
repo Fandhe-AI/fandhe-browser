@@ -950,16 +950,21 @@ impl HostProcess {
         next.breaker = self.breaker.clone();
         // 止める前にホストが落ちていた（呼び出しの合間のクラッシュ）なら、`ensure_running` が見つけた場合と同じく
         // 失敗に数える（差し替えで記録を落とさない）。
-        let exited = self.running.as_ref().is_some_and(|r| {
+        if self.has_exited() {
+            next.breaker.record_failure(Instant::now());
+        }
+        next
+    }
+
+    /// 起動した子が、止める要求の前に終わっていたか（動いていなければ `false`）。[`Self::fresh`] と、止めるホストの
+    /// 終了をログに残す `HostRenderer::release_interactive` が使う（#1638）。
+    pub fn has_exited(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| {
             r.child
                 .lock()
                 .map(|mut c| !matches!(c.try_wait(), Ok(None)))
                 .unwrap_or(true)
-        });
-        if exited {
-            next.breaker.record_failure(Instant::now());
-        }
-        next
+        })
     }
 
     /// `shutdown` 要求 → 猶予 → kill → wait → 一時ディレクトリ削除。何度呼んでもよい。
