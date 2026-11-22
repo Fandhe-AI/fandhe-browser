@@ -1654,6 +1654,43 @@ mod tests {
         );
     }
 
+    /// TASK-130 の指摘 S-1・#1638: ゲートを持つ要求（操作モードの読み込み）の途中で静的な navigate が始まったら、
+    /// その要求が終わった時点で、後続の要求を待たずにホストを止める。
+    #[test]
+    fn s1_release_runs_when_the_gate_holder_finishes_without_another_request() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "release-on-holder-exit");
+        commit_interactive_page(&app);
+        let before = r.releases();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *r.during_load_interactive.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        }));
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| app.load_interactive(g, &PageRef::new("https://b.example/")));
+            entered_rx.recv().unwrap();
+            app.navigation().begin_navigation().unwrap();
+            assert_eq!(
+                r.releases(),
+                before,
+                "deferred while the load holds the gate"
+            );
+            go_tx.send(()).unwrap();
+            assert!(matches!(
+                h.join().unwrap(),
+                Err(InteractiveLoadError::Superseded)
+            ));
+        });
+        assert_eq!(
+            r.releases(),
+            before + 1,
+            "released when the holder finishes"
+        );
+    }
+
     /// TASK-127: 操作モードが許されていなければ、描画実装を呼ばない。
     #[test]
     fn aisnap16_app_load_interactive_requires_permission() {
