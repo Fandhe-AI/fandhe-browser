@@ -1250,13 +1250,19 @@ fn t_stop_counts_crashed_host() {
     ));
 }
 
-/// `pid` のプロセスの状態（`ps` の stat。無ければ空）。
+/// `pid` のプロセスの状態（`ps` の stat。無ければ空）。`ps` 自体の失敗（診断を stderr に出した）はテストの失敗にする
+/// （無いことと区別する。PID が無いときの `ps -p` は何も出さずに非 0 で終わる）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn proc_stat(pid: u32) -> String {
     let out = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .expect("ps");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() || stderr.trim().is_empty(),
+        "ps failed: {stderr}"
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
