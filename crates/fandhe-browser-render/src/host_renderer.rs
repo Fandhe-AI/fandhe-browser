@@ -133,6 +133,14 @@ pub struct HostRenderer {
 }
 
 impl HostRenderer {
+    /// 操作モードのホストの PID と作業ディレクトリ（動いていなければ `None`）。結合テストが、止めた後に子が終わり
+    /// 作業ディレクトリが消えることを確かめるための入口（TASK-130 の指摘 S-1・#1638）。
+    #[doc(hidden)]
+    pub fn interactive_host_for_tests(&self) -> Option<(u32, std::path::PathBuf)> {
+        let inner = self.inner.lock().ok()?;
+        Some((inner.interactive.pid()?, inner.interactive.workdir_path()?))
+    }
+
     /// 設定から作る。ホストは最初の `load` で起動する。
     pub fn new(config: HostRendererConfig) -> Self {
         // egress プロキシの内部アドレス判定と `load` の URL 検査を同じ設定値にそろえる（SSRF。

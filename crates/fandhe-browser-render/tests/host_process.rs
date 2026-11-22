@@ -1197,7 +1197,21 @@ fn t_renderer_interactive_roundtrip() {
     r.load_interactive(&PageRef::new("https://example.com/c"))
         .expect("load_interactive again");
     r.dom_snapshot().expect("dom_snapshot before release");
+    let (pid, workdir) = r
+        .interactive_host_for_tests()
+        .expect("interactive host is running");
+    assert!(workdir.exists());
     r.release_interactive();
+    // 次の要求を送らなくても、止めた子は終わり、作業ディレクトリは消える（上限つきで待つ）。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(exited(pid) && !workdir.exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "released host {pid} is still alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(r.interactive_host_for_tests().is_none());
     assert!(matches!(r.dom_snapshot(), Err(RenderError::NotInteractive)));
     // 止めた後も、次の操作モードの読み込みはできる（新しいホストを起動する）。
     r.load_interactive(&PageRef::new("https://example.com/d"))

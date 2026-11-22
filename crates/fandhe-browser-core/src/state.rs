@@ -894,9 +894,11 @@ impl AppState {
     }
 
     /// 操作モードの navigate が開始の後に失敗したときに呼ぶ（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
-    /// `generation` の停止を描画ゲートへ登録する。後の世代がまだホストへ読み込んでいなければ、その読み込みの前に
-    /// 止める（失敗したホストを使い回さない）。後の世代が読み込み済みなら止めない（ゲートが保留の世代とホストを
-    /// 読み込んだ世代を比べる）。呼び出し元は ai の `POST /ai/navigate`。
+    /// `generation` の停止を描画ゲートへ登録する。登録が、後の世代の読み込みがホストを引き継ぐ（描画ゲートの中で
+    /// 保留を下ろす）より先なら、その読み込みの前に止める。後なら止めない（ゲートが保留の世代とホストを読み込んだ
+    /// 世代を比べる）。どちらの順序でも、確定に至っていないページのホストは使い回さない（ゲートの確定世代の比較）。
+    /// `generation` がホストに触れる前に失敗した場合、ホストのページは前の確定済みのもので、後の世代が引き継ぐのは
+    /// 操作モード同士の navigate と同じ。呼び出し元は ai の `POST /ai/navigate`。
     pub fn release_failed_interactive(&self, generation: NavigationGeneration) {
         self.render.release_left_interactive(generation);
     }
