@@ -696,12 +696,14 @@ impl Handler for ServoHandler {
             if let Some(kind) = refusal {
                 return Err(HandlerError(kind));
             }
-            if met {
+            // 上限時間を過ぎてからの成立は成功にしない（契約の `timeout`。期限をまたいだ評価・イベントループの処理）。
+            let now = Instant::now();
+            if met && now <= deadline {
                 return Ok(WaitResult {
                     page: self.page_info(),
                 });
             }
-            if Instant::now() >= deadline {
+            if now >= deadline {
                 return Err(HandlerError(ErrorKind::Timeout));
             }
             let until = (Instant::now() + WAIT_POLL).min(deadline);

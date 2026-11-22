@@ -3043,6 +3043,17 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
         ),
     );
     m.insert(
+        "/script".to_owned(),
+        (
+            "text/html",
+            format!(
+                "<!doctype html><p>hello</p><script type=application/json>\"{}\"</script>",
+                "x".repeat(600 * 1024)
+            )
+            .into_bytes(),
+        ),
+    );
+    m.insert(
         "/plain".to_owned(),
         (
             "text/html",
@@ -3168,6 +3179,17 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
         r##"{"kind":"selector_present","selector":"#q"}"##,
         1000,
     );
+    assert!(r["result"]["page"].is_object(), "{r}");
+    id += 1;
+    finish_host(h, id);
+
+    // 表示されない `script` の中の大きな文字は数えない（埋め込みの JSON が大きいだけの文書を断らない）。
+    let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/script"), proxy);
+    let page = snap["page"].to_string();
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"text_present","text":"hello"}},"timeout_ms":2000}}}}"#
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert!(r["result"]["page"].is_object(), "{r}");
     id += 1;
     finish_host(h, id);
