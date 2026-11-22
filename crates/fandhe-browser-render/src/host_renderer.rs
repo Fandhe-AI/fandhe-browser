@@ -114,6 +114,15 @@ struct Inner {
     releasing: Option<std::thread::JoinHandle<()>>,
 }
 
+impl Inner {
+    /// 止めている途中の操作モードのホストがあれば、その終わりを待つ（最大で `shutdown` の猶予。#1638）。
+    fn join_releasing(&mut self) {
+        if let Some(h) = self.releasing.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// core の [`Renderer`] を Servo ホスト越しに実装する（プロファイルごとに 1 つ作る）。
 ///
 /// 遅延起動で、`new` ではホストを起動しない。cli（#236）が `AppState` へ注入する。
@@ -298,8 +307,10 @@ impl Renderer for HostRenderer {
         // ロックを取って現在のページを捨てる（RenderGate と同じ fail-closed）。
         let mut inner = self.lock()?;
         inner.current = None;
-        // 操作モードのホストは止める（同時に動かすホストは 1 つ。CDP の navigate は静的モードへ戻す）。
+        // 操作モードのホストは止める（同時に動かすホストは 1 つ。CDP の navigate は静的モードへ戻す）。止める途中の
+        // ホストがあれば、その終わりも待ってから次のホストを起動する。
         inner.interactive.shutdown();
+        inner.join_releasing();
         inner.interactive_loaded = false;
         inner.nav_generation = inner
             .nav_generation
@@ -382,9 +393,7 @@ impl Renderer for HostRenderer {
         // ホストを新しい値と差し替え、古いほうは別のスレッドで落とす（`Drop` が `shutdown` する）。スレッドを作れ
         // なければクロージャごとその場で落ちるため、同期で止まる。
         // 止めている途中のものがあれば先に終わりを待つ（止める途中のホストを積み上げない。待つのは `shutdown` の猶予まで）。
-        if let Some(prev) = inner.releasing.take() {
-            let _ = prev.join();
-        }
+        inner.join_releasing();
         let fresh = inner.interactive.fresh();
         let old = std::mem::replace(&mut inner.interactive, fresh);
         inner.releasing = std::thread::Builder::new()
@@ -395,7 +404,9 @@ impl Renderer for HostRenderer {
 
     fn load_interactive(&self, page: &PageRef) -> Result<InteractivePageLoad, RenderError> {
         // 静的の `load` と同じく、検証より前に現在のページを捨てる（fail-closed）。静的モードのホストは止める。
+        // 止める途中の操作モードのホストがあれば、その終わりを待ってから次のホストを起動する（同時に動かすのは 1 つ）。
         let mut inner = self.lock()?;
+        inner.join_releasing();
         inner.current = None;
         inner.interactive_loaded = false;
         inner.process.shutdown();

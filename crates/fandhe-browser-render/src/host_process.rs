@@ -943,9 +943,12 @@ impl HostProcess {
     }
 
     /// 同じ設定で、まだ起動していない新しい値を作る（動いている値を止める処理を別のスレッドへ渡し、その場を
-    /// 差し替えるため。`HostRenderer::release_interactive`・#1638）。連続失敗の記録は引き継がない。
+    /// 差し替えるため。`HostRenderer::release_interactive`・#1638）。連続失敗の記録（サーキットブレーカー）は
+    /// 引き継ぐ（モードの切り替えを挟んでも再起動の抑制を弱めない）。
     pub fn fresh(&self) -> Self {
-        Self::new(self.config.clone())
+        let mut next = Self::new(self.config.clone());
+        next.breaker = self.breaker.clone();
+        next
     }
 
     /// `shutdown` 要求 → 猶予 → kill → wait → 一時ディレクトリ削除。何度呼んでもよい。
@@ -1596,6 +1599,23 @@ fn child_paths(canonical_root: Option<&Path>, workdir: &WorkDir) -> (PathBuf, Pa
 mod tests {
     use super::*;
     use crate::protocol::VisibilityParams;
+
+    /// #1638・`AISNAP-16`・MS-11: `fresh` はサーキットブレーカーの履歴を引き継ぐ（操作モードを解放しても再起動の
+    /// 抑制を弱めない）。
+    #[test]
+    fn fresh_keeps_breaker_history() {
+        let exe = std::env::current_exe().unwrap();
+        let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
+        let mut h = HostProcess::new(HostProcessConfig::new(bin));
+        let now = Instant::now();
+        for _ in 0..BREAKER_THRESHOLD {
+            h.breaker.record_failure(now);
+        }
+        assert!(h.breaker.check(now).is_err(), "breaker is open");
+        let mut next = h.fresh();
+        assert!(next.breaker.check(now).is_err(), "history carried over");
+        assert!(!next.is_running());
+    }
 
     /// RENDER-3（#1485）: temp_root が symlink 経由でも、隔離時の子の cwd・HOME・TMPDIR は
     /// tmpfs の後に戻す正規化済み WorkDir の中を指す。

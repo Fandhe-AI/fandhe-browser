@@ -19,7 +19,7 @@ pub const BREAKER_THRESHOLD: usize = 3;
 pub const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// 失敗履歴と作動状態。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CircuitBreaker {
     failures: VecDeque<Instant>,
     open_until: Option<Instant>,

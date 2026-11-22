@@ -238,12 +238,15 @@ pub struct NavigationState {
     /// 確定結果が操作モードでなくなったときに呼ぶ（静的な navigate の開始・操作モードの無効化。引数はその時点の世代）。
     /// [`AppState::new`] が描画層のゲートへつなぎ、操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・
     /// `AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
-    /// ロックの外で呼ぶ。
     left_interactive: std::sync::OnceLock<LeftInteractiveHook>,
 }
 
-/// [`NavigationState`] の `left_interactive` の型。
-type LeftInteractiveHook = Box<dyn Fn(&NavigationState, NavigationGeneration) + Send + Sync>;
+/// [`NavigationState`] の `left_interactive` の型。`register` は世代の更新と同じロックの中で呼ぶ（ロックを取らない
+/// 処理に限る。登録の前に操作モードの読み込みが割り込まないため）。`drain` はロックの外で呼ぶ（描画ゲートを試す）。
+struct LeftInteractiveHook {
+    register: Box<dyn Fn(NavigationGeneration) + Send + Sync>,
+    drain: Box<dyn Fn() + Send + Sync>,
+}
 
 impl Default for NavigationState {
     fn default() -> Self {
@@ -284,10 +287,17 @@ impl NavigationState {
         }
     }
 
-    /// 確定結果が操作モードでなくなったことを知らせる（フックが無ければ何もしない）。ロックの外で呼ぶこと。
-    fn notify_left_interactive(&self, generation: NavigationGeneration) {
+    /// 確定結果が操作モードでなくなったことを登録する（フックが無ければ何もしない）。世代を更新したロックの中で呼ぶ。
+    fn register_left_interactive(&self, generation: NavigationGeneration) {
         if let Some(hook) = self.left_interactive.get() {
-            hook(self, generation);
+            (hook.register)(generation);
+        }
+    }
+
+    /// 登録した停止を、描画ゲートが空いていれば行う。ロックの外で呼ぶこと。
+    fn drain_left_interactive(&self) {
+        if let Some(hook) = self.left_interactive.get() {
+            (hook.drain)();
         }
     }
 
@@ -316,8 +326,8 @@ impl NavigationState {
     /// 場合も含む。`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。操作モード同士の navigate はホストを使い続けるため
     /// [`Self::begin_interactive_navigation`] を使う。
     pub fn begin_navigation(&self) -> Result<NavigationGeneration, StateError> {
-        let next = self.begin_inner()?;
-        self.notify_left_interactive(next);
+        let next = self.begin_inner(true)?;
+        self.drain_left_interactive();
         Ok(next)
     }
 
@@ -325,10 +335,10 @@ impl NavigationState {
     /// 同じだが、操作モードの Servo ホストを止めない（続く操作モードの読み込みが同じホストを使う。失敗したときは
     /// 呼び出し元が [`AppState::release_interactive_if_current`] で止める）。
     pub fn begin_interactive_navigation(&self) -> Result<NavigationGeneration, StateError> {
-        self.begin_inner()
+        self.begin_inner(false)
     }
 
-    fn begin_inner(&self) -> Result<NavigationGeneration, StateError> {
+    fn begin_inner(&self, leave_interactive: bool) -> Result<NavigationGeneration, StateError> {
         let mut guard = self.lock();
         let next = self
             .generation
@@ -339,6 +349,9 @@ impl NavigationState {
         // `latest()` が古いページを現在の結果として返してしまう（`CDP-1`・`AISNAP-6`）。
         // 世代の払い出しに失敗した場合は状態を変更しない。
         *guard = None;
+        if leave_interactive {
+            self.register_left_interactive(next);
+        }
         Ok(next)
     }
 
@@ -475,8 +488,9 @@ impl NavigationState {
         *guard = None;
         self.lost_generation
             .store(generation.get(), Ordering::SeqCst);
+        self.register_left_interactive(generation);
         drop(guard);
-        self.notify_left_interactive(generation);
+        self.drain_left_interactive();
         Ok(())
     }
 
@@ -617,9 +631,14 @@ impl RenderGate {
     /// 使い終わった時点で、操作モードの Servo ホストを止める（[`Renderer::release_interactive`]）。
     /// [`NavigationState`] のフックから、そのロックの外で呼ばれる。
     fn release_left_interactive(&self, generation: NavigationGeneration) {
+        self.register_release(generation);
+        self.drain_released();
+    }
+
+    /// 停止を保留に登録する（ロックを取らない。ナビゲーションの状態のロックの中から呼ばれる）。
+    fn register_release(&self, generation: NavigationGeneration) {
         self.release_pending
             .fetch_max(generation.get(), Ordering::SeqCst);
-        self.drain_released();
     }
 
     /// 保留中の停止を、ゲートを取れれば行う。取れなければ、いまの使用者が使い終わった後に行う。
@@ -776,10 +795,12 @@ impl AppState {
         let render = Arc::new(RenderGate::new(renderer));
         let navigation = NavigationState::new();
         let gate = Arc::clone(&render);
+        let drain_gate = Arc::clone(&render);
         // 新しく作った状態のため、フックは未設定（失敗しない）。
-        let _ = navigation
-            .left_interactive
-            .set(Box::new(move |_, g| gate.release_left_interactive(g)));
+        let _ = navigation.left_interactive.set(LeftInteractiveHook {
+            register: Box::new(move |g| gate.register_release(g)),
+            drain: Box::new(move || drain_gate.drain_released()),
+        });
         Self {
             navigation,
             interactive_allowed: false,
