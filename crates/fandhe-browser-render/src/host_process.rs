@@ -940,7 +940,8 @@ impl HostProcess {
     /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。止める要求の前に
     /// 子が終わっていたら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに数えて破棄する。
     /// 動いていれば、`shutdown` の猶予を待たずに落とす（捨てるページのホストで、呼び出し元の navigate を待たせない。
-    /// 待つのは kill・wait・stderr の回収〔最大 500 ms〕・作業ディレクトリの削除だけ）。止める途中で RSS の上限超過が
+    /// 待つのは RSS の監視の進行中の測定 1 回分〔macOS は最大 500 ms〕・kill・wait・stderr の回収〔最大 500 ms〕・
+    /// 作業ディレクトリの削除だけ）。止める途中で RSS の上限超過が
     /// 確定していたら、それも失敗に数える。
     pub fn stop(&mut self) {
         if self.has_exited() {
@@ -948,7 +949,7 @@ impl HostProcess {
             return;
         }
         // RSS の監視が、子を落とす前に上限超過を確定していたなら、`discard` と同じく失敗として数える（RENDER-4。
-        // 上限を超えるページで再起動を繰り返さない）。回収した後に立った印は `Running` ごと捨てられ、誰も読まない。
+        // 上限を超えるページで再起動を繰り返さない）。監視は回収の前に終わっている（`teardown`）。
         let exceeded = self.teardown();
         self.loaded = None;
         if exceeded {
@@ -1139,6 +1140,8 @@ impl HostProcess {
         };
         // bwrap は pid 名前空間を持つため、ラッパーを kill すれば ns 内のホストも落ちる
         // （`isolation` のモジュール doc。RENDER-3）。
+        // 監視の破棄は進行中の測定の終了を待ち、監視の kill は子の lock を取るため、lock を取る前に破棄する（逆だと
+        // デッドロックする）。その後で読む印は、測定の途中で止めた分も含めて確定している（RENDER-4・#1638）。
         drop(r.monitor.take());
         let exceeded = reap_and_take_exceeded(&r.child, &r.exceeded);
         // 子を wait した後で親スレッドを終わらせる（PDEATHSIG は親スレッドの終了で発火するため）。
@@ -1606,8 +1609,7 @@ fn child_paths(canonical_root: Option<&Path>, workdir: &WorkDir) -> (PathBuf, Pa
 }
 
 /// 子の lock の中で、RSS の監視の上限超過の印を読んでから kill・wait する（[`HostProcess::teardown`] が使う）。
-/// 監視は同じ lock の中で印を立てる（`rss::confirm_exceeded_and_kill`）ため、落とす前に確定した超過だけを返す
-/// （RENDER-4・#1638）。lock が poison でも kill を飛ばさない。
+/// 呼ぶ前に監視を破棄して終了を待つため、印はもう変わらない（RENDER-4・#1638）。lock が poison でも kill を飛ばさない。
 fn reap_and_take_exceeded(child: &Mutex<Child>, exceeded: &AtomicBool) -> bool {
     let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
     let e = exceeded.load(Ordering::SeqCst);
@@ -1647,40 +1649,78 @@ mod tests {
         }
     }
 
-    /// RENDER-4・#1638: RSS の値で超えた場合は、監視が lock を取る前に止める側が回収しても数える。
-    #[test]
-    fn render4_over_limit_counts_even_if_reaped_before_the_monitor_locks() {
-        let child = running_child();
-        let exceeded = AtomicBool::new(false);
-        rss::mark_before_lock(&exceeded, rss::Kill::OverLimit);
-        assert!(reap_and_take_exceeded(&child, &exceeded));
-        rss::kill_in_lock(&child, &exceeded, rss::Kill::OverLimit);
+    static SLOW_PROBE_ENTERED: AtomicBool = AtomicBool::new(false);
+
+    /// 測定に 300 ms かかり、上限を超えた値を返すプローブ。
+    fn slow_over_limit_probe(_: u32) -> Option<u64> {
+        SLOW_PROBE_ENTERED.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        Some(u64::MAX)
     }
 
-    /// RENDER-4・#1638: 読み取りの連続失敗は、子が動いているうちに監視が lock を取れば数え、止める側が先に回収
-    /// していたら（意図した停止で pid が消えた）数えない。
+    /// RENDER-4・#1638: 測定の途中で監視を破棄しても、破棄はその測定の結果（印と kill）を待ってから戻る。
+    /// teardown と同じく子の lock を取る前に破棄するので、監視の kill が lock を取れてデッドロックしない。
+    /// 待つのは進行中の測定 1 回分だけ。
     #[test]
-    fn render4_probe_failures_count_only_while_the_child_runs() {
+    fn render4_dropping_the_monitor_mid_probe_keeps_the_result() {
         let child = running_child();
-        let exceeded = AtomicBool::new(false);
-        rss::confirm_exceeded_and_kill(&child, &exceeded, rss::Kill::ProbeFailures);
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let pid = child.lock().unwrap().id();
+        let monitor = rss::RssMonitor::start_with_probe(
+            PidSource::Direct(pid),
+            1,
+            Duration::from_millis(1),
+            Arc::clone(&child),
+            Arc::clone(&exceeded),
+            slow_over_limit_probe,
+        )
+        .expect("monitor");
+        let entered_by = Instant::now() + Duration::from_secs(10);
+        while !SLOW_PROBE_ENTERED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < entered_by, "monitor never probed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            drop(monitor);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("drop must not deadlock");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waits one probe only"
+        );
         assert!(
             reap_and_take_exceeded(&child, &exceeded),
-            "confirmed before reap"
+            "result of the in-flight probe counts"
         );
+    }
 
+    /// RENDER-4・#1638: 本番のプローブ（macOS は `ps` の最大 500 ms）でも、破棄が止まらずに戻り（期限は負荷時の
+    /// 起動の遅れを見込んだ上限）、止めた後の読み取り失敗で印を立てない。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn render4_dropping_the_monitor_returns_with_the_real_probe() {
         let child = running_child();
-        let exceeded = AtomicBool::new(false);
-        rss::mark_before_lock(&exceeded, rss::Kill::ProbeFailures);
-        assert!(
-            !reap_and_take_exceeded(&child, &exceeded),
-            "nothing confirmed yet"
-        );
-        rss::kill_in_lock(&child, &exceeded, rss::Kill::ProbeFailures);
-        assert!(
-            !exceeded.load(Ordering::SeqCst),
-            "failures after reap are not marked"
-        );
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let pid = child.lock().unwrap().id();
+        let monitor = RssMonitor::start(
+            PidSource::Direct(pid),
+            u64::MAX,
+            Duration::from_millis(1),
+            Arc::clone(&child),
+            Arc::clone(&exceeded),
+        )
+        .expect("start")
+        .expect("probe supported");
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(monitor);
+        // ps の期限 500 ms に、負荷時の起動の遅れの余裕を足す。
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!reap_and_take_exceeded(&child, &exceeded));
     }
 
     /// RENDER-3（#1485）: temp_root が symlink 経由でも、隔離時の子の cwd・HOME・TMPDIR は

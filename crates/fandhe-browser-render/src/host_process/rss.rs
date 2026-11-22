@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// プローブ間隔。
@@ -406,15 +406,6 @@ pub fn walk_wrapped_proc_tree_live(wrapper: u32) -> Result<WrappedProcTree, Proc
     walk_wrapped_proc_tree(wrapper, &read_children_path, &list_proc_tasks)
 }
 
-/// 監視が子を kill すると決めた理由（[`Watch::step`] の戻り値）。印を立てる時機が違う（[`confirm_exceeded_and_kill`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kill {
-    /// RSS の値が上限を超えた（子が動いていたときにしか読めない）。
-    OverLimit,
-    /// 読み取りの連続失敗が上限に達した（意図した停止で子が消えた後にも起きうる）。
-    ProbeFailures,
-}
-
 /// 1 回分の監視状態（pid の解決・連続失敗の計数）。スレッドと単体テストが共有する。
 struct Watch {
     source: PidSource,
@@ -435,14 +426,14 @@ impl Watch {
         }
     }
 
-    /// 1 tick 分。上限超過、または連続失敗が上限に達したら kill の理由を返す。
+    /// 1 tick 分。上限超過、または連続失敗が上限に達したら true（kill すべき）。
     /// pid が未解決のあいだは失敗に数える。
     fn step(
         &mut self,
         limit_bytes: u64,
         read: &dyn Fn(&str) -> Option<String>,
         probe: &dyn Fn(u32) -> Option<u64>,
-    ) -> Option<Kill> {
+    ) -> bool {
         if self.resolved.is_none()
             && let PidSource::WrappedChildOf(w) = self.source
         {
@@ -451,47 +442,24 @@ impl Watch {
         match self.resolved.and_then(probe) {
             Some(rss) => {
                 self.failures = 0;
-                (rss > limit_bytes).then_some(Kill::OverLimit)
+                rss > limit_bytes
             }
             None => {
                 self.failures += 1;
-                (self.failures >= MAX_CONSECUTIVE_PROBE_FAILURES).then_some(Kill::ProbeFailures)
+                self.failures >= MAX_CONSECUTIVE_PROBE_FAILURES
             }
         }
     }
 }
 
-/// 上限超過を確定して子を kill する（監視スレッドが呼ぶ。RENDER-4・#1638）。止める側（`HostProcess::teardown`）は
-/// 子の lock の中で印を読んでから kill・wait する。
-pub(super) fn confirm_exceeded_and_kill(child: &Mutex<Child>, exceeded: &AtomicBool, kill: Kill) {
-    mark_before_lock(exceeded, kill);
-    kill_in_lock(child, exceeded, kill);
-}
-
-/// RSS の値で超えたら、lock を待つ前に印を立てる（止める側が先に lock を取っても数える。回収した後は RSS を
-/// 読めないので、意図した停止で立つことはない）。
-pub(super) fn mark_before_lock(exceeded: &AtomicBool, kill: Kill) {
-    if kill == Kill::OverLimit {
-        exceeded.store(true, Ordering::SeqCst);
-    }
-}
-
-/// 子の lock の中で kill する。読み取りの連続失敗は、子がまだ動いているときだけ印を立てる（止める側が先に回収
-/// していたら、意図した停止で pid が消えた失敗として数えない）。lock が poison でも印と kill を飛ばさない。
-pub(super) fn kill_in_lock(child: &Mutex<Child>, exceeded: &AtomicBool, kill: Kill) {
-    let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
-    if kill == Kill::ProbeFailures && matches!(c.try_wait(), Ok(None)) {
-        exceeded.store(true, Ordering::SeqCst);
-    }
-    // pid 名前空間のため、ラッパーを kill すれば ns 内のホストも落ちる（`isolation` のモジュール doc）。
-    // 名指しの kill はしない。
-    let _ = c.kill();
-}
-
-/// 監視スレッドのハンドル。Drop で停止を通知する（スレッドは detach され、次の待機で終わる）。
+/// 監視スレッドのハンドル。Drop で停止を通知し、スレッドの終了を待つ（進行中の測定 1 回分。Linux は `/proc` の
+/// 読み取り、macOS は `ps` の最大 500 ms。待機中なら即座に戻る）。止める側（`HostProcess::teardown`）は、
+/// 子の lock を取る前に監視を破棄し、その後で上限超過の印を読む。測定の途中で止めても超過を数え落とさない
+/// （RENDER-4・#1638）。
 #[derive(Debug)]
 pub struct RssMonitor {
-    _stop: Sender<()>,
+    stop: Option<Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     /// 解決済みの監視対象 pid（未解決は 0。診断・テスト用）。
     resolved: Arc<AtomicU32>,
 }
@@ -510,13 +478,25 @@ impl RssMonitor {
         if !probe_supported() {
             return Ok(None);
         }
+        Self::start_with_probe(source, limit_bytes, interval, child, exceeded, probe_rss).map(Some)
+    }
+
+    /// [`Self::start`] の本体。プローブを差し替えられる（測定の途中で止める場合のテスト用）。
+    pub(super) fn start_with_probe(
+        source: PidSource,
+        limit_bytes: u64,
+        interval: Duration,
+        child: Arc<Mutex<Child>>,
+        exceeded: Arc<AtomicBool>,
+        probe: fn(u32) -> Option<u64>,
+    ) -> Result<Self, RssStartError> {
         let (tx, rx) = mpsc::channel::<()>();
         let resolved = Arc::new(AtomicU32::new(match source {
             PidSource::Direct(p) => p,
             PidSource::WrappedChildOf(_) => 0,
         }));
         let resolved_out = Arc::clone(&resolved);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("render-host-rss".into())
             .spawn(move || {
                 let mut watch = Watch::new(source);
@@ -526,19 +506,25 @@ impl RssMonitor {
                         Err(RecvTimeoutError::Timeout) => {}
                         _ => return,
                     }
-                    let kill = watch.step(limit_bytes, &read, &probe_rss);
+                    let over = watch.step(limit_bytes, &read, &probe);
                     resolved_out.store(watch.resolved.unwrap_or(0), Ordering::SeqCst);
-                    if let Some(kill) = kill {
-                        confirm_exceeded_and_kill(&child, &exceeded, kill);
+                    if over {
+                        exceeded.store(true, Ordering::SeqCst);
+                        if let Ok(mut c) = child.lock() {
+                            // pid 名前空間のため、ラッパーを kill すれば ns 内のホストも落ちる
+                            // （`isolation` のモジュール doc）。名指しの kill はしない。
+                            let _ = c.kill();
+                        }
                         return;
                     }
                 }
             })
             .map_err(|_| RssStartError)?;
-        Ok(Some(Self {
-            _stop: tx,
+        Ok(Self {
+            stop: Some(tx),
+            thread: Some(thread),
             resolved,
-        }))
+        })
     }
 
     /// 監視対象として解決できた pid。未解決は `None`。
@@ -546,6 +532,16 @@ impl RssMonitor {
         match self.resolved.load(Ordering::SeqCst) {
             0 => None,
             p => Some(p),
+        }
+    }
+}
+
+impl Drop for RssMonitor {
+    fn drop(&mut self) {
+        // 送り手を落とすと待機中の監視は即座に戻る。測定の途中なら、その結果（印と kill）を出してから終わる。
+        drop(self.stop.take());
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
         }
     }
 }
@@ -929,13 +925,9 @@ mod tests {
         let probe = |pid: u32| if pid == 77 { Some(u64::MAX) } else { None };
         let mut w = Watch::new(PidSource::WrappedChildOf(77));
         for i in 1..MAX_CONSECUTIVE_PROBE_FAILURES {
-            assert_eq!(w.step(100, &none, &probe), None, "tick {i}");
+            assert!(!w.step(100, &none, &probe), "tick {i}");
         }
-        assert_eq!(
-            w.step(100, &none, &probe),
-            Some(Kill::ProbeFailures),
-            "10th failure must kill"
-        );
+        assert!(w.step(100, &none, &probe), "10th failure must kill");
         assert_eq!(w.resolved, None);
 
         // 解決後は子の RSS で判定し、固定する。
@@ -946,11 +938,11 @@ mod tests {
         let read = children_of(&m);
         let probe = |pid: u32| if pid == 500 { Some(50) } else { Some(u64::MAX) };
         let mut w = Watch::new(PidSource::WrappedChildOf(77));
-        assert_eq!(w.step(100, &read, &probe), None);
+        assert!(!w.step(100, &read, &probe));
         assert_eq!(w.resolved, Some(500));
-        assert_eq!(w.step(100, &none, &probe), None, "resolved pid is kept");
+        assert!(!w.step(100, &none, &probe), "resolved pid is kept");
         let over = |pid: u32| (pid == 500).then_some(101);
-        assert_eq!(w.step(100, &none, &over), Some(Kill::OverLimit));
+        assert!(w.step(100, &none, &over));
     }
 
     /// RENDER-4: 直接の子は即座に解決済みで、読めなければ従来どおり 10 回で kill 判定。
@@ -959,13 +951,13 @@ mod tests {
         let none = |_: &str| None;
         let mut w = Watch::new(PidSource::Direct(9));
         assert_eq!(w.resolved, Some(9));
-        assert_eq!(w.step(100, &none, &|_| Some(100)), None);
-        assert_eq!(w.step(100, &none, &|_| Some(101)), Some(Kill::OverLimit));
+        assert!(!w.step(100, &none, &|_| Some(100)));
+        assert!(w.step(100, &none, &|_| Some(101)));
         let mut w = Watch::new(PidSource::Direct(9));
         for _ in 1..MAX_CONSECUTIVE_PROBE_FAILURES {
-            assert_eq!(w.step(100, &none, &|_| None), None);
+            assert!(!w.step(100, &none, &|_| None));
         }
-        assert_eq!(w.step(100, &none, &|_| None), Some(Kill::ProbeFailures));
+        assert!(w.step(100, &none, &|_| None));
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
