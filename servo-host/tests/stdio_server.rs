@@ -3035,6 +3035,13 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
             b"<!doctype html><p>hello</p><svg><input type=password></svg>".to_vec(),
         ),
     );
+    m.insert(
+        "/plain".to_owned(),
+        (
+            "text/html",
+            b"<!doctype html><p>hello</p><input id=q><input type=text autocomplete=email>".to_vec(),
+        ),
+    );
     let _stop = serve_routes(l, std::sync::Arc::new(m));
     let (proxy, _pstop) = serve_forwarding_proxy();
     let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/w"), proxy);
@@ -3122,4 +3129,39 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert_eq!(r["error"]["kind"], "unsupported", "{r}");
     finish_host(h, id + 1);
+
+    // 伏せる対象でない入力欄だけの文書: 判定は条件の引数を書き換えず、`text_present` は一致と不一致を正しく返す。
+    let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/plain"), proxy);
+    let page = snap["page"].to_string();
+    let send_wait = |h: &mut Host, id: u64, cond: &str, ms: u64| -> serde_json::Value {
+        h.send(&format!(
+            r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{cond},"timeout_ms":{ms}}}}}"#
+        ));
+        serde_json::from_str(&h.recv()).unwrap()
+    };
+    let r = send_wait(
+        &mut h,
+        id,
+        r#"{"kind":"text_present","text":"hello"}"#,
+        1000,
+    );
+    assert!(r["result"]["page"].is_object(), "{r}");
+    id += 1;
+    let r = send_wait(
+        &mut h,
+        id,
+        r#"{"kind":"text_present","text":"absent"}"#,
+        300,
+    );
+    assert_eq!(r["error"]["kind"], "timeout", "{r}");
+    id += 1;
+    let r = send_wait(
+        &mut h,
+        id,
+        r##"{"kind":"selector_present","selector":"#q"}"##,
+        1000,
+    );
+    assert!(r["result"]["page"].is_object(), "{r}");
+    id += 1;
+    finish_host(h, id);
 }
