@@ -937,11 +937,6 @@ impl HostProcess {
         Err(HostProcessError::SessionLost)
     }
 
-    /// 子プロセスが動いているか（止める対象があるか。`HostRenderer::release_interactive` が使う。#1638）。
-    pub fn is_running(&self) -> bool {
-        self.running.is_some()
-    }
-
     /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。止める要求の前に
     /// 子が終わっていたら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに数えて破棄する。
     /// 動いていれば [`Self::shutdown`]（同期。最大で `shutdown` の猶予と後始末の時間だけ待つ）。
