@@ -939,12 +939,14 @@ impl HostProcess {
 
     /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。止める要求の前に
     /// 子が終わっていたら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに数えて破棄する。
-    /// 動いていれば [`Self::shutdown`]（同期。最大で `shutdown` の猶予と後始末の時間だけ待つ）。
+    /// 動いていれば、`shutdown` の猶予を待たずに落とす（捨てるページのホストで、呼び出し元の navigate を待たせない。
+    /// 待つのは kill・wait・stderr の回収〔最大 500 ms〕・作業ディレクトリの削除だけ）。
     pub fn stop(&mut self) {
         if self.has_exited() {
             let _ = self.discard(HostProcessError::Crashed);
         } else {
-            self.shutdown();
+            self.teardown();
+            self.loaded = None;
         }
     }
 

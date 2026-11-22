@@ -365,8 +365,8 @@ impl Renderer for HostRenderer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.interactive_loaded = false;
-        // 同期に止める（最大で `shutdown` の猶予と後始末の時間だけ呼び出し元を待たせる。CDP の navigate の開始では最大
-        // 3 秒ほど。利用者の判断で受け入れ。止める要求の前に落ちていたらブレーカーに数える）。
+        // 同期に止める（猶予を待たずに落とし、待つのは後始末の時間だけ。CDP の navigate の開始もそれだけ待つ。利用者の
+        // 判断で同期の停止を受け入れ。止める要求の前に落ちていたらブレーカーに数える）。
         inner.interactive.stop();
     }
 
