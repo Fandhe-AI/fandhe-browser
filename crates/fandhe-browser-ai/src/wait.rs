@@ -271,8 +271,12 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
     // 成否によらず、次の `/ai/snapshot` で取り直させる（待機の間にページが変わりうるため。`AISNAP-18`・TASK-129・MS-11。
     // 設計 §14.6）。
     state.sync_tracker().clear();
+    // 待機の間に新しい navigate が始まっていたら（navigate はこの排他を取らない）、待機の成否は古いページのもの。
+    // 失敗（時間切れ等）も古いページの結果として返さず `stale` にする。
+    if out.is_err() && nav.current_generation() != generation {
+        return Err(WaitError::Stale);
+    }
     out?;
-    // 待機の間に新しい navigate が始まっていたら（navigate はこの排他を取らない）、成立したのは古いページの条件。
     // 無効になった世代で成功を返さない。
     if nav.latest_with_generation().map(|(g, _)| g) != Some(generation) {
         return Err(WaitError::Stale);

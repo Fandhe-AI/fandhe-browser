@@ -411,6 +411,27 @@ async fn aisnap18_wait_superseded_by_navigation_is_stale() {
         Err(fandhe_browser_ai::wait::WaitError::Stale)
     );
     assert_eq!(host.waits().len(), 1, "the host did run the wait");
+
+    // 追い越された待機が失敗（時間切れ）で終わっても、古いページの `timeout` ではなく `stale`。
+    let g = navigate(&s).await;
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *host.wait_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    *host.wait_error.lock().unwrap() = Some(RenderError::Timeout);
+    let running = {
+        let s = Arc::clone(&s);
+        let body = wait_body(g, PRESENT, 60_000);
+        std::thread::spawn(move || fandhe_browser_ai::wait::wait(&s, body.as_bytes()))
+    };
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the operation did not reach the host");
+    let _ = s.app().navigation().begin_navigation().unwrap();
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        running.join().unwrap(),
+        Err(fandhe_browser_ai::wait::WaitError::Stale)
+    );
 }
 
 /// `AISNAP-18`・TASK-129・MS-11: ai が世代を確かめた後に静的な navigate が確定していたら、描画層のゲートの中で

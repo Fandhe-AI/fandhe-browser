@@ -90,14 +90,16 @@ return 'ok';}})({},{})",
 const REFUSE_IF_REDACTED: &str = "if((function(){var w=document.createTreeWalker(document,1),c=0;while(w.nextNode()){if(++c>200000)return true;var e=w.currentNode,l=e.localName;if(l!=='input'&&l!=='textarea'&&l!=='select')continue;var y=e.getAttribute('type');if(l==='input'&&typeof y==='string'&&y.length===8&&y.toLowerCase()==='password')return true;var a=String(e.getAttribute('autocomplete')||'');if(a.length>1024)return true;var n;try{n=unescape(encodeURIComponent(a)).length;}catch(x){return true;}if(n>1024)return true;var t=a.toLowerCase().split(/[\\s\\u0085]+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return true;}}return false;})())return 'refused';";
 
 /// `body` の文字列が大きすぎれば `'refused'` を返す JS の文（`text_present` の前に走らせる。資源の上限）。`innerText` で
-/// 本文全体を文字列にする前に、テキストノードの長さ（UTF-16 のコード単位。複製しない）を 2 MiB まで足し、超えたら
-/// 判定できないとして断る。たどるノードの数も 200,000 までにする。変数 `b` は `document.body`。
+/// 本文全体を文字列にする前に、テキストノードの長さ（UTF-16 のコード単位。複製しない）を 524,288（512 Ki）まで
+/// 足し、超えたら判定できないとして断る。たどるノードの数も 200,000 までにする。変数 `b` は `document.body`。
 ///
-/// `innerText` は表示上の変換で元のテキストより長くなりうる: `text-transform` の大文字化は 1 文字を最大 3 文字に
-/// 展開し（Unicode の SpecialCasing）、ブロックの区切りの改行は要素 1 つにつき最大 2 つ（要素は
-/// [`REFUSE_IF_REDACTED`] が 200,000 までに抑える）。上限 2 MiB なら `innerText` は 3 × 2 MiB + 400,000 で、
-/// 生成する文字列も core の `MAX_INTERACTIVE_HTML_BYTES`（8 MiB）の数を超えない。
-const REFUSE_IF_TEXT_TOO_LARGE: &str = "if((function(){var w=document.createTreeWalker(b,4),c=0,n=0;while(w.nextNode()){if(++c>200000)return true;n+=w.currentNode.length;if(n>2097152)return true;}return false;})())return 'refused';";
+/// 上限は `innerText` を作る文字列の大きさから決める（core の `MAX_INTERACTIVE_HTML_BYTES`〔8 MiB〕のバイト数に
+/// 収める）。`innerText` は表示上の変換で元より長くなりうる: `text-transform` の大文字化は 1 コード単位を最大 3
+/// コード単位に展開し（Unicode の SpecialCasing）、ブロックの区切りの改行・セルの区切りは要素 1 つにつき最大 2
+/// （要素は [`REFUSE_IF_REDACTED`] が 200,000 までに抑える）。よって `innerText` は最大 3 × 524,288 + 400,000
+/// = 1,972,864 コード単位。UTF-16 では 2 倍の 3,945,728 バイト、UTF-8（Servo の内部の文字列。1 コード単位あたり
+/// 最大 3 バイト）では 5,918,592 バイトで、どちらも 8 MiB（8,388,608 バイト）に収まる。
+const REFUSE_IF_TEXT_TOO_LARGE: &str = "if((function(){var w=document.createTreeWalker(b,4),c=0,n=0;while(w.nextNode()){if(++c>200000)return true;n+=w.currentNode.length;if(n>524288)return true;}return false;})())return 'refused';";
 
 /// 待機の条件を 1 回調べるスクリプト（真偽値を返す。`load_complete` は `page` が読み込みの状態で判定する）。
 /// `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない。S-8）。伏せる対象の欄がある文書では、
