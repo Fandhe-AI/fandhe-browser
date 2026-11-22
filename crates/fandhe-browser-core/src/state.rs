@@ -989,9 +989,11 @@ impl AppState {
 
     /// 操作モードでページを読み込み、DOM を取得する（TASK-127・`AISNAP-16`）。
     ///
-    /// 呼び出し元は ai の `POST /ai/navigate`。`generation` は呼び出し元が [`NavigationState::begin_navigation`]
-    /// で払い出したもの。結果は保存しない（呼び出し元が [`crate::interactive::build_interactive_document`] で
-    /// 検査して [`Self::commit_interactive`] で保存する）。操作モードが許されていなければホストを起動せずに
+    /// 呼び出し元は ai の `POST /ai/navigate`。`generation` は呼び出し元が
+    /// [`NavigationState::begin_interactive_navigation`] で払い出したもの（操作モード同士ではホストを使い続ける）。
+    /// 結果は保存しない（呼び出し元が [`crate::interactive::build_interactive_document`] で検査して
+    /// [`Self::commit_interactive`] で保存する）。開始の後に失敗したら、呼び出し元は
+    /// [`Self::release_failed_interactive`] でホストを止める。操作モードが許されていなければホストを起動せずに
     /// [`InteractiveLoadError::NotAllowed`]。ブロッキングの注意は [`Self::capture_screenshot`] と同じ。
     pub fn load_interactive(
         &self,
