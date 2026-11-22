@@ -165,6 +165,7 @@ pub(crate) fn start_server(
         page_scripts,
         script_contexts,
         renderer,
+        config.rendering().interactive(),
     ))
 }
 

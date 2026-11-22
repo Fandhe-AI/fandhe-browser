@@ -203,6 +203,7 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
         PageScriptHandle::disabled(),
         ScriptContextHandle::disabled(),
         Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+        false,
     )
 }
 
@@ -219,17 +220,22 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
 ///
 /// `renderer` は `main` が `render_host` で選んだ描画実装（ホスト解決時のみ `HostRenderer`、
 /// 未設定なら無効レンダラー。TASK-38.7・#236・`RENDER-3`）。
+///
+/// `interactive` は設定キー `[rendering] interactive`（操作モードを許すか。既定 false。`AISNAP-16`・`AISNAP-21`・
+/// TASK-131）。
 pub(crate) fn open_app_state_with(
     store: &dyn ProfileStore,
     page_scripts: PageScriptHandle,
     script_contexts: ScriptContextHandle,
     renderer: Arc<dyn Renderer>,
+    interactive: bool,
 ) -> Result<Arc<AppState>, StartupError> {
     let profile = store.open_or_create().map_err(StartupError::Profile)?;
     Ok(Arc::new(
         AppState::new(Arc::new(profile), renderer)
             .with_page_scripts(page_scripts)
-            .with_script_contexts(script_contexts),
+            .with_script_contexts(script_contexts)
+            .with_interactive(interactive),
     ))
 }
 
@@ -290,8 +296,9 @@ pub(crate) async fn run(
     page_scripts: PageScriptHandle,
     script_contexts: ScriptContextHandle,
     renderer: Arc<dyn Renderer>,
+    interactive: bool,
 ) -> Result<(), StartupError> {
-    let app = open_app_state_with(store, page_scripts, script_contexts, renderer)?;
+    let app = open_app_state_with(store, page_scripts, script_contexts, renderer, interactive)?;
     let (bound, cdp) = bind(&app, addr, extra).await?;
     let local = bound.local_addr().map_err(StartupError::Bind)?;
     eprintln!("{}", listening_line(local, cdp.browser_id().as_str()));
@@ -584,6 +591,7 @@ pub(crate) mod tests {
                 handle,
                 ScriptContextHandle::disabled(),
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+                false,
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -611,6 +619,7 @@ pub(crate) mod tests {
                 PageScriptHandle::disabled(),
                 handle,
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+                false,
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -1018,6 +1027,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11: 設定キー `[rendering] interactive` の値が共通状態の操作モードの
+    /// 許可になる（省略・`false` は許さない）。
+    #[test]
+    fn aisnap16_interactive_permission_follows_config() {
+        for (toml, want) in [
+            ("", false),
+            ("[rendering]\ninteractive = false\n", false),
+            ("[rendering]\ninteractive = true\n", true),
+        ] {
+            let config = fandhe_browser_core::Config::from_toml_str(toml).unwrap();
+            let dir = support::TempDir::new();
+            let app = open_app_state_with(
+                &support::FixedStore(dir.path.clone()),
+                PageScriptHandle::disabled(),
+                ScriptContextHandle::disabled(),
+                Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+                config.rendering().interactive(),
+            )
+            .unwrap();
+            assert_eq!(app.interactive_allowed(), want, "{toml:?}");
+        }
+    }
+
     /// SEC-4・TASK-127 の受け入れ条件: `bind` は loopback 以外のアドレスを bind の前に拒否する（`/ai/navigate`
     /// を足しても、外のインターフェースへ出す経路を作らない）。
     #[tokio::test]
@@ -1034,8 +1066,8 @@ pub(crate) mod tests {
     }
 
     /// 定例の撮影用の内部の入口（TASK-127・#1616。2026-11-19 のオーナー判断で、cli の `#[ignore]` テストにした。
-    /// 配布するバイナリと通常のビルドには入らない〔ソースは crate にテストコードとして含まれる〕。操作モードの
-    /// 設定キーは TASK-131 まで受理しない）。
+    /// 配布するバイナリと通常のビルドには入らない〔ソースは crate にテストコードとして含まれる〕。設定ファイルを
+    /// 読まずに操作モードを許す）。
     ///
     /// 実ホスト（`FANDHE_BROWSER_RENDER_HOST`）を egress 隔離つき（`required`）でつなぎ、操作モードを許した
     /// 本体を loopback に立てて、止められるまで待つ。bind 先は `127.0.0.1` 固定で、ポートは

@@ -38,3 +38,7 @@ enabled = false
 # プロキシに限る。Windows は未対応）。"best-effort"（既定）は隔離できなければ警告して隔離なしで
 # 起動し、"required" は隔離できなければ起動しない。
 # egress_isolation = "best-effort"
+# 操作モード（POST /ai/navigate に mode = "interactive" を明示したときだけ入る。ページのスクリプトを動かし、
+# クリック・入力を受け付ける）を許すか。既定は false で、false・省略では操作モードの navigate は
+# interactive_unavailable になる。true でも mode を省略した navigate は操作モードに入らない。
+# interactive = false

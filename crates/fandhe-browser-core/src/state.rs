@@ -192,7 +192,7 @@ pub enum StateError {
     NotInteractive,
     /// 差し替えの `session` が保存済みの値と違う（ホストが再起動した。黙って差し替えない。`AISNAP-21`）。
     SessionMismatch,
-    /// 操作モードが許されていない（設定キーは TASK-131 まで受理しない。テストの入口だけが許す）。
+    /// 操作モードが許されていない（設定キー `[rendering] interactive` が `false`・省略。TASK-131）。
     InteractiveNotAllowed,
     /// `sensitive` の操作があった世代に、すべての入力欄の値を消していない同期の結果を保存しようとした
     /// （`AISNAP-17`・TASK-128。[`NavigationState::mark_redact_all`]）。
@@ -632,7 +632,7 @@ impl RenderGate {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InteractiveLoadError {
-    /// 操作モードが許されていない（設定キーは TASK-131 まで受理しない）。ホストを起動しない。
+    /// 操作モードが許されていない（設定キー `[rendering] interactive` が `false`・省略。TASK-131）。ホストを起動しない。
     NotAllowed,
     /// 読み込みの前に、後から新しい navigate が始まった。ホストへ要求を送っていない。
     Superseded,
@@ -659,8 +659,8 @@ impl std::error::Error for InteractiveLoadError {}
 /// プロファイル間でデータを共有する経路は持たない（`PROF-1`）。
 pub struct AppState {
     navigation: NavigationState,
-    /// 操作モードを許すか（既定 false。設定キー `[rendering] interactive` は TASK-131 まで受理せず、
-    /// 今はテストの入口 [`AppState::allow_interactive_for_tests`] だけが立てる。TASK-124）。
+    /// 操作モードを許すか（既定 false。設定キー `[rendering] interactive` を cli が [`AppState::with_interactive`]
+    /// で渡す。TASK-124・TASK-131）。
     interactive_allowed: bool,
     profile: Arc<Profile>,
     render: RenderGate,
@@ -684,16 +684,23 @@ impl AppState {
         }
     }
 
-    /// 操作モードを許す（テストからだけ立てられる入口。TASK-124）。
+    /// 操作モードを許すかを決める（設定キー `[rendering] interactive` の値。既定 false。`AISNAP-16`・`AISNAP-21`・
+    /// TASK-131・MS-11）。cli の起動（`commands::launch::start_server`）が設定から渡す。
+    #[must_use]
+    pub fn with_interactive(mut self, allowed: bool) -> Self {
+        self.interactive_allowed = allowed;
+        self
+    }
+
+    /// 操作モードを許す（テストの入口。TASK-124）。[`Self::with_interactive`] の `true` と同じ。
     ///
     /// `cfg(test)` か feature `test-support`（結合テスト専用。ai 等の dev-dependencies だけが有効にする）のときだけ
-    /// コンパイルされる。本番の入口は設定キー `[rendering] interactive`（TASK-131）。
+    /// コンパイルされる。
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[must_use]
-    pub fn allow_interactive_for_tests(mut self) -> Self {
-        self.interactive_allowed = true;
-        self
+    pub fn allow_interactive_for_tests(self) -> Self {
+        self.with_interactive(true)
     }
 
     /// 操作モードの最初の確定結果を保存する（版 1。`AISNAP-16`・`AISNAP-20`）。操作モードが許されていなければ
@@ -837,7 +844,7 @@ impl AppState {
         self.render.with_page(&self.navigation, |r| r.act(request))
     }
 
-    /// 操作モードが許されているか（設定キーは TASK-131 まで受理しない。今はテストの入口だけが立てる）。
+    /// 操作モードが許されているか（設定キー `[rendering] interactive`。TASK-131）。
     pub fn interactive_allowed(&self) -> bool {
         self.interactive_allowed
     }
@@ -1402,7 +1409,7 @@ mod tests {
         assert!(nav.latest().is_some());
     }
 
-    /// TASK-124: 操作モードは許可（テストの入口。本番は TASK-131 の設定キー）が無ければ保存できない。
+    /// TASK-124・TASK-131: 操作モードは許可（設定キー `[rendering] interactive`）が無ければ保存できない。
     #[test]
     fn aisnap16_app_state_requires_interactive_permission() {
         let dir = fandhe_browser_profile::test_base_dir()
@@ -1419,7 +1426,7 @@ mod tests {
             Err(StateError::InteractiveNotAllowed)
         );
         drop(state);
-        let state = AppState::with_disabled_renderer(profile).allow_interactive_for_tests();
+        let state = AppState::with_disabled_renderer(profile).with_interactive(true);
         let g = state.navigation().begin_navigation().unwrap();
         state
             .commit_interactive(g, sync("s", 1, "<p></p>"))
