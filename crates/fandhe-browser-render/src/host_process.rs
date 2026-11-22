@@ -937,34 +937,19 @@ impl HostProcess {
         Err(HostProcessError::SessionLost)
     }
 
-    /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。止める要求の前に
-    /// 子が終わっていたら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに数えて破棄する。
-    /// 動いていれば、`shutdown` の猶予を待たずに落とす（捨てるページのホストで、呼び出し元の navigate を待たせない。
+    /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。
+    /// `shutdown` の猶予を待たずに落とす（捨てるページのホストで、呼び出し元の navigate を待たせない。
     /// 待つのは RSS の監視の進行中の測定 1 回分〔macOS は最大 500 ms〕・kill・wait・stderr の回収〔最大 500 ms〕・
-    /// 作業ディレクトリの削除だけ）。止める途中で RSS の上限超過が
-    /// 確定していたら、それも失敗に数える。
+    /// 作業ディレクトリの削除だけ）。kill の前に子が終わっていた（自然に終わった、または RSS の上限超過で監視が
+    /// 落とした）なら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに 1 回だけ数える。
     pub fn stop(&mut self) {
-        if self.has_exited() {
-            let _ = self.discard(HostProcessError::Crashed);
-            return;
-        }
-        // RSS の監視が、子を落とす前に上限超過を確定していたなら、`discard` と同じく失敗として数える（RENDER-4。
-        // 上限を超えるページで再起動を繰り返さない）。監視は回収の前に終わっている（`teardown`）。
-        let exceeded = self.teardown();
+        // 判定は子の lock の中で、監視の終了を待った後の kill の直前に行う（`teardown`）。監視の終了を待つ間に
+        // 子が終わっても取りこぼさない（RENDER-4・#1638）。
+        let reaped = self.teardown();
         self.loaded = None;
-        if exceeded {
+        if reaped.exited || reaped.exceeded {
             self.breaker.record_failure(Instant::now());
         }
-    }
-
-    /// 起動した子が、止める要求の前に終わっていたか（動いていなければ `false`。[`Self::stop`] が使う。#1638）。
-    fn has_exited(&self) -> bool {
-        self.running.as_ref().is_some_and(|r| {
-            r.child
-                .lock()
-                .map(|mut c| !matches!(c.try_wait(), Ok(None)))
-                .unwrap_or(true)
-        })
     }
 
     /// `shutdown` 要求 → 猶予 → kill → wait → 一時ディレクトリ削除。何度呼んでもよい。
@@ -1113,7 +1098,7 @@ impl HostProcess {
 
     /// ホストを破棄し、失敗ならブレーカーへ記録して最終的なエラーを返す。
     fn discard(&mut self, err: HostProcessError) -> HostProcessError {
-        let exceeded = self.teardown();
+        let exceeded = self.teardown().exceeded;
         self.loaded = None;
         let err = if exceeded
             && matches!(
@@ -1132,18 +1117,18 @@ impl HostProcess {
         err
     }
 
-    /// 子を kill して wait し、付属スレッドの終了を待ち、一時ディレクトリを削除する。戻り値は、子を落とす前に
-    /// RSS の監視が上限超過を確定していたか（動いていなければ `false`）。
-    fn teardown(&mut self) -> bool {
+    /// 子を kill して wait し、付属スレッドの終了を待ち、一時ディレクトリを削除する。戻り値は kill の直前の子の
+    /// 状態（動いていなければどちらも `false`）。
+    fn teardown(&mut self) -> Reaped {
         let Some(mut r) = self.running.take() else {
-            return false;
+            return Reaped::default();
         };
         // bwrap は pid 名前空間を持つため、ラッパーを kill すれば ns 内のホストも落ちる
         // （`isolation` のモジュール doc。RENDER-3）。
         // 監視の破棄は進行中の測定の終了を待ち、監視の kill は子の lock を取るため、lock を取る前に破棄する（逆だと
         // デッドロックする）。その後で読む印は、測定の途中で止めた分も含めて確定している（RENDER-4・#1638）。
         drop(r.monitor.take());
-        let exceeded = reap_and_take_exceeded(&r.child, &r.exceeded);
+        let reaped = reap(&r.child, &r.exceeded);
         // 子を wait した後で親スレッドを終わらせる（PDEATHSIG は親スレッドの終了で発火するため）。
         drop(r.parent_stop.take());
         // stderr は子の終了で EOF になる。診断に取り込むため少しだけ待つ（上限付き）。
@@ -1158,7 +1143,7 @@ impl HostProcess {
         }
         // child を wait した後に workdir を落とす（Windows は cwd 使用中だと削除できない）。
         drop(r);
-        exceeded
+        reaped
     }
 
     fn ensure_running(&mut self) -> Result<(), HostProcessError> {
@@ -1608,14 +1593,27 @@ fn child_paths(canonical_root: Option<&Path>, workdir: &WorkDir) -> (PathBuf, Pa
     }
 }
 
-/// 子の lock の中で、RSS の監視の上限超過の印を読んでから kill・wait する（[`HostProcess::teardown`] が使う）。
-/// 呼ぶ前に監視を破棄して終了を待つため、印はもう変わらない（RENDER-4・#1638）。lock が poison でも kill を飛ばさない。
-fn reap_and_take_exceeded(child: &Mutex<Child>, exceeded: &AtomicBool) -> bool {
+/// [`reap`] が kill の直前に見た子の状態。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Reaped {
+    /// RSS の監視が上限超過を確定していた。
+    exceeded: bool,
+    /// 子がもう終わっていた（状態を読めなかった場合を含む。fail-closed）。
+    exited: bool,
+}
+
+/// 子の lock の中で、RSS の監視の上限超過の印と子の終了を見てから kill・wait する（[`HostProcess::teardown`] が使う）。
+/// 呼ぶ前に監視を破棄して終了を待つため、印はもう変わらず、lock の中なので見た後に kill するまで他から落とされない
+/// （RENDER-4・#1638）。lock が poison でも kill を飛ばさない。
+fn reap(child: &Mutex<Child>, exceeded: &AtomicBool) -> Reaped {
     let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
-    let e = exceeded.load(Ordering::SeqCst);
+    let reaped = Reaped {
+        exceeded: exceeded.load(Ordering::SeqCst),
+        exited: !matches!(c.try_wait(), Ok(None)),
+    };
     let _ = c.kill();
     let _ = c.wait();
-    e
+    reaped
 }
 
 #[cfg(test)]
@@ -1693,7 +1691,7 @@ mod tests {
             "waits one probe only"
         );
         assert!(
-            reap_and_take_exceeded(&child, &exceeded),
+            reap(&child, &exceeded).exceeded,
             "result of the in-flight probe counts"
         );
     }
@@ -1720,7 +1718,44 @@ mod tests {
         drop(monitor);
         // ps の期限 500 ms に、負荷時の起動の遅れの余裕を足す。
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(!reap_and_take_exceeded(&child, &exceeded));
+        assert_eq!(
+            reap(&child, &exceeded),
+            Reaped {
+                exceeded: false,
+                exited: false
+            }
+        );
+    }
+
+    /// RENDER-4・#1638: kill の前に自然に終わっていた子は、上限超過の印が無くても終わっていたと見る（止める側が
+    /// 監視の終了を待つ間に子が終わっても、失敗に数えられる）。
+    #[test]
+    fn render4_reap_sees_the_child_that_exited_before_kill() {
+        let exe = std::env::current_exe().expect("current exe");
+        let mut c = Command::new(exe)
+            .args([
+                "--exact",
+                "host_process::tests::render4_helper_sleeps_until_killed",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        // 環境変数が無いのですぐ終わる。終了を待つ（std の Child は回収後も終了状態を返し続ける）。
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while matches!(c.try_wait(), Ok(None)) {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let child = Mutex::new(c);
+        let exceeded = AtomicBool::new(false);
+        assert_eq!(
+            reap(&child, &exceeded),
+            Reaped {
+                exceeded: false,
+                exited: true
+            }
+        );
     }
 
     /// RENDER-3（#1485）: temp_root が symlink 経由でも、隔離時の子の cwd・HOME・TMPDIR は
