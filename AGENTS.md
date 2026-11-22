@@ -89,6 +89,18 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 | 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。ユーザー承認（クレート名・バージョン・目的・ライセンス・メンテ状況・推移的依存・バイナリサイズ影響の提示）を経ているか（PR 本文に承認の記録（承認した Issue・コメントへのリンクと承認内容の転記等）があるかで確認） | P0 |
 | 依存ライセンス | GPL/LGPL/AGPL 系の依存を導入していないか。MPL-2.0 が本体の workspace・本体の `deny.toml` に入っていないか（Servo は `servo-host/` の別 workspace のみ）。`servo-host/deny.toml` の MPL 許可は `MPL-2.0`・`MPL-2.0 AND BSD-3-Clause`、および `CDLA-Permissive-2.0`（`webpki-roots` 1 件に限る）に限られているか（OSS-2・OSS-3。`.claude/rules/licensing.md`）。Servo のソースを改変していないか。既存ライセンスに新規許可を追加する判断はユーザーへ委ねられているか | P0 |
 
+#### 操作モードでページの中で動く判定（受け入れ済みの範囲。TASK-130・MS-11）
+
+操作モード（`POST /ai/navigate` の `mode: "interactive"`。`AISNAP-16`）の Servo ホストがページと同じ環境で行う判定（待機の条件の評価・伏せる対象の再確認・操作の対象の照合など）について、次の 2 つは利用者の判断（2026-11-22）で受け入れ済みの範囲とし、P0・P1 として指摘しない。
+
+- ページ自身による判定の妨害・差し替え。影響はそのページの中に留まる（`docs/design/interactive-security-review.md` の S-3 と同じ扱い）
+- ページが自分で確保した値（DOM・属性・本文）による資源の消費。プロセス単位の上限・待機の期限・`session_lost`（ホストの破棄）で扱う
+
+次は従来どおり P0・P1 として指摘する。
+
+- 本体・ホストの動作の不具合（ページが妨害しない状態での誤り・上限や期限の欠け）
+- 呼び出し元が入れた値（`fill` の値など）や、ページが埋めた機密の値（伏せる対象の入力欄の値）が、API の応答・ログ・撮影などページの外へ漏れること
+
 ### アーキテクチャ・設計整合（`.claude/rules/coding-rust.md`・`CLAUDE.md`）
 
 | 観点 | 確認内容 | 優先度 |
