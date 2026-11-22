@@ -45,7 +45,7 @@ image = { version = "=0.25.10", default-features = false, features = ["png"] }
 # 操作モードの文書番号（`doc_seq`）を URL 変更の通知で上げるため（TASK-121 の確定条件 3・#1582。オーナー承認 2026-11-18）。
 # Cargo.lock に servo 経由で同版が既にあり、新しい crate は増えない。servo の版を上げるときは、servo が使う
 # `url` の版に合わせて同時に上げる（型が一致しないとトレイトを実装できない）。
-url = "=2.5.8"
+url = "=2.5.9"
 # WebDriver の命令（`Servo::execute_webdriver_command`）の答えの受け口（`generic_channel::channel`）と、閲覧文脈の
 # ID（`id::BrowsingContextId`）を作るためだけに使う。servo が再エクスポートしないため直接依存にする（操作モードの
 # クリックを、ページが偽れない Rust 側の判定〔画面に入るか・他の要素に隠れていないか〕で確かめる。TASK-126・
