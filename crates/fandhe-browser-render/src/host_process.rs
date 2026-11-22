@@ -91,7 +91,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -947,13 +947,11 @@ impl HostProcess {
             let _ = self.discard(HostProcessError::Crashed);
             return;
         }
-        let exceeded = self.running.as_ref().map(|r| Arc::clone(&r.exceeded));
-        self.teardown();
+        // RSS の監視が、子を落とす前に上限超過を確定していたなら、`discard` と同じく失敗として数える（RENDER-4。
+        // 上限を超えるページで再起動を繰り返さない）。回収した後に立った印は `Running` ごと捨てられ、誰も読まない。
+        let exceeded = self.teardown();
         self.loaded = None;
-        // RSS の監視が、止める前後に上限超過を確定していた（監視は子を落とす前に印を立てる）なら、`discard` と同じく
-        // 失敗として数える（RENDER-4。上限を超えるページで再起動を繰り返さない）。子を回収した後に監視が立てた印は
-        // 見ない（止めると決めたホストの終了として扱う。利用者の判断）。
-        if exceeded.is_some_and(|e| e.load(Ordering::SeqCst)) {
+        if exceeded {
             self.breaker.record_failure(Instant::now());
         }
     }
@@ -1114,10 +1112,8 @@ impl HostProcess {
 
     /// ホストを破棄し、失敗ならブレーカーへ記録して最終的なエラーを返す。
     fn discard(&mut self, err: HostProcessError) -> HostProcessError {
-        let exceeded = self
-            .running
-            .as_ref()
-            .is_some_and(|r| r.exceeded.load(Ordering::SeqCst));
+        let exceeded = self.teardown();
+        self.loaded = None;
         let err = if exceeded
             && matches!(
                 err,
@@ -1129,26 +1125,22 @@ impl HostProcess {
         } else {
             err
         };
-        self.teardown();
-        self.loaded = None;
         if err.counts_as_failure() {
             self.breaker.record_failure(Instant::now());
         }
         err
     }
 
-    /// 子を kill して wait し、付属スレッドの終了を待ち、一時ディレクトリを削除する。
-    fn teardown(&mut self) {
+    /// 子を kill して wait し、付属スレッドの終了を待ち、一時ディレクトリを削除する。戻り値は、子を落とす前に
+    /// RSS の監視が上限超過を確定していたか（動いていなければ `false`）。
+    fn teardown(&mut self) -> bool {
         let Some(mut r) = self.running.take() else {
-            return;
+            return false;
         };
         // bwrap は pid 名前空間を持つため、ラッパーを kill すれば ns 内のホストも落ちる
         // （`isolation` のモジュール doc。RENDER-3）。
         drop(r.monitor.take());
-        if let Ok(mut c) = r.child.lock() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        let exceeded = reap_and_take_exceeded(&r.child, &r.exceeded);
         // 子を wait した後で親スレッドを終わらせる（PDEATHSIG は親スレッドの終了で発火するため）。
         drop(r.parent_stop.take());
         // stderr は子の終了で EOF になる。診断に取り込むため少しだけ待つ（上限付き）。
@@ -1163,6 +1155,7 @@ impl HostProcess {
         }
         // child を wait した後に workdir を落とす（Windows は cwd 使用中だと削除できない）。
         drop(r);
+        exceeded
     }
 
     fn ensure_running(&mut self) -> Result<(), HostProcessError> {
@@ -1612,10 +1605,58 @@ fn child_paths(canonical_root: Option<&Path>, workdir: &WorkDir) -> (PathBuf, Pa
     }
 }
 
+/// 子の lock の中で、RSS の監視の上限超過の印を読んでから kill・wait する（[`HostProcess::teardown`] が使う）。
+/// 監視は同じ lock の中で印を立てる（`rss::confirm_exceeded_and_kill`）ため、落とす前に確定した超過だけを返す
+/// （RENDER-4・#1638）。lock が poison でも kill を飛ばさない。
+fn reap_and_take_exceeded(child: &Mutex<Child>, exceeded: &AtomicBool) -> bool {
+    let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
+    let e = exceeded.load(Ordering::SeqCst);
+    let _ = c.kill();
+    let _ = c.wait();
+    e
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::VisibilityParams;
+
+    /// すぐ終わる子（このテストバイナリに一致しないテスト名を渡す。3 OS で動く）。
+    fn short_lived_child() -> Arc<Mutex<Child>> {
+        let exe = std::env::current_exe().expect("current exe");
+        let c = Command::new(exe)
+            .args(["--exact", "no-such-test-for-rss-order"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        Arc::new(Mutex::new(c))
+    }
+
+    /// RENDER-4・#1638: 監視が先に上限超過を確定していれば、止める側は数える。止めた（回収した）後に確定した
+    /// 印は止める側の結果に入らない。
+    #[test]
+    fn render4_exceeded_counts_only_when_confirmed_before_reap() {
+        let child = short_lived_child();
+        let exceeded = AtomicBool::new(false);
+        rss::confirm_exceeded_and_kill(&child, &exceeded);
+        assert!(
+            reap_and_take_exceeded(&child, &exceeded),
+            "confirmed before reap"
+        );
+
+        let child = short_lived_child();
+        let exceeded = AtomicBool::new(false);
+        assert!(
+            !reap_and_take_exceeded(&child, &exceeded),
+            "nothing confirmed yet"
+        );
+        rss::confirm_exceeded_and_kill(&child, &exceeded);
+        assert!(
+            exceeded.load(Ordering::SeqCst),
+            "late mark stays on the discarded flag"
+        );
+    }
 
     /// RENDER-3（#1485）: temp_root が symlink 経由でも、隔離時の子の cwd・HOME・TMPDIR は
     /// tmpfs の後に戻す正規化済み WorkDir の中を指す。

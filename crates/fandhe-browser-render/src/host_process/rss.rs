@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// プローブ間隔。
@@ -452,6 +452,18 @@ impl Watch {
     }
 }
 
+/// 上限超過を確定して子を kill する（監視スレッドが呼ぶ）。確定＝子の lock の中で印を立てた時点で、止める側
+/// （`HostProcess::teardown`）は同じ lock の中で印を読んでから kill・wait する（RENDER-4・#1638）。RSS を読んでから
+/// lock を取るまでに止められた分は数え落とすが、許容する（次の起動の監視で数える）。lock が poison でも印と kill を
+/// 飛ばさない。
+pub(super) fn confirm_exceeded_and_kill(child: &Mutex<Child>, exceeded: &AtomicBool) {
+    let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
+    exceeded.store(true, Ordering::SeqCst);
+    // pid 名前空間のため、ラッパーを kill すれば ns 内のホストも落ちる（`isolation` のモジュール doc）。
+    // 名指しの kill はしない。
+    let _ = c.kill();
+}
+
 /// 監視スレッドのハンドル。Drop で停止を通知する（スレッドは detach され、次の待機で終わる）。
 #[derive(Debug)]
 pub struct RssMonitor {
@@ -493,12 +505,7 @@ impl RssMonitor {
                     let over = watch.step(limit_bytes, &read, &probe_rss);
                     resolved_out.store(watch.resolved.unwrap_or(0), Ordering::SeqCst);
                     if over {
-                        exceeded.store(true, Ordering::SeqCst);
-                        if let Ok(mut c) = child.lock() {
-                            // pid 名前空間のため、ラッパーを kill すれば ns 内のホストも落ちる
-                            // （`isolation` のモジュール doc）。名指しの kill はしない。
-                            let _ = c.kill();
-                        }
+                        confirm_exceeded_and_kill(&child, &exceeded);
                         return;
                     }
                 }
