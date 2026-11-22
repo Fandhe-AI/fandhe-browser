@@ -1401,11 +1401,24 @@ mod tests {
         }
     }
 
-    fn interactive_app(r: Arc<CountingRenderer>, name: &str) -> AppState {
+    /// テスト用のプロファイルのディレクトリを、破棄（アサーションの失敗を含む）のときに消す。
+    struct DirGuard(std::path::PathBuf);
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 戻り値は `let (_dir, app) = ...` で受ける（後に束縛した `app` が先に破棄され、その後でディレクトリを消す）。
+    fn interactive_app(r: Arc<CountingRenderer>, name: &str) -> (DirGuard, AppState) {
         let dir = fandhe_browser_profile::test_base_dir()
             .join(format!("fandhe-core-{name}-{}", std::process::id()));
         let profile = Arc::new(Profile::open(&dir).expect("profile"));
-        AppState::new(profile, r).allow_interactive_for_tests()
+        (
+            DirGuard(dir),
+            AppState::new(profile, r).allow_interactive_for_tests(),
+        )
     }
 
     /// 操作モードの確定結果まで進める（読み込み → 検査 → 保存）。
@@ -1425,7 +1438,7 @@ mod tests {
     #[test]
     fn s1_interactive_host_is_released_when_leaving_interactive() {
         let r = CountingRenderer::new();
-        let app = interactive_app(r.clone(), "release");
+        let (_dir, app) = interactive_app(r.clone(), "release");
         commit_interactive_page(&app);
         assert_eq!(r.releases(), 0, "interactive commit keeps the host");
         navigate(app.navigation(), "https://a.example/");
@@ -1525,7 +1538,7 @@ mod tests {
     #[test]
     fn s1_release_is_deferred_while_the_gate_is_busy() {
         let r = CountingRenderer::new();
-        let app = interactive_app(r.clone(), "release-deferred");
+        let (_dir, app) = interactive_app(r.clone(), "release-deferred");
         commit_interactive_page(&app);
         let busy = app.render.loaded.lock().unwrap();
         navigate(app.navigation(), "https://a.example/");
