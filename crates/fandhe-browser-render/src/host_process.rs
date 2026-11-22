@@ -944,10 +944,13 @@ impl HostProcess {
 
     /// 同じ設定で、まだ起動していない新しい値を作る（動いている値を止める処理を別のスレッドへ渡し、その場を
     /// 差し替えるため。`HostRenderer::release_interactive`・#1638）。連続失敗の記録（サーキットブレーカー）は
-    /// 引き継ぐ（モードの切り替えを挟んでも再起動の抑制を弱めない）。
+    /// 引き継ぐ（モードの切り替えを挟んでも再起動の抑制を弱めない）。隔離の警告を出したかも引き継ぐ。
     pub fn fresh(&self) -> Self {
         let mut next = Self::new(self.config.clone());
         next.breaker = self.breaker.clone();
+        // 隔離の警告は従来どおり 1 度だけ出す（差し替えのたびに繰り返さない）。
+        next.isolation_warned = self.isolation_warned;
+        next.tmpfs_limit_warned = self.tmpfs_limit_warned;
         // 止める前にホストが落ちていた（呼び出しの合間のクラッシュ）なら、`ensure_running` が見つけた場合と同じく
         // 失敗に数える（差し替えで記録を落とさない）。
         if self.has_exited() {
@@ -1630,6 +1633,13 @@ mod tests {
         assert!(h.breaker.check(now).is_err(), "breaker is open");
         let mut next = h.fresh();
         assert!(next.breaker.check(now).is_err(), "history carried over");
+        h.isolation_warned = true;
+        h.tmpfs_limit_warned = true;
+        let warned = h.fresh();
+        assert!(
+            warned.isolation_warned && warned.tmpfs_limit_warned,
+            "warn once"
+        );
         assert!(!next.is_running());
     }
 
