@@ -3054,6 +3054,17 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
         ),
     );
     m.insert(
+        "/script-hidden".to_owned(),
+        (
+            "text/html",
+            format!(
+                "<!doctype html><body style=display:none><p>hello</p><script type=application/json>\"{}\"</script>",
+                "x".repeat(600 * 1024)
+            )
+            .into_bytes(),
+        ),
+    );
+    m.insert(
         "/plain".to_owned(),
         (
             "text/html",
@@ -3193,6 +3204,16 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
     assert!(r["result"]["page"].is_object(), "{r}");
     id += 1;
     finish_host(h, id);
+    // `body` が描画されていなければ（`innerText` が `textContent` になる）、`script` の中の文字も数えて断る。
+    let (mut h, id, snap) =
+        interactive_page(&format!("http://127.0.0.1:{port}/script-hidden"), proxy);
+    let page = snap["page"].to_string();
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"text_present","text":"hello"}},"timeout_ms":2000}}}}"#
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(r["error"]["kind"], "unsupported", "{r}");
+    finish_host(h, id + 1);
 
     // 待機中に本文が上限（512 Ki コード単位）を超えた: `text_present` は本文を文字列にせずに断る。selector 系は評価する。
     let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/big"), proxy);

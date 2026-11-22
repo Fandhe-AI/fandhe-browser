@@ -93,7 +93,8 @@ const REFUSE_IF_REDACTED: &str = "if((function(){var w=document.createTreeWalker
 /// 本文全体を文字列にする前に、テキストノードの長さ（UTF-16 のコード単位。複製しない）を 524,288（512 Ki）まで
 /// 足し、超えたら判定できないとして断る。たどるノード（種類を問わない）の数も 1,000,000 までにする。変数 `b` は
 /// `document.body`。表示されない `script`・`style`・`noscript`（計算した `display` が `none`）の中の文字は
-/// `innerText` に入らないため数えない（埋め込みの JSON・スクリプトが大きいだけの文書を断らない）。
+/// `innerText` に入らないため数えない（埋め込みの JSON・スクリプトが大きいだけの文書を断らない）。ただし `body` 自体が
+/// 描画されていない（矩形が無い）ときは `innerText` が `textContent` と同じになるため、すべての文字を数える。
 ///
 /// 上限は `innerText` を作る文字列の大きさから決める（core の `MAX_INTERACTIVE_HTML_BYTES`〔8 MiB〕のバイト数に
 /// 収める）。`innerText` は表示上の変換で元より長くなりうる: `text-transform` の大文字化は 1 コード単位を最大 3
@@ -101,7 +102,7 @@ const REFUSE_IF_REDACTED: &str = "if((function(){var w=document.createTreeWalker
 /// （要素は [`REFUSE_IF_REDACTED`] が 200,000 までに抑える）。よって `innerText` は最大 3 × 524,288 + 400,000
 /// = 1,972,864 コード単位（数えない `script` 等は `innerText` に入らない）。UTF-16 では 2 倍の 3,945,728 バイト、UTF-8（Servo の内部の文字列。1 コード単位あたり
 /// 最大 3 バイト）では 5,918,592 バイトで、どちらも 8 MiB（8,388,608 バイト）に収まる。
-const REFUSE_IF_TEXT_TOO_LARGE: &str = "if((function(){var w=document.createTreeWalker(b,4294967295),c=0,n=0;while(w.nextNode()){if(++c>1000000)return true;var t=w.currentNode;if(t.nodeType!==3&&t.nodeType!==4)continue;var p=t.parentNode;if(p&&p.nodeType===1){var q=p.localName;if((q==='script'||q==='style'||q==='noscript')&&getComputedStyle(p).display==='none')continue;}n+=t.length;if(n>524288)return true;}return false;})())return 'refused';";
+const REFUSE_IF_TEXT_TOO_LARGE: &str = "if((function(){var r=b.getClientRects().length>0,w=document.createTreeWalker(b,4294967295),c=0,n=0;while(w.nextNode()){if(++c>1000000)return true;var t=w.currentNode;if(t.nodeType!==3&&t.nodeType!==4)continue;var p=t.parentNode;if(r&&p&&p.nodeType===1){var q=p.localName;if((q==='script'||q==='style'||q==='noscript')&&getComputedStyle(p).display==='none')continue;}n+=t.length;if(n>524288)return true;}return false;})())return 'refused';";
 
 /// 待機の条件を 1 回調べるスクリプト（真偽値を返す。`load_complete` は `page` が読み込みの状態で判定する）。
 /// `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない。S-8）。伏せる対象の欄がある文書では、

@@ -453,7 +453,7 @@ impl Renderer for HostRenderer {
     }
 }
 
-/// 待機の成功応答のページが要求と合うかを確かめる（`AISNAP-18`・MS-11）。セッションは常に同じ、文書番号は
+/// 待機の成功応答のページが要求と合うかを確かめる（`AISNAP-18`・TASK-129・MS-11）。セッションは常に同じ、文書番号は
 /// `load_complete` 以外では同じ（ホストは文書が変わったら `stale` を返す契約）。違えば応答の不正。
 fn check_wait_page(request: &WaitRequest, got: &InteractivePageId) -> Result<(), RenderError> {
     let want = request.page();
