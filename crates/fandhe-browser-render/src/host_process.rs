@@ -940,13 +940,21 @@ impl HostProcess {
     /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。止める要求の前に
     /// 子が終わっていたら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに数えて破棄する。
     /// 動いていれば、`shutdown` の猶予を待たずに落とす（捨てるページのホストで、呼び出し元の navigate を待たせない。
-    /// 待つのは kill・wait・stderr の回収〔最大 500 ms〕・作業ディレクトリの削除だけ）。
+    /// 待つのは kill・wait・stderr の回収〔最大 500 ms〕・作業ディレクトリの削除だけ）。止める途中で RSS の上限超過が
+    /// 確定していたら、それも失敗に数える。
     pub fn stop(&mut self) {
         if self.has_exited() {
             let _ = self.discard(HostProcessError::Crashed);
-        } else {
-            self.teardown();
-            self.loaded = None;
+            return;
+        }
+        let exceeded = self.running.as_ref().map(|r| Arc::clone(&r.exceeded));
+        self.teardown();
+        self.loaded = None;
+        // RSS の監視が、止める前後に上限超過を確定していた（監視は子を落とす前に印を立てる）なら、`discard` と同じく
+        // 失敗として数える（RENDER-4。上限を超えるページで再起動を繰り返さない）。子を回収した後に監視が立てた印は
+        // 見ない（止めると決めたホストの終了として扱う。利用者の判断）。
+        if exceeded.is_some_and(|e| e.load(Ordering::SeqCst)) {
+            self.breaker.record_failure(Instant::now());
         }
     }
 
