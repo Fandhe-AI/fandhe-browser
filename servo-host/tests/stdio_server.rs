@@ -3042,6 +3042,35 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
             b"<!doctype html><p>hello</p><div id=t style=\"display:none\"></div><button id=grow style=\"display:block;width:200px;height:30px\" onclick=\"setTimeout(function(){var t=document.getElementById('t');t.textContent='x'.repeat(600*1024);t.id='big';},0)\">G</button>".to_vec(),
         ),
     );
+    for (path, field) in [
+        ("/ac-cc", "<input autocomplete=cc-number>".to_owned()),
+        (
+            "/ac-otp",
+            "<input autocomplete=\"shipping one-time-code\">".to_owned(),
+        ),
+        (
+            "/ac-pw",
+            "<textarea autocomplete=NEW-PASSWORD></textarea>".to_owned(),
+        ),
+        // 区切りに U+0085（core の伏せる対象の区切りと同じ）。
+        (
+            "/ac-nel",
+            "<input autocomplete=\"email\u{85}current-password\">".to_owned(),
+        ),
+        // 1024 バイトを超える autocomplete は判定できないとして断る。
+        (
+            "/ac-long",
+            format!("<input autocomplete=\"{}\">", "x".repeat(1025)),
+        ),
+    ] {
+        m.insert(
+            path.to_owned(),
+            (
+                "text/html",
+                format!("<!doctype html><meta charset=utf-8><p>hello</p>{field}").into_bytes(),
+            ),
+        );
+    }
     m.insert(
         "/script".to_owned(),
         (
@@ -3193,6 +3222,19 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
     assert!(r["result"]["page"].is_object(), "{r}");
     id += 1;
     finish_host(h, id);
+
+    // `autocomplete` の伏せる対象（`cc-*`・`one-time-code`・`*-password`。大文字小文字によらない）・区切りの U+0085・
+    // 1024 バイト超は、いずれも断る（core の第 2 層と同じ判定）。
+    for path in ["/ac-cc", "/ac-otp", "/ac-pw", "/ac-nel", "/ac-long"] {
+        let (mut h, id, snap) = interactive_page(&format!("http://127.0.0.1:{port}{path}"), proxy);
+        let page = snap["page"].to_string();
+        h.send(&format!(
+            r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"text_present","text":"hello"}},"timeout_ms":1000}}}}"#
+        ));
+        let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+        assert_eq!(r["error"]["kind"], "unsupported", "{path}: {r}");
+        finish_host(h, id + 1);
+    }
 
     // 表示されない `script` の中の大きな文字は数えない（埋め込みの JSON が大きいだけの文書を断らない）。
     let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/script"), proxy);

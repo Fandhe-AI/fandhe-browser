@@ -1297,6 +1297,50 @@ fn t_renderer_interactive_act() {
     }
 }
 
+/// `AISNAP-18`・TASK-129・MS-11: `HostRenderer::wait` は操作モードのページが無ければ `NotInteractive`。ホストの
+/// `timeout` はホストを保ったまま `Timeout`、`unsupported`（評価しない条件）は `Unsupported`、`stale` は `Stale`。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_renderer_interactive_wait() {
+    use fandhe_browser_core::interactive::InteractivePageId;
+    use fandhe_browser_core::render::{PageRef, RenderError, Renderer, WaitCondition, WaitRequest};
+    let request = || {
+        WaitRequest::new(
+            InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
+            WaitCondition::SelectorPresent("#a".into()),
+            1000,
+        )
+        .unwrap()
+    };
+    let Some((_root, r)) = interactive_renderer("rwait-ok", "ok") else {
+        return;
+    };
+    assert!(matches!(
+        r.wait(&request()),
+        Err(RenderError::NotInteractive)
+    ));
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    assert_eq!(r.wait(&request()).expect("wait").page().doc_seq(), 1);
+    for kind in ["timeout", "unsupported", "stale"] {
+        let Some((_root, r)) =
+            interactive_renderer(&format!("rwait-{kind}"), &format!("iw-{kind}"))
+        else {
+            return;
+        };
+        r.load_interactive(&PageRef::new("https://example.com/a"))
+            .expect("load_interactive");
+        let got = r.wait(&request());
+        match kind {
+            "timeout" => assert!(matches!(got, Err(RenderError::Timeout)), "{got:?}"),
+            "unsupported" => assert!(matches!(got, Err(RenderError::Unsupported)), "{got:?}"),
+            _ => assert!(matches!(got, Err(RenderError::Stale)), "{got:?}"),
+        }
+        // 待機の失敗ではホストを破棄しない（同じページで続けられる。破棄していれば `SessionLost`）。
+        r.dom_snapshot()
+            .unwrap_or_else(|e| panic!("{kind}: host kept: {e:?}"));
+    }
+}
+
 /// TASK-127: 隔離が成立しない設定では、操作モードのホストを起動せず `InteractiveUnavailable`
 /// （静的モードのホストへ落とさない。確定条件 7）。
 #[cfg(unix)]
@@ -1445,6 +1489,7 @@ fn main() {
         ));
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));
+        tests.push(("renderer_interactive_wait", t_renderer_interactive_wait));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tests.push(("rss_limit", t_rss_limit));

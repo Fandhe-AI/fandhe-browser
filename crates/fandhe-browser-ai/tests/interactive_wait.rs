@@ -292,6 +292,8 @@ async fn aisnap21_wait_error_mapping() {
         (RenderError::Timeout, (409, "timeout")),
         (RenderError::Stale, (409, "stale")),
         (RenderError::InvalidParams, (400, "invalid_params")),
+        // ホストが評価の時点で断った（伏せる対象の欄が加わった等）。
+        (RenderError::Unsupported, (409, "unsupported")),
     ] {
         *host.wait_error.lock().unwrap() = Some(e);
         let res = post(&s, "/ai/wait", &wait_body(g, secret, 100)).await;

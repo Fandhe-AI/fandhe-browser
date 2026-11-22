@@ -327,6 +327,11 @@ pub fn fake_host() -> ! {
                 continue;
             }
             ("int-hang-dom", "dom_snapshot") => std::thread::sleep(Duration::from_secs(60)),
+            // `wait` に指定の kind のエラーを返す（`iw-<kind>`。TASK-129）。
+            (sc, "wait") if sc.starts_with("iw-") => {
+                send_error(&mut stdout, id, &sc["iw-".len()..]);
+                continue;
+            }
             // `act` に指定の kind のエラーを返す（`ia-<kind>`。Linux の relay UDS のパス上限に収めるため短い接頭辞。TASK-128）。
             (sc, "act") if sc.starts_with("ia-") => {
                 send_error(&mut stdout, id, &sc["ia-".len()..]);
