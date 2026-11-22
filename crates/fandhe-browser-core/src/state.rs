@@ -1631,7 +1631,7 @@ mod tests {
         );
     }
 
-    /// TASK-130 の指摘 S-1・#1638: 読み込みの間に後の navigate が始まったら、止めると決まったホストへ
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 読み込みの間に後の navigate が始まったら、止めると決まったホストへ
     /// `dom_snapshot` を送らずに `Superseded` を返す。
     #[test]
     fn s1_gate_load_interactive_skips_snapshot_when_superseded_during_load() {
@@ -1654,7 +1654,7 @@ mod tests {
         );
     }
 
-    /// TASK-130 の指摘 S-1・#1638: ゲートを持つ要求（操作モードの読み込み）の途中で静的な navigate が始まったら、
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: ゲートを持つ要求（操作モードの読み込み）の途中で静的な navigate が始まったら、
     /// その要求が終わった時点で、後続の要求を待たずにホストを止める。
     #[test]
     fn s1_release_runs_when_the_gate_holder_finishes_without_another_request() {
