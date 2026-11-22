@@ -735,6 +735,9 @@ impl RenderGate {
             return f(self.renderer.as_ref());
         }
         if *loaded != Some(generation) {
+            // 静的な読み込みは操作モードのホストを止める。保留中の停止があれば先に下ろし、止める経路を一つにする
+            // （落ちていたホストを失敗に数える差し替えを通す。#1638）。
+            self.take_release_locked();
             self.renderer.load(&PageRef::new(latest.url()))?;
             *loaded = Some(generation);
         }

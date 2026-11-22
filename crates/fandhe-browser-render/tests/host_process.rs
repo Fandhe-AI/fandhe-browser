@@ -1205,28 +1205,46 @@ fn t_renderer_interactive_roundtrip() {
     r.dom_snapshot().expect("dom_snapshot after reload");
 }
 
-/// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める前に落ちていたホストは、差し替えでも失敗に数える。
-/// 応答の直後に落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
+/// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める前に落ちていたホストは、差し替え（`fresh`）でも失敗に
+/// 数える。応答の直後に落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn t_renderer_release_counts_crashed_host() {
-    use fandhe_browser_core::render::{PageRef, Renderer};
+fn t_fresh_counts_crashed_host() {
     use fandhe_browser_render::host_process::BREAKER_THRESHOLD;
-    let Some((_root, r)) = interactive_renderer("rint-exit", "int-exit-after-dom") else {
+    let Some((_root, mut h)) = interactive_host("int-exit", "int-exit-after-dom", base_timeouts())
+    else {
         return;
     };
     for i in 0..BREAKER_THRESHOLD {
-        r.load_interactive(&PageRef::new("https://example.com/a"))
-            .unwrap_or_else(|e| panic!("load_interactive {i}: {e:?}"));
-        r.dom_snapshot().expect("dom_snapshot");
-        // 子が終わるまでの時間を置く。
-        std::thread::sleep(Duration::from_millis(300));
-        r.release_interactive();
+        h.load(&page(), 1)
+            .unwrap_or_else(|e| panic!("load {i}: {e:?}"));
+        assert!(matches!(
+            h.call_interactive(Request::DomSnapshot),
+            Ok(MethodResult::DomSnapshot(_))
+        ));
+        let pid = h.pid().expect("running");
+        // 子の終了を上限つきで待つ（終わった子は wait されるまでゾンビとして残る）。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !exited(pid) {
+            assert!(Instant::now() < deadline, "host {pid} did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h = h.fresh();
     }
-    assert!(
-        r.load_interactive(&PageRef::new("https://example.com/a"))
-            .is_err(),
-        "breaker opens after crashed hosts are released"
-    );
+    assert!(matches!(
+        h.load(&page(), 1),
+        Err(HostProcessError::CircuitOpen)
+    ));
+}
+
+/// `pid` のプロセスが終わったか（無い・ゾンビ）。`ps` で状態を見る。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exited(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    stat.trim().is_empty() || stat.trim_start().starts_with('Z')
 }
 
 /// TASK-127: ホストの `unsupported`（`navigator.webdriver` の確認の失敗。SEC-5）は `RenderError::Unsupported`。
@@ -1479,10 +1497,7 @@ fn main() {
             t_renderer_interactive_roundtrip,
         ));
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
-        tests.push((
-            "renderer_release_counts_crashed_host",
-            t_renderer_release_counts_crashed_host,
-        ));
+        tests.push(("fresh_counts_crashed_host", t_fresh_counts_crashed_host));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
