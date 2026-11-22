@@ -942,26 +942,19 @@ impl HostProcess {
         self.running.is_some()
     }
 
-    /// 同じ設定で、まだ起動していない新しい値を作る（動いている値を止める処理を別のスレッドへ渡し、その場を
-    /// 差し替えるため。`HostRenderer::release_interactive`・#1638）。連続失敗の記録（サーキットブレーカー）は
-    /// 引き継ぐ（モードの切り替えを挟んでも再起動の抑制を弱めない）。隔離の警告を出したかも引き継ぐ。
-    pub fn fresh(&self) -> Self {
-        let mut next = Self::new(self.config.clone());
-        next.breaker = self.breaker.clone();
-        // 隔離の警告は従来どおり 1 度だけ出す（差し替えのたびに繰り返さない）。
-        next.isolation_warned = self.isolation_warned;
-        next.tmpfs_limit_warned = self.tmpfs_limit_warned;
-        // 止める前にホストが落ちていた（呼び出しの合間のクラッシュ）なら、`ensure_running` が見つけた場合と同じく
-        // 失敗に数える（差し替えで記録を落とさない）。
+    /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。止める要求の前に
+    /// 子が終わっていたら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに数えて破棄する。
+    /// 動いていれば [`Self::shutdown`]（同期。最大で `shutdown` の猶予と後始末の時間だけ待つ）。
+    pub fn stop(&mut self) {
         if self.has_exited() {
-            next.breaker.record_failure(Instant::now());
+            let _ = self.discard(HostProcessError::Crashed);
+        } else {
+            self.shutdown();
         }
-        next
     }
 
-    /// 起動した子が、止める要求の前に終わっていたか（動いていなければ `false`）。[`Self::fresh`] と、止めるホストの
-    /// 終了をログに残す `HostRenderer::release_interactive` が使う（#1638）。
-    pub fn has_exited(&self) -> bool {
+    /// 起動した子が、止める要求の前に終わっていたか（動いていなければ `false`。[`Self::stop`] が使う。#1638）。
+    fn has_exited(&self) -> bool {
         self.running.as_ref().is_some_and(|r| {
             r.child
                 .lock()
@@ -1618,30 +1611,6 @@ fn child_paths(canonical_root: Option<&Path>, workdir: &WorkDir) -> (PathBuf, Pa
 mod tests {
     use super::*;
     use crate::protocol::VisibilityParams;
-
-    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: `fresh` はサーキットブレーカーの履歴を引き継ぐ（操作モードを解放しても再起動の
-    /// 抑制を弱めない）。
-    #[test]
-    fn fresh_keeps_breaker_history() {
-        let exe = std::env::current_exe().unwrap();
-        let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
-        let mut h = HostProcess::new(HostProcessConfig::new(bin));
-        let now = Instant::now();
-        for _ in 0..BREAKER_THRESHOLD {
-            h.breaker.record_failure(now);
-        }
-        assert!(h.breaker.check(now).is_err(), "breaker is open");
-        let mut next = h.fresh();
-        assert!(next.breaker.check(now).is_err(), "history carried over");
-        h.isolation_warned = true;
-        h.tmpfs_limit_warned = true;
-        let warned = h.fresh();
-        assert!(
-            warned.isolation_warned && warned.tmpfs_limit_warned,
-            "warn once"
-        );
-        assert!(!next.is_running());
-    }
 
     /// RENDER-3（#1485）: temp_root が symlink 経由でも、隔離時の子の cwd・HOME・TMPDIR は
     /// tmpfs の後に戻す正規化済み WorkDir の中を指す。

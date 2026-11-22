@@ -593,12 +593,10 @@ impl NavigationState {
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
                 .map_err(|_| StateError::GenerationExhausted)?;
         }
-        // 操作モードの確定結果を静的な結果で置き換える（同じ世代の `commit_navigation`・`clear_navigation`）なら、
-        // 同じロックの中で停止を登録し、ロックの外で止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638）。
-        let leaves = value.mode() != PageMode::Interactive
-            && guard
-                .as_ref()
-                .is_some_and(|r| r.mode() == PageMode::Interactive);
+        // 静的な結果を保存する（`commit_navigation`・`clear_navigation`）なら、同じロックの中で停止を登録し、ロックの外で
+        // 止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638）。前の結果の有無・モードによらない（操作モードの
+        // navigate の途中で結果が空でも、ホストは前の世代のまま残る）。止めるホストがあるかと世代の比較は描画ゲートが行う。
+        let leaves = value.mode() != PageMode::Interactive;
         *guard = Some(value);
         if leaves {
             self.register_left_interactive(self.current_generation());
@@ -696,7 +694,9 @@ impl RenderGate {
     /// ときだけ止める（操作モードを抜けたのはそのホストの後。遅れて届いた古い知らせでは、新しいホストを止めない）。
     fn take_release_locked(&self) {
         let pending = self.release_pending.swap(0, Ordering::SeqCst);
-        if pending != 0 && pending >= self.interactive_generation.load(Ordering::SeqCst) {
+        let held = self.interactive_generation.load(Ordering::SeqCst);
+        // 操作モードのホストを読み込んでいなければ（0）止めるものが無い。
+        if pending != 0 && held != 0 && pending >= held {
             self.interactive_generation.store(0, Ordering::SeqCst);
             self.renderer.release_interactive();
         }
@@ -1441,6 +1441,7 @@ mod tests {
         assert_eq!(r.releases(), 3, "static navigation start releases the host");
 
         // 操作モードの navigate の開始の後の失敗: その世代のホストを止める。
+        commit_interactive_page(&app);
         let g = app.navigation().begin_interactive_navigation().unwrap();
         assert_eq!(r.releases(), 3, "interactive navigation keeps the host");
         app.release_failed_interactive(g);
@@ -1506,6 +1507,15 @@ mod tests {
             r.releases(),
             before + 2,
             "static to static does not release"
+        );
+        // 操作モードの navigate の途中（結果が空）に `about:blank` へ戻しても、前の世代のホストを止める。
+        commit_interactive_page(&app);
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        app.navigation().clear_navigation(g).unwrap();
+        assert_eq!(
+            r.releases(),
+            before + 3,
+            "cleared during an interactive navigation"
         );
     }
 

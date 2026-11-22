@@ -1219,10 +1219,10 @@ fn t_renderer_interactive_roundtrip() {
     r.dom_snapshot().expect("dom_snapshot after reload");
 }
 
-/// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める前に落ちていたホストは、差し替え（`fresh`）でも失敗に
-/// 数える。応答の直後に落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
+/// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める（`stop`）前に落ちていたホストは失敗に数える。応答の直後に
+/// 落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn t_fresh_counts_crashed_host() {
+fn t_stop_counts_crashed_host() {
     use fandhe_browser_render::host_process::BREAKER_THRESHOLD;
     let Some((_root, mut h)) = interactive_host("int-exit", "int-exit-after-dom", base_timeouts())
     else {
@@ -1242,7 +1242,7 @@ fn t_fresh_counts_crashed_host() {
             assert!(Instant::now() < deadline, "host {pid} did not exit");
             std::thread::sleep(Duration::from_millis(20));
         }
-        h = h.fresh();
+        h.stop();
     }
     assert!(matches!(
         h.load(&page(), 1),
@@ -1523,7 +1523,7 @@ fn main() {
             t_renderer_interactive_roundtrip,
         ));
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
-        tests.push(("fresh_counts_crashed_host", t_fresh_counts_crashed_host));
+        tests.push(("stop_counts_crashed_host", t_stop_counts_crashed_host));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
