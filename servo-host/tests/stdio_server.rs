@@ -3036,6 +3036,13 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
         ),
     );
     m.insert(
+        "/big".to_owned(),
+        (
+            "text/html",
+            b"<!doctype html><p>hello</p><div id=t style=\"display:none\"></div><button id=grow style=\"display:block;width:200px;height:30px\" onclick=\"setTimeout(function(){var t=document.getElementById('t');t.textContent='x'.repeat(9*1024*1024);t.id='big';},0)\">G</button>".to_vec(),
+        ),
+    );
+    m.insert(
         "/plain".to_owned(),
         (
             "text/html",
@@ -3159,6 +3166,47 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
         &mut h,
         id,
         r##"{"kind":"selector_present","selector":"#q"}"##,
+        1000,
+    );
+    assert!(r["result"]["page"].is_object(), "{r}");
+    id += 1;
+    finish_host(h, id);
+
+    // 待機中に本文が上限（8 MiB）を超えた: `text_present` は本文を文字列にせずに断る。selector 系は評価する。
+    let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/big"), proxy);
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "grow"),
+        r#"{"tag":"button","id":"grow"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    assert!(r["result"]["page"].is_object(), "{r}");
+    let page = r["result"]["page"].to_string();
+    id += 1;
+    let send_wait = |h: &mut Host, id: u64, cond: &str, ms: u64| -> serde_json::Value {
+        h.send(&format!(
+            r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{cond},"timeout_ms":{ms}}}}}"#
+        ));
+        serde_json::from_str(&h.recv()).unwrap()
+    };
+    let r = send_wait(
+        &mut h,
+        id,
+        r##"{"kind":"selector_present","selector":"#big"}"##,
+        8000,
+    );
+    assert!(r["result"]["page"].is_object(), "{r}");
+    id += 1;
+    let r = send_wait(&mut h, id, r#"{"kind":"text_present","text":"x"}"#, 1000);
+    assert_eq!(r["error"]["kind"], "unsupported", "{r}");
+    id += 1;
+    let r = send_wait(
+        &mut h,
+        id,
+        r##"{"kind":"selector_present","selector":"#big"}"##,
         1000,
     );
     assert!(r["result"]["page"].is_object(), "{r}");

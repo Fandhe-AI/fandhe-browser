@@ -89,9 +89,15 @@ return 'ok';}})({},{})",
 /// ページが DOM の API を差し替えると見落としうる（既知の制約。本体は直前の取り直しの写しで先に判定する）。
 const REFUSE_IF_REDACTED: &str = "if((function(){var w=document.createTreeWalker(document,1),c=0;while(w.nextNode()){if(++c>200000)return true;var e=w.currentNode,l=e.localName;if(l!=='input'&&l!=='textarea'&&l!=='select')continue;var y=e.getAttribute('type');if(l==='input'&&typeof y==='string'&&y.length===8&&y.toLowerCase()==='password')return true;var a=String(e.getAttribute('autocomplete')||'');if(a.length>1024)return true;var n;try{n=unescape(encodeURIComponent(a)).length;}catch(x){return true;}if(n>1024)return true;var t=a.toLowerCase().split(/[\\s\\u0085]+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return true;}}return false;})())return 'refused';";
 
+/// `body` の文字列が大きすぎれば `'refused'` を返す JS の文（`text_present` の前に走らせる。資源の上限）。`innerText` で
+/// 本文全体を文字列にする前に、テキストノードの長さ（UTF-16 のコード単位。複製しない）を上限の 8 MiB
+/// （core の `MAX_INTERACTIVE_HTML_BYTES` と同じ数）まで足し、超えたら判定できないとして断る。たどるノードの数も
+/// 200,000 までにする。変数 `b` は `document.body`。
+const REFUSE_IF_TEXT_TOO_LARGE: &str = "if((function(){var w=document.createTreeWalker(b,4),c=0,n=0;while(w.nextNode()){if(++c>200000)return true;n+=w.currentNode.length;if(n>8388608)return true;}return false;})())return 'refused';";
+
 /// 待機の条件を 1 回調べるスクリプト（真偽値を返す。`load_complete` は `page` が読み込みの状態で判定する）。
 /// `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない。S-8）。伏せる対象の欄がある文書では、
-/// どちらも評価せずに断る。
+/// どちらも評価せずに断る。`body` の文字列が上限を超える文書の `text_present` も断る（[`REFUSE_IF_TEXT_TOO_LARGE`]）。
 pub(crate) fn condition_script(c: &WaitCondition) -> Option<String> {
     Some(match c {
         WaitCondition::SelectorPresent(s) => format!(
@@ -103,7 +109,7 @@ pub(crate) fn condition_script(c: &WaitCondition) -> Option<String> {
             Value::from(s.as_str())
         ),
         WaitCondition::TextPresent(t) => format!(
-            "(function(t){{{REFUSE_IF_REDACTED}var b=document.body;return !!b&&String(b.innerText||'').indexOf(t)>=0;}})({})",
+            "(function(t){{{REFUSE_IF_REDACTED}var b=document.body;if(!b)return false;{REFUSE_IF_TEXT_TOO_LARGE}return String(b.innerText||'').indexOf(t)>=0;}})({})",
             Value::from(t.as_str())
         ),
         WaitCondition::LoadComplete => return None,
