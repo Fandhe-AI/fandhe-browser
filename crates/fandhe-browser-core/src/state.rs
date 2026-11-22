@@ -624,6 +624,14 @@ impl NavigationState {
         (self.current_generation(), guard.clone())
     }
 
+    /// `generation` が最新で、その世代の結果がまだ保存されていないか（同じロックの中で両方を見る）。操作モードの
+    /// 読み込み（[`RenderGate::load_interactive`]）が、ホストへ要求を送る前に確かめる。同じ世代に静的な結果が
+    /// 先に保存されていれば、後の確定は断られる（[`Self::commit_interactive`]）ため、読み込む意味が無い（#1638）。
+    fn awaits_result(&self, generation: NavigationGeneration) -> bool {
+        let guard = self.lock();
+        generation == self.current_generation() && guard.is_none()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Arc<NavigationResult>>> {
         // 書き込みは値全体の置き換えのみで途中状態が無いため、poison は回復して使う。
         self.latest.lock().unwrap_or_else(PoisonError::into_inner)
@@ -777,8 +785,8 @@ impl RenderGate {
         *loaded = None;
         // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
         self.take_release_locked();
-        let current = nav.current_generation();
-        if generation != current {
+        // 追い越された世代か、同じ世代に静的な結果が先に保存されていたら、ホストへ要求を送らない（#1638）。
+        if !nav.awaits_result(generation) {
             return Err(InteractiveLoadError::Superseded);
         }
         // 確定に至っていないページのホストも使い回さない（失敗の知らせより先にこの読み込みがゲートを取った場合。
@@ -795,9 +803,9 @@ impl RenderGate {
             .renderer
             .load_interactive(page)
             .map_err(InteractiveLoadError::Render)?;
-        // 読み込みの間に後の navigate が始まっていたら、止めると決まったホストへ続けて要求を送らない（停止は
-        // ゲートを出た後の drain が行う。TASK-130 の指摘 S-1・#1638）。
-        if nav.current_generation() != generation {
+        // 読み込みの間に後の navigate が始まった・同じ世代に静的な結果が保存されたら、止めると決まったホストへ続けて
+        // 要求を送らない（停止はゲートを出た後の drain が行う。TASK-130 の指摘 S-1・#1638）。
+        if !nav.awaits_result(generation) {
             return Err(InteractiveLoadError::Superseded);
         }
         let snapshot = self
@@ -814,7 +822,8 @@ impl RenderGate {
 pub enum InteractiveLoadError {
     /// 操作モードが許されていない（設定キーは TASK-131 まで受理しない）。ホストを起動しない。
     NotAllowed,
-    /// 読み込みの前に、後から新しい navigate が始まった。ホストへ要求を送っていない。
+    /// 読み込みの前に、後から新しい navigate が始まった、または同じ世代に静的な結果が保存された。
+    /// `dom_snapshot` を送っていない。
     Superseded,
     /// 描画実装の失敗。
     Render(RenderError),
@@ -1651,6 +1660,40 @@ mod tests {
             (r.loads(), r.renders()),
             (1, 0),
             "no dom_snapshot after supersede"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 同じ世代に静的な結果が先に保存されていたら、操作モードの読み込みは
+    /// ホストへ要求を送らずに `Superseded` を返す。読み込みの間に保存された場合も `dom_snapshot` を送らない。
+    #[test]
+    fn s1_gate_load_interactive_refuses_a_generation_with_a_static_result() {
+        let r = CountingRenderer::new();
+        let gate = RenderGate::new(r.clone());
+        let nav = Arc::new(NavigationState::new());
+        let page = PageRef::new("https://b.example/");
+        let g = nav.begin_interactive_navigation().unwrap();
+        nav.commit_navigation(g, NavigationResult::new("https://a.example/", "<p>a</p>"))
+            .unwrap();
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!((r.loads(), r.renders()), (0, 0), "no request to the host");
+
+        let g = nav.begin_interactive_navigation().unwrap();
+        let n = Arc::clone(&nav);
+        *r.during_load_interactive.lock().unwrap() = Some(Box::new(move || {
+            n.commit_navigation(g, NavigationResult::new("https://a.example/", "<p>a</p>"))
+                .unwrap();
+        }));
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(
+            (r.loads(), r.renders()),
+            (1, 0),
+            "no dom_snapshot after a static commit"
         );
     }
 
