@@ -3039,7 +3039,7 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
         "/big".to_owned(),
         (
             "text/html",
-            b"<!doctype html><p>hello</p><div id=t style=\"display:none\"></div><button id=grow style=\"display:block;width:200px;height:30px\" onclick=\"setTimeout(function(){var t=document.getElementById('t');t.textContent='x'.repeat(9*1024*1024);t.id='big';},0)\">G</button>".to_vec(),
+            b"<!doctype html><p>hello</p><div id=t style=\"display:none\"></div><button id=grow style=\"display:block;width:200px;height:30px\" onclick=\"setTimeout(function(){var t=document.getElementById('t');t.textContent='x'.repeat(3*1024*1024);t.id='big';},0)\">G</button>".to_vec(),
         ),
     );
     m.insert(
@@ -3172,7 +3172,7 @@ fn interactive_wait_refuses_selector_conditions_on_redacted_documents() {
     id += 1;
     finish_host(h, id);
 
-    // 待機中に本文が上限（8 MiB）を超えた: `text_present` は本文を文字列にせずに断る。selector 系は評価する。
+    // 待機中に本文が上限（2 MiB）を超えた: `text_present` は本文を文字列にせずに断る。selector 系は評価する。
     let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/big"), proxy);
     let html = snap["html"].as_str().unwrap().to_owned();
     let r = act_req(
