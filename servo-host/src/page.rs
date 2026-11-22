@@ -713,6 +713,16 @@ impl Handler for ServoHandler {
             let until = (Instant::now() + WAIT_POLL).min(deadline);
             while Instant::now() < until {
                 engine.servo().spin_event_loop();
+                // `load_complete` は、イベントを処理した直後（期限の前）に完了を見たら成功にする（休止で期限をまたいでも
+                // `timeout` にしない）。
+                if script.is_none()
+                    && !page.delegate.crashed.get()
+                    && page.webview.load_status() == LoadStatus::Complete
+                {
+                    return Ok(WaitResult {
+                        page: self.page_info(),
+                    });
+                }
                 std::thread::sleep(POLL_INTERVAL);
             }
             // 期限まで待ち切ったら、次の評価を投入せずに終える。待ちの間に届いたクラッシュは `load_failed`（ページを
