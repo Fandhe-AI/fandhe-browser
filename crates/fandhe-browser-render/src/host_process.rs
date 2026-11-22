@@ -1600,7 +1600,7 @@ mod tests {
     use super::*;
     use crate::protocol::VisibilityParams;
 
-    /// #1638・`AISNAP-16`・MS-11: `fresh` はサーキットブレーカーの履歴を引き継ぐ（操作モードを解放しても再起動の
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: `fresh` はサーキットブレーカーの履歴を引き継ぐ（操作モードを解放しても再起動の
     /// 抑制を弱めない）。
     #[test]
     fn fresh_keeps_breaker_history() {

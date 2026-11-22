@@ -333,7 +333,7 @@ impl NavigationState {
 
     /// 操作モードの navigate を始める（`POST /ai/navigate`。`AISNAP-16`・MS-11）。[`Self::begin_navigation`] と
     /// 同じだが、操作モードの Servo ホストを止めない（続く操作モードの読み込みが同じホストを使う。失敗したときは
-    /// 呼び出し元が [`AppState::release_interactive_if_current`] で止める）。
+    /// 呼び出し元が [`AppState::release_failed_interactive`] で止める）。
     pub fn begin_interactive_navigation(&self) -> Result<NavigationGeneration, StateError> {
         self.begin_inner(false)
     }
@@ -838,14 +838,12 @@ impl AppState {
         self.navigation.commit_interactive(generation, sync)
     }
 
-    /// 操作モードの読み込みの後の検査・保存に失敗したときに呼ぶ（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。`generation` が
-    /// まだ最新で確定結果が操作モードでなければ、操作モードの Servo ホストを止める（後から始まった navigate の
-    /// ホストは止めない）。呼び出し元は ai の `POST /ai/navigate`。
-    pub fn release_interactive_if_current(&self, generation: NavigationGeneration) {
-        let (current, latest) = self.navigation.snapshot();
-        if current == generation && latest.is_none_or(|r| r.mode() != PageMode::Interactive) {
-            self.render.release_left_interactive(generation);
-        }
+    /// 操作モードの navigate が開始の後に失敗したときに呼ぶ（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
+    /// `generation` の停止を描画ゲートへ登録する。後の世代がまだホストへ読み込んでいなければ、その読み込みの前に
+    /// 止める（失敗したホストを使い回さない）。後の世代が読み込み済みなら止めない（ゲートが保留の世代とホストを
+    /// 読み込んだ世代を比べる）。呼び出し元は ai の `POST /ai/navigate`。
+    pub fn release_failed_interactive(&self, generation: NavigationGeneration) {
+        self.render.release_left_interactive(generation);
     }
 
     /// 操作モードの確定結果を同期の結果で差し替える（スクリプトを実行しない専用の入口。`AISNAP-20`）。
@@ -1383,15 +1381,28 @@ mod tests {
         app.navigation().begin_navigation().unwrap();
         assert_eq!(r.releases(), 3, "static navigation start releases the host");
 
-        // 操作モードの読み込みの後の失敗: 世代が最新なら止め、追い越されていれば止めない。
+        // 操作モードの navigate の開始の後の失敗: その世代のホストを止める。
         let g = app.navigation().begin_interactive_navigation().unwrap();
         assert_eq!(r.releases(), 3, "interactive navigation keeps the host");
-        app.release_interactive_if_current(g);
+        app.release_failed_interactive(g);
         assert_eq!(r.releases(), 4);
+        // 読み込んだ後に失敗し、その前に次の操作モードの navigate が始まった（まだ読み込んでいない）: 失敗した
+        // ホストを次の読み込みに使い回さない。
+        let page = PageRef::new("https://b.example/");
         let old = app.navigation().begin_interactive_navigation().unwrap();
-        let _new = app.navigation().begin_interactive_navigation().unwrap();
-        app.release_interactive_if_current(old);
-        assert_eq!(r.releases(), 4, "a newer navigation keeps its host");
+        app.load_interactive(old, &page).unwrap();
+        let new = app.navigation().begin_interactive_navigation().unwrap();
+        app.release_failed_interactive(old);
+        assert_eq!(r.releases(), 5, "a failed host is not reused");
+        app.load_interactive(new, &page).unwrap();
+        assert_eq!(r.releases(), 5);
+        // 次の世代が読み込んだ後に、前の世代の失敗が届いた: 次の世代のホストは止めない。
+        let old = app.navigation().begin_interactive_navigation().unwrap();
+        app.load_interactive(old, &page).unwrap();
+        let new = app.navigation().begin_interactive_navigation().unwrap();
+        app.load_interactive(new, &page).unwrap();
+        app.release_failed_interactive(old);
+        assert_eq!(r.releases(), 5, "a newer navigation keeps its host");
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 描画ゲートの使用中（操作・待機の実行中）に静的な
