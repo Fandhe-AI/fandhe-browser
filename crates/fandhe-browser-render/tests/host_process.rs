@@ -1202,9 +1202,9 @@ fn t_renderer_interactive_roundtrip() {
         .expect("interactive host is running");
     assert!(workdir.exists());
     r.release_interactive();
-    // 次の要求を送らなくても、止めた子は終わり、作業ディレクトリは消える（上限つきで待つ）。
+    // 次の要求を送らなくても、止めた子は回収され（ゾンビも残らない）、作業ディレクトリは消える（上限つきで待つ）。
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !(exited(pid) && !workdir.exists()) {
+    while !(reaped(pid) && !workdir.exists()) {
         assert!(
             Instant::now() < deadline,
             "released host {pid} is still alive"
@@ -1250,15 +1250,27 @@ fn t_fresh_counts_crashed_host() {
     ));
 }
 
-/// `pid` のプロセスが終わったか（無い・ゾンビ）。`ps` で状態を見る。
+/// `pid` のプロセスの状態（`ps` の stat。無ければ空）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn exited(pid: u32) -> bool {
+fn proc_stat(pid: u32) -> String {
     let out = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .expect("ps");
-    let stat = String::from_utf8_lossy(&out.stdout);
-    stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// `pid` のプロセスが終わったか（無い・ゾンビ。親が wait する前の状態も含む）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exited(pid: u32) -> bool {
+    let stat = proc_stat(pid);
+    stat.is_empty() || stat.starts_with('Z')
+}
+
+/// `pid` のプロセスが回収されたか（ゾンビも残っていない）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reaped(pid: u32) -> bool {
+    proc_stat(pid).is_empty()
 }
 
 /// TASK-127: ホストの `unsupported`（`navigator.webdriver` の確認の失敗。SEC-5）は `RenderError::Unsupported`。

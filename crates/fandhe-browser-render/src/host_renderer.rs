@@ -115,7 +115,8 @@ struct Inner {
 }
 
 impl Inner {
-    /// 止めている途中の操作モードのホストがあれば、その終わりを待つ（最大で `shutdown` の猶予。#1638）。
+    /// 止めている途中の操作モードのホストがあれば、その終わりを待つ（#1638）。待つのは、正常な終了を待つ `shutdown` の
+    /// 猶予と、その後の後始末（kill・wait・stderr の回収〔最大 500 ms〕・作業ディレクトリの削除）まで。
     fn join_releasing(&mut self) {
         if let Some(h) = self.releasing.take() {
             let _ = h.join();
@@ -400,7 +401,7 @@ impl Renderer for HostRenderer {
         // 止める処理（`shutdown` の猶予つき）で呼び出し元（CDP の navigate の開始など）を待たせないよう、動いている
         // ホストを新しい値と差し替え、古いほうは別のスレッドで落とす（`Drop` が `shutdown` する）。スレッドを作れ
         // なければクロージャごとその場で落ちるため、同期で止まる。
-        // 止めている途中のものがあれば先に終わりを待つ（止める途中のホストを積み上げない。待つのは `shutdown` の猶予まで）。
+        // 止めている途中のものがあれば先に終わりを待つ（止める途中のホストを積み上げない。待つ長さは `join_releasing`）。
         inner.join_releasing();
         let fresh = inner.interactive.fresh();
         let old = std::mem::replace(&mut inner.interactive, fresh);
