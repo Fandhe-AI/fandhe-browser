@@ -711,8 +711,13 @@ impl Handler for ServoHandler {
                 engine.servo().spin_event_loop();
                 std::thread::sleep(POLL_INTERVAL);
             }
-            // 期限まで待ち切ったら、次の評価を投入せずに終える（文書の変化は `stale` を先に返す）。
+            // 期限まで待ち切ったら、次の評価を投入せずに終える。待ちの間に届いたクラッシュは `load_failed`（ページを
+            // 捨てる）、文書の変化は `stale` を先に返す。
             if Instant::now() >= deadline {
+                if page.delegate.crashed.get() {
+                    self.page = None;
+                    return Err(HandlerError(ErrorKind::LoadFailed));
+                }
                 if !matches!(p.condition, WaitCondition::LoadComplete)
                     && self.doc_seq.get() != start
                 {
