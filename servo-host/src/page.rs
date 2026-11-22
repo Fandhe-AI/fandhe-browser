@@ -693,23 +693,32 @@ impl Handler for ServoHandler {
             if !matches!(p.condition, WaitCondition::LoadComplete) && self.doc_seq.get() != start {
                 return Err(HandlerError(ErrorKind::Stale));
             }
+            // 上限時間を過ぎてから届いた評価の結果（成立・断り・構文の誤り）は採らず `timeout`（期限をまたいだ評価・
+            // イベントループの処理）。
+            if Instant::now() > deadline {
+                return Err(HandlerError(ErrorKind::Timeout));
+            }
             if let Some(kind) = refusal {
                 return Err(HandlerError(kind));
             }
-            // 上限時間を過ぎてからの成立は成功にしない（契約の `timeout`。期限をまたいだ評価・イベントループの処理）。
-            let now = Instant::now();
-            if met && now <= deadline {
+            if met {
                 return Ok(WaitResult {
                     page: self.page_info(),
                 });
-            }
-            if now >= deadline {
-                return Err(HandlerError(ErrorKind::Timeout));
             }
             let until = (Instant::now() + WAIT_POLL).min(deadline);
             while Instant::now() < until {
                 engine.servo().spin_event_loop();
                 std::thread::sleep(POLL_INTERVAL);
+            }
+            // 期限まで待ち切ったら、次の評価を投入せずに終える（文書の変化は `stale` を先に返す）。
+            if Instant::now() >= deadline {
+                if !matches!(p.condition, WaitCondition::LoadComplete)
+                    && self.doc_seq.get() != start
+                {
+                    return Err(HandlerError(ErrorKind::Stale));
+                }
+                return Err(HandlerError(ErrorKind::Timeout));
             }
         }
     }
