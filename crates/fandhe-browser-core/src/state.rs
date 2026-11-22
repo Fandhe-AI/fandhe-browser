@@ -615,6 +615,10 @@ struct RenderGate {
     /// いまの操作モードの Servo ホストへ読み込んだ世代（0 は無し）。これより古い世代の停止の知らせ（遅れて届いた
     /// もの）では止めない（新しいページのホストを止めないため）。ゲートの中でだけ書く。
     interactive_generation: AtomicU64,
+    /// 操作モードの確定結果を保存できた最後の世代（0 は無し。[`AppState::commit_interactive`] が書く）。
+    /// `interactive_generation` と違えば、いまのホストのページは確定に至っていない（検証・保存に失敗した、または
+    /// その途中）。次の操作モードの読み込みはそのホストを使い回さない（TASK-130 の指摘 S-1・#1638）。
+    interactive_confirmed: AtomicU64,
 }
 
 impl RenderGate {
@@ -624,6 +628,7 @@ impl RenderGate {
             loaded: Mutex::new(None),
             release_pending: AtomicU64::new(0),
             interactive_generation: AtomicU64::new(0),
+            interactive_confirmed: AtomicU64::new(0),
         }
     }
 
@@ -729,6 +734,13 @@ impl RenderGate {
         *loaded = None;
         // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
         self.take_release_locked();
+        // 確定に至っていないページのホストも使い回さない（失敗の知らせより先にこの読み込みがゲートを取った場合。
+        // 知らせの順序に頼らない。#1638）。
+        let held = self.interactive_generation.load(Ordering::SeqCst);
+        if held != 0 && held != self.interactive_confirmed.load(Ordering::SeqCst) {
+            self.interactive_generation.store(0, Ordering::SeqCst);
+            self.renderer.release_interactive();
+        }
         let current = nav.current_generation();
         if generation != current {
             return Err(InteractiveLoadError::Superseded);
@@ -835,7 +847,11 @@ impl AppState {
         if !self.interactive_allowed {
             return Err(StateError::InteractiveNotAllowed);
         }
-        self.navigation.commit_interactive(generation, sync)
+        self.navigation.commit_interactive(generation, sync)?;
+        self.render
+            .interactive_confirmed
+            .store(generation.get(), Ordering::SeqCst);
+        Ok(())
     }
 
     /// 操作モードの navigate が開始の後に失敗したときに呼ぶ（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
@@ -1396,13 +1412,26 @@ mod tests {
         assert_eq!(r.releases(), 5, "a failed host is not reused");
         app.load_interactive(new, &page).unwrap();
         assert_eq!(r.releases(), 5);
-        // 次の世代が読み込んだ後に、前の世代の失敗が届いた: 次の世代のホストは止めない。
+        // 前の世代の失敗の知らせより先に次の世代が読み込んだ: 確定に至っていないホストは、知らせを待たずに止めて
+        // から読み込む。後から届いた前の世代の知らせでは、次の世代のホストを止めない。
+        // （直前の `new` のホストも確定に至っていないため、`old` の読み込みの前に止まる。）
         let old = app.navigation().begin_interactive_navigation().unwrap();
         app.load_interactive(old, &page).unwrap();
+        assert_eq!(
+            r.releases(),
+            6,
+            "the unconfirmed host of the previous `new`"
+        );
         let new = app.navigation().begin_interactive_navigation().unwrap();
         app.load_interactive(new, &page).unwrap();
+        assert_eq!(r.releases(), 7, "an unconfirmed host is not reused");
         app.release_failed_interactive(old);
-        assert_eq!(r.releases(), 5, "a newer navigation keeps its host");
+        assert_eq!(r.releases(), 7, "a newer navigation keeps its host");
+        // 確定まで済んだホストは、次の操作モードの読み込みで使い続ける（`new` の未確定のホストは先に止まる）。
+        commit_interactive_page(&app);
+        assert_eq!(r.releases(), 8);
+        commit_interactive_page(&app);
+        assert_eq!(r.releases(), 8, "a confirmed host is reused");
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 描画ゲートの使用中（操作・待機の実行中）に静的な
@@ -1437,18 +1466,20 @@ mod tests {
             .unwrap();
         assert_eq!(r.releases(), 2, "the stale host is stopped before reuse");
 
-        // 遅れて届いた古い世代の停止の知らせでは、後から読み込んだ操作モードのホストを止めない。
+        // 遅れて届いた古い世代の停止の知らせでは、後から読み込んだ操作モードのホストを止めない（直前の `g` は
+        // 確定していないため、次の読み込みの前に止まる）。
         let old = app.navigation().current_generation();
         let g = commit_interactive_page(&app);
         assert!(g > old);
+        assert_eq!(r.releases(), 3, "the unconfirmed host is stopped first");
         app.render.release_left_interactive(old);
         assert_eq!(
             r.releases(),
-            2,
+            3,
             "a newer host survives a stale notification"
         );
         app.render.release_left_interactive(g);
-        assert_eq!(r.releases(), 3);
+        assert_eq!(r.releases(), 4);
     }
 
     /// TASK-127・`AISNAP-16`: 追い越された世代ではホストへ要求を送らない。読み込んだら静的な読み込みの
