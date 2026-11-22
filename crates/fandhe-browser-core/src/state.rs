@@ -593,8 +593,21 @@ impl NavigationState {
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
                 .map_err(|_| StateError::GenerationExhausted)?;
         }
+        // 操作モードの確定結果を静的な結果で置き換える（同じ世代の `commit_navigation`・`clear_navigation`）なら、
+        // 同じロックの中で停止を登録し、ロックの外で止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638）。
+        let leaves = value.mode() != PageMode::Interactive
+            && guard
+                .as_ref()
+                .is_some_and(|r| r.mode() == PageMode::Interactive);
         *guard = Some(value);
+        if leaves {
+            self.register_left_interactive(self.current_generation());
+        }
         then();
+        drop(guard);
+        if leaves {
+            self.drain_left_interactive();
+        }
         Ok(())
     }
 
@@ -1466,6 +1479,29 @@ mod tests {
             Err(InteractiveLoadError::Superseded)
         ));
         assert_eq!(r.releases(), 8, "a superseded load keeps the newer host");
+
+        // 操作モードの確定結果を、同じ世代で静的な結果・`about:blank` へ置き換えた場合も止める。
+        let g = commit_interactive_page(&app);
+        let before = r.releases();
+        app.navigation()
+            .commit_navigation(g, NavigationResult::new("https://a.example/", "<p></p>"))
+            .unwrap();
+        assert_eq!(
+            r.releases(),
+            before + 1,
+            "static result in the same generation"
+        );
+        let g = commit_interactive_page(&app);
+        app.navigation().clear_navigation(g).unwrap();
+        assert_eq!(r.releases(), before + 2, "cleared to about:blank");
+        app.navigation()
+            .clear_navigation(app.navigation().current_generation())
+            .unwrap();
+        assert_eq!(
+            r.releases(),
+            before + 2,
+            "static to static does not release"
+        );
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 描画ゲートの使用中（操作・待機の実行中）に静的な

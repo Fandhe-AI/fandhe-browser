@@ -1205,6 +1205,30 @@ fn t_renderer_interactive_roundtrip() {
     r.dom_snapshot().expect("dom_snapshot after reload");
 }
 
+/// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める前に落ちていたホストは、差し替えでも失敗に数える。
+/// 応答の直後に落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_renderer_release_counts_crashed_host() {
+    use fandhe_browser_core::render::{PageRef, Renderer};
+    use fandhe_browser_render::host_process::BREAKER_THRESHOLD;
+    let Some((_root, r)) = interactive_renderer("rint-exit", "int-exit-after-dom") else {
+        return;
+    };
+    for i in 0..BREAKER_THRESHOLD {
+        r.load_interactive(&PageRef::new("https://example.com/a"))
+            .unwrap_or_else(|e| panic!("load_interactive {i}: {e:?}"));
+        r.dom_snapshot().expect("dom_snapshot");
+        // 子が終わるまでの時間を置く。
+        std::thread::sleep(Duration::from_millis(300));
+        r.release_interactive();
+    }
+    assert!(
+        r.load_interactive(&PageRef::new("https://example.com/a"))
+            .is_err(),
+        "breaker opens after crashed hosts are released"
+    );
+}
+
 /// TASK-127: ホストの `unsupported`（`navigator.webdriver` の確認の失敗。SEC-5）は `RenderError::Unsupported`。
 /// `dom_snapshot` の URL も最終 URL と同じ検査にかけ、userinfo を含めば拒否する。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1455,6 +1479,10 @@ fn main() {
             t_renderer_interactive_roundtrip,
         ));
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
+        tests.push((
+            "renderer_release_counts_crashed_host",
+            t_renderer_release_counts_crashed_host,
+        ));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

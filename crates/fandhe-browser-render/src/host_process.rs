@@ -948,6 +948,17 @@ impl HostProcess {
     pub fn fresh(&self) -> Self {
         let mut next = Self::new(self.config.clone());
         next.breaker = self.breaker.clone();
+        // 止める前にホストが落ちていた（呼び出しの合間のクラッシュ）なら、`ensure_running` が見つけた場合と同じく
+        // 失敗に数える（差し替えで記録を落とさない）。
+        let exited = self.running.as_ref().is_some_and(|r| {
+            r.child
+                .lock()
+                .map(|mut c| !matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(true)
+        });
+        if exited {
+            next.breaker.record_failure(Instant::now());
+        }
         next
     }
 
