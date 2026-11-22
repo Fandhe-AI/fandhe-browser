@@ -80,13 +80,14 @@ return 'ok';}})({},{})",
 
 /// 文書に伏せる対象の入力欄があれば `'refused'` を返す JS の文（`AISNAP-18`・TASK-130 の指摘 S-8・MS-11）。
 /// `load_complete` 以外の条件を評価するたびに先に走らせる（待機中に欄が増えた・変わった場合も断る）。判定は core の
-/// 第 2 層（`fandhe_browser_core::interactive` の伏せる対象）にそろえる: 名前空間によらず `type` 属性で見る。
+/// 第 2 層（`fandhe_browser_core::interactive` の伏せる対象）にそろえる: 名前空間によらず `type` 属性で見る（長さが
+/// `password` と同じ 8 のときだけ小文字にして比べる。長い値を変換しない）。
 /// `autocomplete` は UTF-8 で 1024 バイトを超えれば判定できないとして断る（UTF-16 で 1024 を超える値は展開せずに断り、
 /// UTF-8 にできない値も断る）。区切りは JS の `\s` に U+0085 を足したもの。走査は全件の一覧を作らずに要素を 1 つずつ
 /// たどり、core の `MAX_INTERACTIVE_ELEMENTS`（200,000）を超えたら判定できないとして断る（待機中に増えた要素にも
 /// 上限を効かせる）。判定は独立した関数の中で行い、条件の引数の束縛に触れない。ページと同じ JS の環境で動くため、
 /// ページが DOM の API を差し替えると見落としうる（既知の制約。本体は直前の取り直しの写しで先に判定する）。
-const REFUSE_IF_REDACTED: &str = "if((function(){var w=document.createTreeWalker(document,1),c=0;while(w.nextNode()){if(++c>200000)return true;var e=w.currentNode,l=e.localName;if(l!=='input'&&l!=='textarea'&&l!=='select')continue;if(l==='input'&&String(e.getAttribute('type')||'').toLowerCase()==='password')return true;var a=String(e.getAttribute('autocomplete')||'');if(a.length>1024)return true;var n;try{n=unescape(encodeURIComponent(a)).length;}catch(x){return true;}if(n>1024)return true;var t=a.toLowerCase().split(/[\\s\\u0085]+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return true;}}return false;})())return 'refused';";
+const REFUSE_IF_REDACTED: &str = "if((function(){var w=document.createTreeWalker(document,1),c=0;while(w.nextNode()){if(++c>200000)return true;var e=w.currentNode,l=e.localName;if(l!=='input'&&l!=='textarea'&&l!=='select')continue;var y=e.getAttribute('type');if(l==='input'&&typeof y==='string'&&y.length===8&&y.toLowerCase()==='password')return true;var a=String(e.getAttribute('autocomplete')||'');if(a.length>1024)return true;var n;try{n=unescape(encodeURIComponent(a)).length;}catch(x){return true;}if(n>1024)return true;var t=a.toLowerCase().split(/[\\s\\u0085]+/);for(var j=0;j<t.length;j++){var k=t[j];if(k==='current-password'||k==='new-password'||k==='one-time-code'||k.indexOf('cc-')===0)return true;}}return false;})())return 'refused';";
 
 /// 待機の条件を 1 回調べるスクリプト（真偽値を返す。`load_complete` は `page` が読み込みの状態で判定する）。
 /// `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない。S-8）。伏せる対象の欄がある文書では、

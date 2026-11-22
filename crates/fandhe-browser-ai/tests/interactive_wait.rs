@@ -304,6 +304,13 @@ async fn aisnap21_wait_error_mapping() {
     assert_eq!(code(&snapshot(&s).await), (409, "session_lost".into()));
     let g = navigate(&s).await;
 
+    // ホストに現在のページが無い（`not_loaded`）: 文書の変化（`stale`）ではなくページの喪失として確定結果を無効にする。
+    *host.wait_error.lock().unwrap() = Some(RenderError::PageNotLoaded);
+    let res = post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await;
+    assert_eq!(code(&res), (409, "session_lost".into()));
+    assert_eq!(code(&snapshot(&s).await), (409, "session_lost".into()));
+    let g = navigate(&s).await;
+
     // ホストが失われたら確定結果を無効にし、以後は新しい navigate まで `session_lost`。
     *host.wait_error.lock().unwrap() = Some(RenderError::SessionLost);
     let res = post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await;

@@ -250,6 +250,16 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
         .map_err(|e| WaitError::from_render(&e))?;
     let out = app.wait(generation, &req).map_err(|e| {
         let err = WaitError::from_render(&e);
+        if matches!(e, RenderError::PageNotLoaded) {
+            // ホストに現在のページが無い（同じ世代でも出る）。同期（`sync_interactive_now_at`）と同じく確定結果を
+            // 無効にし、無効にできたら新しい navigate ではなくページが失われたとして `session_lost`（`AISNAP-20`・
+            // `AISNAP-21`）。
+            return if nav.invalidate_interactive(generation).is_ok() {
+                WaitError::SessionLost
+            } else {
+                err
+            };
+        }
         if matches!(err, WaitError::SessionLost | WaitError::Failed) {
             // ホストが失われた・待機の途中でホストがページを捨てた（クラッシュ等）。古い内容を今のページと
             // 取り違えないよう確定結果を無効にする（`AISNAP-20`・`AISNAP-21`。失敗の種類を区別できないため
