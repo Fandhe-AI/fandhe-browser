@@ -326,7 +326,7 @@ impl NavigationState {
     /// 保存されたうえで `Superseded` も返らない競合が生じる（`CDP-1`）。
     ///
     /// 前の確定結果を消すため、操作モードの Servo ホストを止めるよう描画層へ知らせる（取得の失敗で確定に至らない
-    /// 場合も含む。`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。操作モード同士の navigate はホストを使い続けるため
+    /// 場合も含む。TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。操作モード同士の navigate はホストを使い続けるため
     /// [`Self::begin_interactive_navigation`] を使う。
     pub fn begin_navigation(&self) -> Result<NavigationGeneration, StateError> {
         let next = self.begin_inner(true)?;
@@ -334,7 +334,7 @@ impl NavigationState {
         Ok(next)
     }
 
-    /// 操作モードの navigate を始める（`POST /ai/navigate`。`AISNAP-16`・MS-11）。[`Self::begin_navigation`] と
+    /// 操作モードの navigate を始める（`POST /ai/navigate`。TASK-127・`AISNAP-16`・MS-11）。[`Self::begin_navigation`] と
     /// 同じだが、操作モードの Servo ホストを止めない（続く操作モードの読み込みが同じホストを使う。失敗したときは
     /// 呼び出し元が [`AppState::release_failed_interactive`] で止める）。
     pub fn begin_interactive_navigation(&self) -> Result<NavigationGeneration, StateError> {
@@ -795,6 +795,11 @@ impl RenderGate {
             .renderer
             .load_interactive(page)
             .map_err(InteractiveLoadError::Render)?;
+        // 読み込みの間に後の navigate が始まっていたら、止めると決まったホストへ続けて要求を送らない（停止は
+        // ゲートを出た後の drain が行う。TASK-130 の指摘 S-1・#1638）。
+        if nav.current_generation() != generation {
+            return Err(InteractiveLoadError::Superseded);
+        }
         let snapshot = self
             .renderer
             .dom_snapshot()
@@ -1328,6 +1333,8 @@ mod tests {
         urls: Mutex<Vec<String>>,
         load_error: Mutex<Option<RenderError>>,
         releases: std::sync::atomic::AtomicUsize,
+        /// 操作モードの読み込みの途中で 1 回だけ呼ぶ（読み込み中に別の要求が来た場合の再現用）。
+        during_load_interactive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl CountingRenderer {
@@ -1338,6 +1345,7 @@ mod tests {
                 urls: Mutex::new(Vec::new()),
                 load_error: Mutex::new(None),
                 releases: Default::default(),
+                during_load_interactive: Mutex::new(None),
             })
         }
         fn loads(&self) -> usize {
@@ -1386,6 +1394,9 @@ mod tests {
         fn load_interactive(&self, page: &PageRef) -> Result<InteractivePageLoad, RenderError> {
             self.loads.fetch_add(1, Ordering::SeqCst);
             self.urls.lock().unwrap().push(page.url().to_string());
+            if let Some(f) = self.during_load_interactive.lock().unwrap().take() {
+                f();
+            }
             Ok(InteractivePageLoad::new(
                 crate::render::PageLoad::new(page.url()),
                 crate::interactive::InteractivePageId::new("s", 0).unwrap(),
@@ -1617,6 +1628,29 @@ mod tests {
             r.loads(),
             3,
             "static page is reloaded after an interactive load"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・#1638: 読み込みの間に後の navigate が始まったら、止めると決まったホストへ
+    /// `dom_snapshot` を送らずに `Superseded` を返す。
+    #[test]
+    fn s1_gate_load_interactive_skips_snapshot_when_superseded_during_load() {
+        let r = CountingRenderer::new();
+        let gate = RenderGate::new(r.clone());
+        let nav = Arc::new(NavigationState::new());
+        let g = nav.begin_navigation().unwrap();
+        let n = Arc::clone(&nav);
+        *r.during_load_interactive.lock().unwrap() = Some(Box::new(move || {
+            n.begin_navigation().unwrap();
+        }));
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &PageRef::new("https://b.example/")),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(
+            (r.loads(), r.renders()),
+            (1, 0),
+            "no dom_snapshot after supersede"
         );
     }
 
