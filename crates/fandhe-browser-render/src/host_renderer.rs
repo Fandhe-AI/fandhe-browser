@@ -454,11 +454,16 @@ impl Renderer for HostRenderer {
 }
 
 /// 待機の成功応答のページが要求と合うかを確かめる（`AISNAP-18`・TASK-129・MS-11）。セッションは常に同じ、文書番号は
-/// `load_complete` 以外では同じ（ホストは文書が変わったら `stale` を返す契約）。違えば応答の不正。
+/// `load_complete` 以外では同じ（ホストは文書が変わったら `stale` を返す契約）、`load_complete` では要求以上。違えば応答の
+/// 不正。
 fn check_wait_page(request: &WaitRequest, got: &InteractivePageId) -> Result<(), RenderError> {
     let want = request.page();
-    let same_doc = matches!(request.condition(), CoreWaitCondition::LoadComplete)
-        || got.doc_seq() == want.doc_seq();
+    // 文書番号は単調に増える。`load_complete` は待機中の遷移を許すが、要求より古い文書の応答は契約違反。
+    let same_doc = if matches!(request.condition(), CoreWaitCondition::LoadComplete) {
+        got.doc_seq() >= want.doc_seq()
+    } else {
+        got.doc_seq() == want.doc_seq()
+    };
     if got.session() == want.session() && same_doc {
         Ok(())
     } else {
@@ -513,7 +518,8 @@ mod tests {
     use crate::protocol::{Method, Response};
     use serde_json::json;
 
-    /// `AISNAP-18`・TASK-129・MS-11: 待機の成功応答は、要求と同じセッションで、`load_complete` 以外は同じ文書番号。
+    /// `AISNAP-18`・TASK-129・MS-11: 待機の成功応答は、要求と同じセッションで、`load_complete` 以外は同じ文書番号、
+    /// `load_complete` は要求以上の文書番号。
     #[test]
     fn aisnap18_wait_response_page_must_match_request() {
         let page = |s: &str, d: u64| InteractivePageId::new(s, d).unwrap();
@@ -530,6 +536,14 @@ mod tests {
         ));
         let load = || CoreWaitCondition::LoadComplete;
         assert!(check_wait_page(&req(load()), &page("s1", 5)).is_ok());
+        assert!(check_wait_page(&req(load()), &page("s1", 2)).is_ok());
+        assert!(
+            matches!(
+                check_wait_page(&req(load()), &page("s1", 1)),
+                Err(RenderError::ProtocolMismatch)
+            ),
+            "an older document is a protocol violation"
+        );
         assert!(matches!(
             check_wait_page(&req(load()), &page("s2", 5)),
             Err(RenderError::ProtocolMismatch)

@@ -659,6 +659,10 @@ impl Handler for ServoHandler {
                 self.page = None;
                 return Err(HandlerError(ErrorKind::LoadFailed));
             }
+            // 待ちの間に文書が変わっていたら、遷移先へ次の評価を送らずに `stale`（`load_complete` を除く）。
+            if script.is_some() && self.doc_seq.get() != start {
+                return Err(HandlerError(ErrorKind::Stale));
+            }
             let mut refusal = None;
             let met = match &script {
                 None => page.webview.load_status() == LoadStatus::Complete,
