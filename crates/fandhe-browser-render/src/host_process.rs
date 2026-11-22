@@ -1621,11 +1621,15 @@ mod tests {
     use super::*;
     use crate::protocol::VisibilityParams;
 
-    /// すぐ終わる子（このテストバイナリに一致しないテスト名を渡す。3 OS で動く）。
-    fn short_lived_child() -> Arc<Mutex<Child>> {
+    /// 止めるまで動き続ける子（このテストバイナリの、待ち続けるテストを起こす。3 OS で動く）。
+    fn running_child() -> Arc<Mutex<Child>> {
         let exe = std::env::current_exe().expect("current exe");
         let c = Command::new(exe)
-            .args(["--exact", "no-such-test-for-rss-order"])
+            .args([
+                "--exact",
+                "host_process::tests::render4_helper_sleeps_until_killed",
+            ])
+            .env(RSS_ORDER_CHILD_ENV, "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1633,28 +1637,49 @@ mod tests {
         Arc::new(Mutex::new(c))
     }
 
-    /// RENDER-4・#1638: 監視が先に上限超過を確定していれば、止める側は数える。止めた（回収した）後に確定した
-    /// 印は止める側の結果に入らない。
+    const RSS_ORDER_CHILD_ENV: &str = "FANDHE_BROWSER_RENDER_TEST_RSS_ORDER_CHILD";
+
+    /// [`running_child`] の子としてだけ待ち続ける（通常の実行ではすぐ戻る）。
     #[test]
-    fn render4_exceeded_counts_only_when_confirmed_before_reap() {
-        let child = short_lived_child();
+    fn render4_helper_sleeps_until_killed() {
+        if std::env::var_os(RSS_ORDER_CHILD_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// RENDER-4・#1638: RSS の値で超えた場合は、監視が lock を取る前に止める側が回収しても数える。
+    #[test]
+    fn render4_over_limit_counts_even_if_reaped_before_the_monitor_locks() {
+        let child = running_child();
         let exceeded = AtomicBool::new(false);
-        rss::confirm_exceeded_and_kill(&child, &exceeded);
+        rss::mark_before_lock(&exceeded, rss::Kill::OverLimit);
+        assert!(reap_and_take_exceeded(&child, &exceeded));
+        rss::kill_in_lock(&child, &exceeded, rss::Kill::OverLimit);
+    }
+
+    /// RENDER-4・#1638: 読み取りの連続失敗は、子が動いているうちに監視が lock を取れば数え、止める側が先に回収
+    /// していたら（意図した停止で pid が消えた）数えない。
+    #[test]
+    fn render4_probe_failures_count_only_while_the_child_runs() {
+        let child = running_child();
+        let exceeded = AtomicBool::new(false);
+        rss::confirm_exceeded_and_kill(&child, &exceeded, rss::Kill::ProbeFailures);
         assert!(
             reap_and_take_exceeded(&child, &exceeded),
             "confirmed before reap"
         );
 
-        let child = short_lived_child();
+        let child = running_child();
         let exceeded = AtomicBool::new(false);
+        rss::mark_before_lock(&exceeded, rss::Kill::ProbeFailures);
         assert!(
             !reap_and_take_exceeded(&child, &exceeded),
             "nothing confirmed yet"
         );
-        rss::confirm_exceeded_and_kill(&child, &exceeded);
+        rss::kill_in_lock(&child, &exceeded, rss::Kill::ProbeFailures);
         assert!(
-            exceeded.load(Ordering::SeqCst),
-            "late mark stays on the discarded flag"
+            !exceeded.load(Ordering::SeqCst),
+            "failures after reap are not marked"
         );
     }
 
