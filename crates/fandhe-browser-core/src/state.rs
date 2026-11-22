@@ -243,9 +243,12 @@ pub struct NavigationState {
 
 /// [`NavigationState`] の `left_interactive` の型。`register` は世代の更新と同じロックの中で呼ぶ（ロックを取らない
 /// 処理に限る。登録の前に操作モードの読み込みが割り込まないため）。`drain` はロックの外で呼ぶ（描画ゲートを試す）。
+/// `confirm` は操作モードの確定結果を保存したのと同じロックの中で呼ぶ（ロックを取らない処理に限る。保存から
+/// 確定の記録までに次の navigate が割り込まないため）。
 struct LeftInteractiveHook {
     register: Box<dyn Fn(NavigationGeneration) + Send + Sync>,
     drain: Box<dyn Fn() + Send + Sync>,
+    confirm: Box<dyn Fn(NavigationGeneration) + Send + Sync>,
 }
 
 impl Default for NavigationState {
@@ -413,10 +416,16 @@ impl NavigationState {
         generation: NavigationGeneration,
         sync: InteractiveSync,
     ) -> Result<(), StateError> {
-        self.replace_if_current(
+        // 保存と同じロックの中で、ホストのページが確定したことを描画ゲートへ記録する（#1638）。
+        self.replace_if_current_then(
             generation,
             Arc::new(NavigationResult::from_sync(sync, 1)),
             false,
+            || {
+                if let Some(hook) = self.left_interactive.get() {
+                    (hook.confirm)(generation);
+                }
+            },
         )
     }
 
@@ -555,6 +564,17 @@ impl NavigationState {
         value: Arc<NavigationResult>,
         advance: bool,
     ) -> Result<(), StateError> {
+        self.replace_if_current_then(generation, value, advance, || {})
+    }
+
+    /// [`Self::replace_if_current`] と同じで、置き換えた後、同じロックの中で `then` を呼ぶ。
+    fn replace_if_current_then(
+        &self,
+        generation: NavigationGeneration,
+        value: Arc<NavigationResult>,
+        advance: bool,
+        then: impl FnOnce(),
+    ) -> Result<(), StateError> {
         // 世代の判定と置き換えを同じロック内で行い、判定後の割り込みを防ぐ。
         let mut guard = self.lock();
         let current = self.current_generation();
@@ -574,6 +594,7 @@ impl NavigationState {
                 .map_err(|_| StateError::GenerationExhausted)?;
         }
         *guard = Some(value);
+        then();
         Ok(())
     }
 
@@ -615,7 +636,7 @@ struct RenderGate {
     /// いまの操作モードの Servo ホストへ読み込んだ世代（0 は無し）。これより古い世代の停止の知らせ（遅れて届いた
     /// もの）では止めない（新しいページのホストを止めないため）。ゲートの中でだけ書く。
     interactive_generation: AtomicU64,
-    /// 操作モードの確定結果を保存できた最後の世代（0 は無し。[`AppState::commit_interactive`] が書く）。
+    /// 操作モードの確定結果を保存できた最後の世代（0 は無し。[`NavigationState`] が保存と同じロックの中で書く）。
     /// `interactive_generation` と違えば、いまのホストのページは確定に至っていない（検証・保存に失敗した、または
     /// その途中）。次の操作モードの読み込みはそのホストを使い回さない（TASK-130 の指摘 S-1・#1638）。
     interactive_confirmed: AtomicU64,
@@ -734,16 +755,16 @@ impl RenderGate {
         *loaded = None;
         // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
         self.take_release_locked();
+        let current = nav.current_generation();
+        if generation != current {
+            return Err(InteractiveLoadError::Superseded);
+        }
         // 確定に至っていないページのホストも使い回さない（失敗の知らせより先にこの読み込みがゲートを取った場合。
-        // 知らせの順序に頼らない。#1638）。
+        // 知らせの順序に頼らない。#1638）。追い越された読み込みは上で戻り、後の世代のホストを止めない。
         let held = self.interactive_generation.load(Ordering::SeqCst);
         if held != 0 && held != self.interactive_confirmed.load(Ordering::SeqCst) {
             self.interactive_generation.store(0, Ordering::SeqCst);
             self.renderer.release_interactive();
-        }
-        let current = nav.current_generation();
-        if generation != current {
-            return Err(InteractiveLoadError::Superseded);
         }
         // 読み込みを始めた時点で、ホストはこの世代のもの（途中で失敗しても、後の停止の知らせで止める対象になる）。
         self.interactive_generation
@@ -808,10 +829,16 @@ impl AppState {
         let navigation = NavigationState::new();
         let gate = Arc::clone(&render);
         let drain_gate = Arc::clone(&render);
+        let confirm_gate = Arc::clone(&render);
         // 新しく作った状態のため、フックは未設定（失敗しない）。
         let _ = navigation.left_interactive.set(LeftInteractiveHook {
             register: Box::new(move |g| gate.register_release(g)),
             drain: Box::new(move || drain_gate.drain_released()),
+            confirm: Box::new(move |g| {
+                confirm_gate
+                    .interactive_confirmed
+                    .store(g.get(), Ordering::SeqCst)
+            }),
         });
         Self {
             navigation,
@@ -847,11 +874,7 @@ impl AppState {
         if !self.interactive_allowed {
             return Err(StateError::InteractiveNotAllowed);
         }
-        self.navigation.commit_interactive(generation, sync)?;
-        self.render
-            .interactive_confirmed
-            .store(generation.get(), Ordering::SeqCst);
-        Ok(())
+        self.navigation.commit_interactive(generation, sync)
     }
 
     /// 操作モードの navigate が開始の後に失敗したときに呼ぶ（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
@@ -1432,6 +1455,15 @@ mod tests {
         assert_eq!(r.releases(), 8);
         commit_interactive_page(&app);
         assert_eq!(r.releases(), 8, "a confirmed host is reused");
+        // 追い越された読み込みは、後の世代の未確定のホスト（検証の途中）を止めずに戻る。
+        let older = app.navigation().begin_interactive_navigation().unwrap();
+        let newer = app.navigation().begin_interactive_navigation().unwrap();
+        app.load_interactive(newer, &page).unwrap();
+        assert!(matches!(
+            app.load_interactive(older, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(r.releases(), 8, "a superseded load keeps the newer host");
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 描画ゲートの使用中（操作・待機の実行中）に静的な
