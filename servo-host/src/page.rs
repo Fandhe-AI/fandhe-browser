@@ -681,9 +681,12 @@ impl Handler for ServoHandler {
             if observed >= deadline {
                 return Err(HandlerError(ErrorKind::Timeout));
             }
-            std::thread::sleep(rest(deadline));
+            // 休止の前にイベントを処理する（届いている完了の通知を、休止で期限を使い切ってから見ることがないように）。
             engine.servo().spin_event_loop();
             observed = Instant::now();
+            if !page.delegate.crashed.get() && page.webview.load_status() != LoadStatus::Complete {
+                std::thread::sleep(rest(deadline));
+            }
         }
     }
 

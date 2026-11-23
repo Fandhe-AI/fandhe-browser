@@ -510,7 +510,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`・TASK-129・MS-11）
 
-- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130 の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`
+- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130 の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版と capability は変えない（`v` は 1・`wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）
 - 読み込みが完了すれば `page` を返す（待機中の遷移を許す）。`timeout_ms` までに完了しなければ `timeout`（ホストは破棄しない）。期限の判定は、読み込みの完了を観測したイベントループの処理の直後の時刻で行う（ポーリングの休止は残り時間までに切り詰める。期限をまたいだ処理で見えた完了は採らない。`AISNAP-18` は `timeout_ms` までに成立しなければ `timeout` と定め、それより細かい境目は定めていない）
 - 同時に待てるのは 1 件（`max_in_flight` が 1）。待機中の他の要求を `busy` で返すのは本体（`AISNAP-18`）
 
