@@ -1169,7 +1169,8 @@ impl AppState {
     /// 操作モードのページで条件の成立を待つ（TASK-129・`AISNAP-18`・MS-11）。描画系と同じゲートを通す（待機中はホストを
     /// 占有する。最大 [`crate::render::MAX_WAIT_TIMEOUT_MS`] に応答待ちの余裕を足した時間ブロッキングする）。ゲートの中で
     /// 最新の確定結果が `generation` の操作モードでなければ、ホストへ送らずに [`RenderError::Stale`]。呼び出し元は
-    /// ai の `POST /ai/wait`（操作の排他を取り、直前に同期してから呼ぶ）。
+    /// ai の `POST /ai/wait`（操作の排他を取り、DOM を取り直さずに、確定結果に保存した文書の識別子で呼ぶ。ホストは
+    /// 文書番号を下限として受ける）。
     pub fn wait(
         &self,
         generation: NavigationGeneration,
