@@ -235,6 +235,20 @@ pub struct NavigationState {
     /// `sensitive` の操作があった世代（0 は無し。[`NavigationState::mark_redact_all`]）。
     redact_all_generation: AtomicU64,
     scope: NavigationScope,
+    /// 確定結果が操作モードでなくなったときに呼ぶ（静的な navigate の開始・操作モードの無効化。引数はその時点の世代）。
+    /// [`AppState::new`] が描画層のゲートへつなぎ、操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・
+    /// `AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
+    left_interactive: std::sync::OnceLock<LeftInteractiveHook>,
+}
+
+/// [`NavigationState`] の `left_interactive` の型。`register` は世代の更新と同じロックの中で呼ぶ（ロックを取らない
+/// 処理に限る。登録の前に操作モードの読み込みが割り込まないため）。`drain` はロックの外で呼ぶ（描画ゲートを試す）。
+/// `confirm` は操作モードの確定結果を保存したのと同じロックの中で呼ぶ（ロックを取らない処理に限る。保存から
+/// 確定の記録までに次の navigate が割り込まないため）。
+struct LeftInteractiveHook {
+    register: Box<dyn Fn(NavigationGeneration) + Send + Sync>,
+    drain: Box<dyn Fn() + Send + Sync>,
+    confirm: Box<dyn Fn(NavigationGeneration) + Send + Sync>,
 }
 
 impl Default for NavigationState {
@@ -272,6 +286,21 @@ impl NavigationState {
             redact_all_generation: AtomicU64::new(0),
             // wrap は実用上起こらない（u64）。起きても scope が重なるだけで安全側（打ち切り過多）。
             scope: NavigationScope(NEXT_NAVIGATION_SCOPE.fetch_add(1, Ordering::Relaxed)),
+            left_interactive: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// 確定結果が操作モードでなくなったことを登録する（フックが無ければ何もしない）。世代を更新したロックの中で呼ぶ。
+    fn register_left_interactive(&self, generation: NavigationGeneration) {
+        if let Some(hook) = self.left_interactive.get() {
+            (hook.register)(generation);
+        }
+    }
+
+    /// 登録した停止を、描画ゲートが空いていれば行う。ロックの外で呼ぶこと。
+    fn drain_left_interactive(&self) {
+        if let Some(hook) = self.left_interactive.get() {
+            (hook.drain)();
         }
     }
 
@@ -295,7 +324,24 @@ impl NavigationState {
     /// 世代の更新は結果保存（[`Self::commit_navigation`]）と同じロック内で行う。
     /// ロック無しだと、保存側の世代確認の直後に新しい navigate が始まり、古い結果が
     /// 保存されたうえで `Superseded` も返らない競合が生じる（`CDP-1`）。
+    ///
+    /// 前の確定結果を消すため、操作モードの Servo ホストを止めるよう描画層へ知らせる（取得の失敗で確定に至らない
+    /// 場合も含む。TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。操作モード同士の navigate はホストを使い続けるため
+    /// [`Self::begin_interactive_navigation`] を使う。
     pub fn begin_navigation(&self) -> Result<NavigationGeneration, StateError> {
+        let next = self.begin_inner(true)?;
+        self.drain_left_interactive();
+        Ok(next)
+    }
+
+    /// 操作モードの navigate を始める（`POST /ai/navigate`。TASK-127・`AISNAP-16`・MS-11）。[`Self::begin_navigation`] と
+    /// 同じだが、操作モードの Servo ホストを止めない（続く操作モードの読み込みが同じホストを使う。失敗したときは
+    /// 呼び出し元が [`AppState::release_failed_interactive`] で止める）。
+    pub fn begin_interactive_navigation(&self) -> Result<NavigationGeneration, StateError> {
+        self.begin_inner(false)
+    }
+
+    fn begin_inner(&self, leave_interactive: bool) -> Result<NavigationGeneration, StateError> {
         let mut guard = self.lock();
         let next = self
             .generation
@@ -306,6 +352,9 @@ impl NavigationState {
         // `latest()` が古いページを現在の結果として返してしまう（`CDP-1`・`AISNAP-6`）。
         // 世代の払い出しに失敗した場合は状態を変更しない。
         *guard = None;
+        if leave_interactive {
+            self.register_left_interactive(next);
+        }
         Ok(next)
     }
 
@@ -361,16 +410,25 @@ impl NavigationState {
     }
 
     /// 操作モードの最初の確定結果を保存する（版 1。世代の判定は [`Self::commit_navigation`] と同じ）。
-    /// 呼び出し元は [`AppState::commit_interactive`]（操作モードが許されているかを確かめる）。
+    /// その世代の結果がまだ無いときだけ保存する。同じ世代に静的な結果が先に入っていたら、または無効にした世代なら
+    /// （どちらもホストは止まっている）[`StateError::Superseded`] で断る（#1638）。呼び出し元は [`AppState::commit_interactive`]（操作モードが
+    /// 許されているかを確かめる）。
     fn commit_interactive(
         &self,
         generation: NavigationGeneration,
         sync: InteractiveSync,
     ) -> Result<(), StateError> {
-        self.replace_if_current(
+        // 保存と同じロックの中で、ホストのページが確定したことを描画ゲートへ記録する（#1638）。
+        self.replace_if_current_then(
             generation,
             Arc::new(NavigationResult::from_sync(sync, 1)),
             false,
+            true,
+            || {
+                if let Some(hook) = self.left_interactive.get() {
+                    (hook.confirm)(generation);
+                }
+            },
         )
     }
 
@@ -442,6 +500,9 @@ impl NavigationState {
         *guard = None;
         self.lost_generation
             .store(generation.get(), Ordering::SeqCst);
+        self.register_left_interactive(generation);
+        drop(guard);
+        self.drain_left_interactive();
         Ok(())
     }
 
@@ -506,13 +567,30 @@ impl NavigationState {
         value: Arc<NavigationResult>,
         advance: bool,
     ) -> Result<(), StateError> {
+        self.replace_if_current_then(generation, value, advance, false, || {})
+    }
+
+    /// [`Self::replace_if_current`] と同じで、置き換えた後、同じロックの中で `then` を呼ぶ。`only_if_empty` なら、
+    /// その世代の結果が既にあるときは置き換えずに [`StateError::Superseded`]。
+    fn replace_if_current_then(
+        &self,
+        generation: NavigationGeneration,
+        value: Arc<NavigationResult>,
+        advance: bool,
+        only_if_empty: bool,
+        then: impl FnOnce(),
+    ) -> Result<(), StateError> {
         // 世代の判定と置き換えを同じロック内で行い、判定後の割り込みを防ぐ。
         let mut guard = self.lock();
         let current = self.current_generation();
         if generation.get() == 0 {
             return Err(StateError::NotStarted);
         }
-        if generation != current {
+        // `only_if_empty`: その世代の結果が既にあれば（同じ世代に先に保存された）、または無効にした世代なら
+        // （`invalidate_interactive` でホストも止めた。`AISNAP-20`・#1641 の Codex の指摘 tQfb）置き換えない。
+        let refused = only_if_empty
+            && (guard.is_some() || self.lost_generation.load(Ordering::SeqCst) == generation.get());
+        if generation != current || refused {
             return Err(StateError::Superseded {
                 attempted: generation,
                 current,
@@ -524,17 +602,53 @@ impl NavigationState {
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
                 .map_err(|_| StateError::GenerationExhausted)?;
         }
+        // 静的な結果を保存する（`commit_navigation`・`clear_navigation`）なら、同じロックの中で停止を登録し、ロックの外で
+        // 止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638）。前の結果の有無・モードによらない（操作モードの
+        // navigate の途中で結果が空でも、ホストは前の世代のまま残る）。止めるホストがあるかと世代の比較は描画ゲートが行う。
+        let leaves = value.mode() != PageMode::Interactive;
         *guard = Some(value);
+        if leaves {
+            self.register_left_interactive(self.current_generation());
+        }
+        then();
+        drop(guard);
+        if leaves {
+            self.drain_left_interactive();
+        }
         Ok(())
     }
 
     /// 世代と直近結果の組を同じロック内で取得する（`RENDER-3`・TASK-38）。
     ///
     /// `begin_navigation` / `replace_if_current` は世代と結果を同じロック内で更新するため、
-    /// 食い違った組（新しい世代に古い結果）は観測されない。[`RenderGate`] が使う。
+    /// 食い違った組（新しい世代に古い結果）は観測されない。
     fn snapshot(&self) -> (NavigationGeneration, Option<Arc<NavigationResult>>) {
+        self.reserve(|generation, latest| (generation, latest.cloned()))
+    }
+
+    /// 停止の登録と描画ゲートの要求の開始を直列化する点（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638）。
+    ///
+    /// 操作モードのホストの停止は、どれもこのロックの中で登録する（静的な navigate の開始・静的な結果の保存・
+    /// 無効化・操作モードの navigate の失敗〔[`Self::leave_failed_interactive`]〕）。描画ゲートは、ホストへ要求を
+    /// 送る直前に、このロックの中で `decide` を評価し（予約）、ロックを放してすぐ送る（[`RenderGate::send_reserved`]）。
+    /// 順序は予約の時点で決まる: 停止の登録が先なら、予約は送らないと決める。予約が先なら、その要求は停止より前に
+    /// 始まったものとして扱い、停止は要求が終わってからゲートの持ち主が行う（送信中の要求は止めない。実行中の
+    /// 要求に停止が来た場合と同じ）。ロックは応答待ちの間は持たないため、navigate は要求の終わりを待たない。
+    fn reserve<T>(
+        &self,
+        decide: impl FnOnce(NavigationGeneration, Option<&Arc<NavigationResult>>) -> T,
+    ) -> T {
         let guard = self.lock();
-        (self.current_generation(), guard.clone())
+        decide(self.current_generation(), guard.as_ref())
+    }
+
+    /// 操作モードの navigate が開始の後に失敗したことを、停止として登録する（登録は [`Self::reserve`] と同じロックの
+    /// 中で行い、停止はロックの外で描画ゲートが空いていれば行う）。呼び出し元は [`AppState::release_failed_interactive`]。
+    fn leave_failed_interactive(&self, generation: NavigationGeneration) {
+        let guard = self.lock();
+        self.register_left_interactive(generation);
+        drop(guard);
+        self.drain_left_interactive();
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Arc<NavigationResult>>> {
@@ -551,15 +665,28 @@ impl NavigationState {
 /// 型として切り出し、3 OS で単体テストできるようにしている。
 ///
 /// `load` から描画までを 1 つのロックで直列化する（設計 §2.4「同時に処理中の要求は 1」）。
-/// ロック取得順は「gate → navigation（短時間）」に固定する。`NavigationState` 側は gate を
-/// 取らず、`Renderer` は `AppState` を参照しないためデッドロックも再入も起きない。
-/// 残るリスク: snapshot 後に `begin_navigation` が走ると、その 1 回の描画は直前のページに
-/// 対して行われうる。次の呼び出しで世代の違いが検出され再ロードされる。ホストの起動世代
-/// （設計 §2.7）の管理は `HostRenderer`（#235）側の責務。
+/// ロック取得順は「gate → navigation（短時間）」に固定する。`NavigationState` 側は navigation のロックを持ったまま
+/// gate を取らず（停止のフックはロックの外で `try_lock` するだけ）、`Renderer` は `AppState` を参照しないため
+/// デッドロックも再入も起きない。
+/// ホストへ要求を送る経路はすべて [`Self::send_reserved`] を通し、停止の登録との順序を予約の時点で確定させる
+/// （[`NavigationState::reserve`]）。予約の後に `begin_navigation` が走った場合、その予約で送る要求は直前のページに
+/// 対して行われ、止める・読み直すのは要求が終わった後になる（送信中の要求は止めない）。静的なページは `load` と
+/// 描画を 1 回の予約で送る（静的な分岐では操作モードのホストは止めた後で、停止の対象が無い）。次の呼び出しで世代の違いが
+/// 検出され再ロードされる。ホストの起動世代（設計 §2.7）の管理は `HostRenderer`（#235）側の責務。
 struct RenderGate {
     renderer: Arc<dyn Renderer>,
     /// 最後に `load` が成功した世代。
     loaded: Mutex<Option<NavigationGeneration>>,
+    /// 確定結果が操作モードでなくなった世代のうち、まだ止めていない最大のもの（0 は無し）。ゲートを取れた側
+    /// （[`Self::drain_released`]・操作モードの読み込み）が下ろす（操作・待機の実行中に CDP の navigate を待たせない）。
+    release_pending: AtomicU64,
+    /// いまの操作モードの Servo ホストへ読み込んだ世代（0 は無し）。これより古い世代の停止の知らせ（遅れて届いた
+    /// もの）では止めない（新しいページのホストを止めないため）。ゲートの中でだけ書く。
+    interactive_generation: AtomicU64,
+    /// 操作モードの確定結果を保存できた最後の世代（0 は無し。[`NavigationState`] が保存と同じロックの中で書く）。
+    /// `interactive_generation` と違えば、いまのホストのページは確定に至っていない（検証・保存に失敗した、または
+    /// その途中）。次の操作モードの読み込みはそのホストを使い回さない（TASK-130 の指摘 S-1・#1638）。
+    interactive_confirmed: AtomicU64,
 }
 
 impl RenderGate {
@@ -567,42 +694,129 @@ impl RenderGate {
         Self {
             renderer,
             loaded: Mutex::new(None),
+            release_pending: AtomicU64::new(0),
+            interactive_generation: AtomicU64::new(0),
+            interactive_confirmed: AtomicU64::new(0),
         }
     }
 
-    /// 必要なら `load` を呼んでから `f` を実行する。
+    /// 確定結果が操作モードでなくなったことを、停止の保留に登録する（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・
+    /// MS-11・#1638）。ロックを取らない。[`NavigationState`] のフックから、そのロックの中で呼ばれる（予約との順序を
+    /// 確定させるため。[`NavigationState::reserve`]）。止めるのは [`Self::drain_released`]（ゲートが空いていればすぐ、
+    /// 使用中なら使い終わった時点。[`Renderer::release_interactive`]）。
+    fn register_release(&self, generation: NavigationGeneration) {
+        self.release_pending
+            .fetch_max(generation.get(), Ordering::SeqCst);
+    }
+
+    /// 保留中の停止を、ゲートを取れれば行う。取れなければ、いまの使用者が使い終わった後に行う。
+    fn drain_released(&self) {
+        while self.release_pending.load(Ordering::SeqCst) != 0 {
+            let _gate = match self.loaded.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            self.take_release_locked();
+        }
+    }
+
+    /// ゲートを持った状態で保留を取り出し、止めるべきなら止める。保留の世代が、いまのホストを読み込んだ世代以上の
+    /// ときだけ止める（操作モードを抜けたのはそのホストの後。遅れて届いた古い知らせでは、新しいホストを止めない）。
+    fn take_release_locked(&self) {
+        let pending = self.release_pending.swap(0, Ordering::SeqCst);
+        let held = self.interactive_generation.load(Ordering::SeqCst);
+        // 操作モードのホストを読み込んでいなければ（0）止めるものが無い。
+        if pending != 0 && held != 0 && pending >= held {
+            self.interactive_generation.store(0, Ordering::SeqCst);
+            self.renderer.release_interactive();
+        }
+    }
+
+    /// 必要なら `load` を呼んでから `f` を実行する。使い終わったら保留中の停止を行う。
+    fn with_page<T>(
+        &self,
+        nav: &NavigationState,
+        f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
+        let r = self.with_page_locked(nav, f);
+        self.drain_released();
+        r
+    }
+
+    /// 必要なら `load` を呼んでから `f` を実行する（ゲートを持つ間の本体）。
     ///
     /// ページが無い（結果が `None`）ときは [`RenderError::PageNotLoaded`] を返し、前のページの
     /// 描画を返さない（fail-closed）。`load` が失敗したら世代を記録せず、そのエラーを返す
     /// （次の呼び出しで再試行する）。
-    fn with_page<T>(
+    fn with_page_locked<T>(
         &self,
         nav: &NavigationState,
         f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
         // 書き込みは値全体の置き換えのみで途中状態が無いため、poison は回復して使う。
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        let (generation, latest) = nav.snapshot();
-        let Some(latest) = latest else {
-            return Err(RenderError::PageNotLoaded);
-        };
-        // 操作モードのページはホストが保っている。静的な `load` で読み直すと入力・遷移の状態が
-        // 失われるため呼ばない（ホストが居なくなっていれば描画実装が `SessionLost` を返す。TASK-124）。
-        if latest.mode() == PageMode::Interactive {
-            return f(self.renderer.as_ref());
+        self.send_reserved(
+            nav,
+            |generation, latest| (generation, latest.cloned()),
+            |(generation, latest), renderer| {
+                let Some(latest) = latest else {
+                    return Err(RenderError::PageNotLoaded);
+                };
+                // 操作モードのページはホストが保っている。静的な `load` で読み直すと入力・遷移の状態が
+                // 失われるため呼ばない（ホストが居なくなっていれば描画実装が `SessionLost` を返す。TASK-124）。
+                if latest.mode() == PageMode::Interactive {
+                    return f(renderer);
+                }
+                if *loaded != Some(generation) {
+                    // 静的な読み込みは操作モードのホストを止める。保留中の停止があれば先に下ろし、止める経路を一つにする
+                    // （落ちていたホストを失敗に数える差し替えを通す。#1638）。
+                    self.take_release_locked();
+                    renderer.load(&PageRef::new(latest.url()))?;
+                    *loaded = Some(generation);
+                }
+                f(renderer)
+            },
+        )
+    }
+
+    /// ホストへ要求を送る経路はすべてここを通す（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638）。ゲートを持った
+    /// 状態で呼ぶ。[`NavigationState::reserve`] の中で `decide` を評価し（予約。停止の登録と同じロック）、その結果を
+    /// 受けて `send` がすぐ続けて要求を送るか決める。予約と送信の間に停止の登録を待つ処理を挟まないため、停止の登録が
+    /// 予約より先なら `send` は送らないと決められ、後なら停止は要求が終わってからゲートの持ち主が行う。
+    ///
+    /// 予約の中で、いまのホストに効く保留中の停止（ゲートの使用中に登録されたもの）があれば予約を取り消し、ゲートの
+    /// 中で止めてから予約し直す（止めると決まったホストへ送らない・新しい世代がそのホストを引き継いで停止を捨てない。
+    /// #1641 の Codex の指摘 s5h8）。止めるたびに保留は空になるため、繰り返すのは登録が続く間だけ。
+    fn send_reserved<U, T>(
+        &self,
+        nav: &NavigationState,
+        decide: impl Fn(NavigationGeneration, Option<&Arc<NavigationResult>>) -> U,
+        send: impl FnOnce(U, &dyn Renderer) -> T,
+    ) -> T {
+        loop {
+            let reserved = nav.reserve(|generation, latest| {
+                (!self.release_applies()).then(|| decide(generation, latest))
+            });
+            match reserved {
+                Some(u) => return send(u, self.renderer.as_ref()),
+                None => self.take_release_locked(),
+            }
         }
-        if *loaded != Some(generation) {
-            self.renderer.load(&PageRef::new(latest.url()))?;
-            *loaded = Some(generation);
-        }
-        f(self.renderer.as_ref())
+    }
+
+    /// 保留中の停止が、いまのホスト（操作モードで読み込んだ世代）に効くか。
+    fn release_applies(&self) -> bool {
+        let pending = self.release_pending.load(Ordering::SeqCst);
+        let held = self.interactive_generation.load(Ordering::SeqCst);
+        pending != 0 && held != 0 && pending >= held
     }
 
     /// 操作モードでページを読み込み、続けて DOM を取得する（TASK-127・`AISNAP-16`）。
     ///
-    /// 描画系と同じロックの中で、`generation` が最新かを確かめてから `load_interactive`・`dom_snapshot` を
-    /// 呼ぶ。追い越された navigate がホストのページを差し替えて、勝った世代の確定結果へ別のページが
-    /// 入ることを防ぐ（後から始まった navigate は、このロックを待ってから自分のページを読む）。
+    /// 描画系と同じロックの中で、`generation` が最新かを予約で確かめてから `load_interactive`・`dom_snapshot` を
+    /// 送る（[`Self::send_reserved`]）。追い越された navigate がホストのページを差し替えて、勝った世代の確定結果へ
+    /// 別のページが入ることを防ぐ（後から始まった navigate は、このロックを待ってから自分のページを読む）。
     /// 静的モードの読み込みの記録は捨てる（ホストの静的なページは、この読み込みで無くなるため）。
     fn load_interactive(
         &self,
@@ -610,20 +824,64 @@ impl RenderGate {
         generation: NavigationGeneration,
         page: &PageRef,
     ) -> Result<(InteractivePageLoad, HostDomSnapshot), InteractiveLoadError> {
+        let r = self.load_interactive_locked(nav, generation, page);
+        self.drain_released();
+        r
+    }
+
+    fn load_interactive_locked(
+        &self,
+        nav: &NavigationState,
+        generation: NavigationGeneration,
+        page: &PageRef,
+    ) -> Result<(InteractivePageLoad, HostDomSnapshot), InteractiveLoadError> {
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        *loaded = None;
-        let current = nav.current_generation();
-        if generation != current {
+        // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
+        self.take_release_locked();
+        // 追い越された世代か、同じ世代に静的な結果が先に保存されていたら、または無効にした世代なら、ホストへ要求を
+        // 送らない（どれも後の確定は断られる〔`commit_interactive`〕ため、読み込む意味が無い。#1638・`AISNAP-20`・
+        // #1641 の Codex の指摘 uDL3）。無効にした印は予約と同じロックの中で書かれる。
+        let awaiting = move |current: NavigationGeneration,
+                             latest: Option<&Arc<NavigationResult>>| {
+            current == generation
+                && latest.is_none()
+                && nav.lost_generation.load(Ordering::SeqCst) != generation.get()
+        };
+        if !nav.reserve(awaiting) {
             return Err(InteractiveLoadError::Superseded);
         }
-        let load = self
-            .renderer
-            .load_interactive(page)
-            .map_err(InteractiveLoadError::Render)?;
-        let snapshot = self
-            .renderer
-            .dom_snapshot()
-            .map_err(InteractiveLoadError::Render)?;
+        // 確定に至っていないページのホストも使い回さない（失敗の知らせより先にこの読み込みがゲートを取った場合。
+        // 知らせの順序に頼らない。#1638）。追い越された読み込みは上で戻り、後の世代のホストを止めない。
+        let held = self.interactive_generation.load(Ordering::SeqCst);
+        if held != 0 && held != self.interactive_confirmed.load(Ordering::SeqCst) {
+            self.interactive_generation.store(0, Ordering::SeqCst);
+            self.renderer.release_interactive();
+        }
+        // 止めている間に後の navigate が始まった・静的な結果が保存されたら、新しいホストを起動しない（#1638）。
+        let load = self.send_reserved(nav, awaiting, |ok, renderer| {
+            if !ok {
+                return Err(InteractiveLoadError::Superseded);
+            }
+            // 静的なページの読み込みの記録は、ホストの静的なページを差し替えるこの時点で捨てる（追い越された要求が、
+            // 後から確定した静的なページの記録を消さない。#1641 の Codex の指摘 trQA）。
+            *loaded = None;
+            // 読み込みを始めた時点で、ホストはこの世代のもの（途中で失敗しても、後の停止の知らせで止める対象になる）。
+            self.interactive_generation
+                .store(generation.get(), Ordering::SeqCst);
+            renderer
+                .load_interactive(page)
+                .map_err(InteractiveLoadError::Render)
+        })?;
+        // 読み込みの間に後の navigate が始まった・同じ世代に静的な結果が保存されたら、止めると決まったホストへ続けて
+        // 要求を送らない（停止はゲートを出た後の drain が行う。TASK-130 の指摘 S-1・#1638）。
+        let snapshot = self.send_reserved(nav, awaiting, |ok, renderer| {
+            if !ok {
+                return Err(InteractiveLoadError::Superseded);
+            }
+            renderer
+                .dom_snapshot()
+                .map_err(InteractiveLoadError::Render)
+        })?;
         Ok((load, snapshot))
     }
 }
@@ -634,7 +892,8 @@ impl RenderGate {
 pub enum InteractiveLoadError {
     /// 操作モードが許されていない（設定キーは TASK-131 まで受理しない）。ホストを起動しない。
     NotAllowed,
-    /// 読み込みの前に、後から新しい navigate が始まった。ホストへ要求を送っていない。
+    /// 読み込みの前、または読み込みと DOM の取得の間に、後から新しい navigate が始まった、または同じ世代に静的な
+    /// 結果が保存された。`dom_snapshot` を送っていない。
     Superseded,
     /// 描画実装の失敗。
     Render(RenderError),
@@ -663,7 +922,7 @@ pub struct AppState {
     /// 今はテストの入口 [`AppState::allow_interactive_for_tests`] だけが立てる。TASK-124）。
     interactive_allowed: bool,
     profile: Arc<Profile>,
-    render: RenderGate,
+    render: Arc<RenderGate>,
     page_scripts: PageScriptHandle,
     script_contexts: ScriptContextHandle,
 }
@@ -672,11 +931,26 @@ impl AppState {
     /// プロファイルと描画ハンドルから構築する。cli が feature `rendering` 有効時に
     /// TASK-38 で cli が具象実装を注入する予定の経路（`RENDER-1`。現状 cli は `with_disabled_renderer` を使う）。
     pub fn new(profile: Arc<Profile>, renderer: Arc<dyn Renderer>) -> Self {
+        let render = Arc::new(RenderGate::new(renderer));
+        let navigation = NavigationState::new();
+        let gate = Arc::clone(&render);
+        let drain_gate = Arc::clone(&render);
+        let confirm_gate = Arc::clone(&render);
+        // 新しく作った状態のため、フックは未設定（失敗しない）。
+        let _ = navigation.left_interactive.set(LeftInteractiveHook {
+            register: Box::new(move |g| gate.register_release(g)),
+            drain: Box::new(move || drain_gate.drain_released()),
+            confirm: Box::new(move |g| {
+                confirm_gate
+                    .interactive_confirmed
+                    .store(g.get(), Ordering::SeqCst)
+            }),
+        });
         Self {
-            navigation: NavigationState::new(),
+            navigation,
             interactive_allowed: false,
             profile,
-            render: RenderGate::new(renderer),
+            render,
             // 既定は無効（スレッドも子プロセスも作らない。`JS-1`）。有効化は `with_page_scripts`。
             page_scripts: PageScriptHandle::disabled(),
             // 既定は無効（スレッドも子プロセスも作らない。`PERF-7`）。有効化は `with_script_contexts`。
@@ -707,6 +981,17 @@ impl AppState {
             return Err(StateError::InteractiveNotAllowed);
         }
         self.navigation.commit_interactive(generation, sync)
+    }
+
+    /// 操作モードの navigate が開始の後に失敗したときに呼ぶ（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
+    /// `generation` の停止を描画ゲートへ登録する。登録が、後の世代の読み込みがホストを引き継ぐ（描画ゲートの中で
+    /// 保留を下ろす）より先なら、その読み込みの前に止める。後なら止めない（ゲートが保留の世代とホストを読み込んだ
+    /// 世代を比べる）。どちらの順序でも、確定に至っていないページのホストは使い回さない（ゲートの確定世代の比較）。
+    /// `generation` がホストに触れる前に失敗した場合、ホストのページは前の確定済みのもので、後の世代が引き継ぐのは
+    /// 操作モード同士の navigate と同じ。呼び出し元は ai の `POST /ai/navigate`。
+    /// 確定に成功した世代には呼ばない（確定結果を変えないため、操作モードのまま `with_page` が予約を通してしまう）。
+    pub fn release_failed_interactive(&self, generation: NavigationGeneration) {
+        self.navigation.leave_failed_interactive(generation);
     }
 
     /// 操作モードの確定結果を同期の結果で差し替える（スクリプトを実行しない専用の入口。`AISNAP-20`）。
@@ -813,9 +1098,11 @@ impl AppState {
 
     /// 操作モードでページを読み込み、DOM を取得する（TASK-127・`AISNAP-16`）。
     ///
-    /// 呼び出し元は ai の `POST /ai/navigate`。`generation` は呼び出し元が [`NavigationState::begin_navigation`]
-    /// で払い出したもの。結果は保存しない（呼び出し元が [`crate::interactive::build_interactive_document`] で
-    /// 検査して [`Self::commit_interactive`] で保存する）。操作モードが許されていなければホストを起動せずに
+    /// 呼び出し元は ai の `POST /ai/navigate`。`generation` は呼び出し元が
+    /// [`NavigationState::begin_interactive_navigation`] で払い出したもの（操作モード同士ではホストを使い続ける）。
+    /// 結果は保存しない（呼び出し元が [`crate::interactive::build_interactive_document`] で検査して
+    /// [`Self::commit_interactive`] で保存する）。開始の後に失敗したら、呼び出し元は
+    /// [`Self::release_failed_interactive`] でホストを止める。操作モードが許されていなければホストを起動せずに
     /// [`InteractiveLoadError::NotAllowed`]。ブロッキングの注意は [`Self::capture_screenshot`] と同じ。
     pub fn load_interactive(
         &self,
@@ -1125,6 +1412,13 @@ mod tests {
         renders: std::sync::atomic::AtomicUsize,
         urls: Mutex<Vec<String>>,
         load_error: Mutex<Option<RenderError>>,
+        releases: std::sync::atomic::AtomicUsize,
+        /// 操作モードの読み込みの途中で 1 回だけ呼ぶ（読み込み中に別の要求が来た場合の再現用）。
+        during_load_interactive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// 操作モードのホストを止める途中で 1 回だけ呼ぶ（止めている間に別の要求が来た場合の再現用）。
+        during_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// `dom_snapshot` の途中で 1 回だけ呼ぶ（送信中の要求に停止が来た場合の再現用）。
+        during_dom_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl CountingRenderer {
@@ -1134,6 +1428,10 @@ mod tests {
                 renders: Default::default(),
                 urls: Mutex::new(Vec::new()),
                 load_error: Mutex::new(None),
+                releases: Default::default(),
+                during_load_interactive: Mutex::new(None),
+                during_release: Mutex::new(None),
+                during_dom_snapshot: Mutex::new(None),
             })
         }
         fn loads(&self) -> usize {
@@ -1147,6 +1445,9 @@ mod tests {
         }
         fn fail_load_with(&self, e: Option<RenderError>) {
             *self.load_error.lock().unwrap() = e;
+        }
+        fn releases(&self) -> usize {
+            self.releases.load(Ordering::SeqCst)
         }
     }
 
@@ -1179,6 +1480,9 @@ mod tests {
         fn load_interactive(&self, page: &PageRef) -> Result<InteractivePageLoad, RenderError> {
             self.loads.fetch_add(1, Ordering::SeqCst);
             self.urls.lock().unwrap().push(page.url().to_string());
+            if let Some(f) = self.during_load_interactive.lock().unwrap().take() {
+                f();
+            }
             Ok(InteractivePageLoad::new(
                 crate::render::PageLoad::new(page.url()),
                 crate::interactive::InteractivePageId::new("s", 0).unwrap(),
@@ -1186,6 +1490,9 @@ mod tests {
         }
         fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
             self.renders.fetch_add(1, Ordering::SeqCst);
+            if let Some(f) = self.during_dom_snapshot.lock().unwrap().take() {
+                f();
+            }
             Ok(HostDomSnapshot::new(
                 crate::interactive::InteractivePageId::new("s", 0).unwrap(),
                 "https://a.example/",
@@ -1195,6 +1502,191 @@ mod tests {
             )
             .unwrap())
         }
+        fn release_interactive(&self) {
+            self.releases.fetch_add(1, Ordering::SeqCst);
+            if let Some(f) = self.during_release.lock().unwrap().take() {
+                f();
+            }
+        }
+    }
+
+    /// テスト用のプロファイルのディレクトリを、破棄（アサーションの失敗を含む）のときに消す。
+    struct DirGuard(std::path::PathBuf);
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 戻り値は `let (_dir, app) = ...` で受ける（後に束縛した `app` が先に破棄され、その後でディレクトリを消す）。
+    fn interactive_app(r: Arc<CountingRenderer>, name: &str) -> (DirGuard, AppState) {
+        let dir = fandhe_browser_profile::test_base_dir()
+            .join(format!("fandhe-core-{name}-{}", std::process::id()));
+        let profile = Arc::new(Profile::open(&dir).expect("profile"));
+        (
+            DirGuard(dir),
+            AppState::new(profile, r).allow_interactive_for_tests(),
+        )
+    }
+
+    /// 操作モードの確定結果まで進める（読み込み → 検査 → 保存）。
+    fn commit_interactive_page(app: &AppState) -> NavigationGeneration {
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        let (_, snap) = app
+            .load_interactive(g, &PageRef::new("https://b.example/"))
+            .unwrap();
+        let sync = crate::interactive::build_interactive_document(snap).unwrap();
+        app.commit_interactive(g, sync).unwrap();
+        g
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 確定結果が操作モードでなくなったら（静的な
+    /// navigate の開始・無効化・読み込みの後の失敗）、操作モードのホストを止める。操作モードの navigate・確定では
+    /// 止めない。後から始まった navigate のホストは止めない。
+    #[test]
+    fn s1_interactive_host_is_released_when_leaving_interactive() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "release");
+        commit_interactive_page(&app);
+        assert_eq!(r.releases(), 0, "interactive commit keeps the host");
+        navigate(app.navigation(), "https://a.example/");
+        assert_eq!(r.releases(), 1, "static commit releases the host");
+
+        let g = commit_interactive_page(&app);
+        app.navigation().invalidate_interactive(g).unwrap();
+        assert_eq!(r.releases(), 2, "invalidation releases the host");
+
+        // 静的な navigate が確定に至らなくても（取得の失敗）、開始の時点で止める。
+        commit_interactive_page(&app);
+        app.navigation().begin_navigation().unwrap();
+        assert_eq!(r.releases(), 3, "static navigation start releases the host");
+
+        // 操作モードの navigate の開始の後の失敗: その世代のホストを止める。
+        commit_interactive_page(&app);
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        assert_eq!(r.releases(), 3, "interactive navigation keeps the host");
+        app.release_failed_interactive(g);
+        assert_eq!(r.releases(), 4);
+        // 読み込んだ後に失敗し、その前に次の操作モードの navigate が始まった（まだ読み込んでいない）: 失敗した
+        // ホストを次の読み込みに使い回さない。
+        let page = PageRef::new("https://b.example/");
+        let old = app.navigation().begin_interactive_navigation().unwrap();
+        app.load_interactive(old, &page).unwrap();
+        let new = app.navigation().begin_interactive_navigation().unwrap();
+        app.release_failed_interactive(old);
+        assert_eq!(r.releases(), 5, "a failed host is not reused");
+        app.load_interactive(new, &page).unwrap();
+        assert_eq!(r.releases(), 5);
+        // 前の世代の失敗の知らせより先に次の世代が読み込んだ: 確定に至っていないホストは、知らせを待たずに止めて
+        // から読み込む。後から届いた前の世代の知らせでは、次の世代のホストを止めない。
+        // （直前の `new` のホストも確定に至っていないため、`old` の読み込みの前に止まる。）
+        let old = app.navigation().begin_interactive_navigation().unwrap();
+        app.load_interactive(old, &page).unwrap();
+        assert_eq!(
+            r.releases(),
+            6,
+            "the unconfirmed host of the previous `new`"
+        );
+        let new = app.navigation().begin_interactive_navigation().unwrap();
+        app.load_interactive(new, &page).unwrap();
+        assert_eq!(r.releases(), 7, "an unconfirmed host is not reused");
+        app.release_failed_interactive(old);
+        assert_eq!(r.releases(), 7, "a newer navigation keeps its host");
+        // 確定まで済んだホストは、次の操作モードの読み込みで使い続ける（`new` の未確定のホストは先に止まる）。
+        commit_interactive_page(&app);
+        assert_eq!(r.releases(), 8);
+        commit_interactive_page(&app);
+        assert_eq!(r.releases(), 8, "a confirmed host is reused");
+        // 追い越された読み込みは、後の世代の未確定のホスト（検証の途中）を止めずに戻る。
+        let older = app.navigation().begin_interactive_navigation().unwrap();
+        let newer = app.navigation().begin_interactive_navigation().unwrap();
+        app.load_interactive(newer, &page).unwrap();
+        assert!(matches!(
+            app.load_interactive(older, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(r.releases(), 8, "a superseded load keeps the newer host");
+
+        // 操作モードの確定結果を、同じ世代で静的な結果・`about:blank` へ置き換えた場合も止める。
+        let g = commit_interactive_page(&app);
+        let before = r.releases();
+        app.navigation()
+            .commit_navigation(g, NavigationResult::new("https://a.example/", "<p></p>"))
+            .unwrap();
+        assert_eq!(
+            r.releases(),
+            before + 1,
+            "static result in the same generation"
+        );
+        let g = commit_interactive_page(&app);
+        app.navigation().clear_navigation(g).unwrap();
+        assert_eq!(r.releases(), before + 2, "cleared to about:blank");
+        app.navigation()
+            .clear_navigation(app.navigation().current_generation())
+            .unwrap();
+        assert_eq!(
+            r.releases(),
+            before + 2,
+            "static to static does not release"
+        );
+        // 操作モードの navigate の途中（結果が空）に `about:blank` へ戻しても、前の世代のホストを止める。
+        commit_interactive_page(&app);
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        app.navigation().clear_navigation(g).unwrap();
+        assert_eq!(
+            r.releases(),
+            before + 3,
+            "cleared during an interactive navigation"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 描画ゲートの使用中（操作・待機の実行中）に静的な
+    /// navigate が始まったら、待たずに戻り、ゲートを使い終わった時点で止める。保留の後にさらに静的な navigate が
+    /// 始まっても取りこぼさない。
+    #[test]
+    fn s1_release_is_deferred_while_the_gate_is_busy() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "release-deferred");
+        commit_interactive_page(&app);
+        let busy = app.render.loaded.lock().unwrap();
+        navigate(app.navigation(), "https://a.example/");
+        // 保留の後にさらに静的な navigate が始まり、確定に至らない場合。
+        app.navigation().begin_navigation().unwrap();
+        assert_eq!(r.releases(), 0, "deferred while the gate is held");
+        drop(busy);
+        // ゲートの次の使用者（確定結果が無いので描画は失敗する）が使い終わった時点で、最新の世代に対して止める。
+        let _ = app.capture_screenshot(&ScreenshotOptions::default());
+        assert_eq!(r.releases(), 1, "released when the gate user finishes");
+        let _ = app.capture_screenshot(&ScreenshotOptions::default());
+        assert_eq!(r.releases(), 1, "released only once");
+
+        // ゲートの使用中に静的な navigate が始まり、ゲートが空く前に操作モードの navigate が始まっても、その読み込みは
+        // 古いホストを使い回さない（止めてから読み込む）。
+        commit_interactive_page(&app);
+        let busy = app.render.loaded.lock().unwrap();
+        app.navigation().begin_navigation().unwrap();
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        assert_eq!(r.releases(), 1);
+        drop(busy);
+        app.load_interactive(g, &PageRef::new("https://b.example/"))
+            .unwrap();
+        assert_eq!(r.releases(), 2, "the stale host is stopped before reuse");
+
+        // 遅れて届いた古い世代の停止の知らせでは、後から読み込んだ操作モードのホストを止めない（直前の `g` は
+        // 確定していないため、次の読み込みの前に止まる）。
+        let old = app.navigation().current_generation();
+        let g = commit_interactive_page(&app);
+        assert!(g > old);
+        assert_eq!(r.releases(), 3, "the unconfirmed host is stopped first");
+        app.release_failed_interactive(old);
+        assert_eq!(
+            r.releases(),
+            3,
+            "a newer host survives a stale notification"
+        );
+        app.release_failed_interactive(g);
+        assert_eq!(r.releases(), 4);
     }
 
     /// TASK-127・`AISNAP-16`: 追い越された世代ではホストへ要求を送らない。読み込んだら静的な読み込みの
@@ -1229,6 +1721,278 @@ mod tests {
             3,
             "static page is reloaded after an interactive load"
         );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 読み込みの間に後の navigate が始まったら、止めると決まったホストへ
+    /// `dom_snapshot` を送らずに `Superseded` を返す。
+    #[test]
+    fn s1_gate_load_interactive_skips_snapshot_when_superseded_during_load() {
+        let r = CountingRenderer::new();
+        let gate = RenderGate::new(r.clone());
+        let nav = Arc::new(NavigationState::new());
+        let g = nav.begin_navigation().unwrap();
+        let n = Arc::clone(&nav);
+        *r.during_load_interactive.lock().unwrap() = Some(Box::new(move || {
+            n.begin_navigation().unwrap();
+        }));
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &PageRef::new("https://b.example/")),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(
+            (r.loads(), r.renders()),
+            (1, 0),
+            "no dom_snapshot after supersede"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 同じ世代に静的な結果が先に保存されていたら、操作モードの読み込みは
+    /// ホストへ要求を送らずに `Superseded` を返す。読み込みの間に保存された場合も `dom_snapshot` を送らない。
+    #[test]
+    fn s1_gate_load_interactive_refuses_a_generation_with_a_static_result() {
+        let r = CountingRenderer::new();
+        let gate = RenderGate::new(r.clone());
+        let nav = Arc::new(NavigationState::new());
+        let page = PageRef::new("https://b.example/");
+        let g = nav.begin_interactive_navigation().unwrap();
+        nav.commit_navigation(g, NavigationResult::new("https://a.example/", "<p>a</p>"))
+            .unwrap();
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!((r.loads(), r.renders()), (0, 0), "no request to the host");
+
+        let g = nav.begin_interactive_navigation().unwrap();
+        let n = Arc::clone(&nav);
+        *r.during_load_interactive.lock().unwrap() = Some(Box::new(move || {
+            n.commit_navigation(g, NavigationResult::new("https://a.example/", "<p>a</p>"))
+                .unwrap();
+        }));
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(
+            (r.loads(), r.renders()),
+            (1, 0),
+            "no dom_snapshot after a static commit"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 確定に至っていないホストを止めている間に後の navigate が始まったら、
+    /// 新しいホストへ読み込みを送らずに `Superseded` を返す。
+    #[test]
+    fn s1_gate_load_interactive_rechecks_after_releasing_an_unconfirmed_host() {
+        let r = CountingRenderer::new();
+        let gate = RenderGate::new(r.clone());
+        let nav = Arc::new(NavigationState::new());
+        let page = PageRef::new("https://b.example/");
+        // 確定しないまま読み込んだホスト（確定の記録は AppState のフックが行うため、ここでは未確定のまま）。
+        let g = nav.begin_interactive_navigation().unwrap();
+        gate.load_interactive(&nav, g, &page).unwrap();
+        assert_eq!((r.loads(), r.renders(), r.releases()), (1, 1, 0));
+
+        let g = nav.begin_interactive_navigation().unwrap();
+        let n = Arc::clone(&nav);
+        *r.during_release.lock().unwrap() = Some(Box::new(move || {
+            n.begin_navigation().unwrap();
+        }));
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(
+            (r.loads(), r.renders(), r.releases()),
+            (1, 1, 1),
+            "the unconfirmed host is released and no new host is loaded"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: ゲートを持つ要求（操作モードの読み込み）の途中で静的な navigate が始まったら、
+    /// その要求が終わった時点で、後続の要求を待たずにホストを止める。
+    #[test]
+    fn s1_release_runs_when_the_gate_holder_finishes_without_another_request() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "release-on-holder-exit");
+        commit_interactive_page(&app);
+        let before = r.releases();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        // 待ちには期限を付ける（回帰で途中の assert が失敗しても、読み込みのスレッドが戻り、scope が終わる）。
+        let limit = std::time::Duration::from_secs(10);
+        *r.during_load_interactive.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = go_rx.recv_timeout(limit);
+        }));
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| app.load_interactive(g, &PageRef::new("https://b.example/")));
+            entered_rx
+                .recv_timeout(limit)
+                .expect("load reached the renderer");
+            app.navigation().begin_navigation().unwrap();
+            assert_eq!(
+                r.releases(),
+                before,
+                "deferred while the load holds the gate"
+            );
+            go_tx.send(()).unwrap();
+            assert!(matches!(
+                h.join().unwrap(),
+                Err(InteractiveLoadError::Superseded)
+            ));
+        });
+        assert_eq!(
+            r.releases(),
+            before + 1,
+            "released when the holder finishes"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638・#1641 の指摘 uDL3: 無効にした世代では、操作モードの
+    /// 読み込みもホストへ要求を送らずに断る（後の確定は断られるため）。
+    #[test]
+    fn s1_gate_load_interactive_refuses_an_invalidated_generation() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "load-invalidated");
+        let g = commit_interactive_page(&app);
+        app.navigation().invalidate_interactive(g).unwrap();
+        let before = (r.loads(), r.renders());
+        assert!(matches!(
+            app.load_interactive(g, &PageRef::new("https://b.example/")),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!((r.loads(), r.renders()), before, "no request to the host");
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638・#1641 の指摘 trQA: 追い越された操作モードの読み込みは、後から
+    /// 確定した静的なページの読み込みの記録を消さない（次の描画で読み直さない）。
+    #[test]
+    fn s1_superseded_interactive_load_keeps_the_static_load_record() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "superseded-keeps-static");
+        let old = app.navigation().begin_interactive_navigation().unwrap();
+        navigate(app.navigation(), "https://a.example/");
+        shot(&app.render, app.navigation()).unwrap();
+        assert_eq!(r.loads(), 1);
+        assert!(matches!(
+            app.load_interactive(old, &PageRef::new("https://b.example/")),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        shot(&app.render, app.navigation()).unwrap();
+        assert_eq!(r.loads(), 1, "static page is not reloaded");
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638・#1641 の指摘 s5h8: ゲートの使用中に登録された停止がいまのホストに
+    /// 効くなら、予約はそれを先に行ってから送る。ホストに触れずに失敗した navigate の知らせが、後の navigate の
+    /// 読み込みの途中（保留を下ろした後・最後の予約の前）に来ても、その読み込みは古いホストを引き継がない。
+    #[test]
+    fn s1_reservation_takes_a_pending_stop_for_the_held_host_first() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "reserve-pending");
+        commit_interactive_page(&app);
+        let failed = app.navigation().begin_interactive_navigation().unwrap();
+        let next = app.navigation().begin_interactive_navigation().unwrap();
+        let gate = &app.render;
+        // 後の読み込みがゲートを持ち、保留を下ろした後の状態を作る。
+        let loaded = gate.loaded.lock().unwrap();
+        app.release_failed_interactive(failed);
+        assert_eq!(r.releases(), 0, "deferred while the gate is busy");
+        let sent = gate.send_reserved(
+            app.navigation(),
+            |current, latest| current == next && latest.is_none(),
+            |ok, _| (ok, r.releases()),
+        );
+        drop(loaded);
+        assert_eq!(sent, (true, 1), "stopped before sending");
+        assert_eq!(gate.interactive_generation.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.release_pending.load(Ordering::SeqCst), 0);
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 予約（[`NavigationState::reserve`]）は停止の登録と同じロックの
+    /// 中で評価する。予約の判定の途中に始まった静的な navigate・操作モードの navigate の失敗の知らせは、予約が済むまで
+    /// 停止を登録できない（順序は予約の時点で確定する）。
+    #[test]
+    fn s1_reservation_and_stop_registration_are_serialized() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "reserve-serialized");
+        let g = commit_interactive_page(&app);
+        let app = &app;
+        let limit = std::time::Duration::from_secs(10);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let holder = s.spawn(move || {
+                app.navigation().reserve(|current, latest| {
+                    let _ = entered_tx.send(());
+                    // 期限付き（回帰で途中の assert が失敗しても戻り、scope が終わる）。
+                    let _ = go_rx.recv_timeout(limit);
+                    current == g && latest.is_some_and(|l| l.mode() == PageMode::Interactive)
+                })
+            });
+            entered_rx.recv_timeout(limit).expect("reservation entered");
+            let navigated = done_tx.clone();
+            s.spawn(move || {
+                app.navigation().begin_navigation().unwrap();
+                let _ = navigated.send("navigate");
+            });
+            s.spawn(move || {
+                app.release_failed_interactive(g);
+                let _ = done_tx.send("failed");
+            });
+            assert!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_millis(200))
+                    .is_err(),
+                "stop registration waits for the reservation"
+            );
+            assert_eq!(app.navigation().current_generation(), g);
+            assert_eq!(app.render.release_pending.load(Ordering::SeqCst), 0);
+            assert_eq!(r.releases(), 0);
+            go_tx.send(()).unwrap();
+            assert!(holder.join().unwrap(), "decided before the stop");
+            for _ in 0..2 {
+                done_rx.recv_timeout(limit).expect("stop registered");
+            }
+        });
+        assert_eq!(r.releases(), 1, "stopped once after the reservation");
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 予約の後に始まった静的な navigate は、送信中の要求の応答を待たずに
+    /// 戻る（予約は応答待ちの間ロックを持たない）。停止は送信中の要求が終わった時点で行う（送信中の要求は止めない）。
+    #[test]
+    fn s1_stop_after_the_reservation_runs_when_the_request_ends() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "reserved-request");
+        let app = &app;
+        let limit = std::time::Duration::from_secs(10);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *r.during_dom_snapshot.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = go_rx.recv_timeout(limit);
+        }));
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        std::thread::scope(|s| {
+            let holder =
+                s.spawn(move || app.load_interactive(g, &PageRef::new("https://b.example/")));
+            entered_rx.recv_timeout(limit).expect("dom_snapshot sent");
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                app.navigation().begin_navigation().unwrap();
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(limit)
+                .expect("navigate does not wait for the in-flight request");
+            assert_eq!(r.releases(), 0, "deferred while the request is in flight");
+            go_tx.send(()).unwrap();
+            assert!(holder.join().unwrap().is_ok(), "reserved before the stop");
+        });
+        assert_eq!((r.loads(), r.renders()), (1, 1));
+        assert_eq!(r.releases(), 1, "stopped when the request ends");
     }
 
     /// TASK-127: 操作モードが許されていなければ、描画実装を呼ばない。
@@ -1387,6 +2151,13 @@ mod tests {
             nav.replace_interactive(g, sync("s", 2, "<p></p>")),
             Err(StateError::NotInteractive)
         );
+        // 無効にした世代へ確定し直さない（ホストは止まっている。#1641 の Codex の指摘 tQfb）。
+        assert!(matches!(
+            nav.commit_interactive(g, sync("s", 1, "<p></p>")),
+            Err(StateError::Superseded { .. })
+        ));
+        assert!(nav.latest().is_none());
+        assert!(nav.interactive_lost());
         let g2 = nav.begin_navigation().unwrap();
         assert!(!nav.interactive_lost());
         assert!(matches!(
@@ -1400,6 +2171,31 @@ mod tests {
             Err(StateError::NotInteractive)
         );
         assert!(nav.latest().is_some());
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 操作モードの読み込みの後、確定の前に同じ世代へ静的な
+    /// 結果が保存されたら（ホストは止まる）、操作モードの確定は `Superseded` で断り、静的な結果を残す。
+    #[test]
+    fn s1_interactive_commit_is_refused_after_static_commit_in_same_generation() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "commit-after-static");
+        let g = app.navigation().begin_interactive_navigation().unwrap();
+        let (_, snap) = app
+            .load_interactive(g, &PageRef::new("https://b.example/"))
+            .unwrap();
+        app.navigation()
+            .commit_navigation(g, NavigationResult::new("https://a.example/", "<p></p>"))
+            .unwrap();
+        let sync = crate::interactive::build_interactive_document(snap).unwrap();
+        assert!(matches!(
+            app.commit_interactive(g, sync),
+            Err(StateError::Superseded { .. })
+        ));
+        let latest = app.navigation().latest().unwrap();
+        assert_eq!(
+            (latest.mode(), latest.url()),
+            (PageMode::Static, "https://a.example/")
+        );
     }
 
     /// TASK-124: 操作モードは許可（テストの入口。本番は TASK-131 の設定キー）が無ければ保存できない。

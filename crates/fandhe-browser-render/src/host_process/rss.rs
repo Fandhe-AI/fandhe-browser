@@ -452,10 +452,14 @@ impl Watch {
     }
 }
 
-/// 監視スレッドのハンドル。Drop で停止を通知する（スレッドは detach され、次の待機で終わる）。
+/// 監視スレッドのハンドル。Drop で停止を通知し、スレッドの終了を待つ（進行中の測定 1 回分。Linux は `/proc` の
+/// 読み取り、macOS は `ps` の最大 500 ms。待機中なら即座に戻る）。止める側（`HostProcess::teardown`）は、
+/// 子の lock を取る前に監視を破棄し、その後で上限超過の印を読む。測定の途中で止めても超過を数え落とさない
+/// （TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。
 #[derive(Debug)]
 pub struct RssMonitor {
-    _stop: Sender<()>,
+    stop: Option<Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     /// 解決済みの監視対象 pid（未解決は 0。診断・テスト用）。
     resolved: Arc<AtomicU32>,
 }
@@ -474,13 +478,25 @@ impl RssMonitor {
         if !probe_supported() {
             return Ok(None);
         }
+        Self::start_with_probe(source, limit_bytes, interval, child, exceeded, probe_rss).map(Some)
+    }
+
+    /// [`Self::start`] の本体。プローブを差し替えられる（測定の途中で止める場合のテスト用）。
+    pub(super) fn start_with_probe(
+        source: PidSource,
+        limit_bytes: u64,
+        interval: Duration,
+        child: Arc<Mutex<Child>>,
+        exceeded: Arc<AtomicBool>,
+        probe: fn(u32) -> Option<u64>,
+    ) -> Result<Self, RssStartError> {
         let (tx, rx) = mpsc::channel::<()>();
         let resolved = Arc::new(AtomicU32::new(match source {
             PidSource::Direct(p) => p,
             PidSource::WrappedChildOf(_) => 0,
         }));
         let resolved_out = Arc::clone(&resolved);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("render-host-rss".into())
             .spawn(move || {
                 let mut watch = Watch::new(source);
@@ -490,7 +506,7 @@ impl RssMonitor {
                         Err(RecvTimeoutError::Timeout) => {}
                         _ => return,
                     }
-                    let over = watch.step(limit_bytes, &read, &probe_rss);
+                    let over = watch.step(limit_bytes, &read, &probe);
                     resolved_out.store(watch.resolved.unwrap_or(0), Ordering::SeqCst);
                     if over {
                         exceeded.store(true, Ordering::SeqCst);
@@ -504,10 +520,11 @@ impl RssMonitor {
                 }
             })
             .map_err(|_| RssStartError)?;
-        Ok(Some(Self {
-            _stop: tx,
+        Ok(Self {
+            stop: Some(tx),
+            thread: Some(thread),
             resolved,
-        }))
+        })
     }
 
     /// 監視対象として解決できた pid。未解決は `None`。
@@ -515,6 +532,16 @@ impl RssMonitor {
         match self.resolved.load(Ordering::SeqCst) {
             0 => None,
             p => Some(p),
+        }
+    }
+}
+
+impl Drop for RssMonitor {
+    fn drop(&mut self) {
+        // 送り手を落とすと待機中の監視は即座に戻る。測定の途中なら、その結果（印と kill）を出してから終わる。
+        drop(self.stop.take());
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
         }
     }
 }
