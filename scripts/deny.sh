@@ -70,6 +70,8 @@ check_cookie_rustsec_2026_0594() {
 selftest_cookie_rustsec_2026_0594() {
   local tmp rc=0
   tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064 # tmp は確定済みの値を埋め込む
+  trap "rm -rf '${tmp}'" RETURN
   meta() { printf '{"packages":[{"name":"cookie","id":"a","version":"%s"},{"name":"cookie","id":"b","version":"%s"}],"resolve":{"nodes":[{"id":"a","features":[%s]},{"id":"b","features":[]}]}}' "$1" "$2" "$3"; }
   meta 0.16.2 0.18.3 '' >"${tmp}/ok"
   meta 0.16.2 0.18.3 '"private"' >"${tmp}/private"
@@ -81,7 +83,6 @@ selftest_cookie_rustsec_2026_0594() {
   for f in private old pre broken; do
     if check_cookie_rustsec_2026_0594 "${tmp}/${f}" >/dev/null 2>&1; then rc=1; fi
   done
-  rm -rf "${tmp}"
   if [ "${rc}" -ne 0 ]; then
     echo "error: self-test of the RUSTSEC-2026-0594 check failed" >&2
   fi
@@ -103,16 +104,17 @@ deny_servo_host() {
   cargo deny --manifest-path servo-host/Cargo.toml --config servo-host/deny.toml --locked \
     check advisories bans licenses sources
   echo "== RUSTSEC-2026-0594 ignore preconditions (servo-host)"
+  require_cmd jq "needed for the RUSTSEC-2026-0594 check"
   selftest_cookie_rustsec_2026_0594
   local meta
   meta="$(mktemp)"
+  # shellcheck disable=SC2064 # meta は確定済みの値を埋め込む
+  trap "rm -f '${meta}'" RETURN
   if ! cargo metadata --manifest-path servo-host/Cargo.toml --locked --format-version 1 >"${meta}" ||
     ! check_cookie_rustsec_2026_0594 "${meta}" >&2; then
-    rm -f "${meta}"
     echo "error: revisit the RUSTSEC-2026-0594 ignore in servo-host/deny.toml" >&2
     return 1
   fi
-  rm -f "${meta}"
 }
 
 if [ "${mode}" = "all" ]; then
