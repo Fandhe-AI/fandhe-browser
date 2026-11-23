@@ -42,7 +42,7 @@ use fandhe_backend_core::server::{BoundServer, Server};
 use fandhe_backend_routes::{Router, RouterMergeError};
 use fandhe_browser_cdp::{CdpState, WsConfigError, endpoints};
 use fandhe_browser_core::render::Renderer;
-use fandhe_browser_core::{AppState, PageScriptHandle, ScriptContextHandle};
+use fandhe_browser_core::{AppState, Config, PageScriptHandle, ScriptContextHandle};
 use fandhe_browser_profile::{ProfileError, ProfileStore};
 use fandhe_browser_render::host_process::{EgressIsolationUnavailable, HostProcessError};
 
@@ -209,7 +209,7 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
 
 /// [`open_app_state`] に、ページスクリプト実行アクターのハンドルを渡す版（TASK-112・`JS-1`・`JS-4`）。
 ///
-/// ハンドルは `main` が設定 `[js] execute_page_scripts` から構築する（無効なら無効ハンドル）。
+/// ハンドルは [`open_app_state_from_config`] が設定 `[js] execute_page_scripts` から構築する（無効なら無効ハンドル）。
 /// `AppState` → `CdpState::app_state()` 経由で cdp の `Page.navigate` 経路から到達できる
 /// （cdp の `navigate_gated` へ接続済み。TASK-112・#785）。ハンドルを渡してもスレッドは起動しない（遅延起動）。
 ///
@@ -237,6 +237,26 @@ pub(crate) fn open_app_state_with(
             .with_script_contexts(script_contexts)
             .with_interactive(interactive),
     ))
+}
+
+/// 起動時の設定 `config` から [`open_app_state_with`] の引数を組み立てて開く（本番の起動経路。`run` から呼ばれる）。
+///
+/// ページスクリプト実行アクターのハンドルは `[js] execute_page_scripts` から（TASK-112・`JS-1`・`JS-4`）、
+/// 評価コンテキストは同じ `[js] engine` の解決結果から（TASK-44.9・#1220・`CDP-2`）、操作モードの許可は
+/// `[rendering] interactive` から作る（`AISNAP-16`・TASK-131）。構築だけではスレッドも子プロセスも作らない
+/// （遅延起動。`PERF-7`）。
+pub(crate) fn open_app_state_from_config(
+    store: &dyn ProfileStore,
+    config: &Config,
+    renderer: Arc<dyn Renderer>,
+) -> Result<Arc<AppState>, StartupError> {
+    open_app_state_with(
+        store,
+        crate::page_scripts::handle_from_config(config.js()),
+        ScriptContextHandle::new(config.js()),
+        renderer,
+        config.rendering().interactive(),
+    )
 }
 
 /// loopback 以外（`0.0.0.0`・`::`・LAN アドレス）を bind 前に拒否する。
@@ -293,12 +313,10 @@ pub(crate) async fn run(
     store: &dyn ProfileStore,
     addr: SocketAddr,
     extra: Vec<RouterFactory>,
-    page_scripts: PageScriptHandle,
-    script_contexts: ScriptContextHandle,
+    config: &Config,
     renderer: Arc<dyn Renderer>,
-    interactive: bool,
 ) -> Result<(), StartupError> {
-    let app = open_app_state_with(store, page_scripts, script_contexts, renderer, interactive)?;
+    let app = open_app_state_from_config(store, config, renderer)?;
     let (bound, cdp) = bind(&app, addr, extra).await?;
     let local = bound.local_addr().map_err(StartupError::Bind)?;
     eprintln!("{}", listening_line(local, cdp.browser_id().as_str()));
@@ -1027,8 +1045,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11: 設定キー `[rendering] interactive` の値が共通状態の操作モードの
-    /// 許可になる（省略・`false` は許さない）。
+    /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11: 設定キー `[rendering] interactive` の値が、本番の `run` と同じ
+    /// [`open_app_state_from_config`] を通って共通状態の操作モードの許可になる（省略・`false` は許さない）。
     #[test]
     fn aisnap16_interactive_permission_follows_config() {
         for (toml, want) in [
@@ -1038,12 +1056,10 @@ pub(crate) mod tests {
         ] {
             let config = fandhe_browser_core::Config::from_toml_str(toml).unwrap();
             let dir = support::TempDir::new();
-            let app = open_app_state_with(
+            let app = open_app_state_from_config(
                 &support::FixedStore(dir.path.clone()),
-                PageScriptHandle::disabled(),
-                ScriptContextHandle::disabled(),
+                &config,
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
-                config.rendering().interactive(),
             )
             .unwrap();
             assert_eq!(app.interactive_allowed(), want, "{toml:?}");
