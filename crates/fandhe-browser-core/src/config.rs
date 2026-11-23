@@ -16,7 +16,7 @@
 //! Issue #214）、`[js]`（`engine`。TASK-91（91.2）・Issue #215）、`[rendering]`
 //! （`enabled`。TASK-91（91.3）・Issue #216。`egress_isolation` は Servo ホストの egress 隔離の
 //! 要求水準 `best-effort`（既定）/ `required`。`RENDER-3`・TASK-38・#1436。`interactive` は操作モードを許すか
-//! 〔既定 `false`〕。`AISNAP-16`・`AISNAP-21`・TASK-131・#1620）。リポジトリ直下の
+//! 〔既定 `false`〕。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11・#1620）。リポジトリ直下の
 //! `fandhe-browser.toml` は全セクションを説明した設定サンプルである。
 //!
 //! トップレベル・各セクションとも未知キーを `deny_unknown_fields` で拒否する

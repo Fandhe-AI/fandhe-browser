@@ -222,7 +222,7 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
 /// 未設定なら無効レンダラー。TASK-38.7・#236・`RENDER-3`）。
 ///
 /// `interactive` は設定キー `[rendering] interactive`（操作モードを許すか。既定 false。`AISNAP-16`・`AISNAP-21`・
-/// TASK-131）。
+/// TASK-131・MS-11）。
 pub(crate) fn open_app_state_with(
     store: &dyn ProfileStore,
     page_scripts: PageScriptHandle,
@@ -243,7 +243,7 @@ pub(crate) fn open_app_state_with(
 ///
 /// ページスクリプト実行アクターのハンドルは `[js] execute_page_scripts` から（TASK-112・`JS-1`・`JS-4`）、
 /// 評価コンテキストは同じ `[js] engine` の解決結果から（TASK-44.9・#1220・`CDP-2`）、操作モードの許可は
-/// `[rendering] interactive` から作る（`AISNAP-16`・TASK-131）。構築だけではスレッドも子プロセスも作らない
+/// `[rendering] interactive` から作る（`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）。構築だけではスレッドも子プロセスも作らない
 /// （遅延起動。`PERF-7`）。
 pub(crate) fn open_app_state_from_config(
     store: &dyn ProfileStore,
