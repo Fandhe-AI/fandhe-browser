@@ -838,11 +838,14 @@ impl RenderGate {
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
         // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
         self.take_release_locked();
-        // 追い越された世代か、同じ世代に静的な結果が先に保存されていたら、ホストへ要求を送らない（同じ世代に静的な
-        // 結果があれば、後の確定は断られる〔`commit_interactive`〕ため、読み込む意味が無い。#1638）。
+        // 追い越された世代か、同じ世代に静的な結果が先に保存されていたら、または無効にした世代なら、ホストへ要求を
+        // 送らない（どれも後の確定は断られる〔`commit_interactive`〕ため、読み込む意味が無い。#1638・`AISNAP-20`・
+        // #1641 の Codex の指摘 uDL3）。無効にした印は予約と同じロックの中で書かれる。
         let awaiting = move |current: NavigationGeneration,
                              latest: Option<&Arc<NavigationResult>>| {
-            current == generation && latest.is_none()
+            current == generation
+                && latest.is_none()
+                && nav.lost_generation.load(Ordering::SeqCst) != generation.get()
         };
         if !nav.reserve(awaiting) {
             return Err(InteractiveLoadError::Superseded);
@@ -1845,6 +1848,22 @@ mod tests {
             before + 1,
             "released when the holder finishes"
         );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638・#1641 の指摘 uDL3: 無効にした世代では、操作モードの
+    /// 読み込みもホストへ要求を送らずに断る（後の確定は断られるため）。
+    #[test]
+    fn s1_gate_load_interactive_refuses_an_invalidated_generation() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "load-invalidated");
+        let g = commit_interactive_page(&app);
+        app.navigation().invalidate_interactive(g).unwrap();
+        let before = (r.loads(), r.renders());
+        assert!(matches!(
+            app.load_interactive(g, &PageRef::new("https://b.example/")),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!((r.loads(), r.renders()), before, "no request to the host");
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638・#1641 の指摘 trQA: 追い越された操作モードの読み込みは、後から
