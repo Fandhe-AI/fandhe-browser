@@ -122,6 +122,14 @@ pub struct HostRenderer {
 }
 
 impl HostRenderer {
+    /// 操作モードのホストの PID と作業ディレクトリ（動いていなければ `None`）。結合テストが、止めた後に子が終わり
+    /// 作業ディレクトリが消えることを確かめるための入口（TASK-130 の指摘 S-1・#1638）。
+    #[doc(hidden)]
+    pub fn interactive_host_for_tests(&self) -> Option<(u32, std::path::PathBuf)> {
+        let inner = self.inner.lock().ok()?;
+        Some((inner.interactive.pid()?, inner.interactive.workdir_path()?))
+    }
+
     /// 設定から作る。ホストは最初の `load` で起動する。
     pub fn new(config: HostRendererConfig) -> Self {
         // egress プロキシの内部アドレス判定と `load` の URL 検査を同じ設定値にそろえる（SSRF。
@@ -282,7 +290,7 @@ impl Renderer for HostRenderer {
         let mut inner = self.lock()?;
         inner.current = None;
         // 操作モードのホストは止める（同時に動かすホストは 1 つ。CDP の navigate は静的モードへ戻す）。
-        inner.interactive.shutdown();
+        inner.interactive.stop();
         inner.interactive_loaded = false;
         inner.nav_generation = inner
             .nav_generation
@@ -347,6 +355,20 @@ impl Renderer for HostRenderer {
             }
             _ => Err(RenderError::ProtocolMismatch),
         }
+    }
+
+    /// 操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。core の描画ゲートが、確定結果が操作モードで
+    /// なくなったときに呼ぶ。止めた後の操作モードの要求は `NotInteractive`。
+    fn release_interactive(&self) {
+        // poison 時は状態が不整合でありうるが、止める向きの操作なので回復して行う。
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.interactive_loaded = false;
+        // 同期に止める（猶予を待たずに落とし、待つのは後始末の時間だけ。CDP の navigate の開始もそれだけ待つ。利用者の
+        // 判断で同期の停止を受け入れ。止める要求の前に落ちていたらブレーカーに数える）。
+        inner.interactive.stop();
     }
 
     fn load_interactive(&self, page: &PageRef) -> Result<InteractivePageLoad, RenderError> {

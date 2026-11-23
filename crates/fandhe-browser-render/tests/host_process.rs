@@ -1163,7 +1163,8 @@ fn interactive_renderer(
 }
 
 /// TASK-127・`AISNAP-16`: `HostRenderer` は操作モードのホスト（`--interactive`）で読み込み、ページ識別子と
-/// DOM を返す。静的モードの読み込みで操作モードのホストを止め、以後の `dom_snapshot` は `NotInteractive`。
+/// DOM を返す。静的モードの読み込み・`release_interactive` で操作モードのホストを止め、以後の `dom_snapshot` は
+/// `NotInteractive`。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_interactive_roundtrip() {
     use fandhe_browser_core::render::{PageRef, RenderError, Renderer, ScreenshotOptions};
@@ -1192,6 +1193,90 @@ fn t_renderer_interactive_roundtrip() {
     r.load(&PageRef::new("https://example.com/b"))
         .expect("static load");
     assert!(matches!(r.dom_snapshot(), Err(RenderError::NotInteractive)));
+    // TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 描画の要求を待たずに止める入口でも、以後は `NotInteractive`。
+    r.load_interactive(&PageRef::new("https://example.com/c"))
+        .expect("load_interactive again");
+    r.dom_snapshot().expect("dom_snapshot before release");
+    let (pid, workdir) = r
+        .interactive_host_for_tests()
+        .expect("interactive host is running");
+    assert!(workdir.exists());
+    r.release_interactive();
+    // 次の要求を送らなくても、止めた子は回収され（ゾンビも残らない）、作業ディレクトリは消える（上限つきで待つ）。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(reaped(pid) && !workdir.exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "released host {pid} is still alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(r.interactive_host_for_tests().is_none());
+    assert!(matches!(r.dom_snapshot(), Err(RenderError::NotInteractive)));
+    // 止めた後も、次の操作モードの読み込みはできる（新しいホストを起動する）。
+    r.load_interactive(&PageRef::new("https://example.com/d"))
+        .expect("load_interactive after release");
+    r.dom_snapshot().expect("dom_snapshot after reload");
+}
+
+/// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める（`stop`）前に落ちていたホストは失敗に数える。応答の直後に
+/// 落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_stop_counts_crashed_host() {
+    use fandhe_browser_render::host_process::BREAKER_THRESHOLD;
+    let Some((_root, mut h)) = interactive_host("int-exit", "int-exit-after-dom", base_timeouts())
+    else {
+        return;
+    };
+    for i in 0..BREAKER_THRESHOLD {
+        h.load(&page(), 1)
+            .unwrap_or_else(|e| panic!("load {i}: {e:?}"));
+        assert!(matches!(
+            h.call_interactive(Request::DomSnapshot),
+            Ok(MethodResult::DomSnapshot(_))
+        ));
+        let pid = h.pid().expect("running");
+        // 子の終了を上限つきで待つ（終わった子は wait されるまでゾンビとして残る）。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !exited(pid) {
+            assert!(Instant::now() < deadline, "host {pid} did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.stop();
+    }
+    assert!(matches!(
+        h.load(&page(), 1),
+        Err(HostProcessError::CircuitOpen)
+    ));
+}
+
+/// `pid` のプロセスの状態（`ps` の stat。無ければ空）。`ps` 自体の失敗（診断を stderr に出した）はテストの失敗にする
+/// （無いことと区別する。PID が無いときの `ps -p` は何も出さずに非 0 で終わる）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn proc_stat(pid: u32) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() || stderr.trim().is_empty(),
+        "ps failed: {stderr}"
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// `pid` のプロセスが終わったか（無い・ゾンビ。親が wait する前の状態も含む）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exited(pid: u32) -> bool {
+    let stat = proc_stat(pid);
+    stat.is_empty() || stat.starts_with('Z')
+}
+
+/// `pid` のプロセスが回収されたか（ゾンビも残っていない）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reaped(pid: u32) -> bool {
+    proc_stat(pid).is_empty()
 }
 
 /// TASK-127: ホストの `unsupported`（`navigator.webdriver` の確認の失敗。SEC-5）は `RenderError::Unsupported`。
@@ -1488,6 +1573,7 @@ fn main() {
             t_renderer_interactive_roundtrip,
         ));
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
+        tests.push(("stop_counts_crashed_host", t_stop_counts_crashed_host));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));
         tests.push(("renderer_interactive_wait", t_renderer_interactive_wait));
     }

@@ -379,18 +379,24 @@ pub fn fake_host() -> ! {
                 }
                 send(&mut stdout, id, res);
             }
-            "dom_snapshot" => send(
-                &mut stdout,
-                id,
-                json!({
-                    "page": page_of(count(&root, "loads")),
-                    "url": "https://example.com/",
-                    "html": "<html data-fandhe-n=\"0\"></html>",
-                    "element_count": 1,
-                    "snapshot": "s1",
-                    "excluded": {"iframes": 0, "shadow_roots": 0}
-                }),
-            ),
+            "dom_snapshot" => {
+                send(
+                    &mut stdout,
+                    id,
+                    json!({
+                        "page": page_of(count(&root, "loads")),
+                        "url": "https://example.com/",
+                        "html": "<html data-fandhe-n=\"0\"></html>",
+                        "element_count": 1,
+                        "snapshot": "s1",
+                        "excluded": {"iframes": 0, "shadow_roots": 0}
+                    }),
+                );
+                // 応答を返した直後に落ちる（次の要求の前のクラッシュ。#1638）。
+                if scenario == "int-exit-after-dom" {
+                    std::process::exit(1);
+                }
+            }
             "act" => send(
                 &mut stdout,
                 id,

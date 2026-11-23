@@ -92,6 +92,10 @@ pub trait Renderer: Send + Sync {
         let _ = request;
         Err(RenderError::NotInteractive)
     }
+
+    /// 操作モードのページとホストを捨てる（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。確定結果が操作モードでなくなったときに
+    /// [`crate::state::AppState`] の描画ゲートから呼ばれる。既定実装は何もしない（操作モードを持たない実装）。
+    fn release_interactive(&self) {}
 }
 
 /// 待機の上限時間の最大（ミリ秒。ホストの `wait_timeout_max_ms` と同じ。`AISNAP-18`・TASK-129・MS-11）。
