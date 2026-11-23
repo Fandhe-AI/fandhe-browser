@@ -410,8 +410,8 @@ impl NavigationState {
     }
 
     /// 操作モードの最初の確定結果を保存する（版 1。世代の判定は [`Self::commit_navigation`] と同じ）。
-    /// その世代の結果がまだ無いときだけ保存する。同じ世代に静的な結果が先に入っていたら（ホストは止まっている）
-    /// [`StateError::Superseded`] で断る（#1638）。呼び出し元は [`AppState::commit_interactive`]（操作モードが
+    /// その世代の結果がまだ無いときだけ保存する。同じ世代に静的な結果が先に入っていたら、または無効にした世代なら
+    /// （どちらもホストは止まっている）[`StateError::Superseded`] で断る（#1638）。呼び出し元は [`AppState::commit_interactive`]（操作モードが
     /// 許されているかを確かめる）。
     fn commit_interactive(
         &self,
@@ -586,8 +586,11 @@ impl NavigationState {
         if generation.get() == 0 {
             return Err(StateError::NotStarted);
         }
-        // `only_if_empty`: その世代の結果が既にあれば（同じ世代に先に保存された）置き換えない。
-        if generation != current || (only_if_empty && guard.is_some()) {
+        // `only_if_empty`: その世代の結果が既にあれば（同じ世代に先に保存された）、または無効にした世代なら
+        // （`invalidate_interactive` でホストも止めた。`AISNAP-20`・#1641 の Codex の指摘 tQfb）置き換えない。
+        let refused = only_if_empty
+            && (guard.is_some() || self.lost_generation.load(Ordering::SeqCst) == generation.get());
+        if generation != current || refused {
             return Err(StateError::Superseded {
                 attempted: generation,
                 current,
@@ -2109,6 +2112,13 @@ mod tests {
             nav.replace_interactive(g, sync("s", 2, "<p></p>")),
             Err(StateError::NotInteractive)
         );
+        // 無効にした世代へ確定し直さない（ホストは止まっている。#1641 の Codex の指摘 tQfb）。
+        assert!(matches!(
+            nav.commit_interactive(g, sync("s", 1, "<p></p>")),
+            Err(StateError::Superseded { .. })
+        ));
+        assert!(nav.latest().is_none());
+        assert!(nav.interactive_lost());
         let g2 = nav.begin_navigation().unwrap();
         assert!(!nav.interactive_lost());
         assert!(matches!(
