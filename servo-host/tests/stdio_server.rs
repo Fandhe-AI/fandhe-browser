@@ -984,6 +984,10 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                                 ),
                                 Vec::new(),
                             ),
+                            NO_CONTENT => (
+                                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned(),
+                                Vec::new(),
+                            ),
                             _ => (
                                 format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1008,6 +1012,8 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
 const REDIRECT: &str = "redirect";
 /// [`serve_routes`] の擬似種別: `Refresh` ヘッダで本文の URL へ移す。
 const REFRESH: &str = "refresh";
+/// [`serve_routes`] の擬似種別: `204 No Content` を返す（文書にならない遷移。`wait` の保留の試験用）。
+const NO_CONTENT: &str = "no-content";
 /// [`serve_routes`] の擬似種別: [`SLOW_RELEASE`] が立つまで応答を止め、その後に本文を `text/html` で返す（`act` の遷移の
 /// 待ちの打ち切りの試験用。実時間の差に頼らず「遷移の完了前に `act` が戻る」ことを確かめる）。
 const SLOW_HTML: &str = "slow-html";
@@ -2759,6 +2765,46 @@ fn interactive_cookies_do_not_outlive_the_host() {
     assert!(hits.is_empty(), "cookie value persisted: {hits:?}");
 }
 
+/// AISNAP-18・TASK-129・MS-11: 文書にならない遷移（`204`）の後、保留のまま期限を迎えた待機は `timeout` で、
+/// 以後の待機はいまの文書の完了で成功する（取り消しは Servo から通知されない）。
+#[test]
+fn interactive_wait_after_no_content_navigation() {
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "/from".to_owned(),
+        ("text/html", b"<!doctype html><a id=go href=\"/nc\" style=\"display:block;width:200px;height:30px\">go</a>".to_vec()),
+    );
+    m.insert("/nc".to_owned(), (NO_CONTENT, Vec::new()));
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/from"), proxy);
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "go"),
+        r#"{"tag":"a","id":"go"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    assert_eq!(r["result"]["navigated"], false, "{r}");
+    let page = r["result"]["page"].to_string();
+    h.send(&format!(
+        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":500}}}}"#,
+        id + 10
+    ));
+    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(w["error"]["kind"], "timeout", "{w}");
+    h.send(&format!(
+        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":2000}}}}"#,
+        id + 11
+    ));
+    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
+    finish_host(h, id + 12);
+}
+
 /// RENDER-10・TASK-126: クリックで遷移したら `navigated` が真になり、`page` の `doc_seq` が進む。
 #[test]
 fn interactive_act_reports_navigation() {
@@ -2806,7 +2852,8 @@ fn interactive_act_reports_navigation() {
     ));
     let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert!(w["result"]["page"].is_object(), "{w}");
-    let mut ahead = r["result"]["page"].clone();
+    // 現在より先の番号は、直前に成功した待機が返した（いまの）文書番号から作る。
+    let mut ahead = w["result"]["page"].clone();
     ahead["doc_seq"] = (ahead["doc_seq"].as_u64().unwrap() + 1).into();
     h.send(&format!(
         r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{ahead},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
