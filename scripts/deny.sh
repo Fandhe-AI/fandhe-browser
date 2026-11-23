@@ -67,11 +67,11 @@ check_cookie_rustsec_2026_0594() {
 }
 
 # 上の検査が崩れを検出できることを、合成した metadata で毎回確かめる（最小の自己テスト）。
-selftest_cookie_rustsec_2026_0594() {
-  local tmp rc=0
+# 一時ディレクトリを EXIT trap で消すため、本体はサブシェルで動かす。
+selftest_cookie_rustsec_2026_0594() (
+  rc=0
   tmp="$(mktemp -d)"
-  # shellcheck disable=SC2064 # tmp は確定済みの値を埋め込む
-  trap "rm -rf '${tmp}'" RETURN
+  trap 'rm -rf "${tmp}"' EXIT
   meta() { printf '{"packages":[{"name":"cookie","id":"a","version":"%s"},{"name":"cookie","id":"b","version":"%s"}],"resolve":{"nodes":[{"id":"a","features":[%s]},{"id":"b","features":[]}]}}' "$1" "$2" "$3"; }
   meta 0.16.2 0.18.3 '' >"${tmp}/ok"
   meta 0.16.2 0.18.3 '"private"' >"${tmp}/private"
@@ -79,15 +79,22 @@ selftest_cookie_rustsec_2026_0594() {
   meta 0.16.2 0.18.3-alpha.1 '' >"${tmp}/pre"
   printf 'not json' >"${tmp}/broken"
   check_cookie_rustsec_2026_0594 "${tmp}/ok" >/dev/null 2>&1 || rc=1
-  local f
   for f in private old pre broken; do
     if check_cookie_rustsec_2026_0594 "${tmp}/${f}" >/dev/null 2>&1; then rc=1; fi
   done
   if [ "${rc}" -ne 0 ]; then
     echo "error: self-test of the RUSTSEC-2026-0594 check failed" >&2
   fi
-  return "${rc}"
-}
+  exit "${rc}"
+)
+
+# servo-host の cargo metadata を一時ファイルへ書き、上の検査にかける。EXIT trap のためサブシェルで動かす。
+check_servo_host_cookie_rustsec_2026_0594() (
+  meta="$(mktemp)"
+  trap 'rm -f "${meta}"' EXIT
+  cargo metadata --manifest-path servo-host/Cargo.toml --locked --format-version 1 >"${meta}" || exit 1
+  check_cookie_rustsec_2026_0594 "${meta}" >&2
+)
 
 deny_servo_host() {
   if [ ! -f servo-host/Cargo.toml ]; then
@@ -106,12 +113,7 @@ deny_servo_host() {
   echo "== RUSTSEC-2026-0594 ignore preconditions (servo-host)"
   require_cmd jq "needed for the RUSTSEC-2026-0594 check"
   selftest_cookie_rustsec_2026_0594
-  local meta
-  meta="$(mktemp)"
-  # shellcheck disable=SC2064 # meta は確定済みの値を埋め込む
-  trap "rm -f '${meta}'" RETURN
-  if ! cargo metadata --manifest-path servo-host/Cargo.toml --locked --format-version 1 >"${meta}" ||
-    ! check_cookie_rustsec_2026_0594 "${meta}" >&2; then
+  if ! check_servo_host_cookie_rustsec_2026_0594; then
     echo "error: revisit the RUSTSEC-2026-0594 ignore in servo-host/deny.toml" >&2
     return 1
   fi
