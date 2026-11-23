@@ -206,15 +206,16 @@ fn wait_body(g: u64, condition: &str, ms: u64) -> String {
 
 const LOAD: &str = r#"{"type":"load_complete"}"#;
 
-/// `AISNAP-18`: 待つ前に取り直し、いまの文書のページ識別子で待つ（ホスト側だけで進んだ遷移の後でも `stale` に
-/// ならない）。成功は `{"ok":true,"generation"}`。待機の後の `/ai/snapshot` は最小間隔によらず取り直す。
+/// `AISNAP-18`: 待つ前に DOM を取り直さず、確定結果の文書の識別子で待つ（ホスト側だけで進んだ遷移は、ホストが文書番号を
+/// 下限として受ける）。成功は `{"ok":true,"generation"}`。待機の後の `/ai/snapshot` は最小間隔によらず取り直す。
 #[tokio::test]
-async fn aisnap18_wait_resyncs_and_returns_generation() {
+async fn aisnap18_wait_without_presync_returns_generation() {
     let dir = TempDir::new();
     let host = Arc::new(FakeHost::default());
     let s = state(&dir, Arc::clone(&host));
     let g = navigate(&s).await;
     assert_eq!(host.snapshots(), 1);
+    let first = host.doc_seq.load(Ordering::SeqCst);
     host.doc_seq.store(5, Ordering::SeqCst);
 
     let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 1500)).await;
@@ -224,15 +225,15 @@ async fn aisnap18_wait_resyncs_and_returns_generation() {
         (v["ok"].as_bool(), v["generation"].as_u64()),
         (Some(true), Some(g))
     );
-    assert_eq!(host.snapshots(), 2, "re-synced right before the wait");
+    assert_eq!(host.snapshots(), 1, "no DOM snapshot before the wait");
     let waits = host.waits();
     assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].page().doc_seq(), 5);
+    assert_eq!(waits[0].page().doc_seq(), first);
     assert_eq!(waits[0].condition(), &WaitCondition::LoadComplete);
     assert_eq!(waits[0].timeout_ms(), 1500);
 
     assert_eq!(snapshot(&s).await.status, 200);
-    assert_eq!(host.snapshots(), 3, "snapshot after wait re-syncs");
+    assert_eq!(host.snapshots(), 2, "snapshot after wait re-syncs");
 }
 
 /// `AISNAP-18`・`AISNAP-21`: 失敗の写像（未ナビゲート・世代違い・本文の不正・時間切れ・文書の変化・ホストの喪失・
@@ -406,29 +407,6 @@ async fn aisnap18_wait_superseded_by_navigation_is_stale() {
         Err(fandhe_browser_ai::wait::WaitError::Stale)
     );
     assert_eq!(host.waits().len(), 1, "the host did run the wait");
-
-    // 待機の前の同期の途中で新しい navigate が始まり、古いページの同期が失敗しても `stale`（`AISNAP-20`）。
-    let g = navigate(&s).await;
-    let (entered_tx, entered_rx) = sync_channel(1);
-    let (release_tx, release_rx) = sync_channel(1);
-    *host.dom_gate.lock().unwrap() = Some((entered_tx, release_rx));
-    *host.dom_error.lock().unwrap() = Some(RenderError::Internal("gone".into()));
-    let waits = host.waits().len();
-    let running = {
-        let s = Arc::clone(&s);
-        let body = wait_body(g, LOAD, 60_000);
-        std::thread::spawn(move || fandhe_browser_ai::wait::wait(&s, body.as_bytes()))
-    };
-    entered_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("the presync did not reach the host");
-    let _ = s.app().navigation().begin_navigation().unwrap();
-    release_tx.send(()).unwrap();
-    assert_eq!(
-        running.join().unwrap(),
-        Err(fandhe_browser_ai::wait::WaitError::Stale)
-    );
-    assert_eq!(host.waits().len(), waits, "no wait after a failed presync");
 
     // 追い越された待機が失敗（時間切れ）で終わっても、古いページの `timeout` ではなく `stale`。
     let g = navigate(&s).await;

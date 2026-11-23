@@ -113,7 +113,7 @@ pub enum WaitCondition {
     LoadComplete,
 }
 
-/// 待機の要求（`AISNAP-18`）。ページ識別子は直前に取り直した文書のもの。
+/// 待機の要求（`AISNAP-18`）。ページ識別子は確定結果の文書のもの（ホストは文書番号を下限として受ける）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WaitRequest {

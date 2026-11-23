@@ -1,18 +1,19 @@
 //! `POST /ai/wait` の本体（TASK-129・`AISNAP-18`・`AISNAP-21`・MS-11）。
 //!
 //! HTTP の受け口（Host・Origin・Content-Type の検査と応答）は [`crate::api`]。本モジュールは本文の検査と、
-//! 待機（操作の排他 → 直前の取り直し → ホストへの `wait`）を行う。ブロッキングするため、呼び出し元はスレッドへ移して
-//! 呼ぶ（[`crate::blocking`]）。`timeout_ms` はホストでの条件の待機だけに効き、API 全体はそれに直前の取り直し
-//! （DOM の取得。既定で最大 35 秒）と描画ゲートの待ち・応答待ちの余裕（既定 5 秒）がかかる。呼び出し元の期限はその分を見込む。
+//! 待機（操作の排他 → ホストへの `wait`）を行う。ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ
+//! （[`crate::blocking`]）。`timeout_ms` はホストでの条件の待機だけに効き、API 全体はそれに描画ゲートの待ちと
+//! 応答待ちの余裕（既定 5 秒）がかかる。呼び出し元の期限はその分を見込む。
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
 //!
 //! - 本文は `{"generation": <整数>, "condition": {"type": "load_complete"}, "timeout_ms": <整数>}`（条件は
 //!   `/ai/act` の `action` と同じく `type` で選ぶ。後続の条件を足せる形）
 //! - 成功応答は `{"ok": true, "generation"}`。上限時間までに成立しなければ `timeout`（409。状態によるものと同じ扱い。
-//!   ホストは保つ）、取り直し・ホストへの待機の失敗は `wait_failed`（502）
-//! - 待つ前に DOM を取り直す（最小間隔によらない）。直前の `/ai/act` で遷移していても、いまの文書から待てるようにするため
-//!   （ホストは要求の文書番号が現在と違えば `stale` で断る）
+//!   ホストは保つ）、ホストへの待機の失敗は `wait_failed`（502）
+//! - 待つ前に DOM を取り直さない（`load_complete` の判定に DOM は要らず、大きい文書の取得の失敗で待機が止まらない
+//!   ように）。ホストへは確定結果の文書の識別子を送り、ホストは同じセッションで文書番号が現在以下なら受ける（直前の
+//!   `/ai/act` で遷移していても待てる）
 //!
 //! # `busy`
 //!
@@ -27,7 +28,8 @@
 //!
 //! - 待機中の `/ai/navigate` は `busy` にならず、描画層のゲートで待機の終わりまで待つ（最大で上限時間と応答待ちの余裕）。
 //!   その間に古いページで条件が成立しても、世代が進んでいれば `stale` で返す
-//! - 要求が固定するのはナビゲーション世代だけ（`/ai/act` と同じ）。待機の開始の文書は直前の取り直しで決まる
+//! - 要求が固定するのはナビゲーション世代だけ（`/ai/act` と同じ）。待機は、確定結果の文書以降の文書の読み込みの
+//!   完了を待つ
 
 use std::fmt;
 use std::sync::TryLockError;
@@ -37,7 +39,6 @@ use fandhe_browser_core::render::{MAX_WAIT_TIMEOUT_MS, RenderError, WaitConditio
 use serde_json::{Map, Value};
 
 use crate::act::{ActError, check_current};
-use crate::interactive::sync_interactive_now_at;
 use crate::plugin_api::AiState;
 
 /// 本文の上限（バイト）。
@@ -80,7 +81,7 @@ pub enum WaitError {
     SessionLost,
     /// ページが操作モードの条件を満たさなくなった（`navigator.webdriver`。SEC-5）。
     Unavailable,
-    /// 直前の取り直し・ホストへの待機に失敗した。
+    /// ホストへの待機に失敗した。
     Failed,
 }
 
@@ -114,7 +115,7 @@ impl WaitError {
     }
 }
 
-/// 確定結果の確認と直前の取り直し（[`crate::act`] と共有）の失敗を写す。
+/// 確定結果の確認（[`crate::act`] と共有）の失敗を写す。
 impl From<ActError> for WaitError {
     fn from(e: ActError) -> Self {
         match e {
@@ -212,14 +213,6 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
     let app = state.app();
     let nav = app.navigation();
     let generation = check_current(state, request.generation)?;
-    sync_interactive_now_at(app, state.sync_tracker(), generation).map_err(|e| {
-        // 同期の途中で新しい navigate が始まっていたら、古いページの同期の失敗ではなく `stale`（`AISNAP-20`）。
-        if nav.current_generation() != generation {
-            WaitError::Stale
-        } else {
-            WaitError::from(ActError::from_sync(e))
-        }
-    })?;
     let (g, latest) = nav.latest_with_generation().ok_or(WaitError::Stale)?;
     if g != generation {
         return Err(WaitError::Stale);
