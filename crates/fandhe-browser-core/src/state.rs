@@ -796,6 +796,10 @@ impl RenderGate {
             self.interactive_generation.store(0, Ordering::SeqCst);
             self.renderer.release_interactive();
         }
+        // 止めている間に後の navigate が始まった・静的な結果が保存されたら、新しいホストを起動しない（#1638）。
+        if !nav.awaits_result(generation) {
+            return Err(InteractiveLoadError::Superseded);
+        }
         // 読み込みを始めた時点で、ホストはこの世代のもの（途中で失敗しても、後の停止の知らせで止める対象になる）。
         self.interactive_generation
             .store(generation.get(), Ordering::SeqCst);
@@ -1344,6 +1348,8 @@ mod tests {
         releases: std::sync::atomic::AtomicUsize,
         /// 操作モードの読み込みの途中で 1 回だけ呼ぶ（読み込み中に別の要求が来た場合の再現用）。
         during_load_interactive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// 操作モードのホストを止める途中で 1 回だけ呼ぶ（止めている間に別の要求が来た場合の再現用）。
+        during_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl CountingRenderer {
@@ -1355,6 +1361,7 @@ mod tests {
                 load_error: Mutex::new(None),
                 releases: Default::default(),
                 during_load_interactive: Mutex::new(None),
+                during_release: Mutex::new(None),
             })
         }
         fn loads(&self) -> usize {
@@ -1424,6 +1431,9 @@ mod tests {
         }
         fn release_interactive(&self) {
             self.releases.fetch_add(1, Ordering::SeqCst);
+            if let Some(f) = self.during_release.lock().unwrap().take() {
+                f();
+            }
         }
     }
 
@@ -1694,6 +1704,35 @@ mod tests {
             (r.loads(), r.renders()),
             (1, 0),
             "no dom_snapshot after a static commit"
+        );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 確定に至っていないホストを止めている間に後の navigate が始まったら、
+    /// 新しいホストへ読み込みを送らずに `Superseded` を返す。
+    #[test]
+    fn s1_gate_load_interactive_rechecks_after_releasing_an_unconfirmed_host() {
+        let r = CountingRenderer::new();
+        let gate = RenderGate::new(r.clone());
+        let nav = Arc::new(NavigationState::new());
+        let page = PageRef::new("https://b.example/");
+        // 確定しないまま読み込んだホスト（確定の記録は AppState のフックが行うため、ここでは未確定のまま）。
+        let g = nav.begin_interactive_navigation().unwrap();
+        gate.load_interactive(&nav, g, &page).unwrap();
+        assert_eq!((r.loads(), r.renders(), r.releases()), (1, 1, 0));
+
+        let g = nav.begin_interactive_navigation().unwrap();
+        let n = Arc::clone(&nav);
+        *r.during_release.lock().unwrap() = Some(Box::new(move || {
+            n.begin_navigation().unwrap();
+        }));
+        assert!(matches!(
+            gate.load_interactive(&nav, g, &page),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        assert_eq!(
+            (r.loads(), r.renders(), r.releases()),
+            (1, 1, 1),
+            "the unconfirmed host is released and no new host is loaded"
         );
     }
 
