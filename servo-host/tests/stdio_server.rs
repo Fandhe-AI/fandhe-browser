@@ -2765,8 +2765,8 @@ fn interactive_cookies_do_not_outlive_the_host() {
     assert!(hits.is_empty(), "cookie value persisted: {hits:?}");
 }
 
-/// AISNAP-18・TASK-129・MS-11: 文書にならない遷移（`204`）の後、保留のまま期限を迎えた待機は `timeout` で、
-/// 以後の待機はいまの文書の完了で成功する（取り消しは Servo から通知されない）。
+/// AISNAP-18・TASK-129・MS-11: 文書にならない遷移（`204`）の後も、待機はいまの文書の完了で成功する（取り消しは
+/// Servo から通知されないため、遷移を待つ印を残すと `timeout` が続く。設計 §14.5・#1636）。
 #[test]
 fn interactive_wait_after_no_content_navigation() {
     let (l, port) = bind_loopback();
@@ -2790,12 +2790,6 @@ fn interactive_wait_after_no_content_navigation() {
     );
     assert_eq!(r["result"]["navigated"], false, "{r}");
     let page = r["result"]["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":500}}}}"#,
-        id + 10
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert_eq!(w["error"]["kind"], "timeout", "{w}");
     h.send(&format!(
         r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":2000}}}}"#,
         id + 11
