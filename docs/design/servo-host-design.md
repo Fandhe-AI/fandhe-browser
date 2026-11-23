@@ -508,7 +508,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 - 入力文字は入力イベント（`notify_input_event`）で渡し、評価する JS へ連結しない。`text` と `press` の値、遷移先の URL のクエリを、ログ・エラー・応答に出さない（応答は `page` と `navigated` だけ）
 - 人の操作に見せるための遅延・軌跡・乱数は入れない（`SEC-2`）
 
-### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`）
+### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`・TASK-129・MS-11）
 
 - 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` は `selector_present`・`selector_absent`（`selector`）、`text_present`（`text`）、`load_complete` のどれか
 - `selector` と `text` には同じ検証（1〜1024 バイト）をかけ、ホストは `serde_json` で JSON の文字列リテラルにしてから固定のスクリプトへ渡す（連結しない）
@@ -550,7 +550,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | `timeout` | ホスト | `wait`、`dom_snapshot`・`act` の時間切れ（`dom_snapshot`・`act` では本体がホストを破棄して `session_lost` にする） |
 | `session_lost`・`busy` | 本体（render） | ホストの破棄・再起動の後、同時実行の超過 |
 | `not_interactive`・`rendering_disabled`・`interactive_unavailable` | 本体（ai） | `AISNAP-21` |
-| `timeout`・`unsupported`（409）・`wait_failed`（502） | 本体（ai） | `/ai/wait` の時間切れ・評価しない条件（§14.5）・それ以外の失敗。`wait_failed` とホストの喪失では確定結果を無効にする。待機の間に新しい navigate が始まっていたら、成否によらず `stale`（`AISNAP-18`・TASK-129） |
+| `timeout`・`unsupported`（409）・`wait_failed`（502） | 本体（ai） | `/ai/wait` の時間切れ・評価しない条件（§14.5）・それ以外の失敗。`wait_failed` とホストの喪失では確定結果を無効にする。待機の間に新しい navigate が始まっていたら、成否によらず `stale`（`AISNAP-18`・TASK-129・MS-11） |
 | `stale`・`sync_failed`（409・502） | 本体（ai） | `/ai/snapshot` の同期の失敗。`stale` は同期の途中で新しい navigate が始まった、`sync_failed` はそれ以外の取得・検査の失敗。`stale` 以外では確定結果を無効にする（`AISNAP-20`。2026-11-19 のオーナー判断・TASK-125） |
 
 - ホストが返す kind はスキーマの `Error.kind` に足した。本体側の kind はホストとの間を流れないため、スキーマに載せない
