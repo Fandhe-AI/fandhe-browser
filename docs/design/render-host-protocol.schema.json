@@ -382,7 +382,7 @@
       }
     },
     "WaitParams": {
-      "description": "条件の成立を待つ（AISNAP-18・TASK-126。設計 §14.5）。timeout_ms は必須で最大 60 秒。条件はいまは load_complete だけ（セレクタ・テキストの条件はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す。TASK-130 の指摘 S-8）。",
+      "description": "条件の成立を待つ（AISNAP-18・TASK-126・TASK-129・MS-11。設計 §14.5）。timeout_ms は必須で最大 60 秒。page は同じセッションで、doc_seq は現在以下（下限。現在より先なら stale）。条件はいまは load_complete だけ（セレクタ・テキストの条件はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す。TASK-130 の指摘 S-8・#1652）。",
       "type": "object",
       "additionalProperties": false,
       "required": ["page", "condition", "timeout_ms"],

@@ -2790,7 +2790,8 @@ fn interactive_act_reports_navigation() {
         r["result"]["page"]["doc_seq"].as_u64().unwrap() > before,
         "{r}"
     );
-    // 遷移の後は、返った page で待てる。前の page では待てない。
+    // 遷移の後は、返った page でも前の page でも待てる（文書番号は下限。本体は待つ前に取り直さない）。現在より先の
+    // 文書番号は `stale`。
     let new_page = r["result"]["page"].to_string();
     h.send(&format!(
         r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{new_page},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
@@ -2804,8 +2805,16 @@ fn interactive_act_reports_navigation() {
         id + 1
     ));
     let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(w["result"]["page"].is_object(), "{w}");
+    let mut ahead = r["result"]["page"].clone();
+    ahead["doc_seq"] = (ahead["doc_seq"].as_u64().unwrap() + 1).into();
+    h.send(&format!(
+        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{ahead},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
+        id + 2
+    ));
+    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert_eq!(w["error"]["kind"], "stale", "{w}");
-    finish_host(h, id + 2);
+    finish_host(h, id + 3);
 }
 
 /// RENDER-10・TASK-126・MS-11（#1592 の残り）: フォーカスの無い欄への `press` はクリックしてから送る、折り返したリンクは

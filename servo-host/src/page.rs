@@ -146,6 +146,10 @@ struct PageDelegate {
     pending_inputs: RefCell<HashSet<InputEventId>>,
     /// `act` の間に、ページから始まる遷移を許可したか（`navigated` の判定で読み込みの開始まで待つ。TASK-126）。
     navigation_requested: Cell<bool>,
+    /// 許可した遷移が、まだ新しい文書の読み込みの開始・URL の変化に至っていないか（`wait` は遷移元の `Complete` で
+    /// 成功しない。`AISNAP-18`・TASK-129）。取り消し（応答が文書にならない等）は通知が無く検出できず、真のまま残る
+    /// （その文書では `wait` が `timeout` になる。既知の制約）。
+    navigation_pending: Cell<bool>,
     /// `act` の間に、扱わない要求（新しいウィンドウ・ファイル選択）が来たか（`unsupported` で返す。設計 §14.4）。
     unsupported_requested: Cell<bool>,
 }
@@ -173,6 +177,7 @@ impl WebViewDelegate for PageDelegate {
         // 許可・拒否を必ず明示する（fail-closed）。
         if crate::guard::navigation_allowed(request.url.as_str()) {
             self.navigation_requested.set(true);
+            self.navigation_pending.set(true);
             request.allow();
         } else {
             request.deny();
@@ -182,6 +187,7 @@ impl WebViewDelegate for PageDelegate {
     fn notify_url_changed(&self, _webview: WebView, _url: url::Url) {
         // 同じ文書の中の変更（`pushState`・`replaceState`・hash）でも上げる（2026-11-18 の判断 A。#1582）。
         self.bump_doc_seq();
+        self.navigation_pending.set(false);
     }
 
     fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
@@ -189,6 +195,7 @@ impl WebViewDelegate for PageDelegate {
         // 来ないため、`ServoHandler::load_page` が別に上げる。
         if status == LoadStatus::Started {
             self.bump_doc_seq();
+            self.navigation_pending.set(false);
         }
     }
 
@@ -653,19 +660,25 @@ impl Handler for ServoHandler {
         })
     }
 
-    /// 読み込みの完了を待つ（`AISNAP-18`・TASK-126。設計 §14.5）。
+    /// 読み込みの完了を待つ（`AISNAP-18`・TASK-126・TASK-129・MS-11。設計 §14.5）。
     ///
     /// 完了すれば `page`（待機中の遷移を許す）、`timeout_ms` までに完了しなければ `timeout`（ホストは破棄しない）。
+    /// 許可した遷移が読み込みの開始前なら完了とみなさない。要求の `page` は同じセッションで、文書番号は現在以下
+    /// （本体は待つ前に DOM を取り直さないため、`act` の後の遷移で進んでいてよい）。
     /// スタブ: 条件は `load_complete` だけ。セレクタ・テキストの条件はページの JS では評価せず、本体が伏せた写しで
-    /// 判定する形で後続に足す（ページが判定を差し替えうるため。TASK-130 の指摘 S-8）。
+    /// 判定する形で後続に足す（ページが判定を差し替えうるため。TASK-130 の指摘 S-8・#1652）。
     fn wait(&mut self, p: &WaitParams) -> Result<WaitResult, HandlerError> {
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
-        if p.page.session != self.session || p.page.doc_seq != self.doc_seq.get() {
+        if p.page.session != self.session || p.page.doc_seq > self.doc_seq.get() {
             return Err(HandlerError(ErrorKind::Stale));
         }
         let deadline = Instant::now() + p.timeout;
+        let complete = || {
+            page.webview.load_status() == LoadStatus::Complete
+                && !page.delegate.navigation_pending.get()
+        };
         // 完了を観測した時刻は、直前のイベント処理の直後（状態はイベント処理でだけ変わる。休止の後ではない）。
         let mut observed = Instant::now();
         loop {
@@ -673,18 +686,19 @@ impl Handler for ServoHandler {
                 self.page = None;
                 return Err(HandlerError(ErrorKind::LoadFailed));
             }
-            if observed <= deadline && page.webview.load_status() == LoadStatus::Complete {
+            if observed <= deadline && complete() {
                 return Ok(WaitResult {
                     page: self.page_info(),
                 });
             }
-            if observed >= deadline {
+            // 次のイベント処理を始めてよいかは今の時刻で決める（休止で期限を使い切った後に処理を始めない）。
+            if Instant::now() >= deadline {
                 return Err(HandlerError(ErrorKind::Timeout));
             }
             // 休止の前にイベントを処理する（届いている完了の通知を、休止で期限を使い切ってから見ることがないように）。
             engine.servo().spin_event_loop();
             observed = Instant::now();
-            if !page.delegate.crashed.get() && page.webview.load_status() != LoadStatus::Complete {
+            if !page.delegate.crashed.get() && !complete() {
                 std::thread::sleep(rest(deadline));
             }
         }
