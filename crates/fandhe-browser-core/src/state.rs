@@ -781,14 +781,32 @@ impl RenderGate {
     /// 状態で呼ぶ。[`NavigationState::reserve`] の中で `decide` を評価し（予約。停止の登録と同じロック）、その結果を
     /// 受けて `send` がすぐ続けて要求を送るか決める。予約と送信の間に停止の登録を待つ処理を挟まないため、停止の登録が
     /// 予約より先なら `send` は送らないと決められ、後なら停止は要求が終わってからゲートの持ち主が行う。
+    ///
+    /// 予約の中で、いまのホストに効く保留中の停止（ゲートの使用中に登録されたもの）があれば予約を取り消し、ゲートの
+    /// 中で止めてから予約し直す（止めると決まったホストへ送らない・新しい世代がそのホストを引き継いで停止を捨てない。
+    /// #1641 の Codex の指摘 s5h8）。止めるたびに保留は空になるため、繰り返すのは登録が続く間だけ。
     fn send_reserved<U, T>(
         &self,
         nav: &NavigationState,
-        decide: impl FnOnce(NavigationGeneration, Option<&Arc<NavigationResult>>) -> U,
+        decide: impl Fn(NavigationGeneration, Option<&Arc<NavigationResult>>) -> U,
         send: impl FnOnce(U, &dyn Renderer) -> T,
     ) -> T {
-        let reserved = nav.reserve(decide);
-        send(reserved, self.renderer.as_ref())
+        loop {
+            let reserved = nav.reserve(|generation, latest| {
+                (!self.release_applies()).then(|| decide(generation, latest))
+            });
+            match reserved {
+                Some(u) => return send(u, self.renderer.as_ref()),
+                None => self.take_release_locked(),
+            }
+        }
+    }
+
+    /// 保留中の停止が、いまのホスト（操作モードで読み込んだ世代）に効くか。
+    fn release_applies(&self) -> bool {
+        let pending = self.release_pending.load(Ordering::SeqCst);
+        let held = self.interactive_generation.load(Ordering::SeqCst);
+        pending != 0 && held != 0 && pending >= held
     }
 
     /// 操作モードでページを読み込み、続けて DOM を取得する（TASK-127・`AISNAP-16`）。
@@ -1822,6 +1840,32 @@ mod tests {
             before + 1,
             "released when the holder finishes"
         );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638・#1641 の指摘 s5h8: ゲートの使用中に登録された停止がいまのホストに
+    /// 効くなら、予約はそれを先に行ってから送る。ホストに触れずに失敗した navigate の知らせが、後の navigate の
+    /// 読み込みの途中（保留を下ろした後・最後の予約の前）に来ても、その読み込みは古いホストを引き継がない。
+    #[test]
+    fn s1_reservation_takes_a_pending_stop_for_the_held_host_first() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "reserve-pending");
+        commit_interactive_page(&app);
+        let failed = app.navigation().begin_interactive_navigation().unwrap();
+        let next = app.navigation().begin_interactive_navigation().unwrap();
+        let gate = &app.render;
+        // 後の読み込みがゲートを持ち、保留を下ろした後の状態を作る。
+        let loaded = gate.loaded.lock().unwrap();
+        app.release_failed_interactive(failed);
+        assert_eq!(r.releases(), 0, "deferred while the gate is busy");
+        let sent = gate.send_reserved(
+            app.navigation(),
+            |current, latest| current == next && latest.is_none(),
+            |ok, _| (ok, r.releases()),
+        );
+        drop(loaded);
+        assert_eq!(sent, (true, 1), "stopped before sending");
+        assert_eq!(gate.interactive_generation.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.release_pending.load(Ordering::SeqCst), 0);
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 予約（[`NavigationState::reserve`]）は停止の登録と同じロックの
