@@ -701,7 +701,7 @@ fn act_and_wait_are_unsupported_without_interactive() {
     );
 }
 
-/// RENDER-10・TASK-126・MS-11: `fill` の `text`・`wait` の条件・`select` の値の上限はバイトで数える（本体と同じ）。多バイトで上限を超える
+/// RENDER-10・TASK-126・MS-11: `fill` の `text`・`select` の値の上限はバイトで数える（本体と同じ）。多バイトで上限を超える
 /// 要求は invalid_params で、ハンドラを呼ばない。
 #[test]
 fn interactive_byte_limits_count_utf8_bytes() {
@@ -710,7 +710,8 @@ fn interactive_byte_limits_count_utf8_bytes() {
     let input = [
         jframe(&json!({"v":1,"id":1,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"input"},"action":{"kind":"fill","text":"あ".repeat(2731)}}})),
         jframe(&json!({"v":1,"id":2,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"input"},"action":{"kind":"fill","text":"あ".repeat(2730)}}})),
-        jframe(&json!({"v":1,"id":3,"method":"wait","params":{"page":page,"condition":{"kind":"text_present","text":"あ".repeat(342)},"timeout_ms":100}})),
+        // `wait` のセレクタ・テキストの条件は受け付けない（後続。TASK-130 の指摘 S-8）。
+        jframe(&json!({"v":1,"id":3,"method":"wait","params":{"page":page,"condition":{"kind":"text_present","text":"a"},"timeout_ms":100}})),
         // select の値は 1 件ずつ 512 バイトまで（多バイトの境界をまたぐ 512 は受理、513 は拒否）。
         jframe(&json!({"v":1,"id":4,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"select"},"action":{"kind":"select","values":[format!("ab{}", "あ".repeat(170))]}}})),
         jframe(&json!({"v":1,"id":5,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"select"},"action":{"kind":"select","values":["a", format!("abc{}", "あ".repeat(170))]}}})),
@@ -847,7 +848,7 @@ fn interactive_request_fixtures_match_host_behavior() {
     }
     assert!(seen.get("dom-snapshot") >= Some(&2), "{seen:?}");
     assert!(seen.get("act") >= Some(&10), "{seen:?}");
-    assert!(seen.get("wait") >= Some(&6), "{seen:?}");
+    assert!(seen.get("wait") >= Some(&3), "{seen:?}");
 }
 
 /// TASK-126: 操作モードのホストの hello は、fixture `hello-interactive-ok` と同じ capabilities・limits を申告する。

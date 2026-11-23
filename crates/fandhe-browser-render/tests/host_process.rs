@@ -1383,7 +1383,7 @@ fn t_renderer_interactive_act() {
 }
 
 /// `AISNAP-18`・TASK-129・MS-11: `HostRenderer::wait` は操作モードのページが無ければ `NotInteractive`。ホストの
-/// `timeout` はホストを保ったまま `Timeout`、`unsupported`（評価しない条件）は `Unsupported`、`stale` は `Stale`。
+/// `timeout` はホストを保ったまま `Timeout`、`stale` は `Stale`。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_interactive_wait() {
     use fandhe_browser_core::interactive::InteractivePageId;
@@ -1391,7 +1391,7 @@ fn t_renderer_interactive_wait() {
     let request = || {
         WaitRequest::new(
             InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
-            WaitCondition::SelectorPresent("#a".into()),
+            WaitCondition::LoadComplete,
             1000,
         )
         .unwrap()
@@ -1406,7 +1406,7 @@ fn t_renderer_interactive_wait() {
     r.load_interactive(&PageRef::new("https://example.com/a"))
         .expect("load_interactive");
     assert_eq!(r.wait(&request()).expect("wait").page().doc_seq(), 1);
-    for kind in ["timeout", "unsupported", "stale"] {
+    for kind in ["timeout", "stale"] {
         let Some((_root, r)) =
             interactive_renderer(&format!("rwait-{kind}"), &format!("iw-{kind}"))
         else {
@@ -1417,7 +1417,6 @@ fn t_renderer_interactive_wait() {
         let got = r.wait(&request());
         match kind {
             "timeout" => assert!(matches!(got, Err(RenderError::Timeout)), "{got:?}"),
-            "unsupported" => assert!(matches!(got, Err(RenderError::Unsupported)), "{got:?}"),
             _ => assert!(matches!(got, Err(RenderError::Stale)), "{got:?}"),
         }
         // 待機の失敗ではホストを破棄しない（同じページで続けられる。破棄していれば `SessionLost`）。

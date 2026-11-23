@@ -14,7 +14,7 @@ use super::{
     ErrorKind, LOAD_TIMEOUT_DEFAULT_MS, LOAD_TIMEOUT_MAX_MS, MAX_EXPECT_VALUE_BYTES,
     MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_METHOD_BYTES, MAX_NODE, MAX_REQUEST_ID,
     MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SELECTOR_BYTES, MAX_SNAPSHOT_ID_BYTES,
-    MAX_URL_BYTES, MAX_WAIT_CONDITION_BYTES, Method, PageInfo, WAIT_TIMEOUT_MAX_MS,
+    MAX_URL_BYTES, Method, PageInfo, WAIT_TIMEOUT_MAX_MS,
 };
 
 /// `load` のパラメータ。UA・ヘッダ等の識別面を持たない（`SEC-2`）。
@@ -68,18 +68,10 @@ pub(crate) struct ActParams {
     pub action: Action,
 }
 
-/// `wait` の条件（設計 §14.5）。文字列は長さだけ検証した値で、JSON の文字列リテラルにしてからスクリプトへ渡す。
-pub(crate) enum WaitCondition {
-    SelectorPresent(String),
-    SelectorAbsent(String),
-    TextPresent(String),
-    LoadComplete,
-}
-
-/// `wait` のパラメータ（設計 §14.5）。
+/// `wait` のパラメータ（設計 §14.5）。条件はいまは `{"kind":"load_complete"}` だけ（セレクタ・テキストの条件は
+/// ページの JS では評価しない。本体が伏せた写しで判定する形で後続。TASK-130 の指摘 S-8）。
 pub(crate) struct WaitParams {
     pub page: PageInfo,
-    pub condition: WaitCondition,
     pub timeout: Duration,
 }
 
@@ -301,23 +293,11 @@ fn parse_wait(p: &Map<String, Value>) -> Option<WaitParams> {
     let page = parse_page(p.get("page"))?;
     let ms = as_uint(p.get("timeout_ms")?, WAIT_TIMEOUT_MAX_MS).filter(|ms| *ms >= 1)?;
     let c = p.get("condition")?.as_object()?;
-    let text = |k: &str| bytes_in(c.get(k), 1, MAX_WAIT_CONDITION_BYTES).map(str::to_owned);
-    let condition = match c.get("kind")?.as_str()? {
-        "selector_present" if has_only_keys(c, &["kind", "selector"]) => {
-            WaitCondition::SelectorPresent(text("selector")?)
-        }
-        "selector_absent" if has_only_keys(c, &["kind", "selector"]) => {
-            WaitCondition::SelectorAbsent(text("selector")?)
-        }
-        "text_present" if has_only_keys(c, &["kind", "text"]) => {
-            WaitCondition::TextPresent(text("text")?)
-        }
-        "load_complete" if has_only_keys(c, &["kind"]) => WaitCondition::LoadComplete,
-        _ => return None,
-    };
+    if !(has_only_keys(c, &["kind"]) && c.get("kind")?.as_str()? == "load_complete") {
+        return None;
+    }
     Some(WaitParams {
         page,
-        condition,
         timeout: Duration::from_millis(ms),
     })
 }

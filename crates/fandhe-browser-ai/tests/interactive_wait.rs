@@ -55,8 +55,6 @@ struct FakeHost {
     wait_gate: Mutex<Gate>,
     acts: AtomicUsize,
     act_gate: Mutex<Gate>,
-    /// 立てると `dom_snapshot` の文書にパスワード欄（伏せる対象）を足す。
-    password: std::sync::atomic::AtomicBool,
     /// 置くと、次の `dom_snapshot` は入ったことを知らせ、解放されるまで止まる。
     dom_gate: Mutex<Gate>,
     /// 置くと、次の `dom_snapshot` はこのエラーを返す。
@@ -73,7 +71,6 @@ impl Default for FakeHost {
             wait_gate: Mutex::new(None),
             acts: AtomicUsize::new(0),
             act_gate: Mutex::new(None),
-            password: Default::default(),
             dom_gate: Mutex::new(None),
             dom_error: Mutex::new(None),
         }
@@ -124,18 +121,14 @@ impl Renderer for FakeHost {
         if let Some(e) = self.dom_error.lock().unwrap().take() {
             return Err(e);
         }
-        let (html, count) = if self.password.load(Ordering::SeqCst) {
-            (
-                HTML.replace(
-                    "</button>",
-                    r#"</button><input type="password" value="pw" data-fandhe-n="4">"#,
-                ),
-                5,
-            )
-        } else {
-            (HTML.to_owned(), 4)
-        };
-        Ok(HostDomSnapshot::new(self.page(), "https://a.example/", html, count, "snap").unwrap())
+        Ok(HostDomSnapshot::new(
+            self.page(),
+            "https://a.example/",
+            HTML.to_owned(),
+            4,
+            "snap",
+        )
+        .unwrap())
     }
     fn act(&self, _: &ActRequest) -> Result<ActOutcome, RenderError> {
         pass_gate(&self.act_gate);
@@ -211,7 +204,7 @@ fn wait_body(g: u64, condition: &str, ms: u64) -> String {
     format!(r#"{{"generation":{g},"condition":{condition},"timeout_ms":{ms}}}"#)
 }
 
-const PRESENT: &str = r##"{"type":"selector_present","selector":"#done"}"##;
+const LOAD: &str = r#"{"type":"load_complete"}"#;
 
 /// `AISNAP-18`: 待つ前に取り直し、いまの文書のページ識別子で待つ（ホスト側だけで進んだ遷移の後でも `stale` に
 /// ならない）。成功は `{"ok":true,"generation"}`。待機の後の `/ai/snapshot` は最小間隔によらず取り直す。
@@ -224,7 +217,7 @@ async fn aisnap18_wait_resyncs_and_returns_generation() {
     assert_eq!(host.snapshots(), 1);
     host.doc_seq.store(5, Ordering::SeqCst);
 
-    let res = post(&s, "/ai/wait", &wait_body(g, PRESENT, 1500)).await;
+    let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 1500)).await;
     assert_eq!(res.status, 200, "{}", String::from_utf8_lossy(&res.body));
     let v = json(&res);
     assert_eq!(
@@ -235,10 +228,7 @@ async fn aisnap18_wait_resyncs_and_returns_generation() {
     let waits = host.waits();
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].page().doc_seq(), 5);
-    assert_eq!(
-        waits[0].condition(),
-        &WaitCondition::SelectorPresent("#done".into())
-    );
+    assert_eq!(waits[0].condition(), &WaitCondition::LoadComplete);
     assert_eq!(waits[0].timeout_ms(), 1500);
 
     assert_eq!(snapshot(&s).await.status, 200);
@@ -246,20 +236,20 @@ async fn aisnap18_wait_resyncs_and_returns_generation() {
 }
 
 /// `AISNAP-18`・`AISNAP-21`: 失敗の写像（未ナビゲート・世代違い・本文の不正・時間切れ・文書の変化・ホストの喪失・
-/// 静的モード）。エラー本文に条件の文字列を出さない。
+/// 静的モード）。
 #[tokio::test]
 async fn aisnap21_wait_error_mapping() {
     let dir = TempDir::new();
     let host = Arc::new(FakeHost::default());
     let s = state(&dir, Arc::clone(&host));
-    let res = post(&s, "/ai/wait", &wait_body(1, PRESENT, 100)).await;
+    let res = post(&s, "/ai/wait", &wait_body(1, LOAD, 100)).await;
     assert_eq!(code(&res), (409, "no_navigation".into()));
 
     let g = navigate(&s).await;
     for (body, want) in [
-        (wait_body(g + 1, PRESENT, 100), (409, "stale")),
-        (wait_body(g, PRESENT, 60_001), (400, "invalid_params")),
-        // 本文の上限（8 KiB）を超える本文は複製する前に断る。
+        (wait_body(g + 1, LOAD, 100), (409, "stale")),
+        (wait_body(g, LOAD, 60_001), (400, "invalid_params")),
+        // 本文の上限（1 KiB）を超える本文は複製する前に断る。
         (
             " ".repeat(fandhe_browser_ai::wait::MAX_WAIT_BODY_BYTES + 1),
             (400, "invalid_params"),
@@ -274,7 +264,7 @@ async fn aisnap21_wait_error_mapping() {
     }
     assert!(host.waits().is_empty());
     // 受け口の検査（Origin 付き・Content-Type 違い）は本文を見る前に断る。
-    let body = wait_body(g, PRESENT, 100);
+    let body = wait_body(g, LOAD, 100);
     for (extra, ct, status) in [
         ("Origin: https://evil.example\r\n", "application/json", 403),
         ("", "text/plain", 415),
@@ -287,49 +277,42 @@ async fn aisnap21_wait_error_mapping() {
     }
     assert!(host.waits().is_empty());
 
-    let secret = r#"{"type":"text_present","text":"tok-secret"}"#;
     for (e, want) in [
         (RenderError::Timeout, (409, "timeout")),
         (RenderError::Stale, (409, "stale")),
         (RenderError::InvalidParams, (400, "invalid_params")),
-        // ホストが評価の時点で断った（伏せる対象の欄が加わった等）。
-        (RenderError::Unsupported, (409, "unsupported")),
     ] {
         *host.wait_error.lock().unwrap() = Some(e);
-        let res = post(&s, "/ai/wait", &wait_body(g, secret, 100)).await;
+        let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await;
         assert_eq!(code(&res), (want.0, want.1.into()));
-        assert!(!String::from_utf8_lossy(&res.body).contains("tok-secret"));
     }
     // 時間切れの後もページは保たれ、続けて待てる。
     assert_eq!(
-        post(&s, "/ai/wait", &wait_body(g, PRESENT, 100))
-            .await
-            .status,
+        post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await.status,
         200
     );
 
     // 待機の途中でホストがページを捨てた等の失敗（`wait_failed`）も、確定結果を無効にする。
     *host.wait_error.lock().unwrap() = Some(RenderError::ProtocolMismatch);
-    let res = post(&s, "/ai/wait", &wait_body(g, secret, 100)).await;
+    let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await;
     assert_eq!(code(&res), (502, "wait_failed".into()));
-    assert!(!String::from_utf8_lossy(&res.body).contains("tok-secret"));
     assert_eq!(code(&snapshot(&s).await), (409, "session_lost".into()));
     let g = navigate(&s).await;
 
     // ホストに現在のページが無い（`not_loaded`）: 文書の変化（`stale`）ではなくページの喪失として確定結果を無効にする。
     *host.wait_error.lock().unwrap() = Some(RenderError::PageNotLoaded);
-    let res = post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await;
+    let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await;
     assert_eq!(code(&res), (409, "session_lost".into()));
     assert_eq!(code(&snapshot(&s).await), (409, "session_lost".into()));
     let g = navigate(&s).await;
 
     // ホストが失われたら確定結果を無効にし、以後は新しい navigate まで `session_lost`。
     *host.wait_error.lock().unwrap() = Some(RenderError::SessionLost);
-    let res = post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await;
+    let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await;
     assert_eq!(code(&res), (409, "session_lost".into()));
     assert_eq!(code(&snapshot(&s).await), (409, "session_lost".into()));
     assert_eq!(
-        code(&post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await),
+        code(&post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await),
         (409, "session_lost".into())
     );
 
@@ -338,7 +321,7 @@ async fn aisnap21_wait_error_mapping() {
     let g2 = nav.begin_navigation().unwrap();
     nav.commit_navigation(g2, NavigationResult::new("https://a.example/", "<p>x</p>"))
         .unwrap();
-    let res = post(&s, "/ai/wait", &wait_body(g2.get(), PRESENT, 100)).await;
+    let res = post(&s, "/ai/wait", &wait_body(g2.get(), LOAD, 100)).await;
     assert_eq!(code(&res), (409, "not_interactive".into()));
 }
 
@@ -355,14 +338,14 @@ async fn aisnap18_busy_while_waiting() {
     *host.wait_gate.lock().unwrap() = Some((entered_tx, release_rx));
     let running = {
         let s = Arc::clone(&s);
-        let body = wait_body(g, PRESENT, 60_000);
+        let body = wait_body(g, LOAD, 60_000);
         std::thread::spawn(move || fandhe_browser_ai::wait::wait(&s, body.as_bytes()))
     };
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the operation did not reach the host");
     assert_eq!(
-        code(&post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await),
+        code(&post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await),
         (409, "busy".into())
     );
     let click = format!(r##"{{"selector":"#go","generation":{g},"action":{{"type":"click"}}}}"##);
@@ -388,7 +371,7 @@ async fn aisnap18_busy_while_waiting() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the operation did not reach the host");
     assert_eq!(
-        code(&post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await),
+        code(&post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await),
         (409, "busy".into())
     );
     release_tx.send(()).unwrap();
@@ -409,7 +392,7 @@ async fn aisnap18_wait_superseded_by_navigation_is_stale() {
     *host.wait_gate.lock().unwrap() = Some((entered_tx, release_rx));
     let running = {
         let s = Arc::clone(&s);
-        let body = wait_body(g, PRESENT, 60_000);
+        let body = wait_body(g, LOAD, 60_000);
         std::thread::spawn(move || fandhe_browser_ai::wait::wait(&s, body.as_bytes()))
     };
     entered_rx
@@ -433,7 +416,7 @@ async fn aisnap18_wait_superseded_by_navigation_is_stale() {
     let waits = host.waits().len();
     let running = {
         let s = Arc::clone(&s);
-        let body = wait_body(g, PRESENT, 60_000);
+        let body = wait_body(g, LOAD, 60_000);
         std::thread::spawn(move || fandhe_browser_ai::wait::wait(&s, body.as_bytes()))
     };
     entered_rx
@@ -455,7 +438,7 @@ async fn aisnap18_wait_superseded_by_navigation_is_stale() {
     *host.wait_error.lock().unwrap() = Some(RenderError::Timeout);
     let running = {
         let s = Arc::clone(&s);
-        let body = wait_body(g, PRESENT, 60_000);
+        let body = wait_body(g, LOAD, 60_000);
         std::thread::spawn(move || fandhe_browser_ai::wait::wait(&s, body.as_bytes()))
     };
     entered_rx
@@ -507,46 +490,4 @@ async fn aisnap18_presync_is_pinned_to_requested_generation() {
     );
     assert_eq!(host.snapshots(), before, "did not re-sync");
     assert_eq!(snapshot(&s).await.status, 200, "latest page stays valid");
-}
-
-/// `AISNAP-18`・TASK-130 の指摘 S-8・MS-11（2026-11-21 の利用者の判断）: 伏せる対象の入力欄がある文書、または全部伏せた
-/// 世代では、`load_complete` 以外の条件を `unsupported`（409）で断り、ホストへ送らない（2026-11-22 の判断）。
-#[tokio::test]
-async fn s8_selector_conditions_are_refused_on_pages_with_redacted_fields() {
-    let dir = TempDir::new();
-    let host = Arc::new(FakeHost::default());
-    host.password.store(true, Ordering::SeqCst);
-    let s = state(&dir, Arc::clone(&host));
-    let g = navigate(&s).await;
-    for cond in [
-        PRESENT,
-        r##"{"type":"selector_absent","selector":"#done"}"##,
-        r#"{"type":"text_present","text":"Go"}"#,
-    ] {
-        let res = post(&s, "/ai/wait", &wait_body(g, cond, 100)).await;
-        assert_eq!(code(&res), (409, "unsupported".into()), "{cond}");
-    }
-    assert!(host.waits().is_empty());
-    let res = post(
-        &s,
-        "/ai/wait",
-        &wait_body(g, r#"{"type":"load_complete"}"#, 100),
-    )
-    .await;
-    assert_eq!(res.status, 200);
-
-    // 伏せる対象の欄が無い文書でも、全部伏せた世代（`sensitive` の入力の後）では断る。
-    host.password.store(false, Ordering::SeqCst);
-    let g = navigate(&s).await;
-    assert_eq!(
-        post(&s, "/ai/wait", &wait_body(g, PRESENT, 100))
-            .await
-            .status,
-        200
-    );
-    let nav = s.app().navigation();
-    nav.mark_redact_all(nav.latest_with_generation().unwrap().0)
-        .unwrap();
-    let res = post(&s, "/ai/wait", &wait_body(g, PRESENT, 100)).await;
-    assert_eq!(code(&res), (409, "unsupported".into()));
 }

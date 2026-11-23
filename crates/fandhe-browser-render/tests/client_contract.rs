@@ -561,23 +561,6 @@ fn render10_interactive_requests_match_fixtures() {
             ),
         ),
         (
-            "request-wait-selector-ok",
-            Request::Wait(
-                WaitParams::new(
-                    page(),
-                    WaitCondition::SelectorPresent("#result".into()),
-                    5000,
-                )
-                .unwrap(),
-            ),
-        ),
-        (
-            "request-wait-text-ok",
-            Request::Wait(
-                WaitParams::new(page(), WaitCondition::TextPresent("Done".into()), 5000).unwrap(),
-            ),
-        ),
-        (
             "request-wait-load-complete-ok",
             Request::Wait(WaitParams::new(page(), WaitCondition::LoadComplete, 60000).unwrap()),
         ),
@@ -594,22 +577,14 @@ fn render10_interactive_requests_match_fixtures() {
 #[test]
 fn render10_interactive_invalid_requests_cannot_be_built() {
     use fandhe_browser_render::protocol::{
-        ActExpect, Action, MAX_FILL_TEXT_BYTES, MAX_SELECT_VALUES, MAX_WAIT_CONDITION_BYTES,
-        PageInfo, WaitCondition, WaitParams,
+        ActExpect, Action, MAX_FILL_TEXT_BYTES, MAX_SELECT_VALUES, PageInfo, WaitCondition,
+        WaitParams,
     };
     let page = PageInfo::new("s", 1).unwrap();
     assert!(Action::fill(&"a".repeat(MAX_FILL_TEXT_BYTES + 1), false).is_err());
     assert!(Action::select(&vec!["v"; MAX_SELECT_VALUES + 1]).is_err());
     assert!(ActExpect::new("").is_err());
-    assert!(WaitParams::new(page.clone(), WaitCondition::LoadComplete, 60001).is_err());
-    assert!(
-        WaitParams::new(
-            page,
-            WaitCondition::SelectorAbsent("a".repeat(MAX_WAIT_CONDITION_BYTES + 1)),
-            1000
-        )
-        .is_err()
-    );
+    assert!(WaitParams::new(page, WaitCondition::LoadComplete, 60001).is_err());
 }
 
 /// TASK-123: `interactive/` の応答・hello の fixture をクライアントが期待どおりに読む（valid は受理、

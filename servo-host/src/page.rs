@@ -38,7 +38,7 @@ use servo::{
 use servo_base::generic_channel::{TryReceiveError, channel, oneshot};
 use servo_base::id::BrowsingContextId;
 
-use crate::act::{self, ConditionOutcome, ExpectOutcome};
+use crate::act::{self, ExpectOutcome};
 use crate::engine::VIEWPORT;
 
 use crate::dom;
@@ -49,7 +49,7 @@ use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
     DomSnapshotResult, ErrorKind, Handler, HandlerError, LoadParams, LoadResult, MAX_URL_BYTES,
     Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams, VisibilityResult,
-    WaitCondition, WaitParams, WaitResult, is_valid_url,
+    WaitParams, WaitResult, is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -653,106 +653,37 @@ impl Handler for ServoHandler {
         })
     }
 
-    /// 条件の成立を待つ（`AISNAP-18`・TASK-126。設計 §14.5）。
+    /// 読み込みの完了を待つ（`AISNAP-18`・TASK-126。設計 §14.5）。
     ///
-    /// 成立すれば `page`、`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。待機中に文書が
-    /// 変わったら `stale`（`load_complete` を除く）。セレクタの構文が不正なら `invalid_params`。
+    /// 完了すれば `page`（待機中の遷移を許す）、`timeout_ms` までに完了しなければ `timeout`（ホストは破棄しない）。
+    /// スタブ: 条件は `load_complete` だけ。セレクタ・テキストの条件はページの JS では評価せず、本体が伏せた写しで
+    /// 判定する形で後続に足す（ページが判定を差し替えうるため。TASK-130 の指摘 S-8）。
     fn wait(&mut self, p: &WaitParams) -> Result<WaitResult, HandlerError> {
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
-        let start = self.doc_seq.get();
-        if p.page.session != self.session || p.page.doc_seq != start {
+        if p.page.session != self.session || p.page.doc_seq != self.doc_seq.get() {
             return Err(HandlerError(ErrorKind::Stale));
         }
         let deadline = Instant::now() + p.timeout;
-        let script = act::condition_script(&p.condition);
+        // 完了を観測した時刻は、直前のイベント処理の直後（状態はイベント処理でだけ変わる。休止の後ではない）。
+        let mut observed = Instant::now();
         loop {
             if page.delegate.crashed.get() {
                 self.page = None;
                 return Err(HandlerError(ErrorKind::LoadFailed));
             }
-            // 待ちの間に文書が変わっていたら、遷移先へ次の評価を送らずに `stale`（`load_complete` を除く）。
-            if script.is_some() && self.doc_seq.get() != start {
-                return Err(HandlerError(ErrorKind::Stale));
-            }
-            let mut refusal = None;
-            let met = match &script {
-                None => page.webview.load_status() == LoadStatus::Complete,
-                Some(s) => {
-                    let until = deadline.min(Instant::now() + layout::QUERY_TIMEOUT);
-                    match page.evaluate(engine, s.clone(), until) {
-                        Ok(v) => match act::parse_condition(&v) {
-                            ConditionOutcome::Met => true,
-                            ConditionOutcome::NotYet => false,
-                            ConditionOutcome::Invalid => {
-                                refusal = Some(ErrorKind::InvalidParams);
-                                false
-                            }
-                            ConditionOutcome::Refused => {
-                                refusal = Some(ErrorKind::Unsupported);
-                                false
-                            }
-                        },
-                        // 文書の入れ替えの途中は評価できないことがある。文書番号の検査に任せる。
-                        Err(PageError::DocumentGone | PageError::Script) => false,
-                        Err(PageError::Timeout) => false,
-                        Err(e) => {
-                            if e == PageError::Crashed {
-                                self.page = None;
-                            }
-                            return Err(HandlerError(e.kind()));
-                        }
-                    }
-                }
-            };
-            // 文書が変わったことは、評価の結果（構文の誤り・断り）より先に返す（契約の `stale`）。
-            if !matches!(p.condition, WaitCondition::LoadComplete) && self.doc_seq.get() != start {
-                return Err(HandlerError(ErrorKind::Stale));
-            }
-            // 上限時間を過ぎてから届いた評価の結果（成立・断り・構文の誤り）は採らず `timeout`（期限をまたいだ評価・
-            // イベントループの処理）。
-            if Instant::now() > deadline {
-                return Err(HandlerError(ErrorKind::Timeout));
-            }
-            if let Some(kind) = refusal {
-                return Err(HandlerError(kind));
-            }
-            if met {
+            if observed <= deadline && page.webview.load_status() == LoadStatus::Complete {
                 return Ok(WaitResult {
                     page: self.page_info(),
                 });
             }
-            let until = (Instant::now() + WAIT_POLL).min(deadline);
-            while Instant::now() < until {
-                engine.servo().spin_event_loop();
-                // `load_complete` は、イベントを処理した直後の時刻が期限内のときに完了を見たら成功にする（観測の時刻は
-                // 評価の結果と同じく処理の直後で判定する。期限をまたいだ処理で見えた完了は採らない）。
-                if script.is_none()
-                    && Instant::now() <= deadline
-                    && !page.delegate.crashed.get()
-                    && page.webview.load_status() == LoadStatus::Complete
-                {
-                    return Ok(WaitResult {
-                        page: self.page_info(),
-                    });
-                }
-                std::thread::sleep(rest(until));
-            }
-            // 期限まで待ち切ったら、次の評価を投入せずに終える。待ちの間に届いたクラッシュは `load_failed`（ページを
-            // 捨てる）、文書の変化は `stale` を先に返す。
-            if Instant::now() >= deadline {
-                if page.delegate.crashed.get() {
-                    self.page = None;
-                    return Err(HandlerError(ErrorKind::LoadFailed));
-                }
-                if !matches!(p.condition, WaitCondition::LoadComplete)
-                    && self.doc_seq.get() != start
-                {
-                    return Err(HandlerError(ErrorKind::Stale));
-                }
+            if observed >= deadline {
                 return Err(HandlerError(ErrorKind::Timeout));
             }
+            std::thread::sleep(rest(deadline));
+            engine.servo().spin_event_loop();
+            observed = Instant::now();
         }
     }
 
@@ -803,8 +734,6 @@ impl Handler for ServoHandler {
     }
 }
 
-/// 待機の間にイベントループを回す間隔（`wait` の条件を調べ直す間隔でもある）。
-const WAIT_POLL: Duration = Duration::from_millis(50);
 /// 入力イベントの処理が済んでから、遷移の要求の通知を受け取るために回す時間。
 const ACT_SETTLE: Duration = Duration::from_millis(100);
 /// 遷移の要求を許可した後、新しい文書の読み込みの開始を待つ上限。`act` は読み込みを待たない（設計 §14.6）ため

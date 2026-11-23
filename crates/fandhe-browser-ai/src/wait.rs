@@ -7,13 +7,10 @@
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
 //!
-//! - 本文は `{"generation": <整数>, "condition": {...}, "timeout_ms": <整数>}`。`condition` は
-//!   `{"type": "selector_present" | "selector_absent", "selector": <文字列>}`・`{"type": "text_present", "text": <文字列>}`・
-//!   `{"type": "load_complete"}`（`/ai/act` の `action` と同じく `type` で選ぶ）
+//! - 本文は `{"generation": <整数>, "condition": {"type": "load_complete"}, "timeout_ms": <整数>}`（条件は
+//!   `/ai/act` の `action` と同じく `type` で選ぶ。後続の条件を足せる形）
 //! - 成功応答は `{"ok": true, "generation"}`。上限時間までに成立しなければ `timeout`（409。状態によるものと同じ扱い。
 //!   ホストは保つ）、取り直し・ホストへの待機の失敗は `wait_failed`（502）
-//! - 伏せる対象の入力欄がある文書・全部伏せた世代では、`load_complete` 以外の条件を `unsupported`（409）で断る
-//!   （TASK-130 の指摘 S-8。2026-11-22 の利用者の判断）
 //! - 待つ前に DOM を取り直す（最小間隔によらない）。直前の `/ai/act` で遷移していても、いまの文書から待てるようにするため
 //!   （ホストは要求の文書番号が現在と違えば `stale` で断る）
 //!
@@ -24,6 +21,10 @@
 //!
 //! # 既知の制約
 //!
+//! - スタブ: 条件は `load_complete` だけ。セレクタ・テキストの条件（`AISNAP-18` の残り）は、ページの JS の外で
+//!   伏せた写しに対して判定する形で後続に足す（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や
+//!   条件の文字列に触れうるため。TASK-130 の指摘 S-8。#1652）
+//!
 //! - 待機中の `/ai/navigate` は `busy` にならず、描画層のゲートで待機の終わりまで待つ（最大で上限時間と応答待ちの余裕）。
 //!   その間に古いページで条件が成立しても、世代が進んでいれば `stale` で返す
 //! - 要求が固定するのはナビゲーション世代だけ（`/ai/act` と同じ）。待機の開始の文書は直前の取り直しで決まる
@@ -32,18 +33,15 @@ use std::fmt;
 use std::sync::TryLockError;
 
 use fandhe_browser_core::NavigationGeneration;
-use fandhe_browser_core::interactive::has_redaction_target;
-use fandhe_browser_core::render::{
-    MAX_WAIT_CONDITION_BYTES, MAX_WAIT_TIMEOUT_MS, RenderError, WaitCondition, WaitRequest,
-};
+use fandhe_browser_core::render::{MAX_WAIT_TIMEOUT_MS, RenderError, WaitCondition, WaitRequest};
 use serde_json::{Map, Value};
 
 use crate::act::{ActError, check_current};
 use crate::interactive::sync_interactive_now_at;
 use crate::plugin_api::AiState;
 
-/// 本文の上限（バイト）。条件の文字列（1024 バイト。JSON のエスケープで最大 6 倍）に余裕を足す。
-pub const MAX_WAIT_BODY_BYTES: usize = 8 * 1024;
+/// 本文の上限（バイト）。
+pub const MAX_WAIT_BODY_BYTES: usize = 1024;
 
 /// 待機の成功結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +62,7 @@ impl WaitOk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WaitError {
-    /// 本文の不正（JSON・未知のキー・型・長さ・上限時間の範囲・ホストが解釈できないセレクタ）。
+    /// 本文の不正（JSON・未知のキー・型・上限時間の範囲・未知の条件）。
     InvalidParams,
     /// 別の待機・操作の実行中。
     Busy,
@@ -76,9 +74,6 @@ pub enum WaitError {
     Stale,
     /// 上限時間までに条件が成立しなかった（ホストは保つ）。
     Timeout,
-    /// このページでは使えない条件（伏せる対象の入力欄がある文書・全部伏せた世代での `load_complete` 以外の条件。
-    /// TASK-130 の指摘 S-8。2026-11-22 の利用者の判断）。
-    Unsupported,
     /// 描画層が無効。
     RenderingDisabled,
     /// ホストが破棄・再起動された（新しい navigate まで戻らない）。
@@ -99,7 +94,6 @@ impl WaitError {
             Self::NotInteractive => (409, "not_interactive"),
             Self::Stale => (409, "stale"),
             Self::Timeout => (409, "timeout"),
-            Self::Unsupported => (409, "unsupported"),
             Self::RenderingDisabled => (409, "rendering_disabled"),
             Self::SessionLost => (409, "session_lost"),
             Self::Unavailable => (409, "interactive_unavailable"),
@@ -111,8 +105,6 @@ impl WaitError {
         match e {
             RenderError::Stale | RenderError::PageNotLoaded => Self::Stale,
             RenderError::Timeout => Self::Timeout,
-            // ホストが評価の時点で伏せる対象の欄を見つけて断った（S-8）。
-            RenderError::Unsupported => Self::Unsupported,
             RenderError::InvalidParams => Self::InvalidParams,
             RenderError::SessionLost => Self::SessionLost,
             RenderError::RenderingDisabled => Self::RenderingDisabled,
@@ -146,7 +138,6 @@ impl fmt::Display for WaitError {
             Self::NotInteractive => "page is not in interactive mode",
             Self::Stale => "page changed since the snapshot",
             Self::Timeout => "condition was not met within the timeout",
-            Self::Unsupported => "condition is not supported on this page",
             Self::RenderingDisabled => "rendering is disabled",
             Self::SessionLost => "rendering host session was lost",
             Self::Unavailable => "page does not meet interactive mode requirements",
@@ -157,7 +148,7 @@ impl fmt::Display for WaitError {
 
 impl std::error::Error for WaitError {}
 
-/// 本文を検査した結果。`Debug` は条件の文字列を出さない（[`WaitCondition`] の `Debug`）。
+/// 本文を検査した結果。
 #[derive(Debug, PartialEq, Eq)]
 struct Request {
     generation: u64,
@@ -187,18 +178,7 @@ fn parse(body: &[u8]) -> Result<Request, WaitError> {
         .get("condition")
         .and_then(Value::as_object)
         .ok_or(WaitError::InvalidParams)?;
-    let text = |key: &str| -> Result<String, WaitError> {
-        only_keys(c, &["type", key])?;
-        c.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= MAX_WAIT_CONDITION_BYTES)
-            .map(str::to_owned)
-            .ok_or(WaitError::InvalidParams)
-    };
     let condition = match c.get("type").and_then(Value::as_str) {
-        Some("selector_present") => WaitCondition::SelectorPresent(text("selector")?),
-        Some("selector_absent") => WaitCondition::SelectorAbsent(text("selector")?),
-        Some("text_present") => WaitCondition::TextPresent(text("text")?),
         Some("load_complete") => {
             only_keys(c, &["type"])?;
             WaitCondition::LoadComplete
@@ -245,13 +225,6 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
         return Err(WaitError::Stale);
     }
     let doc = latest.interactive().ok_or(WaitError::Stale)?;
-    // 伏せる対象の入力欄がある文書・全部伏せた世代では、ホストの生の DOM で評価する条件を断る（`AISNAP-18`・
-    // TASK-130 の指摘 S-8・2026-11-22 の利用者の判断。`load_complete` だけ通す）。
-    if !matches!(request.condition, WaitCondition::LoadComplete)
-        && (nav.redacts_all(generation) || has_redaction_target(doc))
-    {
-        return Err(WaitError::Unsupported);
-    }
     let req = WaitRequest::new(doc.page().clone(), request.condition, request.timeout_ms)
         .map_err(|e| WaitError::from_render(&e))?;
     let out = app.wait(generation, &req).map_err(|e| {
@@ -294,20 +267,10 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
 mod tests {
     use super::*;
 
-    /// `AISNAP-18`: 本文の検査。条件は `type` で選び、文字列は 1〜1024 バイト、上限時間は 1〜60,000 ms で必須。
+    /// `AISNAP-18`: 本文の検査。条件は `type` で選び（いまは `load_complete` だけ）、上限時間は 1〜60,000 ms で必須。
     #[test]
     fn aisnap18_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
-        assert_eq!(
-            p(
-                r##"{"generation":2,"condition":{"type":"selector_present","selector":"#a"},"timeout_ms":500}"##
-            ),
-            Ok(Request {
-                generation: 2,
-                condition: WaitCondition::SelectorPresent("#a".into()),
-                timeout_ms: 500
-            })
-        );
         assert_eq!(
             p(r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":60000}"#),
             Ok(Request {
@@ -316,44 +279,26 @@ mod tests {
                 timeout_ms: 60_000
             })
         );
-        assert_eq!(
-            p(r#"{"generation":1,"condition":{"type":"text_present","text":"done"},"timeout_ms":1}"#)
-                .map(|r| r.condition),
-            Ok(WaitCondition::TextPresent("done".into()))
+        assert!(
+            p(r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":1}"#).is_ok()
         );
-        assert_eq!(
-            p(r#"{"generation":1,"condition":{"type":"selector_absent","selector":".x"},"timeout_ms":1}"#)
-                .map(|r| r.condition),
-            Ok(WaitCondition::SelectorAbsent(".x".into()))
-        );
-        let at_limit = format!("a{}", "あ".repeat(341));
-        let with_text = |t: &str| {
-            format!(
-                r#"{{"generation":1,"condition":{{"type":"text_present","text":"{t}"}},"timeout_ms":1}}"#
-            )
-        };
-        assert!(p(&with_text(&at_limit)).is_ok());
         for body in [
-            with_text(&format!("{at_limit}a")),
-            with_text(""),
-            r#"{"generation":1,"condition":{"type":"load_complete"}}"#.into(),
-            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":0}"#.into(),
-            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":60001}"#.into(),
-            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":1.5}"#.into(),
-            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":4294967297}"#
-                .into(),
-            r#"{"condition":{"type":"load_complete"},"timeout_ms":1}"#.into(),
-            r#"{"generation":-1,"condition":{"type":"load_complete"},"timeout_ms":1}"#.into(),
-            r#"{"generation":1,"condition":{"type":"load_complete","selector":"a"},"timeout_ms":1}"#
-                .into(),
-            r#"{"generation":1,"condition":{"type":"selector_present","text":"a"},"timeout_ms":1}"#
-                .into(),
-            r#"{"generation":1,"condition":{"type":"ref_present","ref":"e1"},"timeout_ms":1}"#
-                .into(),
-            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":1,"x":1}"#.into(),
-            "[]".into(),
+            r#"{"generation":1,"condition":{"type":"load_complete"}}"#,
+            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":0}"#,
+            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":60001}"#,
+            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":1.5}"#,
+            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":4294967297}"#,
+            r#"{"condition":{"type":"load_complete"},"timeout_ms":1}"#,
+            r#"{"generation":-1,"condition":{"type":"load_complete"},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"load_complete","selector":"a"},"timeout_ms":1}"#,
+            // セレクタ・テキストの条件は後続（いまは未知の条件と同じく断る）。
+            r##"{"generation":1,"condition":{"type":"selector_present","selector":"#a"},"timeout_ms":1}"##,
+            r#"{"generation":1,"condition":{"type":"text_present","text":"a"},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"ref_present","ref":"e1"},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":1,"x":1}"#,
+            "[]",
         ] {
-            assert_eq!(p(&body), Err(WaitError::InvalidParams), "{body}");
+            assert_eq!(p(body), Err(WaitError::InvalidParams), "{body}");
         }
         assert_eq!(
             p(&"x".repeat(MAX_WAIT_BODY_BYTES + 1)),
@@ -370,7 +315,6 @@ mod tests {
         assert_eq!(Failed.status_and_code(), (502, "wait_failed"));
         for e in [
             Busy,
-            Unsupported,
             NoNavigation,
             NotInteractive,
             Stale,

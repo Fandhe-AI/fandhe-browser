@@ -510,12 +510,8 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`・TASK-129・MS-11）
 
-- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` は `selector_present`・`selector_absent`（`selector`）、`text_present`（`text`）、`load_complete` のどれか
-- `selector` と `text` には同じ検証（1〜1024 バイト）をかけ、ホストは `serde_json` で JSON の文字列リテラルにしてから固定のスクリプトへ渡す（連結しない）
-- 成立すれば `page` を返す。`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。期限を過ぎてから届いた評価の結果は採らずに `timeout`。期限の判定は、評価の結果・読み込みの完了を観測したイベントループの処理の直後の時刻で行う（ポーリングの休止は残り時間までに切り詰め、結果が届いたら休止しない。`AISNAP-18` は `timeout_ms` までに成立しなければ `timeout` と定め、それより細かい境目は定めていない）。待機中に `doc_seq` が変わったら `stale`（`load_complete` を除く。遷移先へ次の評価を送らない）
-- `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない）
-- 伏せる対象の入力欄がある文書では、`load_complete` 以外の条件を評価せずに `unsupported` を返す。ホストは評価のたびに確かめる（待機中に欄が増えた場合も断る）。本体も、直前の取り直しの写しに伏せる対象がある文書と、すべての入力値を伏せた世代では、ホストへ送らずに `unsupported` を返す（`AISNAP-18`・TASK-130・#1636）
-- `text_present` は、`body` の文字が §14.6 の上限を超える文書では `unsupported` を返す
+- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130 の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`
+- 読み込みが完了すれば `page` を返す（待機中の遷移を許す）。`timeout_ms` までに完了しなければ `timeout`（ホストは破棄しない）。期限の判定は、読み込みの完了を観測したイベントループの処理の直後の時刻で行う（ポーリングの休止は残り時間までに切り詰める。期限をまたいだ処理で見えた完了は採らない。`AISNAP-18` は `timeout_ms` までに成立しなければ `timeout` と定め、それより細かい境目は定めていない）
 - 同時に待てるのは 1 件（`max_in_flight` が 1）。待機中の他の要求を `busy` で返すのは本体（`AISNAP-18`）
 
 ### 14.6 上限・時間切れ・メモリ（確定条件 4〜6）
@@ -529,9 +525,6 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | `wait` の上限時間 | 最大 60 秒 | spec `AISNAP-18`（`load` の上限と同じ） |
 | `fill` の `text` | 8192 バイト | 要求フレーム 64 KiB に収める。release ビルド（macOS arm64）で 8192 バイトの ASCII は 4.1 秒、2730 文字の「あ」（8190 バイト）は 2.0〜2.1 秒で `act` の期限内に入る（#1592）。ASCII では 2000 文字 0.69 秒・4000 文字 1.35 秒・8192 文字 4.1 秒で、文字数に対して線形より速く伸びた。debug ビルドでは ASCII 4000 文字で期限に届く |
 | `select` の `values` | 32 件・各 512 バイト | 同上（通常は封筒を含めて 64 KiB に収まる。制御文字が多く符号化後に 64 KiB を超える要求は、本体が送らずに `invalid_params` にする） |
-| `wait` の条件の文字列 | 1024 バイト | spec `AISNAP-18` |
-| `wait` の判定の走査 | ノード 1,000,000・要素 200,000 | 要素は `dom_snapshot` の要素数の上限と同じ。超えたら `unsupported` |
-| `text_present` の本文 | テキストノードの長さの合計 524,288（UTF-16 のコード単位） | `innerText` の展開（大文字化で最大 3 倍・区切りの改行）を見込んで、生成する文字列が 8 MiB に収まる値。表示されない `script`・`style`・`noscript` の文字は数えない（`body` が描画されていなければ数える）。超えたら `unsupported` |
 | 読み取り契機の同期の最小間隔 | 1 秒 | 直前の同期から 1 秒未満で、その間に `act`・`wait` が無ければ取り直さない（TASK-125） |
 
 - 時間切れでの破棄（確定条件 6・`AISNAP-17`）: `dom_snapshot` と `act` は、本体が上の時間に 5 秒の余裕を足した期限で待ち、過ぎたらホストを破棄して `session_lost` を返す。ホストは `act` の時間（10 秒）を過ぎたら `timeout` を返し、本体は `act` の `timeout` もホストの破棄と `session_lost` にする（TASK-123・TASK-126）。`dom_snapshot` はホスト側の 30 秒の期限でも `timeout` を返し、本体は同じく破棄する（TASK-122）。破棄の後は自動で読み直さない（§14.2）
@@ -546,11 +539,11 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | `stale` | ホスト | `page` が現在と違う、`snapshot` が最新の取得でない・取得の後に文書が変わった、番号が範囲外、番号の要素が消えた、照合値の不一致、待機中に文書が変わった |
 | `not_actionable` | ホスト | §14.4 |
 | `too_large` | ホスト | §14.3 の上限超過（切り詰めない） |
-| `unsupported` | ホスト | 未対応のメソッド、新しいウィンドウ・ファイル選択・ダウンロード、主フレームの `navigator.webdriver` が `true` でない文書（§14.3）、`wait` の条件を評価しない文書（§14.5。伏せる対象の入力欄がある・走査や本文が上限を超える） |
+| `unsupported` | ホスト | 未対応のメソッド、新しいウィンドウ・ファイル選択・ダウンロード、主フレームの `navigator.webdriver` が `true` でない文書（§14.3） |
 | `timeout` | ホスト | `wait`、`dom_snapshot`・`act` の時間切れ（`dom_snapshot`・`act` では本体がホストを破棄して `session_lost` にする） |
 | `session_lost`・`busy` | 本体（render） | ホストの破棄・再起動の後、同時実行の超過 |
 | `not_interactive`・`rendering_disabled`・`interactive_unavailable` | 本体（ai） | `AISNAP-21` |
-| `timeout`・`unsupported`（409）・`wait_failed`（502） | 本体（ai） | `/ai/wait` の時間切れ・評価しない条件（§14.5）・それ以外の失敗。`wait_failed` とホストの喪失では確定結果を無効にする。待機の間に新しい navigate が始まっていたら、成否によらず `stale`（`AISNAP-18`・TASK-129・MS-11） |
+| `timeout`・`wait_failed`（502） | 本体（ai） | `/ai/wait` の時間切れ・それ以外の失敗。`wait_failed` とホストの喪失では確定結果を無効にする。待機の間に新しい navigate が始まっていたら、成否によらず `stale`（`AISNAP-18`・TASK-129・MS-11） |
 | `stale`・`sync_failed`（409・502） | 本体（ai） | `/ai/snapshot` の同期の失敗。`stale` は同期の途中で新しい navigate が始まった、`sync_failed` はそれ以外の取得・検査の失敗。`stale` 以外では確定結果を無効にする（`AISNAP-20`。2026-11-19 のオーナー判断・TASK-125） |
 
 - ホストが返す kind はスキーマの `Error.kind` に足した。本体側の kind はホストとの間を流れないため、スキーマに載せない

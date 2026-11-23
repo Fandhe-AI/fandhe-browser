@@ -101,34 +101,16 @@ pub trait Renderer: Send + Sync {
 /// 待機の上限時間の最大（ミリ秒。ホストの `wait_timeout_max_ms` と同じ。`AISNAP-18`・TASK-129・MS-11）。
 pub const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
 
-/// 待機の条件の文字列（セレクタ・テキスト）の上限（バイト。ホストの `wait_condition_bytes` と同じ。`AISNAP-18`・
-/// TASK-129・MS-11）。
-pub const MAX_WAIT_CONDITION_BYTES: usize = 1024;
-
-/// 待機の条件（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。`ref` での待機は後続。`Debug` は文字列を出さない。
-#[derive(Clone, PartialEq, Eq)]
+/// 待機の条件（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。
+///
+/// スタブ: いまは `load_complete` だけ。セレクタ・テキストの条件（`AISNAP-18` の残り）は、ページの JS の外で、本体が
+/// 伏せた写しに対して判定する形で後続に足す（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や
+/// 条件の文字列に触れうるため。#1652）。`ref` での待機も後続。
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WaitCondition {
-    /// セレクタに一致する要素が現れる。
-    SelectorPresent(String),
-    /// セレクタに一致する要素が無くなる。
-    SelectorAbsent(String),
-    /// 文書のテキストに文字列が現れる。
-    TextPresent(String),
     /// 読み込みが終わる（待機中の文書の入れ替わりを失敗にしない）。
     LoadComplete,
-}
-
-impl std::fmt::Debug for WaitCondition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (name, len) = match self {
-            Self::SelectorPresent(s) => ("SelectorPresent", s.len()),
-            Self::SelectorAbsent(s) => ("SelectorAbsent", s.len()),
-            Self::TextPresent(s) => ("TextPresent", s.len()),
-            Self::LoadComplete => return f.write_str("LoadComplete"),
-        };
-        f.debug_struct(name).field("len", &len).finish()
-    }
 }
 
 /// 待機の要求（`AISNAP-18`）。ページ識別子は直前に取り直した文書のもの。
@@ -141,21 +123,13 @@ pub struct WaitRequest {
 }
 
 impl WaitRequest {
-    /// 作る。上限時間は 1〜[`MAX_WAIT_TIMEOUT_MS`]、条件の文字列は 1〜[`MAX_WAIT_CONDITION_BYTES`] バイト
-    /// （外れれば [`RenderError::InvalidParams`]）。
+    /// 作る。上限時間は 1〜[`MAX_WAIT_TIMEOUT_MS`]（外れれば [`RenderError::InvalidParams`]）。
     pub fn new(
         page: InteractivePageId,
         condition: WaitCondition,
         timeout_ms: u32,
     ) -> Result<Self, RenderError> {
         if timeout_ms == 0 || timeout_ms > MAX_WAIT_TIMEOUT_MS {
-            return Err(RenderError::InvalidParams);
-        }
-        if let WaitCondition::SelectorPresent(s)
-        | WaitCondition::SelectorAbsent(s)
-        | WaitCondition::TextPresent(s) = &condition
-            && (s.is_empty() || s.len() > MAX_WAIT_CONDITION_BYTES)
-        {
             return Err(RenderError::InvalidParams);
         }
         Ok(Self {
@@ -982,8 +956,7 @@ mod tests {
         assert_eq!(format!("{:?}", RenderError::Unsupported), "Unsupported");
     }
 
-    /// AISNAP-18・TASK-129: 待機の要求の検査。上限時間は 1〜60,000 ms、条件の文字列は 1〜1024 バイト（多バイトは
-    /// バイトで数える）。`Debug` は条件の文字列を出さない。
+    /// AISNAP-18・TASK-129: 待機の要求の検査。上限時間は 1〜60,000 ms。
     #[test]
     fn aisnap18_wait_request_validation() {
         let page = || InteractivePageId::new("s", 1).unwrap();
@@ -996,24 +969,6 @@ mod tests {
                 Err(RenderError::InvalidParams)
             ));
         }
-        // 3 バイトの文字 341 個と 1 バイトで 1024 バイト（受理）、もう 1 バイトで超過。
-        let at_limit = format!("a{}", "あ".repeat(341));
-        assert_eq!(at_limit.len(), MAX_WAIT_CONDITION_BYTES);
-        for make in [
-            WaitCondition::SelectorPresent as fn(String) -> WaitCondition,
-            WaitCondition::SelectorAbsent,
-            WaitCondition::TextPresent,
-        ] {
-            assert!(req(make(at_limit.clone()), 100).is_ok());
-            for bad in [String::new(), format!("{at_limit}a")] {
-                assert!(matches!(
-                    req(make(bad), 100),
-                    Err(RenderError::InvalidParams)
-                ));
-            }
-        }
-        let r = req(WaitCondition::TextPresent("hunter2".into()), 100).unwrap();
-        assert!(!format!("{r:?}").contains("hunter2"), "{r:?}");
     }
 
     /// AISNAP-17・TASK-128: 操作の要求の検査。`fill` の文字列の上限、照合値の長さ（超えた値は送らない）、

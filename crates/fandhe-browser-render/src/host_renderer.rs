@@ -476,17 +476,12 @@ impl Renderer for HostRenderer {
 }
 
 /// 待機の成功応答のページが要求と合うかを確かめる（`AISNAP-18`・TASK-129・MS-11）。セッションは常に同じ、文書番号は
-/// `load_complete` 以外では同じ（ホストは文書が変わったら `stale` を返す契約）、`load_complete` では要求以上。違えば応答の
-/// 不正。
+/// 要求以上（`load_complete` は待機中の遷移を許す）。違えば応答の不正。条件を足すときは、文書の変化を `stale` に
+/// する条件では同じ文書番号を求めること。
 fn check_wait_page(request: &WaitRequest, got: &InteractivePageId) -> Result<(), RenderError> {
     let want = request.page();
-    // 文書番号は単調に増える。`load_complete` は待機中の遷移を許すが、要求より古い文書の応答は契約違反。
-    let same_doc = if matches!(request.condition(), CoreWaitCondition::LoadComplete) {
-        got.doc_seq() >= want.doc_seq()
-    } else {
-        got.doc_seq() == want.doc_seq()
-    };
-    if got.session() == want.session() && same_doc {
+    // 文書番号は単調に増える。要求より古い文書の応答は契約違反。
+    if got.session() == want.session() && got.doc_seq() >= want.doc_seq() {
         Ok(())
     } else {
         Err(RenderError::ProtocolMismatch)
@@ -494,15 +489,12 @@ fn check_wait_page(request: &WaitRequest, got: &InteractivePageId) -> Result<(),
 }
 
 /// core の待機の要求をプロトコルの `wait` のパラメータにする。検査に通らなければ [`RenderError::InvalidParams`]
-/// （ホストへ送らない）。条件の文字列はエラーに含めない。
+/// （ホストへ送らない）。
 fn wait_params(request: &WaitRequest) -> Result<WaitParams, RenderError> {
     let invalid = |_| RenderError::InvalidParams;
     let page =
         PageInfo::new(request.page().session(), request.page().doc_seq()).map_err(invalid)?;
     let condition = match request.condition() {
-        CoreWaitCondition::SelectorPresent(s) => WaitCondition::SelectorPresent(s.clone()),
-        CoreWaitCondition::SelectorAbsent(s) => WaitCondition::SelectorAbsent(s.clone()),
-        CoreWaitCondition::TextPresent(t) => WaitCondition::TextPresent(t.clone()),
         CoreWaitCondition::LoadComplete => WaitCondition::LoadComplete,
         _ => return Err(RenderError::InvalidParams),
     };
@@ -540,22 +532,11 @@ mod tests {
     use crate::protocol::{Method, Response};
     use serde_json::json;
 
-    /// `AISNAP-18`・TASK-129・MS-11: 待機の成功応答は、要求と同じセッションで、`load_complete` 以外は同じ文書番号、
-    /// `load_complete` は要求以上の文書番号。
+    /// `AISNAP-18`・TASK-129・MS-11: 待機の成功応答は、要求と同じセッションで、要求以上の文書番号。
     #[test]
     fn aisnap18_wait_response_page_must_match_request() {
         let page = |s: &str, d: u64| InteractivePageId::new(s, d).unwrap();
         let req = |c: CoreWaitCondition| WaitRequest::new(page("s1", 2), c, 100).unwrap();
-        let sel = || CoreWaitCondition::SelectorPresent("#a".into());
-        assert!(check_wait_page(&req(sel()), &page("s1", 2)).is_ok());
-        assert!(matches!(
-            check_wait_page(&req(sel()), &page("s1", 3)),
-            Err(RenderError::ProtocolMismatch)
-        ));
-        assert!(matches!(
-            check_wait_page(&req(sel()), &page("s2", 2)),
-            Err(RenderError::ProtocolMismatch)
-        ));
         let load = || CoreWaitCondition::LoadComplete;
         assert!(check_wait_page(&req(load()), &page("s1", 5)).is_ok());
         assert!(check_wait_page(&req(load()), &page("s1", 2)).is_ok());
@@ -575,11 +556,7 @@ mod tests {
     /// `AISNAP-18`・TASK-129: core が検査する待機の上限は protocol の上限と同じ（食い違うと正しい要求が送る直前に断られる）。
     #[test]
     fn task129_wait_limits_match_protocol() {
-        use fandhe_browser_core::render::{MAX_WAIT_CONDITION_BYTES, MAX_WAIT_TIMEOUT_MS};
-        assert_eq!(
-            MAX_WAIT_CONDITION_BYTES,
-            crate::protocol::MAX_WAIT_CONDITION_BYTES
-        );
+        use fandhe_browser_core::render::MAX_WAIT_TIMEOUT_MS;
         assert_eq!(MAX_WAIT_TIMEOUT_MS, crate::protocol::MAX_WAIT_TIMEOUT_MS);
     }
 

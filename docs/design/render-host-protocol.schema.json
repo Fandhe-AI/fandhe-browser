@@ -149,8 +149,7 @@
         "dom_snapshot_timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 },
         "act_timeout_ms": { "type": "integer", "minimum": 1, "default": 10000 },
         "wait_timeout_max_ms": { "type": "integer", "minimum": 1, "default": 60000 },
-        "fill_text_bytes": { "type": "integer", "minimum": 1, "default": 8192 },
-        "wait_condition_bytes": { "type": "integer", "minimum": 1, "default": 1024 }
+        "fill_text_bytes": { "type": "integer", "minimum": 1, "default": 8192 }
       }
     },
     "LoadParams": {
@@ -383,38 +382,14 @@
       }
     },
     "WaitParams": {
-      "description": "条件の成立を待つ（AISNAP-18・TASK-126。設計 §14.5）。timeout_ms は必須で最大 60 秒。selector と text は同じ検証（1024 B 以下）をかけ、ホストは JSON の文字列リテラルとして評価する JS へ渡す（連結しない。確定条件 8）。",
+      "description": "条件の成立を待つ（AISNAP-18・TASK-126。設計 §14.5）。timeout_ms は必須で最大 60 秒。条件はいまは load_complete だけ（セレクタ・テキストの条件はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す。TASK-130 の指摘 S-8）。",
       "type": "object",
       "additionalProperties": false,
       "required": ["page", "condition", "timeout_ms"],
       "properties": {
         "page": { "$ref": "#/$defs/PageRef" },
-        "condition": {
-          "oneOf": [
-            { "$ref": "#/$defs/SelectorCondition" },
-            { "$ref": "#/$defs/TextCondition" },
-            { "$ref": "#/$defs/LoadCompleteCondition" }
-          ]
-        },
+        "condition": { "$ref": "#/$defs/LoadCompleteCondition" },
         "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000 }
-      }
-    },
-    "SelectorCondition": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "selector"],
-      "properties": {
-        "kind": { "enum": ["selector_present", "selector_absent"] },
-        "selector": { "type": "string", "minLength": 1, "maxLength": 1024 }
-      }
-    },
-    "TextCondition": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "text"],
-      "properties": {
-        "kind": { "const": "text_present" },
-        "text": { "type": "string", "minLength": 1, "maxLength": 1024 }
       }
     },
     "LoadCompleteCondition": {
