@@ -107,10 +107,10 @@ check-js-engine-isolation: ## 軽量ビルド・エンジンなし構成の依�
 check-publish-ready: ## crates.io 公開可否（公開 allowlist の 8 crate とホストの要件・他は publish = false・cli とホストの release profile 一致）を検証する
 	@scripts/cargo-gate.sh check-publish-ready
 
-deny: ## cargo deny check advisories bans licenses sources（本体と servo-host の両方。cargo-deny 未導入なら自動導入）
+deny: ## cargo deny check advisories bans licenses sources（本体と servo-host の両方。cargo-deny 未導入なら自動導入。servo-host は要 jq）
 	@scripts/deny.sh
 
-deny-servo-host: ## cargo deny check（servo-host のみ。servo-host/deny.toml を適用）
+deny-servo-host: ## cargo deny check（servo-host のみ。servo-host/deny.toml を適用。要 jq）
 	@scripts/deny.sh servo-host
 
 license-inventory: ## cargo about で全依存ツリーの解決後ライセンス一覧を生成し GPL 系 0 件を確認する（本体と servo-host。_/license-inventory/ に出力）

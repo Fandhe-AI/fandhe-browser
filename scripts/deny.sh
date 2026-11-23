@@ -108,13 +108,14 @@ deny_servo_host() {
     echo "error: servo-host/Cargo.toml exists but servo-host/deny.toml is missing" >&2
     return 1
   fi
+  # RUSTSEC-2026-0594 の前提の検査が使う jq を、時間のかかる cargo deny の前に確かめる
+  require_cmd jq "needed for the RUSTSEC-2026-0594 check"
   ensure_cargo_deny
   echo "== cargo deny (servo-host)"
   # --config を明示し、deny.toml 欠落時に本体の設定へ暗黙に落ちないようにする
   cargo deny --manifest-path servo-host/Cargo.toml --config servo-host/deny.toml --locked \
     check advisories bans licenses sources
   echo "== RUSTSEC-2026-0594 ignore preconditions (servo-host)"
-  require_cmd jq "needed for the RUSTSEC-2026-0594 check"
   selftest_cookie_rustsec_2026_0594
   if ! check_servo_host_cookie_rustsec_2026_0594; then
     echo "error: revisit the RUSTSEC-2026-0594 ignore in servo-host/deny.toml" >&2
