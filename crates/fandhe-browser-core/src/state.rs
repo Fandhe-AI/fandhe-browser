@@ -1707,14 +1707,18 @@ mod tests {
         let before = r.releases();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        // 待ちには期限を付ける（回帰で途中の assert が失敗しても、読み込みのスレッドが戻り、scope が終わる）。
+        let limit = std::time::Duration::from_secs(10);
         *r.during_load_interactive.lock().unwrap() = Some(Box::new(move || {
-            entered_tx.send(()).unwrap();
-            go_rx.recv().unwrap();
+            let _ = entered_tx.send(());
+            let _ = go_rx.recv_timeout(limit);
         }));
         let g = app.navigation().begin_interactive_navigation().unwrap();
         std::thread::scope(|s| {
             let h = s.spawn(|| app.load_interactive(g, &PageRef::new("https://b.example/")));
-            entered_rx.recv().unwrap();
+            entered_rx
+                .recv_timeout(limit)
+                .expect("load reached the renderer");
             app.navigation().begin_navigation().unwrap();
             assert_eq!(
                 r.releases(),
