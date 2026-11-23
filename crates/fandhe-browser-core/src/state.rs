@@ -814,21 +814,33 @@ impl RenderGate {
     }
 
     /// 操作モードのページだけに `f` を実行する（TASK-129・`AISNAP-18`・MS-11）。描画系と同じロックの中で、最新の
-    /// 確定結果が `generation` の操作モードのものかを確かめ、違えば描画層を呼ばずに [`RenderError::Stale`]
-    /// （確認の後に静的な navigate が確定しても、その静的ページを読み込んで古い文書向けの要求を送らない）。
+    /// 確定結果が `generation` の操作モードのものかを予約で確かめ（[`Self::send_reserved`]）、違えば描画層を呼ばずに
+    /// [`RenderError::Stale`]（確認の後に静的な navigate が確定しても、その静的ページを読み込んで古い文書向けの要求を
+    /// 送らない）。要求の間に登録された停止は、使い終わった時点で行う（TASK-130 の指摘 S-1・#1638）。
     fn with_interactive<T>(
         &self,
         nav: &NavigationState,
         generation: NavigationGeneration,
         f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
-        let _loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        match nav.snapshot() {
-            (g, Some(latest)) if g == generation && latest.mode() == PageMode::Interactive => {
-                f(self.renderer.as_ref())
-            }
-            _ => Err(RenderError::Stale),
-        }
+        let r = {
+            let _loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+            self.send_reserved(
+                nav,
+                |g, latest| {
+                    g == generation && latest.is_some_and(|l| l.mode() == PageMode::Interactive)
+                },
+                |current, renderer| {
+                    if current {
+                        f(renderer)
+                    } else {
+                        Err(RenderError::Stale)
+                    }
+                },
+            )
+        };
+        self.drain_released();
+        r
     }
 
     /// 操作モードでページを読み込み、続けて DOM を取得する（TASK-127・`AISNAP-16`）。
@@ -1891,6 +1903,46 @@ mod tests {
             before + 1,
             "released when the holder finishes"
         );
+    }
+
+    /// TASK-129・`AISNAP-18`・TASK-130 の指摘 S-1・MS-11・#1638: 操作モードの世代を指す要求（待機・取り直し）の途中で
+    /// 静的な navigate が始まったら、その要求が終わった時点で、後続の要求を待たずにホストを止める。
+    #[test]
+    fn s1_release_runs_when_an_interactive_request_finishes() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "release-on-interactive-exit");
+        let g = commit_interactive_page(&app);
+        let before = r.releases();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let limit = std::time::Duration::from_secs(10);
+        *r.during_dom_snapshot.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = go_rx.recv_timeout(limit);
+        }));
+        std::thread::scope(|s| {
+            let h = s.spawn(|| app.dom_snapshot_at(g));
+            entered_rx
+                .recv_timeout(limit)
+                .expect("request reached the renderer");
+            app.navigation().begin_navigation().unwrap();
+            assert_eq!(
+                r.releases(),
+                before,
+                "deferred while the request holds the gate"
+            );
+            go_tx.send(()).unwrap();
+            assert!(h.join().unwrap().is_ok(), "the reserved request completes");
+        });
+        assert_eq!(
+            r.releases(),
+            before + 1,
+            "released when the holder finishes"
+        );
+        // 停止の後は、古い世代への要求をホストへ送らない。
+        let renders = r.renders();
+        assert!(matches!(app.dom_snapshot_at(g), Err(RenderError::Stale)));
+        assert_eq!(r.renders(), renders);
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638・#1641 の指摘 uDL3: 無効にした世代では、操作モードの
