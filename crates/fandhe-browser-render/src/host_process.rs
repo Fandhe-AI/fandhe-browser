@@ -944,7 +944,7 @@ impl HostProcess {
     /// 落とした）なら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに 1 回だけ数える。
     pub fn stop(&mut self) {
         // 判定は子の lock の中で、監視の終了を待った後の kill の直前に行う（`teardown`）。監視の終了を待つ間に
-        // 子が終わっても取りこぼさない（RENDER-4・#1638）。
+        // 子が終わっても取りこぼさない（TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。
         let reaped = self.teardown();
         self.loaded = None;
         if reaped.exited || reaped.exceeded {
@@ -1126,7 +1126,7 @@ impl HostProcess {
         // bwrap は pid 名前空間を持つため、ラッパーを kill すれば ns 内のホストも落ちる
         // （`isolation` のモジュール doc。RENDER-3）。
         // 監視の破棄は進行中の測定の終了を待ち、監視の kill は子の lock を取るため、lock を取る前に破棄する（逆だと
-        // デッドロックする）。その後で読む印は、測定の途中で止めた分も含めて確定している（RENDER-4・#1638）。
+        // デッドロックする）。その後で読む印は、測定の途中で止めた分も含めて確定している（TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。
         drop(r.monitor.take());
         let reaped = reap(&r.child, &r.exceeded);
         // 子を wait した後で親スレッドを終わらせる（PDEATHSIG は親スレッドの終了で発火するため）。
@@ -1604,7 +1604,7 @@ struct Reaped {
 
 /// 子の lock の中で、RSS の監視の上限超過の印と子の終了を見てから kill・wait する（[`HostProcess::teardown`] が使う）。
 /// 呼ぶ前に監視を破棄して終了を待つため、印はもう変わらず、lock の中なので見た後に kill するまで他から落とされない
-/// （RENDER-4・#1638）。lock が poison でも kill を飛ばさない。
+/// （TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。lock が poison でも kill を飛ばさない。
 fn reap(child: &Mutex<Child>, exceeded: &AtomicBool) -> Reaped {
     let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
     let reaped = Reaped {
@@ -1660,7 +1660,7 @@ mod tests {
         Some(u64::MAX)
     }
 
-    /// RENDER-4・#1638: 測定の途中で監視を破棄すると、破棄は測定が終わるまで戻らず、戻った時点で上限超過の印が
+    /// TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638: 測定の途中で監視を破棄すると、破棄は測定が終わるまで戻らず、戻った時点で上限超過の印が
     /// 立っている。teardown と同じく子の lock を取る前に破棄するので、監視の kill が lock を取れてデッドロックしない。
     #[test]
     fn render4_dropping_the_monitor_mid_probe_keeps_the_result() {
@@ -1698,7 +1698,7 @@ mod tests {
         assert!(reap(&child, &exceeded).exceeded);
     }
 
-    /// RENDER-4・#1638: 本番のプローブ（macOS は `ps` の最大 500 ms）でも、破棄が止まらずに戻り（期限は負荷時の
+    /// TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638: 本番のプローブ（macOS は `ps` の最大 500 ms）でも、破棄が止まらずに戻り（期限は負荷時の
     /// 起動の遅れを見込んだ上限）、止めた後の読み取り失敗で印を立てない。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -1729,7 +1729,7 @@ mod tests {
         );
     }
 
-    /// RENDER-4・#1638: kill の前に自然に終わっていた子は、上限超過の印が無くても終わっていたと見る（止める側が
+    /// TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638: kill の前に自然に終わっていた子は、上限超過の印が無くても終わっていたと見る（止める側が
     /// 監視の終了を待つ間に子が終わっても、失敗に数えられる）。
     #[test]
     fn render4_reap_sees_the_child_that_exited_before_kill() {

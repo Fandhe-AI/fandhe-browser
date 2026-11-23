@@ -455,7 +455,7 @@ impl Watch {
 /// 監視スレッドのハンドル。Drop で停止を通知し、スレッドの終了を待つ（進行中の測定 1 回分。Linux は `/proc` の
 /// 読み取り、macOS は `ps` の最大 500 ms。待機中なら即座に戻る）。止める側（`HostProcess::teardown`）は、
 /// 子の lock を取る前に監視を破棄し、その後で上限超過の印を読む。測定の途中で止めても超過を数え落とさない
-/// （RENDER-4・#1638）。
+/// （TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。
 #[derive(Debug)]
 pub struct RssMonitor {
     stop: Option<Sender<()>>,
