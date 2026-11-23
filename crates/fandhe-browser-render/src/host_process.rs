@@ -1682,12 +1682,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
         let flag = Arc::clone(&exceeded);
         std::thread::spawn(move || {
+            // 破棄を始める直前を知らせる（スレッドの起動の遅れで、下の待ちが破棄の前に終わらないように。#1641 の
+            // Codex の指摘 wesE）。
+            let _ = started_tx.send(());
             drop(monitor);
             // 破棄が戻った時点の印を送る。
             let _ = tx.send(flag.load(Ordering::SeqCst));
         });
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping thread started");
         let early = rx.recv_timeout(Duration::from_millis(200));
         GATED_PROBE_RESUME.store(true, Ordering::SeqCst);
         assert!(early.is_err(), "drop must wait for the in-flight probe");
