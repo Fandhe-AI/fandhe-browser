@@ -836,7 +836,6 @@ impl RenderGate {
         page: &PageRef,
     ) -> Result<(InteractivePageLoad, HostDomSnapshot), InteractiveLoadError> {
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        *loaded = None;
         // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
         self.take_release_locked();
         // 追い越された世代か、同じ世代に静的な結果が先に保存されていたら、ホストへ要求を送らない（同じ世代に静的な
@@ -860,6 +859,9 @@ impl RenderGate {
             if !ok {
                 return Err(InteractiveLoadError::Superseded);
             }
+            // 静的なページの読み込みの記録は、ホストの静的なページを差し替えるこの時点で捨てる（追い越された要求が、
+            // 後から確定した静的なページの記録を消さない。#1641 の Codex の指摘 trQA）。
+            *loaded = None;
             // 読み込みを始めた時点で、ホストはこの世代のもの（途中で失敗しても、後の停止の知らせで止める対象になる）。
             self.interactive_generation
                 .store(generation.get(), Ordering::SeqCst);
@@ -1843,6 +1845,24 @@ mod tests {
             before + 1,
             "released when the holder finishes"
         );
+    }
+
+    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638・#1641 の指摘 trQA: 追い越された操作モードの読み込みは、後から
+    /// 確定した静的なページの読み込みの記録を消さない（次の描画で読み直さない）。
+    #[test]
+    fn s1_superseded_interactive_load_keeps_the_static_load_record() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "superseded-keeps-static");
+        let old = app.navigation().begin_interactive_navigation().unwrap();
+        navigate(app.navigation(), "https://a.example/");
+        shot(&app.render, app.navigation()).unwrap();
+        assert_eq!(r.loads(), 1);
+        assert!(matches!(
+            app.load_interactive(old, &PageRef::new("https://b.example/")),
+            Err(InteractiveLoadError::Superseded)
+        ));
+        shot(&app.render, app.navigation()).unwrap();
+        assert_eq!(r.loads(), 1, "static page is not reloaded");
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638・#1641 の指摘 s5h8: ゲートの使用中に登録された停止がいまのホストに
