@@ -512,7 +512,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 - 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` は `selector_present`・`selector_absent`（`selector`）、`text_present`（`text`）、`load_complete` のどれか
 - `selector` と `text` には同じ検証（1〜1024 バイト）をかけ、ホストは `serde_json` で JSON の文字列リテラルにしてから固定のスクリプトへ渡す（連結しない）
-- 成立すれば `page` を返す。`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。期限を過ぎてから届いた評価の結果は採らずに `timeout`。期限の判定はポーリングの休止 1 回分（5 ms）の幅で行う（`AISNAP-18` は `timeout_ms` までに成立しなければ `timeout` と定め、それより細かい境目は定めていない）。待機中に `doc_seq` が変わったら `stale`（`load_complete` を除く。遷移先へ次の評価を送らない）
+- 成立すれば `page` を返す。`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。期限を過ぎてから届いた評価の結果は採らずに `timeout`。期限の判定は、評価の結果・読み込みの完了を観測したイベントループの処理の直後の時刻で行う（ポーリングの休止は残り時間までに切り詰め、結果が届いたら休止しない。`AISNAP-18` は `timeout_ms` までに成立しなければ `timeout` と定め、それより細かい境目は定めていない）。待機中に `doc_seq` が変わったら `stale`（`load_complete` を除く。遷移先へ次の評価を送らない）
 - `text_present` は `body` の `innerText` だけを見る（フォームの値を含めない）
 - 伏せる対象の入力欄がある文書では、`load_complete` 以外の条件を評価せずに `unsupported` を返す。ホストは評価のたびに確かめる（待機中に欄が増えた場合も断る）。本体も、直前の取り直しの写しに伏せる対象がある文書と、すべての入力値を伏せた世代では、ホストへ送らずに `unsupported` を返す（`AISNAP-18`・TASK-130・#1636）
 - `text_present` は、`body` の文字が §14.6 の上限を超える文書では `unsupported` を返す

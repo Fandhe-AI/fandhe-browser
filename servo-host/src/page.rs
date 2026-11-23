@@ -97,6 +97,11 @@ impl PageError {
     }
 }
 
+/// ポーリングの休止の長さ（[`POLL_INTERVAL`] を `until` までの残り時間に切り詰める。休止で期限を越えない）。
+fn rest(until: Instant) -> Duration {
+    POLL_INTERVAL.min(until.saturating_duration_since(Instant::now()))
+}
+
 /// `poll` が値を返すまでイベントループを回して待つ。`deadline` 超過は `Timeout`、
 /// `crashed` が真なら `Crashed`（フレーム・コールバックが来ない場合も待ち続けない。`RENDER-4`）。
 ///
@@ -263,6 +268,8 @@ impl CurrentPage {
     ///
     /// エラー詳細（メッセージ・スタック）はセレクタ等を含みうるため捨てる。呼び出しごとに新しい
     /// スロットを使い、期限後に届いたコールバックは捨てられたスロットへ書くだけで実害はない。
+    /// イベントループの処理で結果が届いたら休止せずに返す（呼び出し元が届いた直後の時刻で期限を判定できるように。
+    /// `wait` の期限の契約。設計 §14.5・`AISNAP-18`）。休止は残り時間までに切り詰める。
     fn evaluate(
         &self,
         engine: &Engine,
@@ -271,16 +278,22 @@ impl CurrentPage {
     ) -> Result<JSValue, PageError> {
         let slot: Rc<Cell<Option<Result<JSValue, JavaScriptEvaluationError>>>> =
             Rc::new(Cell::new(None));
+        let arrived = Rc::new(Cell::new(false));
         let writer = slot.clone();
-        self.webview
-            .evaluate_javascript(script, move |r| writer.set(Some(r)));
+        let flag = arrived.clone();
+        self.webview.evaluate_javascript(script, move |r| {
+            writer.set(Some(r));
+            flag.set(true);
+        });
         let result = wait_until(
             deadline,
             || slot.take(),
             || self.delegate.crashed.get(),
             || {
                 engine.servo().spin_event_loop();
-                std::thread::sleep(POLL_INTERVAL);
+                if !arrived.get() {
+                    std::thread::sleep(rest(deadline));
+                }
             },
         )?;
         result.map_err(|e| match e {
@@ -713,9 +726,10 @@ impl Handler for ServoHandler {
             let until = (Instant::now() + WAIT_POLL).min(deadline);
             while Instant::now() < until {
                 engine.servo().spin_event_loop();
-                // `load_complete` は、イベントを処理した直後（期限の前）に完了を見たら成功にする（休止で期限をまたいでも
-                // `timeout` にしない）。
+                // `load_complete` は、イベントを処理した直後の時刻が期限内のときに完了を見たら成功にする（観測の時刻は
+                // 評価の結果と同じく処理の直後で判定する。期限をまたいだ処理で見えた完了は採らない）。
                 if script.is_none()
+                    && Instant::now() <= deadline
                     && !page.delegate.crashed.get()
                     && page.webview.load_status() == LoadStatus::Complete
                 {
@@ -723,7 +737,7 @@ impl Handler for ServoHandler {
                         page: self.page_info(),
                     });
                 }
-                std::thread::sleep(POLL_INTERVAL);
+                std::thread::sleep(rest(until));
             }
             // 期限まで待ち切ったら、次の評価を投入せずに終える。待ちの間に届いたクラッシュは `load_failed`（ページを
             // 捨てる）、文書の変化は `stale` を先に返す。
@@ -1102,6 +1116,17 @@ mod tests {
     }
 
     /// RENDER-4: 来ないフレーム・コールバックを待ち続けず、期限で Timeout を返す。
+    /// `AISNAP-18`・TASK-129: 休止は期限を越えない（過ぎていれば 0、十分に先なら `POLL_INTERVAL`）。
+    #[test]
+    fn rest_is_clamped_to_the_remaining_time() {
+        assert_eq!(rest(Instant::now()), Duration::ZERO);
+        assert_eq!(
+            rest(Instant::now() + Duration::from_secs(60)),
+            POLL_INTERVAL
+        );
+        assert!(rest(Instant::now() + Duration::from_millis(2)) <= Duration::from_millis(2));
+    }
+
     #[test]
     fn wait_until_times_out_when_nothing_arrives() {
         let started = Instant::now();
