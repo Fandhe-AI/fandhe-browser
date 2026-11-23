@@ -1647,18 +1647,21 @@ mod tests {
         }
     }
 
-    static SLOW_PROBE_ENTERED: AtomicBool = AtomicBool::new(false);
+    static GATED_PROBE_ENTERED: AtomicBool = AtomicBool::new(false);
+    static GATED_PROBE_RESUME: AtomicBool = AtomicBool::new(false);
 
-    /// 測定に 300 ms かかり、上限を超えた値を返すプローブ。
-    fn slow_over_limit_probe(_: u32) -> Option<u64> {
-        SLOW_PROBE_ENTERED.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(300));
+    /// 再開の合図（[`GATED_PROBE_RESUME`]）まで止まり、上限を超えた値を返すプローブ（待ちは 10 秒で打ち切る）。
+    fn gated_over_limit_probe(_: u32) -> Option<u64> {
+        GATED_PROBE_ENTERED.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !GATED_PROBE_RESUME.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Some(u64::MAX)
     }
 
-    /// RENDER-4・#1638: 測定の途中で監視を破棄しても、破棄はその測定の結果（印と kill）を待ってから戻る。
-    /// teardown と同じく子の lock を取る前に破棄するので、監視の kill が lock を取れてデッドロックしない。
-    /// 待つのは進行中の測定 1 回分だけ。
+    /// RENDER-4・#1638: 測定の途中で監視を破棄すると、破棄は測定が終わるまで戻らず、戻った時点で上限超過の印が
+    /// 立っている。teardown と同じく子の lock を取る前に破棄するので、監視の kill が lock を取れてデッドロックしない。
     #[test]
     fn render4_dropping_the_monitor_mid_probe_keeps_the_result() {
         let child = running_child();
@@ -1670,30 +1673,29 @@ mod tests {
             Duration::from_millis(1),
             Arc::clone(&child),
             Arc::clone(&exceeded),
-            slow_over_limit_probe,
+            gated_over_limit_probe,
         )
         .expect("monitor");
         let entered_by = Instant::now() + Duration::from_secs(10);
-        while !SLOW_PROBE_ENTERED.load(Ordering::SeqCst) {
+        while !GATED_PROBE_ENTERED.load(Ordering::SeqCst) {
             assert!(Instant::now() < entered_by, "monitor never probed");
             std::thread::sleep(Duration::from_millis(1));
         }
         let (tx, rx) = mpsc::channel();
-        let started = Instant::now();
+        let flag = Arc::clone(&exceeded);
         std::thread::spawn(move || {
             drop(monitor);
-            let _ = tx.send(());
+            // 破棄が戻った時点の印を送る。
+            let _ = tx.send(flag.load(Ordering::SeqCst));
         });
-        rx.recv_timeout(Duration::from_secs(10))
+        let early = rx.recv_timeout(Duration::from_millis(200));
+        GATED_PROBE_RESUME.store(true, Ordering::SeqCst);
+        assert!(early.is_err(), "drop must wait for the in-flight probe");
+        let at_return = rx
+            .recv_timeout(Duration::from_secs(10))
             .expect("drop must not deadlock");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "waits one probe only"
-        );
-        assert!(
-            reap(&child, &exceeded).exceeded,
-            "result of the in-flight probe counts"
-        );
+        assert!(at_return, "the mark is set before drop returns");
+        assert!(reap(&child, &exceeded).exceeded);
     }
 
     /// RENDER-4・#1638: 本番のプローブ（macOS は `ps` の最大 500 ms）でも、破棄が止まらずに戻り（期限は負荷時の
