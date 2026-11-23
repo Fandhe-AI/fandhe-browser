@@ -77,9 +77,12 @@ selftest_cookie_rustsec_2026_0594() (
   meta 0.16.2 0.18.3 '"private"' >"${tmp}/private"
   meta 0.16.2 0.18.2 '' >"${tmp}/old"
   meta 0.16.2 0.18.3-alpha.1 '' >"${tmp}/pre"
+  meta 0.16.2 0.18.3 '"secure"' >"${tmp}/secure"
   printf 'not json' >"${tmp}/broken"
+  printf '{"packages":[],"resolve":{"nodes":[]}}' >"${tmp}/nocookie"
+  printf '{"packages":[{"name":"cookie","id":"a","version":"0.18.3"}],"resolve":{"nodes":[]}}' >"${tmp}/nonode"
   check_cookie_rustsec_2026_0594 "${tmp}/ok" >/dev/null 2>&1 || rc=1
-  for f in private old pre broken; do
+  for f in private secure old pre broken nocookie nonode; do
     if check_cookie_rustsec_2026_0594 "${tmp}/${f}" >/dev/null 2>&1; then rc=1; fi
   done
   if [ "${rc}" -ne 0 ]; then
