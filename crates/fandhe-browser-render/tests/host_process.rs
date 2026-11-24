@@ -1098,7 +1098,13 @@ fn t_interactive_wait_is_not_sent() {
     );
     assert_eq!(h.pid(), pid, "host must be kept");
     match h.call_interactive(Request::DomSnapshot) {
-        Ok(MethodResult::DomSnapshot(d)) => assert_eq!(d.page().doc_seq(), 1),
+        Ok(MethodResult::DomSnapshot(d)) => {
+            assert_eq!(
+                (d.element_count(), d.snapshot(), d.url()),
+                (1, "s1", "https://example.com/")
+            );
+            assert_eq!(d.page().doc_seq(), 1);
+        }
         other => panic!("dom_snapshot: {other:?}"),
     }
     h.shutdown();
