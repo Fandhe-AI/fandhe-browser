@@ -23,8 +23,9 @@
 
 保存済みページモード（`--saved-pages`。Issue #1281・#55 のオーナー判断 2026-10-27）:
     現行の `fandhe-browser-servo-host`（servo 0.8.0）は、proxy 系の Preferences を
-    本体の egress 隔離が渡すループバックのプロキシ（`--egress-proxy-port`）にしか
-    向けず、任意の検証プロキシを指定する手段（`--proxy` 対応の差分を当てた
+    本体の egress 隔離が渡す出口（`--egress-proxy-port` のループバックのプロキシか、
+    Linux の bwrap 隔離で `--egress-relay-uds` を受けてホストが名前空間内に立てる
+    ループバックの中継）にしか向けず、任意の検証プロキシを指定する手段（`--proxy` 対応の差分を当てた
     `servo-embed` にあった指定）を持たない。
     そのため、検証プロキシ経由で実サイトを撮る従来経路は Servo では成り立たない。
     代わりに、オフラインで保存したページを `docker run --network none` のコンテナ内

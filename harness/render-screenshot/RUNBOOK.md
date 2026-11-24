@@ -8,8 +8,9 @@ TASK-37（37.h1）/ MS-1 / ビヘイビア `RENDER-5`・`MEAS-3` 対応。Issue 
 **撮影は「保存済みページを `docker run --network none` のコンテナで撮る」方式で行う**
 （オーナー判断 2026-10-27・#55）。
 
-- 現行の `fandhe-browser-servo-host` は proxy 系の Preferences を本体の egress 隔離が渡す
-  ループバックのプロキシ（`--egress-proxy-port`）にしか向けず、任意の検証プロキシを指定できない。
+- 現行の `fandhe-browser-servo-host` は proxy 系の Preferences を本体の egress 隔離が渡す出口
+  （`--egress-proxy-port` のループバックのプロキシか、Linux の bwrap 隔離で `--egress-relay-uds` を
+  受けてホストが名前空間内に立てるループバックの中継）にしか向けず、任意の検証プロキシを指定できない。
   そのため、かつての検証プロキシ経由（`--proxy` 対応の `servo-embed`）の手順は成り立たない。
   **接続下で実サイトを撮らない**。
 - `docker run --network none` のコンテナは、旧 RUNBOOK 5.1 の再開条件（エンジンから外部への
