@@ -32,8 +32,9 @@
 //!
 //! 本文の検査 → 操作の排他（取れなければ `busy`）→ 確定結果の確認（無い・静的・世代違い）→ 直前の取り直し
 //! （最小間隔によらない。`AISNAP-17`）→ 写しの上で一意に解決（`not_found`・`ambiguous`）→ 必要なら伏せる印 →
-//! ホストへ操作 → 同期の記録を消す（成否によらず。次の `/ai/snapshot` で取り直させる）。`stale` の自動の
-//! 再試行はしない（設計 §14.9 の未決。呼び出し元が `/ai/snapshot` を取り直して再度送る）。
+//! ホストへ操作 → 同期の記録を消す（成否によらず。次の `/ai/snapshot` で取り直させる）→ 操作の間に新しい
+//! navigate が始まっていれば `stale`（#1637）。取り直し・ホストへの操作は確かめた世代に固定する（描画ゲートの中で
+//! 別の世代・静的ページに変わっていれば送らずに `stale`）。`stale` の自動の再試行はしない（設計 §14.9 の未決。呼び出し元が `/ai/snapshot` を取り直して再度送る）。
 
 use std::fmt;
 use std::sync::TryLockError;
@@ -45,7 +46,7 @@ use fandhe_browser_core::state::PageMode;
 use serde_json::{Map, Value};
 
 use crate::interactive::{
-    MAX_TARGET_BYTES, ResolveError, SyncFailure, Target, resolve_target, sync_interactive_now,
+    MAX_TARGET_BYTES, ResolveError, SyncFailure, Target, resolve_target, sync_interactive_now_at,
 };
 use crate::plugin_api::AiState;
 
@@ -264,7 +265,9 @@ pub fn act(state: &AiState, body: &[u8]) -> Result<ActOk, ActError> {
     let nav = app.navigation();
     let generation = check_current(state, request.generation)?;
     // 直前の取り直し（最小間隔によらない。`AISNAP-17`）。失敗の扱いは `/ai/snapshot` と同じ（無効化を含む）。
-    let synced = sync_interactive_now(app, state.sync_tracker()).map_err(ActError::from_sync);
+    // 確かめた世代に固定し、その後に確定した新しいページは取り直さない（#1637）。
+    let synced =
+        sync_interactive_now_at(app, state.sync_tracker(), generation).map_err(ActError::from_sync);
     let result = synced.and_then(|()| {
         let (g, latest) = nav.latest_with_generation().ok_or(ActError::Stale)?;
         if g != generation {
@@ -301,7 +304,7 @@ pub fn act(state: &AiState, body: &[u8]) -> Result<ActOk, ActError> {
             nav.mark_redact_all(generation)
                 .map_err(|_| ActError::Stale)?;
         }
-        let out = app.act(&req).map_err(|e| {
+        let out = app.act_at(generation, &req).map_err(|e| {
             let err = ActError::from_render(&e);
             if err == ActError::SessionLost {
                 // ホストが失われた。古い内容を今のページと取り違えないよう確定結果を無効にする（`AISNAP-20`）。
@@ -312,7 +315,13 @@ pub fn act(state: &AiState, body: &[u8]) -> Result<ActOk, ActError> {
         // 成否によらず、次の `/ai/snapshot` で取り直させる（途中まで入力されうるため）。
         state.sync_tracker().clear();
         out
-    })?;
+    });
+    // `/ai/navigate` は操作の排他を取らず、描画ゲートより前に世代を進める。取り直し・解決・操作の間に新しい
+    // navigate が始まっていたら、対象のページはもう最新でないため、成否によらず `stale` で返す（#1637）。
+    if nav.current_generation() != generation {
+        return Err(ActError::Stale);
+    }
+    let result = result?;
     Ok(ActOk {
         generation,
         navigated: result.navigated(),

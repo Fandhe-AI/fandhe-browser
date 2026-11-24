@@ -122,19 +122,40 @@ impl SyncFailure {
 /// 後の要求は前の同期の完了を待ち、その記録を見て取り直さない。ロックの順は「同期 → 描画ゲート →
 /// ナビゲーション」で、描画ゲートを持ったまま同期のロックを取る経路は無い。
 pub fn sync_interactive(app: &AppState, tracker: &SyncTracker) -> Result<(), SyncFailure> {
-    sync_inner(app, tracker, false)
+    sync_inner(app, tracker, false, None)
 }
 
-/// [`sync_interactive`] を最小間隔によらず行う（`POST /ai/act` の直前の取り直し。`AISNAP-17`・TASK-128）。
+/// [`sync_interactive`] を最小間隔によらず行う（`AISNAP-17`・TASK-128）。
 /// 失敗の扱い（無効化・エラー）は [`sync_interactive`] と同じ。
 pub fn sync_interactive_now(app: &AppState, tracker: &SyncTracker) -> Result<(), SyncFailure> {
-    sync_inner(app, tracker, true)
+    sync_inner(app, tracker, true, None)
 }
 
-fn sync_inner(app: &AppState, tracker: &SyncTracker, force: bool) -> Result<(), SyncFailure> {
+/// [`sync_interactive_now`] を、確定結果の世代が `generation` のときだけ行う（`POST /ai/act` の直前の取り直し。
+/// `AISNAP-17`・`AISNAP-20`・TASK-128・MS-11・#1637）。違えば取り直さず、無効にもせずに [`SyncFailure::Stale`]
+/// （要求の世代を確かめた後に確定した新しいページを、取り直したり、取り直しの失敗で無効にしたりしない）。
+pub fn sync_interactive_now_at(
+    app: &AppState,
+    tracker: &SyncTracker,
+    generation: NavigationGeneration,
+) -> Result<(), SyncFailure> {
+    sync_inner(app, tracker, true, Some(generation))
+}
+
+fn sync_inner(
+    app: &AppState,
+    tracker: &SyncTracker,
+    force: bool,
+    expected: Option<NavigationGeneration>,
+) -> Result<(), SyncFailure> {
     let mut last = tracker.last.lock().unwrap_or_else(PoisonError::into_inner);
     let nav = app.navigation();
     let Some((generation, latest)) = nav.latest_with_generation() else {
+        // 確定結果が無いのは、新しい navigate が始まったか、無効にしたかのどちらか。世代は戻らないため、無いと
+        // 見た後に読んだ世代が `expected` と違えば前者（新しいページの状態を返さない。#1637）。
+        if expected.is_some_and(|g| g != nav.current_generation()) {
+            return Err(SyncFailure::Stale);
+        }
         // 前の同期の失敗で無効にしたページは、新しい navigate まで失われたまま（`AISNAP-21`）。
         return if nav.interactive_lost() {
             Err(SyncFailure::SessionLost)
@@ -142,6 +163,9 @@ fn sync_inner(app: &AppState, tracker: &SyncTracker, force: bool) -> Result<(), 
             Ok(())
         };
     };
+    if expected.is_some_and(|g| g != generation) {
+        return Err(SyncFailure::Stale);
+    }
     if latest.mode() != PageMode::Interactive || !(force || due(*last, generation, Instant::now()))
     {
         return Ok(());
