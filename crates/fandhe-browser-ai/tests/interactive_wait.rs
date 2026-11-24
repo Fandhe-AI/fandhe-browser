@@ -192,32 +192,36 @@ async fn aisnap18_wait_refuses_conditions_without_reaching_the_host() {
     assert_eq!(post(&s, "/ai/act", &click).await.status, 200);
 }
 
-/// `AISNAP-18`・`AISNAP-21`: 前提の検査の写像（未ナビゲート・世代違い・本文の不正・静的モード）と受け口の検査。
+/// `AISNAP-18`・`AISNAP-21`: 本文の不正（未ナビゲートで送り前提の検査と区別）・世代違い・静的モードの写像と受け口の検査。
 #[tokio::test]
 async fn aisnap21_wait_error_mapping() {
     let dir = TempDir::new();
     let host = Arc::new(FakeHost::default());
     let s = state(&dir, Arc::clone(&host));
-    let res = post(&s, "/ai/wait", &wait_body(1, LOAD, 100)).await;
-    assert_eq!(code(&res), (409, "no_navigation".into()));
-
-    let g = navigate(&s).await;
+    // 本文の検査はページの前提より先。未ナビゲートで送り、妥当な本文の `no_navigation` と区別する。
+    let max = fandhe_browser_ai::wait::MAX_WAIT_BODY_BYTES;
+    let padded = |len: usize| {
+        let b = wait_body(1, LOAD, 100);
+        format!("{b}{}", " ".repeat(len - b.len()))
+    };
     for (body, want) in [
-        (wait_body(g + 1, LOAD, 100), (409, "stale")),
-        (wait_body(g, LOAD, 60_001), (400, "invalid_params")),
-        // 本文の上限（1 KiB）を超える本文は複製する前に断る。
+        (wait_body(1, LOAD, 100), (409, "no_navigation")),
+        // 上限ちょうどの妥当な JSON は通り、1 バイト超えると本文の上限で断る（構文エラーと区別）。
+        (padded(max), (409, "no_navigation")),
+        (padded(max + 1), (400, "invalid_params")),
+        (wait_body(1, LOAD, 60_001), (400, "invalid_params")),
         (
-            " ".repeat(fandhe_browser_ai::wait::MAX_WAIT_BODY_BYTES + 1),
-            (400, "invalid_params"),
-        ),
-        (
-            wait_body(g, r#"{"type":"load_complete","x":1}"#, 100),
+            wait_body(1, r#"{"type":"load_complete","x":1}"#, 100),
             (400, "invalid_params"),
         ),
     ] {
         let res = post(&s, "/ai/wait", &body).await;
         assert_eq!(code(&res), (want.0, want.1.into()), "{body}");
     }
+
+    let g = navigate(&s).await;
+    let res = post(&s, "/ai/wait", &wait_body(g + 1, LOAD, 100)).await;
+    assert_eq!(code(&res), (409, "stale".into()));
     // 受け口の検査（Origin 付き・Content-Type 違い）は本文を見る前に断る。
     let body = wait_body(g, LOAD, 100);
     for (extra, ct, status) in [
