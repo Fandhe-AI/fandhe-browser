@@ -46,5 +46,5 @@
       }
     }
   },
-  "note": "--interactive で起動したホストの hello（設計 §14.1）。wait は実装したときの申告で、いまのホストは載せない（§14.5・#1653）"
+  "note": "wait を実装した --interactive のホストの hello（設計 §14.1）。いまのホストは wait を載せず、実ホストの hello は servo-host/tests/stdio_server.rs の interactive_page が確かめる（§14.5・#1653）"
 }
