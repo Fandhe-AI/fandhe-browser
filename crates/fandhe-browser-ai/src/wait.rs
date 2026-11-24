@@ -1,38 +1,28 @@
 //! `POST /ai/wait` の本体（TASK-129・`AISNAP-18`・`AISNAP-21`・MS-11）。
 //!
 //! HTTP の受け口（Host・Origin・Content-Type の検査と応答）は [`crate::api`]。本モジュールは本文の検査と、
-//! 待機（操作の排他 → ホストへの `wait`）を行う。ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ
-//! （[`crate::blocking`]）。`timeout_ms` はホストでの条件の待機だけに効き、API 全体はそれに描画ゲートの待ちと
-//! 応答待ちの余裕（既定 5 秒）がかかる。呼び出し元の期限はその分を見込む。
+//! 待機の前提（操作の排他・確定結果と世代の照合）の確認を行う。ブロッキングしうるため、呼び出し元はスレッドへ移して
+//! 呼ぶ（[`crate::blocking`]）。
+//!
+//! # スタブ（入口だけ）
+//!
+//! 条件はまだどれも受け付けない。本文と前提の検査を通った要求も `invalid_params`（400）で断り、ホストへ `wait` を
+//! 送らない（ホストも `wait` を capabilities に載せない）。最初に足す実条件はセレクタ・テキストの条件で、ページの JS
+//! の外で伏せた写しに対して判定する（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や条件の文字列に
+//! 触れうるため。TASK-130 の指摘 S-8・#1652）。`load_complete` は、クリックの遷移で前の文書の完了と取り違えうるため
+//! （Servo は URL の変更を読み込みの開始より先に届ける）、遷移の応答を egress の中継で観測する形で戻す（#1653）。
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
 //!
 //! - 本文は `{"generation": <整数>, "condition": {"type": "load_complete"}, "timeout_ms": <整数>}`（条件は
 //!   `/ai/act` の `action` と同じく `type` で選ぶ。後続の条件を足せる形）
-//! - 成功応答は `{"ok": true, "generation"}`。上限時間までに成立しなければ `timeout`（409。状態によるものと同じ扱い。
-//!   ホストは保つ）、ホストへの待機の失敗は `wait_failed`（502）
-//! - 待つ前に DOM を取り直さない（`load_complete` の判定に DOM は要らず、大きい文書の取得の失敗で待機が止まらない
-//!   ように）。ホストへは確定結果の文書の識別子を送り、ホストは同じセッションで文書番号が現在以下なら受ける（直前の
-//!   `/ai/act` で遷移していても待てる）
+//! - 成功応答は `{"ok": true, "generation"}`。上限時間までに成立しなければ `timeout`（409。ホストは保つ）、ホストへの
+//!   待機の失敗は `wait_failed`（502）。いずれも条件を受け付けてから使う
 //!
 //! # `busy`
 //!
 //! 待機の間は `/ai/act` と同じ排他を書き込みで持つ。待機中の別の待機・操作・操作モードの `/ai/snapshot` は、待たせずに
 //! `busy`（409）になる（`AISNAP-18`）。撮影の入口（TASK-134）を足すときは、同じ排他を読み取りで取って `busy` を返すこと。
-//!
-//! # 既知の制約
-//!
-//! - スタブ: 条件は `load_complete` だけ。セレクタ・テキストの条件（`AISNAP-18` の残り）は、ページの JS の外で
-//!   伏せた写しに対して判定する形で後続に足す（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や
-//!   条件の文字列に触れうるため。TASK-130 の指摘 S-8。#1652）
-//! - `load_complete` は、ホストのいまの文書の読み込みの完了だけを見て、まだ始まっていない遷移は待たない（Servo が遷移の
-//!   取り消しを通知しないため。設計 §14.5）。応答は文書の識別子を返さないため、成功は `/ai/act` で許可した遷移の先の
-//!   文書の完了を保証しない（遷移の完了を待つのは #1653）
-//!
-//! - 待機中の `/ai/navigate` は `busy` にならず、描画層のゲートで待機の終わりまで待つ（最大で上限時間と応答待ちの余裕）。
-//!   その間に古いページで条件が成立しても、世代が進んでいれば `stale` で返す
-//! - 要求が固定するのはナビゲーション世代だけ（`/ai/act` と同じ）。待機は、確定結果の文書以降の文書の読み込みの
-//!   完了を待つ
 
 use std::fmt;
 use std::sync::TryLockError;
@@ -216,44 +206,12 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
         return Err(WaitError::Stale);
     }
     let doc = latest.interactive().ok_or(WaitError::Stale)?;
-    let req = WaitRequest::new(doc.page().clone(), request.condition, request.timeout_ms)
+    // 要求の組み立て（上限時間の検査）までは行う。
+    let _req = WaitRequest::new(doc.page().clone(), request.condition, request.timeout_ms)
         .map_err(|e| WaitError::from_render(&e))?;
-    let out = app.wait(generation, &req).map_err(|e| {
-        let err = WaitError::from_render(&e);
-        if matches!(e, RenderError::PageNotLoaded) {
-            // ホストに現在のページが無い（同じ世代でも出る）。同期（`crate::interactive`）と同じく確定結果を
-            // 無効にし、無効にできたら新しい navigate ではなくページが失われたとして `session_lost`（`AISNAP-20`・
-            // `AISNAP-21`）。
-            return if nav.invalidate_interactive(generation).is_ok() {
-                WaitError::SessionLost
-            } else {
-                err
-            };
-        }
-        if matches!(err, WaitError::SessionLost | WaitError::Failed)
-            && !matches!(e, RenderError::Unsupported)
-        {
-            // ホストが失われた・待機の途中でホストがページを捨てた（クラッシュ等）。古い内容を今のページと
-            // 取り違えないよう確定結果を無効にする（`AISNAP-20`・`AISNAP-21`。失敗の種類を区別できないため
-            // 安全側に倒す）。ホストが `wait` を断った（`unsupported`。設計 §14.1）だけならページは変わらないため保つ。
-            let _ = nav.invalidate_interactive(generation);
-        }
-        err
-    });
-    // 成否によらず、次の `/ai/snapshot` で取り直させる（待機の間にページが変わりうるため。`AISNAP-18`・TASK-129・MS-11。
-    // 設計 §14.6）。
-    state.sync_tracker().clear();
-    // 待機の間に新しい navigate が始まっていたら（navigate はこの排他を取らない）、待機の成否は古いページのもの。
-    // 失敗（時間切れ等）も古いページの結果として返さず `stale` にする。
-    if out.is_err() && nav.current_generation() != generation {
-        return Err(WaitError::Stale);
-    }
-    out?;
-    // 無効になった世代で成功を返さない。
-    if nav.latest_with_generation().map(|(g, _)| g) != Some(generation) {
-        return Err(WaitError::Stale);
-    }
-    Ok(WaitOk { generation })
+    // スタブ: 条件はまだどれも受け付けない（`load_complete` を含む。#1652・#1653）。ホストへは送らないため、
+    // 確定結果と描画の取り直しの印（`crate::interactive`）はそのまま。
+    Err(WaitError::InvalidParams)
 }
 
 #[cfg(test)]
