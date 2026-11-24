@@ -464,7 +464,12 @@ impl Renderer for HostRenderer {
         let result = inner
             .interactive
             .call_interactive(Request::Wait(params))
-            .map_err(map_host_error);
+            .map_err(|e| match e {
+                // 送信前に断った（ホストが申告した要求の上限を超える等）。ホストは要求を受け取っておらずページは
+                // 変わらないため、内部エラーにせず引数の誤りとする（ai の `wait` が確定結果を保つ）。
+                HostProcessError::InvalidRequest => RenderError::InvalidParams,
+                e => map_host_error(e),
+            });
         let MethodResult::Wait(w) = result? else {
             return Err(RenderError::ProtocolMismatch);
         };

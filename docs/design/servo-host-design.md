@@ -547,7 +547,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | `timeout` | ホスト | `wait`、`dom_snapshot`・`act` の時間切れ（`dom_snapshot`・`act` では本体がホストを破棄して `session_lost` にする） |
 | `session_lost`・`busy` | 本体（render） | ホストの破棄・再起動の後、同時実行の超過 |
 | `not_interactive`・`rendering_disabled`・`interactive_unavailable` | 本体（ai） | `AISNAP-21` |
-| `timeout`・`wait_failed`（409・502） | 本体（ai） | `/ai/wait` の時間切れ（`timeout`・409）・それ以外の失敗（`wait_failed`・502）。`wait_failed` とホストの喪失では確定結果を無効にする（ホストが `wait` を `unsupported` で断っただけの `wait_failed` は、ページが変わらないため確定結果を保つ）。待機の間に新しい navigate が始まっていたら、成否によらず `stale`（`AISNAP-18`・TASK-129・MS-11） |
+| `timeout`・`wait_failed`（409・502） | 本体（ai） | `/ai/wait` の時間切れ（`timeout`・409）・それ以外の失敗（`wait_failed`・502）。`wait_failed` とホストの喪失では確定結果を無効にする（ホストが `wait` を `unsupported` で断っただけの `wait_failed` は、ページが変わらないため確定結果を保つ。ホストが申告した要求の上限を超える `wait` は送らずに `invalid_params`〔400〕とし、確定結果を保つ）。待機の間に新しい navigate が始まっていたら、成否によらず `stale`（`AISNAP-18`・TASK-129・MS-11） |
 | `stale`・`sync_failed`（409・502） | 本体（ai） | `/ai/snapshot` の同期の失敗。`stale` は同期の途中で新しい navigate が始まった、`sync_failed` はそれ以外の取得・検査の失敗。`stale` 以外では確定結果を無効にする（`AISNAP-20`。2026-11-19 のオーナー判断・TASK-125） |
 
 - ホストが返す kind はスキーマの `Error.kind` に足した。本体側の kind はホストとの間を流れないため、スキーマに載せない

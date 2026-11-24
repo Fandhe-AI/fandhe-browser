@@ -1383,7 +1383,7 @@ fn t_renderer_interactive_act() {
 }
 
 /// `AISNAP-18`・TASK-129・MS-11: `HostRenderer::wait` は操作モードのページが無ければ `NotInteractive`。ホストの
-/// `timeout` はホストを保ったまま `Timeout`、`stale` は `Stale`。
+/// `timeout` はホストを保ったまま `Timeout`、`stale` は `Stale`。上限を超える要求は送らずに `InvalidParams`。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_interactive_wait() {
     use fandhe_browser_core::interactive::InteractivePageId;
@@ -1423,6 +1423,14 @@ fn t_renderer_interactive_wait() {
         r.dom_snapshot()
             .unwrap_or_else(|e| panic!("{kind}: host kept: {e:?}"));
     }
+    // ホストが申告した上限を超える `wait` は送らずに `InvalidParams`（内部エラーにしない。ai が確定結果を保つ）。
+    let Some((_root, r)) = interactive_renderer("rwait-small", "int-small-request") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let got = r.wait(&request());
+    assert!(matches!(got, Err(RenderError::InvalidParams)), "{got:?}");
 }
 
 /// TASK-127: 隔離が成立しない設定では、操作モードのホストを起動せず `InteractiveUnavailable`

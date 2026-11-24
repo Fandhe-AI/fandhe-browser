@@ -203,6 +203,10 @@ pub fn fake_host() -> ! {
         }
         hello["data"]["limits"]["dom_snapshot_frame_bytes"] = json!(12_582_912);
     }
+    // 要求の上限を小さく申告する（`load` は通り、`wait` は送信前に断られる大きさ。TASK-129）。
+    if scenario == "int-small-request" {
+        hello["data"]["limits"]["request_frame_bytes"] = json!(130);
+    }
     let page_of =
         |loads: usize| json!({"session": "0123456789abcdef0123456789abcdef", "doc_seq": loads});
     write_frame(&mut stdout, &serde_json::to_vec(&hello).unwrap(), 1 << 20).expect("hello");
