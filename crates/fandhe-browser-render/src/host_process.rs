@@ -121,8 +121,8 @@ use crate::egress_proxy::{
 };
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, LoadParams, LoadResult, MAX_LOAD_TIMEOUT_MS,
-    MAX_SELECTOR_BYTES, MAX_URL_BYTES, Method, MethodResult, PROTOCOL_VERSION, ProtocolError,
-    Request, RequestId,
+    MAX_SELECTOR_BYTES, MAX_URL_BYTES, MAX_WAIT_TIMEOUT_MS, Method, MethodResult, PROTOCOL_VERSION,
+    ProtocolError, Request, RequestId,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -651,7 +651,7 @@ impl fmt::Debug for HostProcess {
     }
 }
 
-/// 要求フレーム長と URL・セレクタ長が、固定上限とホスト申告値の小さい方（実効上限）に
+/// 要求フレーム長と URL・セレクタ長・`wait` の上限時間が、固定上限とホスト申告値の小さい方（実効上限）に
 /// 収まるか。`limits` が無い（hello 前）場合は固定上限だけで判定する。
 fn request_within_limits(
     limits: Option<&HelloLimits>,
@@ -668,12 +668,16 @@ fn request_within_limits(
         Request::Load(p) => p.url().len() <= url_max,
         Request::Visibility(p) => p.selector().len() <= selector_max,
         Request::BoundingBox(p) => p.selector().len() <= selector_max,
-        // 操作モードの要求は、各コンストラクタが上限（設計 §14.6）を検証済み。フレーム長だけを見る。
-        Request::Screenshot(_)
-        | Request::Shutdown
-        | Request::DomSnapshot
-        | Request::Act(_)
-        | Request::Wait(_) => true,
+        // `wait` の上限時間はホストの申告（`wait_timeout_max_ms`）が固定上限より小さいことがある（設計 §14.5・§14.7）。
+        Request::Wait(p) => {
+            let max = effective_limit(
+                MAX_WAIT_TIMEOUT_MS as usize,
+                limits.and_then(|l| l.wait_timeout_max_ms),
+            );
+            usize::try_from(p.timeout_ms()).is_ok_and(|t| t <= max)
+        }
+        // ほかの操作モードの要求は、各コンストラクタが上限（設計 §14.6）を検証済み。フレーム長だけを見る。
+        Request::Screenshot(_) | Request::Shutdown | Request::DomSnapshot | Request::Act(_) => true,
     };
     param_ok && frame_len <= frame_max
 }
@@ -1619,7 +1623,7 @@ fn reap(child: &Mutex<Child>, exceeded: &AtomicBool) -> Reaped {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::VisibilityParams;
+    use crate::protocol::{PageInfo, VisibilityParams, WaitCondition, WaitParams};
 
     /// 止めるまで動き続ける子（このテストバイナリの、待ち続けるテストを起こす。3 OS で動く）。
     fn running_child() -> Arc<Mutex<Child>> {
@@ -2032,6 +2036,7 @@ mod tests {
             error_message_bytes: 512,
             max_in_flight: 1,
             dom_snapshot_frame_bytes: None,
+            wait_timeout_max_ms: None,
         }
     }
 
@@ -2081,6 +2086,35 @@ mod tests {
             11
         ));
         assert!(request_within_limits(None, &Request::Shutdown, 11));
+    }
+
+    /// ホストが申告した `wait_timeout_max_ms` を固定上限より優先して送信前に効かせる（`AISNAP-18`・TASK-129・設計 §14.7）。
+    #[test]
+    fn aisnap18_wait_timeout_uses_min_of_fixed_and_declared() {
+        let page = PageInfo::new("s1", 1).unwrap();
+        let wait =
+            Request::Wait(WaitParams::new(page, WaitCondition::LoadComplete, 5_000).unwrap());
+        let declared = |max: Option<u64>| HelloLimits {
+            wait_timeout_max_ms: max,
+            ..limits(65536, 2048, 1024)
+        };
+        assert!(!request_within_limits(
+            Some(&declared(Some(1_000))),
+            &wait,
+            100
+        ));
+        assert!(request_within_limits(
+            Some(&declared(Some(5_000))),
+            &wait,
+            100
+        ));
+        // 申告が無い・固定上限より大きいときは固定上限（60 秒）。
+        assert!(request_within_limits(Some(&declared(None)), &wait, 100));
+        assert!(request_within_limits(
+            Some(&declared(Some(u64::MAX))),
+            &wait,
+            100
+        ));
     }
 
     /// RENDER-3・#1498・#1502: コールバックが無いとき、tmpfs の上限なしの警告は理由ごとの固定文言を
