@@ -74,7 +74,7 @@ UA の上書きや anti-bot 回避のフラグは付けない（SEC 系）。
 TASK-36（#50）の実機検証は PoC の `servo-embed`（Servo 0.3.0）で行った。改変なしでは
 8 回すべて 60 秒でタイムアウトし、`paint()` を呼ぶ診断用コピーでは 7/7 回、1280x800 の PNG を
 取得できた。**これは過去の経緯であり、現行の手順ではない**。現在は本体の `fandhe-browser`（cli）が
-`fandhe-browser-servo-host`（servo 0.7.0。`servo-host/`）を子プロセスとして起動して撮る。
+`fandhe-browser-servo-host`（servo 0.8.0。`servo-host/`）を子プロセスとして起動して撮る。
 
 ### 4.2 ビルドと配置
 
@@ -249,7 +249,7 @@ Issue #55 へ貼る。数値は `measure-result.json` から転記する。
 | CPU / メモリ | |
 | GL | llvmpipe（Mesa x.y.z。ホストの /proc/<pid>/maps で確認した経路） |
 | Chromium | バージョン（`chromium --version`）/ DEBIAN_SNAPSHOT / CHROMIUM_VERSION |
-| Servo | servo-host（servo 0.7.0）+ cli の release ビルド / リポジトリのコミット |
+| Servo | servo-host（servo 0.8.0）+ cli の release ビルド / リポジトリのコミット |
 | イメージ | ダイジェスト（`docker image inspect --format '{{.Id}}'`） |
 | ハーネス | コミット（git rev-parse --short HEAD） |
 | 実行コマンド | docker run の引数一式 / EXTRA_ARGS / measure_ssim.py の引数 |
