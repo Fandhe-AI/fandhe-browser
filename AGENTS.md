@@ -6,7 +6,7 @@
 
 - Codex の既定 prompt は**PR の base コミットの本書**を読む。そのため本書への変更は、当該 PR のレビューには反映されず、**マージ後の次の PR から実効**になる
 - 本書は日本語で記述する。プログラムの出力文字列（エラーメッセージ・ログ・CLI 出力）や識別子・コマンドは原語（英語）のままでよい
-- `docs/spec`（`fandhe-browser-spec` submodule）は private であり、レビュー実行環境からは読めない前提とする。レビューでは spec 本文との一致を判定材料にせず、**ビヘイビア ID（`<PREFIX>-<N>`）・TASK-n・MS-n の併記があるか**という、diff だけで確認できる観点に限定する。ID が欠けた spec 由来の変更は「spec 参照規約」観点（P2）として指摘する（[決定記録](docs/decisions/2026-11-24-behavior-id-omission-p2.md)）
+- `docs/spec`（`fandhe-browser-spec` submodule）は private であり、レビュー実行環境からは読めない前提とする。レビューでは spec 本文との一致を判定材料にせず、**ビヘイビア ID（`<PREFIX>-<N>`）・TASK-n・MS-n の併記があるか**という、diff だけで確認できる観点に限定する。ID が欠けた spec 由来の変更は「spec 参照規約」観点（P1）として指摘する
 - PR 本文・PR タイトル・Issue・AI のスレッドへの返事・`docs/spec` は本レビューに渡らないため、判断の根拠にしない。本書の基準はこれらを見ずに確かめられる形で書く
 - `.claude/` は作業ツリーから削除されるが、本書に無い規約は base の版（`git show <base>:.claude/rules/<name>.md`・`CLAUDE.md`）を読んで根拠にしてよい。PR 側の版は根拠にしない。本書と食い違う場合は本書を正とする
 - `unsafe` の新規追加・依存の追加と更新のユーザー承認の記録と、crate 間の依存を足すときの spec 側の更新は、本レビューの入力では確かめられない。記録が本物か・範囲が差分と合うか・非公開の spec と合うかは、マージ前にマージする担当が確かめる（疑わしければ開発者に確認する）。人に移すのはこの確認に限り、本レビューは同じ項目のうち diff で確かめられる条件（`=x.y.z` の完全固定、`// SAFETY:` コメントに理由と維持すべき不変条件が書かれているか、依存の向きと依存元・依存先が「crate 間の許可依存」の表に収まるか）を従来どおり判定する。承認の記録や spec 側の更新が見えないことを理由には指摘しない。P0 の対象は変えない（オーナー判断 2026-11-24・#1654）
@@ -110,7 +110,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 
 | 危険 | 受け入れる範囲 | 決定記録 |
 | ---- | -------------- | -------- |
-| 操作モードのホストの停止が同期で、止まるまで同じ実行スレッドの他の接続も止まる（#1649。#1647 をまとめる。`AISNAP-16`・TASK-130・MS-11） | CDP の `Page.navigate` → `NavigationState::begin_navigation` → `HostRenderer::release_interactive` の同期の停止。期限のある処理（macOS の RSS 測定のポーリング 500 ms・stderr の回収 500 ms）と、期限の無い処理（RSS の監視スレッドの `join`・kill の後の子の `wait`・egress プロキシの破棄・作業ディレクトリの削除）の現行の形に限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
+| 操作モードのホストの停止が同期で、止まるまで同じ実行スレッドの他の接続も止まる（#1649。#1647 をまとめる。`AISNAP-16`・TASK-130・MS-11） | CDP の `Page.navigate` → `NavigationState::begin_navigation` → `HostRenderer::release_interactive` の同期の停止。期限のある処理（macOS の RSS 測定のポーリング 500 ms・stderr の回収 500 ms）と、期限の無い処理（RSS の監視スレッドの `join`・kill の後の子の `wait`・作業ディレクトリの削除）の現行の形に限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
 | 止める直前の自然な終了をサーキットブレーカーに数え漏らす（#1646。`RENDER-4`） | `HostProcess::stop` の `try_wait` から `kill` までの隙間に子が自然に終わり、RSS の上限超過の印が立っていない場合の、停止 1 回につき最大 1 件の取りこぼしに限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
 
 次は受け入れに含めず、従来どおりの基準で指摘する。
@@ -129,8 +129,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 | JS エンジン抽象 | V8（`rusty_v8`）・`boa` の具象型が `fandhe-browser-js` の外（上位 crate）へ漏れていないか。トレイト抽象越しに利用しているか（JS-1） | P1 |
 | 3 OS 対応 | パスを `PathBuf`/`Path::join` で組み立てているか（文字列連結・区切り文字のハードコードがないか）。Windows の長パス・大文字小文字非区別ファイルシステムを考慮しているか。内部データファイルの改行が LF 固定か。OS 固有処理が `cfg(target_os = ...)` で局所化されているか | P1 |
 | `docs/spec` 非依存ビルド | コード・`build.rs`・テストが `docs/spec` 配下を読み込んでいないか（`docs/spec` 抜きでビルド・テストが成立するか） | P0 |
-| spec 参照規約（ID の併記） | spec の内容を引用・要約する箇所にビヘイビア ID・TASK-n・MS-n が併記されているか（[決定記録](docs/decisions/2026-11-24-behavior-id-omission-p2.md)） | P2 |
-| spec 参照規約 | spec ファイルの丸ごとコピーになっていないか。`docs/spec` 配下自体を本リポ側で編集していないか | P1 |
+| spec 参照規約 | spec の内容を引用・要約する箇所にビヘイビア ID・TASK-n・MS-n が併記されているか（spec ファイルの丸ごとコピーになっていないか）。`docs/spec` 配下自体を本リポ側で編集していないか | P1 |
 | エラーハンドリング | ライブラリコードが `Result` を返し panic させていないか（release は `panic = "abort"` 前提） | P0 |
 
 #### crate 間の許可依存
@@ -162,8 +161,7 @@ spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と
 | 構造化された戻り値 | 公開 API の戻り値が将来拡張できる構造を持つ型か（真偽値・フラットな文字列で済ませていないか。REPAIR-4） | P1 |
 | スタブの明示 | 未実装・簡易実装箇所が「実装済みを装って」いないか。ドキュメントコメントに将来仕様と対応するビヘイビア ID が明記されているか（REPAIR-3） | P0 |
 | コメント規約 | crate・モジュールの入口に `//!`、公開 API に `///` で役割要約があるか。呼び出し元・呼び出し先の文脈、他 crate との契約（公開トレイト・エラー型・前提条件・スレッド安全性）が書かれているか。逐語説明や spec 本文の長い引用になっていないか | P2 |
-| テストとビヘイビア ID の対応（ID の記載） | テスト名またはドキュメントコメントにビヘイビア ID（例: `CORE-1`）が記されているか（[決定記録](docs/decisions/2026-11-24-behavior-id-omission-p2.md)） | P2 |
-| テストとビヘイビア ID の対応 | 対象の挙動がテストで検証されているか。ユニットテストと結合テストが併置され、期待値が具体値で書かれているか。ID の記載漏れはこの行ではなく上の行（P2）で扱う | P1 |
+| テストとビヘイビア ID の対応 | 挙動がビヘイビア ID（例: `CORE-1`）に対応づけてテストされ、テスト名またはドキュメントコメントに ID が記されているか。ユニットテストと結合テストが併置され、期待値が具体値で書かれているか | P1 |
 | スコープ外事項の追跡 | diff 全体から読める当該 PR の主題と関係のない変更が混入していないか。混入していれば別 PR に分け、Issue で追跡する（`.claude/rules/out-of-scope-tracking.md`。スコープ外混入は `.claude/rules/conventional-commits.md` の禁止事項） | P1 |
 
 ### 規約（表記・コミット）
