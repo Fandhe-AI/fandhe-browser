@@ -126,6 +126,45 @@ fn wait_until<T>(
     }
 }
 
+/// `wait(load_complete)` の待機（`AISNAP-18`・TASK-129）。完了で `Ok`、期限超過は `Timeout`、クラッシュは `Crashed`。
+/// Servo に依存しない形にして単体テストできる（[`wait_until`] と同じ）。
+///
+/// - 最初の判定の前に、届いているイベントを処理する。クリックの遷移では URL の変更と読み込みの開始が別の処理で
+///   届くことがあり、その間に `act` が返ると、処理する前の状態は前の文書の `Complete` のまま残るため。取り違えを
+///   減らすだけで、`Started` がまだ届いていなければ防げない（既知の制約。設計 §14.5・#1653）
+/// - 最初の処理の後は、期限をまたいでいても 1 回は判定する（最初から完了している文書を、処理の時間だけで
+///   時間切れにしない）。最初の処理の前の状態では成功にしない
+/// - 以後の完了は、観測した時刻（直前のイベント処理の直後。状態はイベント処理でだけ変わる）が期限内のときだけ成功
+fn wait_load_complete(
+    deadline: Instant,
+    complete: impl Fn() -> bool,
+    crashed: impl Fn() -> bool,
+    mut spin: impl FnMut(),
+) -> Result<(), PageError> {
+    spin();
+    let mut first = true;
+    let mut observed = Instant::now();
+    loop {
+        if crashed() {
+            return Err(PageError::Crashed);
+        }
+        if (first || observed <= deadline) && complete() {
+            return Ok(());
+        }
+        first = false;
+        // 次のイベント処理を始めてよいかは今の時刻で決める（休止で期限を使い切った後に処理を始めない）。
+        if Instant::now() >= deadline {
+            return Err(PageError::Timeout);
+        }
+        // 休止の前にイベントを処理する（届いている完了の通知を、休止で期限を使い切ってから見ることがないように）。
+        spin();
+        observed = Instant::now();
+        if !crashed() && !complete() {
+            std::thread::sleep(rest(deadline));
+        }
+    }
+}
+
 /// ページ層の読み込み結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -663,32 +702,17 @@ impl Handler for ServoHandler {
         }
         let deadline = Instant::now() + p.timeout;
         let complete = || page.webview.load_status() == LoadStatus::Complete;
-        // 最初の判定の前に、届いているイベントを処理する。クリックの遷移では URL の変更と読み込みの開始が別の処理で
-        // 届くことがあり、その間に `act` が返ると、処理する前の状態は前の文書の `Complete` のまま残るため。
-        // 取り違えを減らすだけで、`Started` がまだ届いていなければ防げない（既知の制約。設計 §14.5・#1653）。
-        engine.servo().spin_event_loop();
-        // 完了を観測した時刻は、直前のイベント処理の直後（状態はイベント処理でだけ変わる。休止の後ではない）。
-        let mut observed = Instant::now();
-        loop {
-            if page.delegate.crashed.get() {
+        let crashed = || page.delegate.crashed.get();
+        let spin = || engine.servo().spin_event_loop();
+        match wait_load_complete(deadline, complete, crashed, spin) {
+            Ok(()) => Ok(WaitResult {
+                page: self.page_info(),
+            }),
+            Err(PageError::Crashed) => {
                 self.page = None;
-                return Err(HandlerError(ErrorKind::LoadFailed));
+                Err(HandlerError(ErrorKind::LoadFailed))
             }
-            if observed <= deadline && complete() {
-                return Ok(WaitResult {
-                    page: self.page_info(),
-                });
-            }
-            // 次のイベント処理を始めてよいかは今の時刻で決める（休止で期限を使い切った後に処理を始めない）。
-            if Instant::now() >= deadline {
-                return Err(HandlerError(ErrorKind::Timeout));
-            }
-            // 休止の前にイベントを処理する（届いている完了の通知を、休止で期限を使い切ってから見ることがないように）。
-            engine.servo().spin_event_loop();
-            observed = Instant::now();
-            if !page.delegate.crashed.get() && !complete() {
-                std::thread::sleep(rest(deadline));
-            }
+            Err(e) => Err(HandlerError(e.kind())),
         }
     }
 
@@ -1047,6 +1071,34 @@ mod tests {
         assert_eq!(PageError::Script.kind(), ErrorKind::Internal);
         assert_eq!(PageError::DocumentGone.kind(), ErrorKind::NotLoaded);
         assert_eq!(PageError::WebdriverUnset.kind(), ErrorKind::Unsupported);
+    }
+
+    /// `AISNAP-18`・TASK-129: 最初のイベント処理が期限をまたいでも、その後に完了していれば成功する。以後の
+    /// イベント処理が期限をまたいだ後の完了は時間切れ。完了しなければ時間切れ、クラッシュは `Crashed`。
+    #[test]
+    fn wait_load_complete_checks_once_after_the_first_spin() {
+        let slow = || std::thread::sleep(Duration::from_millis(5));
+        let soon = || Instant::now() + Duration::from_millis(1);
+        assert_eq!(wait_load_complete(soon(), || true, || false, slow), Ok(()));
+        let calls = Cell::new(0);
+        let late = wait_load_complete(
+            Instant::now() + Duration::from_millis(3),
+            || calls.get() >= 2,
+            || false,
+            || {
+                calls.set(calls.get() + 1);
+                slow();
+            },
+        );
+        assert_eq!(late, Err(PageError::Timeout));
+        assert_eq!(
+            wait_load_complete(soon(), || false, || false, || {}),
+            Err(PageError::Timeout)
+        );
+        assert_eq!(
+            wait_load_complete(soon(), || true, || true, || {}),
+            Err(PageError::Crashed)
+        );
     }
 
     /// RENDER-4: 来ないフレーム・コールバックを待ち続けず、期限で Timeout を返す。
