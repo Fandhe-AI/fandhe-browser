@@ -389,6 +389,19 @@ struct Snapshot {
     element_ids: Vec<String>,
 }
 
+/// `act` の対象の要素 ID。最新の取得の識別子が `id` で、取得した文書の番号が現在の番号 `doc_seq` のときだけ返す
+/// （取得の後に遷移・URL の変更があった取得の要素へは、現在のページ識別子と組んでも操作を届けない。SEC-5・#1609）。
+fn snapshot_element<'a>(
+    latest: Option<&'a Snapshot>,
+    id: &str,
+    doc_seq: u64,
+    node: usize,
+) -> Option<&'a String> {
+    latest
+        .filter(|s| s.id == id && s.doc_seq == doc_seq)
+        .and_then(|s| s.element_ids.get(node))
+}
+
 impl ServoHandler {
     pub(crate) fn new(proxy: Option<LoopbackProxy>, interactive: bool) -> Self {
         Self {
@@ -607,11 +620,7 @@ impl Handler for ServoHandler {
         if p.page.session != self.session || p.page.doc_seq != start {
             return Err(HandlerError(ErrorKind::Stale));
         }
-        let element = self
-            .snapshot
-            .as_ref()
-            .filter(|s| s.id == p.snapshot && s.doc_seq == start)
-            .and_then(|s| s.element_ids.get(p.node))
+        let element = snapshot_element(self.snapshot.as_ref(), &p.snapshot, start, p.node)
             .ok_or(HandlerError(ErrorKind::Stale))?
             .clone();
         let deadline = Instant::now() + Duration::from_millis(ACT_TIMEOUT_MS);
@@ -981,6 +990,26 @@ impl ServoHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-5・#1609: `act` は最新の取得の識別子と、取得した文書の番号の両方が合うときだけ要素を返す（識別子が合っても、
+    /// 取得の後に番号が進んでいれば返さない）。
+    #[test]
+    fn sec5_snapshot_element_requires_snapshot_doc_seq() {
+        let snap = Snapshot {
+            id: "s1".into(),
+            doc_seq: 3,
+            element_ids: vec!["e0".into(), "e1".into()],
+        };
+        assert_eq!(
+            snapshot_element(Some(&snap), "s1", 3, 1).map(String::as_str),
+            Some("e1")
+        );
+        assert_eq!(snapshot_element(Some(&snap), "s1", 4, 1), None);
+        assert_eq!(snapshot_element(Some(&snap), "s1", 5, 0), None);
+        assert_eq!(snapshot_element(Some(&snap), "s0", 3, 1), None);
+        assert_eq!(snapshot_element(Some(&snap), "s1", 3, 2), None);
+        assert_eq!(snapshot_element(None, "s1", 3, 0), None);
+    }
 
     /// RENDER-4: ページ層のエラーはプロトコルの kind へ固定で対応する。
     #[test]
