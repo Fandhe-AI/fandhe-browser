@@ -852,6 +852,10 @@ impl HostProcess {
             ) {
                 return Err(HostProcessError::SessionLost);
             }
+            // `hello` に載せない描画要求は送らない（`call_interactive` と同じ検査。TASK-129）。
+            if !self.advertises(request.method()) {
+                return Err(HostProcessError::MethodUnsupported);
+            }
             let (wait, phase) = self.wait_for(&request);
             return match self.exchange(&request, wait, phase) {
                 Ok(m) => Ok(m),
@@ -877,6 +881,13 @@ impl HostProcess {
         }
         let (wait, phase) = self.wait_for(&request);
         self.exchange(&request, wait, phase)
+    }
+
+    /// ホストが `hello` の `capabilities` に `method` を載せているか（操作モードで送る前の検査。`call_interactive`・
+    /// `call_on_page` が共有する。TASK-129）。
+    fn advertises(&self, method: Method) -> bool {
+        self.hello()
+            .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
     }
 
     /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・設計 §14）。`wait` は送らずに
@@ -908,11 +919,7 @@ impl HostProcess {
         self.ensure_loaded_session()?;
         // `wait` と `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、
         // 未対応と引数の誤りを分ける（TASK-129・#1653）。
-        if method == Method::Wait
-            || !self
-                .hello()
-                .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
-        {
+        if method == Method::Wait || !self.advertises(method) {
             return Err(HostProcessError::MethodUnsupported);
         }
         let (wait, phase) = self.wait_for(&request);
