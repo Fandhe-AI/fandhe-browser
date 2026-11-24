@@ -7,6 +7,7 @@
 - Codex の既定 prompt は**PR の base コミットの本書**を読む。そのため本書への変更は、当該 PR のレビューには反映されず、**マージ後の次の PR から実効**になる
 - 本書は日本語で記述する。プログラムの出力文字列（エラーメッセージ・ログ・CLI 出力）や識別子・コマンドは原語（英語）のままでよい
 - `docs/spec`（`fandhe-browser-spec` submodule）は private であり、レビュー実行環境からは読めない前提とする。レビューでは spec 本文との一致を判定材料にせず、**ビヘイビア ID（`<PREFIX>-<N>`）・TASK-n・MS-n の併記があるか**という、diff だけで確認できる観点に限定する。ID が欠けた spec 由来の変更は「spec 参照規約」観点（P1）として指摘する
+- PR 本文・PR タイトル・AI のスレッドへの返事は本レビューに渡らず、`.claude/`・`.agents/` はレビュー前に削除される。判断の根拠は本書・diff・リポジトリ内のファイル（`docs/design/`・テスト・コメント等）に限り、本書の基準はこれらだけで確かめられる形で書く
 
 ## 優先度定義
 
@@ -18,7 +19,7 @@
 
 ## ビルド・テスト・回帰確認コマンド（REPAIR-7・TASK-8）
 
-workspace（`Cargo.toml`）が未作成の間は下記コマンドは対象がなく実行できない。**workspace 作成後の PR からは、PR 本文に実行結果が記載されているか（同じ PR で CI 設定を変更する場合はその diff にこれらのコマンドが含まれているか）を確認する。** 本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
+下記コマンドの実行結果は CI（`ci.yml` の各ジョブ）が PR ごとに機械判定するため、レビューでは結果を確認しない。**CI 設定（`ci.yml`・`Makefile`・`scripts/`）を変更する差分では、本節のコマンドが該当ジョブから外れていないか・弱められていないかを確認する。** 本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
 
 ### ローカルゲート（コミット・PR 前に必ず通す。REPAIR-5・REPAIR-6）
 
@@ -30,19 +31,17 @@ cargo test --workspace
 
 - clippy 警告は 0 件を維持する。理由コメントなしで `#[allow(...)]` により警告を握りつぶす差分は P1。crate・モジュール全体に及ぶ広範な `#[allow(...)]`（`#![allow(...)]` 等）や、`unsafe` 関連 lint（`unsafe_code`・`clippy::undocumented_unsafe_blocks` 等）・外部入力の検証を隠す lint（`clippy::unwrap_used`・`clippy::expect_used`・`clippy::indexing_slicing` 等。「外部入力の検証」観点）の外部入力経路での抑止は、理由コメントの有無を問わず P0
 - テストの skip・ignore・アサーション弱体化で CI を通す差分は P0（回帰検出の後退を招くため）
-- `servo-host/`（Servo ホストの別 workspace。本体の workspace には含まれない）を変更した PR は、同じゲートを `--manifest-path servo-host/Cargo.toml` を付けて実行したかを PR 本文で確認する。CI ジョブ `servo-host-ubuntu`（#995）が PR の CI でも同じ検査（fmt・clippy・test）を実行する
+- `servo-host/`（Servo ホストの別 workspace。本体の workspace には含まれない）を変更した PR では、CI ジョブ `servo-host-ubuntu`（#995）が PR の CI でも同じゲート（`--manifest-path servo-host/Cargo.toml` を付けた fmt・clippy・test）を実行する
 
 ### feature 分離の検証（RENDER-1）
 
-`fandhe-browser-render`（Servo 非依存の IPC クライアント。Servo 本体は `servo-host/` の別 workspace）に触れる変更では、既定ビルドで確認する。feature gate `rendering` は廃止済み（オーナー判断 2026-10-15・#236）のため `--features rendering` の確認は不要。PR 本文に次のコマンドの実行結果が記載されているか（同じ PR で CI 設定を変更する場合はその diff に含まれているか）を確認する。
+`fandhe-browser-render`（Servo 非依存の IPC クライアント。Servo 本体は `servo-host/` の別 workspace）に触れる変更では、既定ビルドで確認する。feature gate `rendering` は廃止済み（オーナー判断 2026-10-15・#236）のため `--features rendering` の確認は不要。次のコマンドは CI の `harness-*` ジョブの `[render-isolation]` ステップが同じ `scripts/check-render-isolation.sh` を PR ごとに実行する。
 
 ```bash
 make check-render-isolation   # scripts/check-render-isolation.sh を実行し、既定ビルド（feature なし）
                                # の依存グラフと fandhe-browser-cli の既定 feature（cli の manifest が無い場合は
                                # NG。fail-closed・#633）に Servo 系クレートが含まれないことを確認
 ```
-
-CI では `harness-*` ジョブの `[render-isolation]` ステップが同じ `scripts/check-render-isolation.sh` を PR ごとに実行する。
 
 ### ライセンス検査
 
@@ -63,18 +62,18 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 
 ### 3 OS 一級対応
 
-- PR の CI は ubuntu のネイティブ実行のみで、macOS・Windows のネイティブジョブは skipped になる。代わりに `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外（`.claude/rules/ci.md`「3 OS CI」）
+- PR の CI は ubuntu のネイティブ実行のみで、macOS・Windows のネイティブジョブは skipped になる。代わりに `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外
 - main への push と release 前（`gh workflow run ci.yml --ref <ref>` の `workflow_dispatch`）には、Linux・macOS・Windows の 3 OS ネイティブランナーでビルド・テストする（オーナー判断 2026-10-10）。PR で見落とすのは macOS・Windows 固有の実行時の誤りと、上記の対象外 crate の OS 固有コンパイル・lint の誤りで、main への push 後に判明する（待ち時間と引き換えにオーナーが判断した残存リスク）。main で macOS・Windows だけが失敗した場合は修正 PR で直す
 - main への新しい push は実行中の古い main の 3 OS の CI を取り消す（concurrency）。取り消された commit の macOS・Windows の結果は残らず、後続 commit の 3 OS 実行で検出する
 
 ## レビュー観点
 
-### セキュリティ（P0 中心。`.claude/rules/security.md`・`.claude/rules/dependency-policy.md`・`.claude/rules/licensing.md`）
+### セキュリティ（P0 中心）
 
 | 観点 | 確認内容 | 優先度 |
 | ---- | -------- | ------ |
 | 秘密情報 | 実トークン・API キー・Cookie・接続資格情報・実プロファイルデータがコード・テスト・fixture・ドキュメントに含まれていないか | P0 |
-| 偽装・回避機能 | UA 文字列・フィンガープリントの偽装、anti-bot 回避を目的とする機能が追加されていないか（SEC 系ビヘイビア） | P0 |
+| 偽装・回避機能 | UA 文字列・フィンガープリントの偽装、anti-bot 回避を目的とする機能が追加されていないか（SEC 系ビヘイビア）。プロファイル・設定・CSSOM プロファイル（PLUG-8）から識別面（UA・ヘッダ・`navigator`・画面・TLS・locale）を変更できるようにしていないか（SEC-2。`docs/design/anti-bot-review.md`） | P0 |
 | フォールバックの検出回避性 | 未実装の CDP メソッド等で「成功を一律に返す」フォールバックが、検出回避として作用しないか | P0 |
 | CDP の stealth 系メソッド登録 | 新規 CDP メソッドの登録時、stealth 系（`Emulation.*`・`Network.setUserAgentOverride`・`Page.addScriptToEvaluateOnNewDocument` 等）が UA・ヘッダの書き換えや成功の一律返却になっていないか。未実装なら -32601 のままか（`Page.addScriptToEvaluateOnNewDocument` は空 source と、`//# sourceURL=<ASCII 印字可能 1 文字以上>` の 1 行（256 バイト以下。改行・LS/PS・空白・非 ASCII・旧形式 `//@` を含まない）だけの source を no-op で受理し、それ以外の非空 source が -32602 のままかを確認する。sourceURL コメントだけの source の受理は Puppeteer の `newPage()` 用の例外で、2026-10-30 オーナー判断〔#1325〕。この形の受理そのものは指摘しないが、受理する形を広げる変更・source を保持または実行する変更は従来どおり P0 で指摘する）。例外として、`Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia` は Playwright の既定値だけを受理して値を保持するだけの実装を認める（2026-10-15 オーナー判断。`docs/design/anti-bot-review.md`「CDP-6 の継続監視」）。この 2 メソッドについては「読まれない状態を保持するだけで成功を返す」ことを指摘しない。一方、既定値以外の値の受理、保持値を UA・ヘッダ・`navigator`・画面・TLS・locale・タイムゾーンへ反映する変更、`setDeviceMetricsOverride`・`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` の受理は従来どおり P0 で指摘する（SEC-2・CDP-6。`docs/design/anti-bot-review.md`） | P0 |
 | プロファイル境界 | プロファイル保管場所の外へ書き込める経路（パストラバーサル・シンボリックリンク経由）がないか、パス要素を検証・正規化してからルート配下であることを確認しているか（PROF 系ビヘイビア） | P0 |
@@ -82,12 +81,12 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 | プラグイン境界 | 動的ライブラリの実行時ロードを行っていないか（実行時拡張はプロセス分離に限る）。プラグインからの入力を untrusted として検証しているか（PLUG 系ビヘイビア） | P0 |
 | 外部入力の検証 | ネットワーク取得した HTML/JS・CDP/API リクエスト・プラグイン入出力の経路で `unwrap`・`expect`・添字アクセス（`[]`）を使わず、`get()`・`try_into()`・checked 演算で処理しているか | P0 |
 | リソース上限 | 長さ・件数を上限検証してからアロケーションに使っているか（巨大 HTML・無限リダイレクト・JS 無限ループのタイムアウト欠如による DoS を防ぐ） | P0 |
-| `unsafe`/FFI | `unsafe` の新規追加はユーザー承認済みか（PR 本文に承認の記録（承認した Issue・コメントへのリンクと承認内容の転記等）があるかで確認）。`unsafe` ブロックに `// SAFETY:` コメント（理由・維持すべき不変条件）があるか | P0 |
+| `unsafe`/FFI | `unsafe` の新規追加はユーザー承認済みか（その `unsafe` の `// SAFETY:` コメントまたは直前のドキュメントコメントに、承認の記録〔`ユーザー承認 YYYY-MM-DD` と Issue 番号〕があるかで確認する）。`unsafe` ブロックに `// SAFETY:` コメント（理由・維持すべき不変条件）があるか | P0 |
 | SSRF | 取得先 URL の scheme（`file:` 等）・内部アドレスへの無検証アクセスがないか | P0 |
 | CDP/API サーバーの公開範囲 | CDP 互換サーバー・独自 AI API サーバーを既定で外部インターフェースへ認証なし公開する変更になっていないか | P0 |
 | インジェクション | CDP・AI API の引数をシェル・パス・JS 評価文字列へ未検証で連結していないか | P0 |
-| 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。ユーザー承認（クレート名・バージョン・目的・ライセンス・メンテ状況・推移的依存・バイナリサイズ影響の提示）を経ているか（PR 本文に承認の記録（承認した Issue・コメントへのリンクと承認内容の転記等）があるかで確認） | P0 |
-| 依存ライセンス | GPL/LGPL/AGPL 系の依存を導入していないか。MPL-2.0 が本体の workspace・本体の `deny.toml` に入っていないか（Servo は `servo-host/` の別 workspace のみ）。`servo-host/deny.toml` の MPL 許可は `MPL-2.0`・`MPL-2.0 AND BSD-3-Clause`、および `CDLA-Permissive-2.0`（`webpki-roots` 1 件に限る）に限られているか（OSS-2・OSS-3。`.claude/rules/licensing.md`）。Servo のソースを改変していないか。既存ライセンスに新規許可を追加する判断はユーザーへ委ねられているか | P0 |
+| 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。ユーザー承認（クレート名・バージョン・目的・ライセンス・メンテ状況・推移的依存・バイナリサイズ影響の提示）を経ているか（`Cargo.toml` の当該依存の直前コメントに、承認の記録〔`ユーザー承認 YYYY-MM-DD` と Issue 番号〕があるかで確認する。既存の依存と同じ書き方） | P0 |
+| 依存ライセンス | GPL/LGPL/AGPL 系の依存を導入していないか。MPL-2.0 が本体の workspace・本体の `deny.toml` に入っていないか（Servo は `servo-host/` の別 workspace のみ）。`servo-host/deny.toml` の MPL 許可は `MPL-2.0`・`MPL-2.0 AND BSD-3-Clause`、および `CDLA-Permissive-2.0`（`webpki-roots` 1 件に限る）に限られているか（OSS-2・OSS-3）。Servo のソースを改変していないか。既存ライセンスに新規許可を追加する判断はユーザーへ委ねられているか | P0 |
 
 #### 操作モードでページの中で動く判定（受け入れ済みの範囲。TASK-130・MS-11）
 
@@ -102,7 +101,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 - ページの中の判定（ページの自己申告）を、ページの外の処理の許可やセキュリティの境界に使う変更（既存の確認の置き換え・弱体化を含み、既存・新規を問わない）
 - 呼び出し元が入れた値（`fill` の値など）や、ページが埋めた機密の値（伏せる対象の入力欄の値）が、API の応答・ログ・撮影などページの外へ漏れること。ページが判定（伏せる対象の再確認を含む）を妨害した結果として起きる場合も含め、この行が上の受け入れより優先する
 
-### アーキテクチャ・設計整合（`.claude/rules/coding-rust.md`・`CLAUDE.md`）
+### アーキテクチャ・設計整合（`CLAUDE.md`）
 
 | 観点 | 確認内容 | 優先度 |
 | ---- | -------- | ------ |
@@ -117,7 +116,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 
 #### crate 間の許可依存
 
-spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と `AppState` の配置」節の転記（REPAIR-1 の crate 分割を実装する際の設計制約。2026-09-24 提案・オーナーが PR レビューで最終判断。TASK-1・TASK-19・TASK-33・TASK-38・TASK-41・TASK-47・TASK-92・TASK-94 が参照）。
+本表を依存方向の正本とする（REPAIR-1 の crate 分割を実装する際の設計制約を spec から写したもの。TASK-1・TASK-19・TASK-33・TASK-38・TASK-41・TASK-47・TASK-92・TASK-94 が参照）。
 
 | crate | 依存してよい workspace 内 crate |
 | ----- | ------------------------------ |
@@ -134,7 +133,7 @@ spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と
 - `fandhe-browser-js` は core からのみ依存される。cli・ai・cdp・render・mcp は直接依存しない（エンジン feature `js-v8`/`js-boa` は cli → core → js の順に転送し、選択は core の設定で行う）
 - `fandhe-browser-render` は cli からのみ依存される（無条件。#236）。render は Servo 系に依存せず core のみに依存する（Servo ホストは `servo-host/` の別 workspace で、本体からは子プロセスとして起動する）。ai・cdp は core が定義する `Renderer` トレイト経由で呼び出し、render に直接依存しない
 - 共有型（`AppState` 等）は下位 crate（core）に置く
-- 上表に記載のない依存はすべて禁止する（依存は上位から下位への一方向に限る）。追加する場合は下位方向への追加に限り、先に spec 側「crate 間の依存方向と `AppState` の配置」節の更新を PR 説明で示していることを確認する
+- 上表に記載のない依存はすべて禁止する（依存は上位から下位への一方向に限る）。依存を足すときは下位方向への追加に限り、先に本表へ行を足す PR をマージしてから実装の PR を出す（本レビューは base の本書で判断するため、同じ PR での表の更新は根拠にしない）
 
 ### 再利用・アセット化（AI 自己補修性。REPAIR 系ビヘイビア）
 
@@ -145,14 +144,14 @@ spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と
 | スタブの明示 | 未実装・簡易実装箇所が「実装済みを装って」いないか。ドキュメントコメントに将来仕様と対応するビヘイビア ID が明記されているか（REPAIR-3） | P0 |
 | コメント規約 | crate・モジュールの入口に `//!`、公開 API に `///` で役割要約があるか。呼び出し元・呼び出し先の文脈、他 crate との契約（公開トレイト・エラー型・前提条件・スレッド安全性）が書かれているか。逐語説明や spec 本文の長い引用になっていないか | P2 |
 | テストとビヘイビア ID の対応 | 挙動がビヘイビア ID（例: `CORE-1`）に対応づけてテストされ、テスト名またはドキュメントコメントに ID が記されているか。ユニットテストと結合テストが併置され、期待値が具体値で書かれているか | P1 |
-| スコープ外事項の追跡 | 実装・レビュー中に見つかったスコープ外の事項が、当該 PR に混入せず Issue 追跡へ切り出されているか（`.claude/rules/out-of-scope-tracking.md`。スコープ外混入は `.claude/rules/conventional-commits.md` の禁止事項） | P1 |
+| スコープ外事項の追跡 | diff 全体から読める当該 PR の主題と関係のない変更が混入していないか。混入していれば別 PR に分け、Issue で追跡する | P1 |
 
 ### 規約（表記・コミット）
 
 | 観点 | 確認内容 | 優先度 |
 | ---- | -------- | ------ |
-| 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
-| Conventional Commits | PR タイトル（および PR 本文に見えるコミットメッセージ）が Conventional Commits 形式か。type/scope が英語、説明文が日本語になっているか（`.claude/rules/conventional-commits.md`） | P2 |
+| 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか | P2 |
+| Conventional Commits | PR タイトルは本レビューに渡らず、コミットメッセージの形式は CI の `lint-docs`（commitlint）が検査するため、レビューでは確認しない | 指摘しない（CI が検査） |
 
 ### CI・ワークフロー
 
@@ -161,7 +160,7 @@ spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と
 | 第三者 action の固定 | サードパーティ action はコミット SHA で固定されているか | P0 |
 | Fandhe-AI/actions の例外 | `Fandhe-AI/actions` は組織内（first-party）の上流リポジトリであり、上記「第三者 action の固定」の対象ではない。reusable workflow への参照は組織方針（2026-08-18 オーナー判断）により可変タグ `@latest` の使用が認められている。`@latest` への統一・SHA pin の除去を指摘しない | 指摘しない（例外） |
 | `ai-review.yml` の同期 PR skip | `ai-review.yml` の codex ジョブの `skip-branch-prefixes: chore/skills-update-,chore/submodule-update-` は、`update-external.yml` が生成する日次同期 PR（上流の取り込みで、指摘があってもその PR では直せない。修正先は取り込み元の上流リポジトリ）の AI レビューを skip するためのオーナー判断による受容済みの設定である（2026-10-05 オーナー判断。Fandhe-AI/actions の `ai-review/README.md`「`skip-branch-prefixes` の受容済み残留リスク」〔2026-09-24〕と同じ運用で、yadori・fandhe-container・fandhe-backend も同じ設定）。ブランチ名接頭辞のみで判定するため push 権限者が gate を回避できる点は受容済みで、この 2 接頭辞の設定そのもの・その追加を指摘しない。第三者の write コラボレーターを迎える場合は入力を空に戻す。skip 対象 PR にも Cursor Bugbot と CI の必須チェックは適用される。一方、この 2 接頭辞以外の追加・`skip-*` 系の条件拡大（actor・ラベル等による skip の新設）・fork PR への拡大は従来どおり「品質ゲートの破壊」として P0 で指摘する | 指摘しない（受容済みの例外。範囲拡大は P0） |
-| runner 方針 | public リポジトリのため既定は GitHub ホステッドランナー。self-hosted の使用が許可されるのは `ai-review.yml` の `codex`/`review` ジョブのみ（組織承認済み例外）。`preflight`/`post_feedback` を含む他ジョブ・他 workflow は GitHub ホステッドランナーになっているか（補足: 許可範囲の詳細は Fandhe-AI/actions `ai-review/docs/runner-exception.md` 参照。Codex から読めない場合がある） | P0 |
+| runner 方針 | public リポジトリのため既定は GitHub ホステッドランナー。self-hosted の使用が許可されるのは `ai-review.yml` の `codex`/`review` ジョブのみ（組織承認済み例外）。`preflight`/`post_feedback` を含む他ジョブ・他 workflow は GitHub ホステッドランナーになっているか | P0 |
 | permissions | ワークフロー・ジョブの `permissions` が最小権限で明示されているか | P0 |
 | secrets の扱い | secrets が `pull_request` イベントのログへ出力されていないか | P0 |
 | CI パイプライン本体（`ci.yml`・`release.yml`） | `ci.yml` は TASK-55.2（Issue #59）で `push`（main）/`pull_request` トリガーを有効化済み（`workflow_dispatch` は手動再実行用に併存）。`release.yml` は crates.io 公開用（#1531・#1543。8 crate と別 workspace の Servo ホストの 9 件・公開順・dry-run 既定・Environment 承認・途中再開）で、意図的設計として引き続き `workflow_dispatch` 限定。ガードの実体は `scripts/release.sh`・`scripts/release-smoke.sh`・`scripts/release-install.sh`・`scripts/release-host-env.sh`、公開可否の検査は `make check-publish-ready`。`ci.yml` への変更では、3 OS（Linux・macOS・Windows）を OS ごとの明示ジョブで備えているか（matrix は required の check 名が変わるため使わない）、`changes` ジョブの docs-only 判定（`scripts/ci-changes.sh`）が fail-closed のままか、本リポに存在しない `make` ターゲット・`scripts/` を前提にした（fandhe-db 由来のような）ジョブが混入していないかを確認する | P1 |
