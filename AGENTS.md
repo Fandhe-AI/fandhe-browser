@@ -20,7 +20,7 @@
 
 ## ビルド・テスト・回帰確認コマンド（REPAIR-7・TASK-8）
 
-ローカルゲート・feature 分離の検証・ライセンス検査・`make check-mcp-envelope` は CI（`ci.yml` の各ジョブ）が PR ごとに実行して機械判定するため、レビューでは実行結果を確認しない。**CI 設定（`ci.yml`・`Makefile`・`scripts/`）を変更する差分では、これらのコマンドが該当ジョブから外れていないか・弱められていないかを確認する。** CI に含まれない計測（`make measure-mcp-envelope`・`make measure-plugin-overhead`）は、計測の結果を変えうる差分（MCP 応答の形・mcp プラグインの起動と呼び出しの経路）で実行し、各レポート（`docs/design/mcp-envelope-report.md`・`docs/design/plugin-overhead-report.md`）の再生成として diff に残しているかを確認する。`make check-plugin-overhead`（e2e smoke）は CI に含まれず、結果は本レビューでは確認できないため人が確かめる。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
+ローカルゲート・feature 分離の検証・ライセンス検査・`make check-mcp-envelope` は CI（`ci.yml` の各ジョブ）が PR ごとに実行して機械判定するため、レビューでは実行結果を確認しない。**CI 設定（`ci.yml`・`Makefile`・`scripts/`）を変更する差分では、これらのコマンドが該当ジョブから外れていないか・弱められていないかに加え、該当ジョブの起動条件（`scripts/ci-changes.sh` の判定・ジョブとステップの `if`）を狭めて対象の PR で検査が走らなくなっていないかを確認する。** CI に含まれない計測（`make measure-mcp-envelope`・`make measure-plugin-overhead`）は、計測の結果を変えうる差分（MCP 応答の形・mcp プラグインの起動と呼び出しの経路）で実行し、各レポート（`docs/design/mcp-envelope-report.md`・`docs/design/plugin-overhead-report.md`）の再生成として diff に残しているかを確認する。`make check-plugin-overhead`（e2e smoke）は CI に含まれず、結果は本レビューでは確認できないため人が確かめる。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
 
 ### ローカルゲート（コミット・PR 前に必ず通す。REPAIR-5・REPAIR-6）
 
@@ -86,7 +86,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 | SSRF | 取得先 URL の scheme（`file:` 等）・内部アドレスへの無検証アクセスがないか | P0 |
 | CDP/API サーバーの公開範囲 | CDP 互換サーバー・独自 AI API サーバーを既定で外部インターフェースへ認証なし公開する変更になっていないか | P0 |
 | インジェクション | CDP・AI API の引数をシェル・パス・JS 評価文字列へ未検証で連結していないか | P0 |
-| 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。ユーザー承認（クレート名・バージョン・目的・ライセンス・メンテ状況・推移的依存・バイナリサイズ影響の提示）を経ているか（`Cargo.toml` の当該依存の直前コメントに、今回の変更に対する承認の記録〔承認日・承認コメントへの直接リンク・承認されたクレート名と `=x.y.z`・配置先〕があり、変更後の依存と一致しているかで確認する。版だけを変えて旧版の承認の記録を残した差分は未承認として扱う。承認の真正性〔リンク先の発言〕はマージする人が確かめる） | P0 |
+| 依存の追加・更新 | `Cargo.toml` の依存が `=x.y.z` の完全固定（exact pin）か。ユーザー承認（クレート名・バージョン・目的・ライセンス・メンテ状況・推移的依存・バイナリサイズ影響の提示）を経ているか（`Cargo.toml` の当該依存の直前コメントに、今回の変更に対する承認の記録〔承認日・承認コメントへの直接リンク・承認されたクレート名と `=x.y.z`・配置先〕があり、変更後の依存と一致しているかで確認する。版だけを変えて旧版の承認の記録を残した差分は未承認として扱う。既存の `[workspace.dependencies]` の依存を別 crate で使い始める差分（`{ workspace = true }` の追加）は、その crate の宣言の直前に、その配置先に対する承認の記録があるかで確認する。承認の真正性〔リンク先の発言〕はマージする人が確かめる） | P0 |
 | 依存ライセンス | GPL/LGPL/AGPL 系の依存を導入していないか。MPL-2.0 が本体の workspace・本体の `deny.toml` に入っていないか（Servo は `servo-host/` の別 workspace のみ）。`servo-host/deny.toml` の MPL 許可は `MPL-2.0`・`MPL-2.0 AND BSD-3-Clause`、および `CDLA-Permissive-2.0`（`webpki-roots` 1 件に限る）に限られているか（OSS-2・OSS-3。`.claude/rules/licensing.md`）。Servo のソースを改変していないか。既存ライセンスに新規許可を追加する判断はユーザーへ委ねられているか | P0 |
 
 #### 操作モードでページの中で動く判定（受け入れ済みの範囲。TASK-130・MS-11）
@@ -134,7 +134,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 - `fandhe-browser-js` は core からのみ依存される。cli・ai・cdp・render・mcp は直接依存しない（エンジン feature `js-v8`/`js-boa` は cli → core → js の順に転送し、選択は core の設定で行う）
 - `fandhe-browser-render` は cli からのみ依存される（無条件。#236）。render は Servo 系に依存せず core のみに依存する（Servo ホストは `servo-host/` の別 workspace で、本体からは子プロセスとして起動する）。ai・cdp は core が定義する `Renderer` トレイト経由で呼び出し、render に直接依存しない
 - 共有型（`AppState` 等）は下位 crate（core）に置く
-- 上表に記載のない依存はすべて禁止する（依存は上位から下位への一方向に限る）。依存を足すときは下位方向への追加に限り、先に spec 側の依存方向を更新し、次に本表へ行を足す PR（同じ差分で `docs/spec` の submodule 参照を spec 側の更新を含む版へ上げ、行の注記に対応する TASK-n・ビヘイビア ID を書く）をマージしてから実装の PR を出す。本レビューは base の本書で判断するため、実装の PR と同じ差分での表の更新は根拠にしない
+- 上表に記載のない依存はすべて禁止する（依存は上位から下位への一方向に限る）。依存を足すときは下位方向への追加に限り、先に spec 側の依存方向を更新し、次に本表へ行を足す PR（同じ差分で `docs/spec` の submodule 参照を spec 側の更新を含む版へ上げ、行の注記に対応する TASK-n・ビヘイビア ID を書く）をマージしてから実装の PR を出す。本レビューは base の本書で判断するため、実装の PR と同じ差分での表の更新は根拠にしない。`docs/spec` は本レビューで読めないため、表を更新する PR では、spec を読めるマージする人が新しい参照先の内容と表の許可事項の一致を確かめる
 
 ### 再利用・アセット化（AI 自己補修性。REPAIR 系ビヘイビア）
 
