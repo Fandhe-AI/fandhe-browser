@@ -230,10 +230,12 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
                 err
             };
         }
-        if matches!(err, WaitError::SessionLost | WaitError::Failed) {
+        if matches!(err, WaitError::SessionLost | WaitError::Failed)
+            && !matches!(e, RenderError::Unsupported)
+        {
             // ホストが失われた・待機の途中でホストがページを捨てた（クラッシュ等）。古い内容を今のページと
             // 取り違えないよう確定結果を無効にする（`AISNAP-20`・`AISNAP-21`。失敗の種類を区別できないため
-            // 安全側に倒す）。
+            // 安全側に倒す）。ホストが `wait` を断った（`unsupported`。設計 §14.1）だけならページは変わらないため保つ。
             let _ = nav.invalidate_interactive(generation);
         }
         err

@@ -293,6 +293,15 @@ async fn aisnap21_wait_error_mapping() {
         200
     );
 
+    // ホストが `wait` を断った（`unsupported`）だけなら `wait_failed` で、確定結果とページは保つ。
+    *host.wait_error.lock().unwrap() = Some(RenderError::Unsupported);
+    let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await;
+    assert_eq!(code(&res), (502, "wait_failed".into()));
+    assert_eq!(
+        post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await.status,
+        200
+    );
+
     // 待機の途中でホストがページを捨てた等の失敗（`wait_failed`）も、確定結果を無効にする。
     *host.wait_error.lock().unwrap() = Some(RenderError::ProtocolMismatch);
     let res = post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await;
