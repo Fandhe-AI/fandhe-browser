@@ -1423,140 +1423,26 @@ fn t_renderer_interactive_act() {
     }
 }
 
-/// `AISNAP-18`・TASK-129・MS-11: `HostRenderer::wait` は操作モードのページが無ければ `NotInteractive`。ホストの
-/// `timeout` はホストを保ったまま `Timeout`、`stale` は `Stale`。上限を超える要求は送らずに `InvalidParams`。
+/// `AISNAP-18`・TASK-129・MS-11: `HostRenderer::wait` はスタブ。`wait` を申告するホストでも送らずに `Unsupported`
+/// （旧ホストも v1 で `wait` を申告し、直した版と区別できない。#1653）。ホストとページは保つ。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_interactive_wait() {
     use fandhe_browser_core::interactive::InteractivePageId;
     use fandhe_browser_core::render::{PageRef, RenderError, Renderer, WaitCondition, WaitRequest};
-    let request = || {
-        WaitRequest::new(
-            InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
-            WaitCondition::LoadComplete,
-            1000,
-        )
-        .unwrap()
-    };
-    // 同じシナリオ（`ok`）を後でも使う。Linux の作業ディレクトリはシナリオ名で決まるため、ここでホストと `Root` を
-    // 破棄してから次へ進む（動作中のホストのリレーソケットを消さない）。
-    {
-        let Some((_root, r)) = interactive_renderer("rwait-ok", "ok") else {
-            return;
-        };
-        assert!(matches!(
-            r.wait(&request()),
-            Err(RenderError::NotInteractive)
-        ));
-        r.load_interactive(&PageRef::new("https://example.com/a"))
-            .expect("load_interactive");
-        assert_eq!(r.wait(&request()).expect("wait").page().doc_seq(), 1);
-    }
-    // ホストがページを失った（`not_loaded`）ら、最初の失敗で `SessionLost`（`AISNAP-21`）。
-    let Some((_root, r)) = interactive_renderer("rwait-nl", "iw-not_loaded") else {
+    let Some((_root, r)) = interactive_renderer("rwait-stub", "ok") else {
         return;
     };
     r.load_interactive(&PageRef::new("https://example.com/a"))
         .expect("load_interactive");
-    let got = r.wait(&request());
-    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
-    for kind in ["timeout", "stale"] {
-        let Some((_root, r)) =
-            interactive_renderer(&format!("rwait-{kind}"), &format!("iw-{kind}"))
-        else {
-            return;
-        };
-        r.load_interactive(&PageRef::new("https://example.com/a"))
-            .expect("load_interactive");
-        let got = r.wait(&request());
-        match kind {
-            "timeout" => assert!(matches!(got, Err(RenderError::Timeout)), "{got:?}"),
-            _ => assert!(matches!(got, Err(RenderError::Stale)), "{got:?}"),
-        }
-        // 待機の失敗ではホストを破棄しない（同じページで続けられる。破棄していれば `SessionLost`）。
-        r.dom_snapshot()
-            .unwrap_or_else(|e| panic!("{kind}: host kept: {e:?}"));
-    }
-    // ホストが申告した上限を超える `wait` は送らずに `InvalidParams`（内部エラーにしない。ai が確定結果を保つ）。
-    let Some((_root, r)) = interactive_renderer("rwait-small", "int-small-request") else {
-        return;
-    };
-    r.load_interactive(&PageRef::new("https://example.com/a"))
-        .expect("load_interactive");
-    let got = r.wait(&request());
-    assert!(matches!(got, Err(RenderError::InvalidParams)), "{got:?}");
-    // `wait` を申告しないホストには、要求の上限の検査より先に `Unsupported`（同じ小さい上限でも `InvalidParams` にしない）。
-    let Some((_root, r)) = interactive_renderer("rwait-nocap", "int-no-wait") else {
-        return;
-    };
-    r.load_interactive(&PageRef::new("https://example.com/a"))
-        .expect("load_interactive");
-    let got = r.wait(&request());
-    assert!(matches!(got, Err(RenderError::Unsupported)), "{got:?}");
-    // `wait` を申告しないホストでも、ホストが居なくなっていれば capability より先に `SessionLost`（`AISNAP-21`）。
-    // 偽ホストは `dom_snapshot` の応答の直後に終わる。終了が観測されるまでは `Unsupported` のため、期限つきで待つ。
-    let Some((_root, r)) = interactive_renderer("rwait-nocap-exit", "int-no-wait-exit") else {
-        return;
-    };
-    r.load_interactive(&PageRef::new("https://example.com/a"))
-        .expect("load_interactive");
-    r.dom_snapshot().expect("dom_snapshot");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let got = loop {
-        match r.wait(&request()) {
-            Err(RenderError::Unsupported) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            other => break other,
-        }
-    };
-    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
-    // ホストが申告した上限時間（`wait_timeout_max_ms`）は IPC の hello から読む。申告値ちょうどは送り、超えると送らずに
-    // `InvalidParams`（ホストと確定結果は保つ）。
-    let Some((_root, r)) = interactive_renderer("rwait-max", "int-wait-max") else {
-        return;
-    };
-    r.load_interactive(&PageRef::new("https://example.com/a"))
-        .expect("load_interactive");
-    let with_timeout = |ms| {
-        WaitRequest::new(
-            InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
-            WaitCondition::LoadComplete,
-            ms,
-        )
-        .unwrap()
-    };
-    let got = r.wait(&with_timeout(501));
-    assert!(matches!(got, Err(RenderError::InvalidParams)), "{got:?}");
-    assert_eq!(
-        r.wait(&with_timeout(500)).expect("wait").page().doc_seq(),
-        1
-    );
-    // 要求に続かないページの成功応答は契約違反。ホストを破棄して `SessionLost`（以後も同じページへは送らない）。
-    let Some((_root, r)) = interactive_renderer("rwait-old", "int-wold") else {
-        return;
-    };
-    r.load_interactive(&PageRef::new("https://example.com/a"))
-        .expect("load_interactive");
-    let got = r.wait(&request());
-    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
-    let got = r.dom_snapshot();
-    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
-    // 同じセッションで要求より古い文書番号の応答も契約違反（偽ホストは読み込み回数 1 を文書番号で返す）。
-    let Some((_root, r)) = interactive_renderer("rwait-seq", "ok") else {
-        return;
-    };
-    r.load_interactive(&PageRef::new("https://example.com/a"))
-        .expect("load_interactive");
-    let ahead = WaitRequest::new(
-        InteractivePageId::new("0123456789abcdef0123456789abcdef", 2).unwrap(),
+    let request = WaitRequest::new(
+        InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
         WaitCondition::LoadComplete,
         1000,
     )
     .unwrap();
-    let got = r.wait(&ahead);
-    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
-    let got = r.dom_snapshot();
-    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
+    let got = r.wait(&request);
+    assert!(matches!(got, Err(RenderError::Unsupported)), "{got:?}");
+    r.dom_snapshot().expect("host kept");
 }
 
 /// TASK-127: 隔離が成立しない設定では、操作モードのホストを起動せず `InteractiveUnavailable`

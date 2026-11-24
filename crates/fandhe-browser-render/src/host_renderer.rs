@@ -454,36 +454,12 @@ impl Renderer for HostRenderer {
         Ok(ActOutcome::new(id, a.navigated()))
     }
 
-    /// 操作モードのホストへ `wait` を送る（TASK-129・`AISNAP-18`・MS-11）。ホストの `timeout` は [`RenderError::Timeout`]
-    /// でホストを保ち、応答が来なければ `host_process` がホストを破棄して [`RenderError::SessionLost`] にする。
-    /// 待機の間はロックを持ち続ける（ホストを占有する。呼び出し元の ai が `busy` を返して他の要求を待たせない）。
+    /// 待機（TASK-129・`AISNAP-18`・MS-11）。スタブ: 引数を検査して、常に [`RenderError::Unsupported`]（ホストへ送らない）。
+    /// main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの完了を遷移先の完了と取り違えるため、
+    /// `hello` の申告だけでは直した版と区別できない。版で区別する仕組みと送信は #1653 で戻す。
     fn wait(&self, request: &WaitRequest) -> Result<WaitOutcome, RenderError> {
-        let params = wait_params(request)?;
-        let mut inner = self.lock()?;
-        if !inner.interactive_loaded {
-            return Err(RenderError::NotInteractive);
-        }
-        let result = inner
-            .interactive
-            .call_interactive(Request::Wait(params))
-            .map_err(|e| match e {
-                // 送信前に断った（ホストが申告した要求の上限を超える等）。ホストは要求を受け取っておらずページは
-                // 変わらないため、内部エラーにせず引数の誤りとする（ai の `wait` が確定結果を保つ）。
-                HostProcessError::InvalidRequest => RenderError::InvalidParams,
-                // ホストがページを失った（`host_process` が読み込みの記録を消す）。待機の失敗ではなくセッションの喪失として
-                // 最初の失敗で伝える（`AISNAP-21`。次の要求を待たない）。
-                HostProcessError::Host(e) if e.kind() == HostErrorKind::NotLoaded => {
-                    RenderError::SessionLost
-                }
-                e => map_host_error(e),
-            });
-        let MethodResult::Wait(w) = result? else {
-            return Err(RenderError::ProtocolMismatch);
-        };
-        // 要求に続かないページの応答は `host_process` がホストを破棄して `SessionLost` にする（`wait_page_follows`）。
-        let id = InteractivePageId::new(w.page().session(), w.page().doc_seq())
-            .map_err(|_| RenderError::ProtocolMismatch)?;
-        Ok(WaitOutcome::new(id))
+        wait_params(request)?;
+        Err(RenderError::Unsupported)
     }
 }
 

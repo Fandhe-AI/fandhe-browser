@@ -199,16 +199,12 @@ pub fn fake_host() -> ! {
         if let Some(caps) = hello["data"]["capabilities"].as_array_mut() {
             for m in ["dom_snapshot", "act", "wait"] {
                 // `int-no-wait` は `wait` を申告しないホスト（いまの実ホスト。#1653）を装う。
-                if !(m == "wait" && scenario.starts_with("int-no-wait")) {
+                if !(m == "wait" && scenario == "int-no-wait") {
                     caps.push(json!(m));
                 }
             }
         }
         hello["data"]["limits"]["dom_snapshot_frame_bytes"] = json!(12_582_912);
-    }
-    // 待機の上限時間を小さく申告する（申告値ちょうどは送り、超える要求は送信前に断られる。TASK-129）。
-    if scenario == "int-wait-max" {
-        hello["data"]["limits"]["wait_timeout_max_ms"] = json!(500);
     }
     // 要求の上限を小さく申告する（`load` は通り、`wait` は送信前に断られる大きさ。TASK-129）。
     if scenario == "int-small-request" || scenario == "int-no-wait" {
@@ -340,11 +336,6 @@ pub fn fake_host() -> ! {
             ("int-hang-dom", "dom_snapshot") | ("int-hang-wait", "wait") => {
                 std::thread::sleep(Duration::from_secs(60))
             }
-            // `wait` に指定の kind のエラーを返す（`iw-<kind>`。TASK-129）。
-            (sc, "wait") if sc.starts_with("iw-") => {
-                send_error(&mut stdout, id, &sc["iw-".len()..]);
-                continue;
-            }
             // `act` に指定の kind のエラーを返す（`ia-<kind>`。Linux の relay UDS のパス上限に収めるため短い接頭辞。TASK-128）。
             (sc, "act") if sc.starts_with("ia-") => {
                 send_error(&mut stdout, id, &sc["ia-".len()..]);
@@ -406,7 +397,7 @@ pub fn fake_host() -> ! {
                     }),
                 );
                 // 応答を返した直後に落ちる（次の要求の前のクラッシュ。#1638）。
-                if scenario == "int-exit-after-dom" || scenario == "int-no-wait-exit" {
+                if scenario == "int-exit-after-dom" {
                     std::process::exit(1);
                 }
             }
@@ -414,12 +405,6 @@ pub fn fake_host() -> ! {
                 &mut stdout,
                 id,
                 json!({"page": page_of(count(&root, "loads")), "navigated": false}),
-            ),
-            // 要求に続かない（別セッションの）ページを返す（本体がホストを破棄すること。TASK-129）。
-            "wait" if scenario == "int-wold" => send(
-                &mut stdout,
-                id,
-                json!({"page": {"session": "fedcba9876543210fedcba9876543210", "doc_seq": 1}}),
             ),
             "wait" => send(
                 &mut stdout,
