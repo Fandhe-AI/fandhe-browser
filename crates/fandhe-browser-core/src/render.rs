@@ -180,17 +180,18 @@ pub const MAX_EXPECT_VALUE_BYTES: usize = 256;
 /// 照合値の要素名の上限（バイト。ホストの照合値 `tag` の上限と同じ。設計 §14.4）。
 pub const MAX_ACT_TAG_BYTES: usize = 64;
 
-/// `select` の値の件数の上限（ホストの `select` の `values` と同じ。設計 §14.6）。
+/// `select` の値の件数の上限（ホストの `select` の `values` と同じ。設計 §14.6・`AISNAP-17`・TASK-128・MS-11・#1632）。
 pub const MAX_SELECT_VALUES: usize = 32;
 
-/// `select` の値 1 件の上限（バイト。ホストと同じ。設計 §14.6）。
+/// `select` の値 1 件の上限（バイト。ホストと同じ。設計 §14.6・`AISNAP-17`・TASK-128・MS-11・#1632）。
 pub const MAX_SELECT_VALUE_BYTES: usize = 512;
 
-/// `press` のキーの上限（バイト。ホストと同じ。キーの一覧はホストが検査する。設計 §14.4）。
+/// `press` のキーの上限（バイト。ホストと同じ。キーの一覧はホストが検査する。設計 §14.4・`AISNAP-17`・TASK-128・
+/// MS-11・#1632）。
 pub const MAX_PRESS_KEY_BYTES: usize = 32;
 
-/// 操作の種類（`AISNAP-17`。2026-11-19 のオーナー判断で `click`・`fill` を先に入れ、`select`・`press` は
-/// #1632 で足した）。`Debug` は入力文字列を出さない。
+/// 操作の種類（`AISNAP-17`・TASK-128・MS-11。2026-11-19 のオーナー判断で `click`・`fill` を先に入れ、
+/// `select`・`press` は #1632 で足した）。`Debug` は入力文字列を出さない。
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ActAction {
@@ -217,7 +218,7 @@ pub enum ActAction {
 }
 
 impl ActAction {
-    /// 上限を満たすか（[`ActRequest::new`] と `/ai/act` の本文の検査が使う）。
+    /// 上限を満たすか（[`ActRequest::new`] が使う。`AISNAP-17`・TASK-128・MS-11）。
     pub fn within_limits(&self) -> bool {
         match self {
             Self::Click => true,

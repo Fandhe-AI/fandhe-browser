@@ -6,9 +6,9 @@
 //!
 //! # 2026-11-19 のオーナー判断（TASK-128・#1617）
 //!
-//! - 最初は `click` と `fill` だけを入れる（段階導入）。`select`・`press` は #1632 で足した（上限は core の
-//!   [`ActAction::within_limits`]。`press` のキーの一覧と、単一選択に 2 件以上の `select` はホストが検査して
-//!   `invalid_params`）
+//! - 最初は `click` と `fill` だけを入れる（段階導入）。`select`・`press` は #1632 で足した（`AISNAP-17`・
+//!   TASK-128・MS-11。上限は core の `MAX_SELECT_VALUES` 等で、複製の前に確かめる。`press` のキーの一覧と、
+//!   単一選択に 2 件以上の `select` はホストが検査して `invalid_params`）
 //! - `sensitive`: `sensitive` の `fill`、または解決した時点で伏せる対象だった要素への操作があった世代では、以後
 //!   その世代の間、すべての入力欄の値を要約・CDP に出さない（ホストの番号は取得ごとに変わり、次の取得で同じ
 //!   要素を特定できないため）。印（core の `NavigationState::mark_redact_all`）は操作をホストへ送る前に付ける
@@ -43,7 +43,10 @@ use std::sync::TryLockError;
 
 use fandhe_browser_core::NavigationGeneration;
 use fandhe_browser_core::interactive::is_redaction_target;
-use fandhe_browser_core::render::{ActAction, ActRequest, MAX_SELECT_VALUES, RenderError};
+use fandhe_browser_core::render::{
+    ActAction, ActRequest, MAX_FILL_TEXT_BYTES, MAX_PRESS_KEY_BYTES, MAX_SELECT_VALUE_BYTES,
+    MAX_SELECT_VALUES, RenderError,
+};
 use fandhe_browser_core::state::PageMode;
 use serde_json::{Map, Value};
 
@@ -82,6 +85,8 @@ impl ActOk {
 pub enum ActError {
     /// 本文の不正（JSON・未知のキー・型・ref とセレクタの両方か無し・長さ・セレクタの構文）。
     InvalidParams,
+    /// 未実装の操作（501）。#1632 で `select`・`press` を足した後は返さない（既存の呼び出し元の match のため残す）。
+    NotImplemented,
     /// 別の操作の実行中。
     Busy,
     /// 直近のナビゲート結果が無い。
@@ -113,6 +118,7 @@ impl ActError {
     pub fn status_and_code(self) -> (u16, &'static str) {
         match self {
             Self::InvalidParams => (400, "invalid_params"),
+            Self::NotImplemented => (501, "not_implemented"),
             Self::NotFound => (404, "not_found"),
             Self::Busy => (409, "busy"),
             Self::NoNavigation => (409, "no_navigation"),
@@ -157,6 +163,7 @@ impl fmt::Display for ActError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidParams => "invalid act parameters",
+            Self::NotImplemented => "this action is not implemented yet",
             Self::Busy => "another operation is in progress",
             Self::NoNavigation => "no navigation has been performed yet",
             Self::NotInteractive => "page is not in interactive mode",
@@ -220,6 +227,9 @@ fn parse(body: &[u8]) -> Result<Request, ActError> {
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or(ActError::InvalidParams)?;
+            if text.len() > MAX_FILL_TEXT_BYTES {
+                return Err(ActError::InvalidParams);
+            }
             let sensitive = match action.get("sensitive") {
                 None => false,
                 Some(Value::Bool(b)) => *b,
@@ -236,13 +246,16 @@ fn parse(body: &[u8]) -> Result<Request, ActError> {
                 .get("values")
                 .and_then(Value::as_array)
                 .ok_or(ActError::InvalidParams)?;
-            // 件数を確かめてから確保する（上限の外は下の `within_limits` でも断るが、先に切る）。
-            if values.len() > MAX_SELECT_VALUES {
+            // 件数と長さを借用のまま確かめてから複製する。
+            if values.is_empty() || values.len() > MAX_SELECT_VALUES {
                 return Err(ActError::InvalidParams);
             }
             let values = values
                 .iter()
-                .map(|v| v.as_str().map(str::to_owned).ok_or(ActError::InvalidParams))
+                .map(|v| match v.as_str() {
+                    Some(s) if s.len() <= MAX_SELECT_VALUE_BYTES => Ok(s.to_owned()),
+                    _ => Err(ActError::InvalidParams),
+                })
                 .collect::<Result<_, _>>()?;
             ActAction::Select { values }
         }
@@ -252,15 +265,15 @@ fn parse(body: &[u8]) -> Result<Request, ActError> {
                 .get("key")
                 .and_then(Value::as_str)
                 .ok_or(ActError::InvalidParams)?;
+            if key.is_empty() || key.len() > MAX_PRESS_KEY_BYTES {
+                return Err(ActError::InvalidParams);
+            }
             ActAction::Press {
                 key: key.to_owned(),
             }
         }
         _ => return Err(ActError::InvalidParams),
     };
-    if !action.within_limits() {
-        return Err(ActError::InvalidParams);
-    }
     Ok(Request {
         target,
         generation,
@@ -377,11 +390,8 @@ pub(crate) fn check_current(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fandhe_browser_core::render::{
-        MAX_FILL_TEXT_BYTES, MAX_PRESS_KEY_BYTES, MAX_SELECT_VALUE_BYTES,
-    };
 
-    /// `AISNAP-17`・2026-11-19 の判断・#1632: 本文の検査。ref とセレクタは片方だけ。
+    /// `AISNAP-17`・TASK-128・MS-11・2026-11-19 の判断・#1632: 本文の検査。ref とセレクタは片方だけ。
     #[test]
     fn aisnap17_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
@@ -490,6 +500,7 @@ mod tests {
         assert_eq!(NotFound.status_and_code(), (404, "not_found"));
         assert_eq!(Busy.status_and_code(), (409, "busy"));
         assert_eq!(InvalidParams.status_and_code(), (400, "invalid_params"));
+        assert_eq!(NotImplemented.status_and_code(), (501, "not_implemented"));
         assert_eq!(Failed.status_and_code(), (502, "act_failed"));
         for e in [
             NotInteractive,

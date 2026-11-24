@@ -442,10 +442,16 @@ impl Renderer for HostRenderer {
         if !inner.interactive_loaded {
             return Err(RenderError::NotInteractive);
         }
+        // 送る前に断った要求（符号化した後の要求フレームの上限〔64 KiB〕超え等）は呼び出し側の入力の問題で、
+        // ホストの状態は変わらない。`select` の値に制御文字が多いと件数・長さの上限の内でも超えうるため、
+        // `invalid_params` で返す（設計 §14.6・`AISNAP-17`・TASK-128・MS-11・#1632）。
         let result = inner
             .interactive
             .call_interactive(Request::Act(params))
-            .map_err(map_host_error);
+            .map_err(|e| match e {
+                HostProcessError::InvalidRequest => RenderError::InvalidParams,
+                e => map_host_error(e),
+            });
         let MethodResult::Act(a) = result? else {
             return Err(RenderError::ProtocolMismatch);
         };
@@ -529,7 +535,7 @@ mod tests {
         );
     }
 
-    /// #1632・`AISNAP-17`: core が検査する `fill`・`select`・`press` の上限は protocol の上限と同じ。
+    /// `AISNAP-17`・TASK-128・MS-11・#1632: core が検査する `fill`・`select`・`press` の上限は protocol の上限と同じ。
     #[test]
     fn aisnap17_act_action_limits_match_protocol() {
         use crate::protocol as p;
@@ -550,7 +556,7 @@ mod tests {
         );
     }
 
-    /// #1632・`AISNAP-17`: `select`・`press` はプロトコルの同じ操作へ写す。
+    /// `AISNAP-17`・TASK-128・MS-11・#1632: `select`・`press` はプロトコルの同じ操作へ写す。
     #[test]
     fn aisnap17_act_params_maps_select_and_press() {
         let params = |action: ActAction| {
