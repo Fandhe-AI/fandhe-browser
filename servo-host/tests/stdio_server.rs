@@ -2147,7 +2147,15 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     );
     m.insert(
         "/from".to_owned(),
-        ("text/html", b"<!doctype html><button id=ps onclick=\"history.pushState(null,'','/from?x')\" style=\"display:block;width:200px;height:30px\">P</button><a id=go href=\"/nohead\" style=\"display:block;width:200px;height:30px\">go</a>".to_vec()),
+        ("text/html", b"<!doctype html><button id=ps onclick=\"history.pushState(null,'','/from?x')\" style=\"display:block;width:200px;height:30px\">P</button><a id=go href=\"/nohead\" style=\"display:block;width:200px;height:30px\">go</a><a id=ok href=\"/dest\" style=\"display:block;width:200px;height:30px\">ok</a>".to_vec()),
+    );
+    m.insert(
+        "/dest".to_owned(),
+        // 検査を通る遷移先（背景は緑。描画されたことを撮影で確かめる）。
+        (
+            "text/html",
+            b"<!doctype html><body style=\"background:#0f0\"><p>d</p></body>".to_vec(),
+        ),
     );
     let _stop = serve_routes(l, std::sync::Arc::new(m));
     let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
@@ -2226,9 +2234,9 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     // 遷移の前の取得の要素へは、遷移先の文書の page と組んでも操作を届けない（取得した文書の番号の照合。確かめていない
     // 文書。SEC-5・TASK-126・MS-11）。遷移先の取得は断られ、その前に取得すると最新の取得が入れ替わって照合を素通りするため、遷移先の page は
     // 観測しない。Servo は URL の変更と読み込みの開始で番号を 1 つずつ進めるため、遷移先の番号はクリックの応答の番号から
-    // 2 つ先までにある。その全部と組んで `stale` を確かめる（現在の番号と一致する組で、取得の番号の照合だけが断る）。
-    // 遷移先の現在の番号は観測できない（取得すると最新の取得が入れ替わる）ため、ここは別文書への持ち越しを見る。取得の
-    // 番号の照合の分岐そのものは、前半の同じ文書の中の URL 変更（`ps`。観測した page と古い取得の組）が確かめる。
+    // 2 つ先までにある。その全部と組んで `stale` を確かめる。遷移先の番号の観測は、検査を通る文書への遷移（後半の
+    // `/dest`）で行う。別文書では遷移先に遷移前の要素が無く要素の検索でも断るため、取得の番号の照合の分岐そのものは
+    // 前半の同じ文書の中の URL 変更（`ps`。観測した page と古い取得の組）が確かめる。
     let clicked = r["result"]["page"]["doc_seq"].as_u64().unwrap();
     for (n, seq) in (clicked..=clicked + 2).enumerate() {
         let mut old = snap.clone();
@@ -2251,7 +2259,49 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     h.send(&load_req(12, &url("/override"), 20_000));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert_eq!(r["error"]["kind"], "unsupported", "{r}");
-    finish_host(h, 13);
+    // 検査を通る文書へ遷移した場合は、断った後に遷移先を取得して現在の番号を観測し、その番号と遷移前の取得の組が
+    // 候補に含まれていた（現在のページ識別子と遷移前の取得の組が断られた）ことを確かめる（SEC-5・TASK-126・MS-11）。
+    // 取得は番号を進めないため、観測した番号は断った時点の番号と同じ。
+    h.send(&load_req(13, &url("/from"), 20_000));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(r["result"].is_object(), "{r}");
+    let snap = request(&mut h, 14, "dom_snapshot")["result"].clone();
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        15,
+        &snap,
+        node_of(&html, "ok"),
+        r#"{"tag":"a","id":"ok"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    assert_eq!(r["result"]["navigated"], true, "{r}");
+    let mut sid = 60;
+    poll_shot(&mut h, &mut sid, |i| {
+        i.get_pixel(5, i.height() - 5).0 == [0, 255, 0, 255]
+    });
+    let clicked = r["result"]["page"]["doc_seq"].as_u64().unwrap();
+    for (n, seq) in (clicked..=clicked + 2).enumerate() {
+        let mut old = snap.clone();
+        old["page"]["doc_seq"] = seq.into();
+        let a = act_req(
+            &mut h,
+            50 + n as u64,
+            &old,
+            node_of(&html, "ok"),
+            r#"{"tag":"a","id":"ok"}"#,
+            r#"{"kind":"click"}"#,
+        );
+        assert_eq!(a["error"]["kind"], "stale", "doc_seq {seq}: {a}");
+    }
+    let dest = request(&mut h, sid, "dom_snapshot");
+    let cur = dest["result"]["page"]["doc_seq"].as_u64().unwrap();
+    assert!(
+        (clicked..=clicked + 2).contains(&cur),
+        "current doc_seq {cur} must be one of the rejected candidates ({clicked}..={})",
+        clicked + 2
+    );
+    finish_host(h, sid + 1);
 }
 
 // ---- 操作モードの操作（act）と待機（wait）（RENDER-10・AISNAP-18・TASK-126） ----
