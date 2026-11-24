@@ -468,6 +468,11 @@ impl Renderer for HostRenderer {
                 // 送信前に断った（ホストが申告した要求の上限を超える等）。ホストは要求を受け取っておらずページは
                 // 変わらないため、内部エラーにせず引数の誤りとする（ai の `wait` が確定結果を保つ）。
                 HostProcessError::InvalidRequest => RenderError::InvalidParams,
+                // ホストがページを失った（`host_process` が読み込みの記録を消す）。待機の失敗ではなくセッションの喪失として
+                // 最初の失敗で伝える（`AISNAP-21`。次の要求を待たない）。
+                HostProcessError::Host(e) if e.kind() == HostErrorKind::NotLoaded => {
+                    RenderError::SessionLost
+                }
                 e => map_host_error(e),
             });
         let MethodResult::Wait(w) = result? else {

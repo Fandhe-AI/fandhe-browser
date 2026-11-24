@@ -1406,6 +1406,14 @@ fn t_renderer_interactive_wait() {
     r.load_interactive(&PageRef::new("https://example.com/a"))
         .expect("load_interactive");
     assert_eq!(r.wait(&request()).expect("wait").page().doc_seq(), 1);
+    // ホストがページを失った（`not_loaded`）ら、最初の失敗で `SessionLost`（`AISNAP-21`）。
+    let Some((_root, r)) = interactive_renderer("rwait-nl", "iw-not_loaded") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let got = r.wait(&request());
+    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
     for kind in ["timeout", "stale"] {
         let Some((_root, r)) =
             interactive_renderer(&format!("rwait-{kind}"), &format!("iw-{kind}"))
