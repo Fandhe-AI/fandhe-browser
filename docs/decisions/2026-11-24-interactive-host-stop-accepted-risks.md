@@ -19,7 +19,7 @@
   - macOS の RSS の測定（`ps`）の終了を確かめるポーリング: 500 ms。期限を過ぎた後の `ps` の kill・`wait` には期限が無い
   - stderr の回収を待つ: 500 ms。過ぎたら待たずに進む
 - 期限の無い処理: RSS の監視スレッドの終了を待つ `join`（Linux の `/proc` の読み取りには期限が無い）・
-  kill の後の子の `wait`・egress プロキシの破棄（`HostProcess::teardown` の `drop(r)` で
+  kill の後の子の `wait`・egress プロキシの破棄（起動時に egress プロキシを作った場合。`HostProcess::teardown` の `drop(r)` で
   `egress_proxy/server.rs` の `Runtime::drop` が accept スレッドの終了を期限なしで `join` する）・作業ディレクトリの削除
 - 実測: 実ホスト（macOS・debug）で、静的な `Page.navigate` は 54 ms で戻った（#1641 の確認）
 - 同期のまま保つ（2026-11-23 の判断・#1641）。停止を別スレッドで非同期に行うと、旧ホストの回収前に次のホストが
