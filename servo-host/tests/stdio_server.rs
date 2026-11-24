@@ -2860,7 +2860,16 @@ fn interactive_wait_times_out_while_loading() {
     assert!(started.elapsed() >= Duration::from_millis(300), "{w}");
     HELD_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
     let w = wait(&mut h, id + 11, 10_000);
-    assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
+    // 同じホスト（同じ `session`）で成功する。遷移は URL の変更と読み込みの開始で文書番号を 2 度上げ、後者が
+    // `act` の応答の後に届くことがあるため、文書番号は `act` の値以上を確かめる。
+    assert_eq!(
+        w["result"]["page"]["session"], r["result"]["page"]["session"],
+        "{w}"
+    );
+    assert!(
+        w["result"]["page"]["doc_seq"].as_u64() >= r["result"]["page"]["doc_seq"].as_u64(),
+        "{w}"
+    );
     finish_host(h, id + 12);
 }
 
