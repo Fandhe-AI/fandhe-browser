@@ -2223,12 +2223,33 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     );
     assert_eq!(a["error"]["kind"], "stale", "{a}");
     // Servo は遷移先の読み込みの開始より先に URL の変更を届けうるため、遷移元の文書が残る間の
-    // 取得は成功する。遷移先の文書に替わる（成功でなくなる）まで期限つきで取り直す。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // 取得は成功する。遷移先の文書に替わる（成功でなくなる）まで期限つきで取り直す。文書の入れ替わりの
+    // 最中に当たるとホストはページを捨てて `not_loaded` を返すため、そのときは遷移からやり直す（3 回まで）。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut rid = 30;
+    let mut retries = 0;
     let r = loop {
         let r = request(&mut h, rid, "dom_snapshot");
         rid += 1;
+        if r["error"]["kind"] == "not_loaded" && retries < 3 {
+            retries += 1;
+            h.send(&load_req(rid, &url("/from"), 20_000));
+            let l: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+            assert!(l["result"].is_object(), "{l}");
+            let snap = request(&mut h, rid + 1, "dom_snapshot")["result"].clone();
+            let html = snap["html"].as_str().unwrap().to_owned();
+            let c = act_req(
+                &mut h,
+                rid + 2,
+                &snap,
+                node_of(&html, "go"),
+                r#"{"tag":"a","id":"go"}"#,
+                r#"{"kind":"click"}"#,
+            );
+            assert_eq!(c["result"]["navigated"], true, "{c}");
+            rid += 3;
+            continue;
+        }
         if !r["result"].is_object() || std::time::Instant::now() > deadline {
             break r;
         }
