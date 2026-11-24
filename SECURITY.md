@@ -6,8 +6,8 @@ spec 対応: `OSS-5`（`04-behavior/oss-licensing.md`）/ TASK-79（79.4・79.h1
 
 ## 対象バージョン
 
-- 対象は crates.io の最新の公開版と `main` ブランチの最新。修正は最新版として公開し、古い版には戻さない
-- 脆弱性のある版は crates.io で取り下げ（yank）、Security Advisory で知らせる
+- 対象は crates.io の最新の公開版と `main` ブランチの最新
+- 修正は新しい版として公開し、Security Advisory で知らせる。古い版には戻さない
 - 開発段階であり、修正の提供を保証するサポート対象リリースは無い
 
 ## 脆弱性の報告手順
