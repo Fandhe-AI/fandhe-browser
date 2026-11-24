@@ -473,7 +473,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 - `page` は `{"session": <文字列>, "doc_seq": <整数>}`。`session` はホストの起動ごとに変わる値（1〜64 文字。ホストが起動時に作る）で、予測できないことは求めない（同じ値を再び使わないことだけ）。`doc_seq` は 0 から始まる文書番号
 - `doc_seq` は、`load`・URL 変更の通知（`notify_url_changed`）・新しい文書の読み込みの開始で 1 上げる（2026-11-18 の判断。#1582）。同じ文書の中の `pushState`・`replaceState`・hash の変更でも上がる。SPA で取り直しが重い場合は、後から同じ文書の中の変更を除く方向で緩める。通知を受けるため `servo-host` に `url =2.5.8` を足す（承認済み。TASK-122）
-- `--interactive` のホストは `load` の結果に `page` を足す（fixture `response-load-interactive-ok`）。`act`・`wait` は要求に `page` を持つ。`act` は現在の値と完全に一致しなければ処理せずに `stale` を返す。`wait` は同じ `session` で `doc_seq` が現在以下なら受け、現在より先なら `stale`（下限。§14.5。`wait` を実装したときの契約で、いまのホストは形に合う要求に `unsupported` を返す。§14.5）。応答は処理の後の `page`
+- `--interactive` のホストは `load` の結果に `page` を足す（fixture `response-load-interactive-ok`）。`act`・`wait` は要求に `page` を持つ。`act` は現在の値と完全に一致しなければ処理せずに `stale` を返す。`wait` は同じ `session` で `doc_seq` が現在以下なら受け、現在より先なら `stale`（下限。§14.5・`AISNAP-18`・TASK-129・MS-11。`wait` を実装したときの契約で、いまのホストは形に合う要求に `unsupported` を返す。§14.5）。応答は処理の後の `page`
 - 同期の取り直し: ページが `load` の応答の後に `pushState`・hash の変更・スクリプト起点の遷移を行うと、`doc_seq` はホスト側だけで上がる。`dom_snapshot` は `page` を照合せずにいまの文書の DOM と `page` を返すため、本体は `stale` を受けたら `dom_snapshot` で取り直して続けられる（再 `load` は要らない）。本体は返った `page` を保存済みの値と比べ、違えば文書が変わったとして確定結果を差し替える（TASK-124）。`act` は本体が直前に取り直す（`AISNAP-17`）ので、照合の厳密さは保たれる
 - `session_lost` はクライアント側の kind。ホストの破棄・再起動の後、クライアントは自動で `load` し直さず、新しい navigate まで `session_lost` を返す（`AISNAP-21`）。確定条件 3 の「テストで固定する」は、クライアントを実装する TASK-123 のテストで行う（本タスクは契約までで、クライアントの実装を含まないため）
 - 判断: ページ識別子をホストが持つのは、文書が変わったこと（戻る・進む・スクリプト起点の遷移）を本体が知る手段がホストの通知しかないため。本体のナビゲーション世代（`generation`）とは別の値で、対応づけは TASK-124 の確定結果が持つ

@@ -245,7 +245,7 @@
       "additionalProperties": true
     },
     "PageRef": {
-      "description": "要求側のページ識別子（設計 §14.2・TASK-121 の確定条件 3）。session はホストの起動ごとに変わる値、doc_seq は文書番号（load・URL 変更の通知・新しい文書の読み込みで上がる）。act・wait で使う。照合の条件はメソッドごとに ActParams・WaitParams に書く。",
+      "description": "要求側のページ識別子（設計 §14.2・TASK-121 の確定条件 3）。session はホストの起動ごとに変わる値、doc_seq は文書番号（load・URL 変更の通知・新しい文書の読み込みで上がる）。act・wait で使う（RENDER-10・AISNAP-18・TASK-129・MS-11）。照合の条件はメソッドごとに ActParams・WaitParams に書く。",
       "type": "object",
       "additionalProperties": false,
       "required": ["session", "doc_seq"],
