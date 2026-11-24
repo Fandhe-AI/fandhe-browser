@@ -2227,6 +2227,8 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     // 文書。SEC-5）。遷移先の取得は断られ、その前に取得すると最新の取得が入れ替わって照合を素通りするため、遷移先の page は
     // 観測しない。Servo は URL の変更と読み込みの開始で番号を 1 つずつ進めるため、遷移先の番号はクリックの応答の番号から
     // 2 つ先までにある。その全部と組んで `stale` を確かめる（現在の番号と一致する組で、取得の番号の照合だけが断る）。
+    // 遷移先の現在の番号は観測できない（取得すると最新の取得が入れ替わる）ため、ここは別文書への持ち越しを見る。取得の
+    // 番号の照合の分岐そのものは、前半の同じ文書の中の URL 変更（`ps`。観測した page と古い取得の組）が確かめる。
     let clicked = r["result"]["page"]["doc_seq"].as_u64().unwrap();
     for (n, seq) in (clicked..=clicked + 2).enumerate() {
         let mut old = snap.clone();
