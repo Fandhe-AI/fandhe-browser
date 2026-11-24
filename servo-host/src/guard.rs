@@ -59,7 +59,8 @@ pub(crate) fn check(load: WebResourceLoad) {
     if url_allowed(req.url.as_str()) && !is_websocket {
         return; // drop は許可
     }
-    let url = req.url.clone();
+    // servo 0.8.0 から `WebResourceResponse::new` は `ServoUrl` でなく `url::Url` を取る。
+    let url = req.url.clone().into_url();
     load.intercept(WebResourceResponse::new(url)).finish();
 }
 

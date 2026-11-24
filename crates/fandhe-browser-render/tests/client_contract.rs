@@ -61,7 +61,7 @@ fn all_fixture_names() -> BTreeSet<String> {
 fn render3_hello_fixtures() {
     let (_, ok, _) = fixture("hello-ok");
     let hello = decode_hello(&ok).expect("hello-ok");
-    assert_eq!(hello.servo_version, "0.7.0");
+    assert_eq!(hello.servo_version, "0.8.0");
     assert_eq!(hello.host_version, "0.0.0");
     assert_eq!(hello.limits.request_frame_bytes, 65536);
     assert_eq!(hello.limits.screenshot_frame_bytes, 25_165_824);

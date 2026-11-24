@@ -6,9 +6,11 @@
 # `exclude = ["servo-host"]` で本ディレクトリを物理的に除外している。
 # Servo は #988（TASK-38）で `=0.6.0` 完全固定・default-features 無効で追加した
 # （`baked-in-resources` は起動に必須。オーナー承認 2026-10-15）。#1297 で `=0.7.0` に上げた
-# （オーナー承認 2026-10-28）。0.7.0 は LTS ではない月次版で、spec の採用版（0.6 LTS 系列。#229）を
-# 一時的に緩めている。MDN のハング（servo/servo#45915）の修正を取り込み IntersectionObserver を
-# 有効にするためで、修正を含む次の LTS が出たら LTS 系列へ戻す。`dpi` は未承認のため
+# （オーナー承認 2026-10-28）。2026-11-25 に `=0.8.0` に上げた（オーナー承認 2026-11-25）。0.7.0・0.8.0 は
+# LTS ではない月次版で、spec の採用版（0.6 LTS 系列。TASK-38〔38.hdep〕・MS-4・#229。隔離は `RENDER-1`、
+# MPL の扱いは `OSS-2`・`OSS-3` で、これらは変えない）を一時的に緩めている。MDN のハング
+# （servo/servo#45915）の修正を取り込み IntersectionObserver を有効にするためで、修正を含む次の LTS が
+# 出たら LTS 系列へ戻す。それまでは上流の新しい版を追う。`dpi` は未承認のため
 # 直接依存にせず、Servo の再エクスポート（`ServoUrl` 等）を使う。`url` は通知の型のためだけに足した（下の `[dependencies]`）。`image` はスクリーンショットの PNG エンコード用に
 # #232 の記載（オーナー承認 2026-10-15）に基づき `png` 機能のみで追加した（Cargo.lock に同版が既にあり新規 crate は増えない）。
 # `serde_json` は stdio サーバー（#993）のフレーム JSON 用（オーナー承認済み。Servo 経由で
@@ -38,7 +40,7 @@ path = "src/main.rs"
 [dependencies]
 # 版を上げるときは servo-net の `disk_cache.rs` `storage_dir()` の分岐を再確認する
 # （engine.rs の `DISABLED_HTTP_DISK_CACHE` の前提。RUSTSEC-2026-0459）。
-servo = { version = "=0.7.0", default-features = false, features = ["baked-in-resources"] }
+servo = { version = "=0.8.0", default-features = false, features = ["baked-in-resources"] }
 serde_json = "=1.0.154"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 # `WebViewDelegate::notify_url_changed` の引数の型（`url::Url`。servo は再エクスポートしない）を書くためだけに使う。
@@ -51,9 +53,9 @@ url = "=2.5.9"
 # クリックを、ページが偽れない Rust 側の判定〔画面に入るか・他の要素に隠れていないか〕で確かめる。TASK-126・
 # 設計 §14.4・試作 (4)。オーナー承認 2026-11-19）。Cargo.lock に servo 経由で同版が既にあり、新しい crate は増えない
 # （MPL-2.0。servo-host の workspace だけ）。servo の版を上げるときは同じ版へ同時に上げる。
-servo-base = "=0.7.0"
+servo-base = "=0.8.0"
 
-# Unix のみ。Servo 0.7.0 は `alert()` の文字列をプロセスの stdout へ無条件に書く（`servo-script` の
+# Unix のみ。Servo 0.7.0・0.8.0 は `alert()` の文字列をプロセスの stdout へ無条件に書く（`servo-script` の
 # `Window::Alert`）。stdout はフレーム専用のため、起動直後に fd 1 を捨てる先（/dev/null）へ付け替え、フレームは
 # 複製した fd へ書く（#1597・設計 §2.1）。`dup2_stdout` は safe な関数で、自前の `unsafe` は足さない。
 # servo 経由で既に入っている crate で、新しい crate は増えない（MIT / Apache 系。オーナー承認 2026-11-19）。
@@ -67,7 +69,7 @@ rustix = { version = "=1.1.6", default-features = false, features = ["std", "std
 # 作れない。ANGLE なら D3D11 WARP で動く。feature は上の `servo` と統合され、Linux・macOS は変わらない。
 # 実行時に libEGL.dll・libGLESv2.dll（mozangle の OUT_DIR）が exe の隣か PATH に要る。
 [target.'cfg(windows)'.dependencies]
-servo = { version = "=0.7.0", default-features = false, features = ["baked-in-resources", "no-wgl"] }
+servo = { version = "=0.8.0", default-features = false, features = ["baked-in-resources", "no-wgl"] }
 
 # 本体とは独立した workspace ルートであることを宣言する（空テーブル）。
 [workspace]

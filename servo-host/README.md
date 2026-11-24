@@ -29,7 +29,7 @@ macOS と Linux です。Windows は対象外です。
 
 ## ビルドに必要なもの
 
-共通: Rust stable。Servo のフルビルドのため、時間とディスクを多く使います（CI の実測で macOS の release ビルドは約 24 分）。`servo 0.7.0` の `rust-version` は 1.88.0 です。
+共通: Rust stable。Servo のフルビルドのため、時間とディスクを多く使います（CI の実測で macOS の release ビルドは約 24 分）。`servo 0.8.0` の `rust-version` は 1.88.0 です。
 
 正本は [`.github/workflows/ci.yml`](https://github.com/Fandhe-AI/fandhe-browser/blob/main/.github/workflows/ci.yml) の `servo-host-macos` と `servo-host-ubuntu` です。
 
@@ -73,4 +73,4 @@ egress_isolation = "required"
 
 ## セキュリティ
 
-採用している Servo `0.7.0` は LTS ではない月次版で、セキュリティ修正が戻りません（#1300）。修正を含む LTS が出たら LTS 系列へ戻す予定です。
+採用している Servo `0.8.0` は LTS ではない月次版で、セキュリティ修正が戻りません（TASK-38・#1300）。修正を含む LTS が出たら LTS 系列へ戻す予定です。

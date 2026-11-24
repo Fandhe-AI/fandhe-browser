@@ -61,7 +61,7 @@ impl std::error::Error for EngineError {}
 
 /// `network_http_disk_cache` に入れる「開けないパス」。HTTP ディスクキャッシュ（SQLite）を無効にする。
 ///
-/// servo-net 0.7.0 の `storage_dir()`（`disk_cache.rs`）は `temporary_storage: true` かつ値が空だと
+/// servo-net 0.7.0・0.8.0 の `storage_dir()`（`disk_cache.rs`）は `temporary_storage: true` かつ値が空だと
 /// `tempfile::tempdir()` のパスの `file_name` を `cache.sqlite3` に差し替えるため、DB と WAL が
 /// 一時ディレクトリ直下の固定名（`$TMPDIR/cache.sqlite3`）にでき、他ユーザーの先置き・キャッシュ汚染・
 /// インスタンス間の共有を許す（RUSTSEC-2026-0459・設計 §2.6・`RENDER-1`・TASK-38）。
