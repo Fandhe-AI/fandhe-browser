@@ -2211,18 +2211,8 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
-    // 遷移の前の取得の要素へは、新しい page と組んでも操作を届けない（確かめていない文書）。
-    let mut old = snap.clone();
-    old["page"] = r["result"]["page"].clone();
-    let a = act_req(
-        &mut h,
-        9,
-        &old,
-        node_of(&html, "go"),
-        r#"{"tag":"a","id":"go"}"#,
-        r#"{"kind":"click"}"#,
-    );
-    assert_eq!(a["error"]["kind"], "stale", "{a}");
+    // 遷移先の文書の page と組んだ遷移前の取得の拒否は、遷移先を取得できる `interactive_act_reports_navigation` で
+    // 確かめる（ここの遷移先は `dom_snapshot` で断るため、その時点の page を得られない）。
     // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は成功し、
     // 入れ替わりの最中の取得はページを捨てうるため、ページを捨てない撮影（JS を評価しない）で遷移先の赤い背景が
     // 描画されるまで待ってから取得する。
@@ -2773,7 +2763,11 @@ fn interactive_act_reports_navigation() {
     );
     m.insert(
         "/to".to_owned(),
-        ("text/html", b"<!doctype html><p id=arrived>ok</p>".to_vec()),
+        // 背景は赤（遷移先の文書が描画されたことを撮影で確かめる）。
+        (
+            "text/html",
+            b"<!doctype html><body style=\"background:#f00\"><p id=arrived>ok</p></body>".to_vec(),
+        ),
     );
     let _stop = serve_routes(l, std::sync::Arc::new(m));
     let (proxy, _pstop) = serve_forwarding_proxy();
@@ -2793,7 +2787,32 @@ fn interactive_act_reports_navigation() {
         r["result"]["page"]["doc_seq"].as_u64().unwrap() > before,
         "{r}"
     );
-    finish_host(h, id + 1);
+    // 遷移先が描画されるまで、ページを捨てない撮影（JS を評価しない）で待ってから取得する（Servo は URL の変更と
+    // 読み込みの開始の両方で文書番号を進めるため、クリックの応答の page はまだ遷移先の文書のものとは限らない）。
+    let mut sid = id + 10;
+    let (img, _) = poll_shot(&mut h, &mut sid, |i| {
+        i.get_pixel(5, i.height() - 5).0 == [255, 0, 0, 255]
+    });
+    assert_eq!(
+        img.get_pixel(5, img.height() - 5).0,
+        [255, 0, 0, 255],
+        "target document must be painted"
+    );
+    let next = request(&mut h, sid + 1, "dom_snapshot")["result"].clone();
+    assert!(next["url"].as_str().unwrap().ends_with("/to"), "{next}");
+    // 遷移の前の取得の要素へは、遷移先の文書と一致する page と組んでも操作を届けない（取得の照合。確かめていない文書）。
+    let mut old = snap.clone();
+    old["page"] = next["page"].clone();
+    let a = act_req(
+        &mut h,
+        sid + 2,
+        &old,
+        node_of(&html, "go"),
+        r#"{"tag":"a","id":"go"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    assert_eq!(a["error"]["kind"], "stale", "{a}");
+    finish_host(h, sid + 3);
 }
 
 /// RENDER-10・TASK-126・MS-11（#1592 の残り）: フォーカスの無い欄への `press` はクリックしてから送る、折り返したリンクは
