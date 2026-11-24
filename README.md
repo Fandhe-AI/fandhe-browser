@@ -82,7 +82,7 @@ cargo install fandhe-browser-cli --locked
 
 `query`・`navigate`・`launch` は描画ホストなしで動きます。`screenshot` には描画ホスト `fandhe-browser-servo-host` の導入が必要で、無いと `rendering is not available` で失敗します。
 
-- 公開状況: ホストは 0.1.1 から crates.io で公開しています。0.1.0・0.1.1 には脆弱性があります（GHSA-pxmc-hqwc-jh66・GHSA-fr63-ff25-v69j。修正は 0.1.2）。最新版を使い、CLI とホストは同じ版にしてください
+- 公開状況: ホストは 0.1.1 から crates.io で公開しています。0.1.1 以前には脆弱性があります（GHSA-pxmc-hqwc-jh66: `fandhe-browser-servo-host`・`fandhe-browser-cli`、GHSA-fr63-ff25-v69j: `fandhe-browser-render`・`fandhe-browser-cli`。修正は 0.1.2）。最新版を使い、CLI とホストは同じ版にしてください
 - 対象 OS: macOS・Linux。Windows は対象外です（`cargo install` は ANGLE の `libEGL.dll`・`libGLESv2.dll` を置かず、egress 隔離も未実装で GA の対象外のため。#1524）
 - ライセンス: ホストの crate は Servo（MPL-2.0）のソースを含まず `MIT OR Apache-2.0` ですが、ビルドしたバイナリには MPL-2.0 が適用されます（`NOTICE` 参照）
 
@@ -100,7 +100,7 @@ fandhe-browser-servo-host --selftest   # stdout が selftest ok: で始まれば
 fandhe-browser screenshot https://example.com example.png
 ```
 
-- 導入済みの版は `fandhe-browser --version` で確認します（この機能を持たない古い版は `cargo install --list` で確認します）。ずれたときは `cargo install fandhe-browser-servo-host --version <CLI の版> --locked --force` で揃えます
+- 導入済みの版は `fandhe-browser --version` で確認します（この機能を持たない古い版は `cargo install --list` で確認します）。ずれたときは CLI とホストの両方を同じ最新版へ `cargo install ... --version <最新版> --locked --force` で入れ直します（古い版へ戻さないでください）
 - 両方を `cargo install` すると同じディレクトリに入り、本体がホストを隣から見つけるため環境変数は不要です。`--root` などで別の場所に入れたときは `FANDHE_BROWSER_RENDER_HOST` にホストの絶対パスを渡します
 - 出力先に既存ファイルがあると上書きせず失敗します
 - Homebrew の llvm を PATH に足さないでください（Apple clang を覆います）
