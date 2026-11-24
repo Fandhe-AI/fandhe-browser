@@ -970,6 +970,14 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                                 std::thread::sleep(Duration::from_millis(20));
                             }
                         }
+                        if ct == HELD_IMAGE {
+                            let until = std::time::Instant::now() + Duration::from_secs(30);
+                            while !HELD_RELEASE.load(std::sync::atomic::Ordering::SeqCst)
+                                && std::time::Instant::now() < until
+                            {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
                         let to = String::from_utf8_lossy(&body);
                         let (head, body) = match ct {
                             REDIRECT => (
@@ -991,7 +999,11 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                             _ => (
                                 format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    if ct == SLOW_HTML { "text/html" } else { ct },
+                                    if ct == SLOW_HTML || ct == HELD_IMAGE {
+                                        "text/html"
+                                    } else {
+                                        ct
+                                    },
                                     body.len()
                                 ),
                                 body,
@@ -1012,8 +1024,13 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
 const REDIRECT: &str = "redirect";
 /// [`serve_routes`] の擬似種別: `Refresh` ヘッダで本文の URL へ移す。
 const REFRESH: &str = "refresh";
-/// [`serve_routes`] の擬似種別: `204 No Content` を返す（文書にならない遷移。`wait` の保留の試験用）。
+/// [`serve_routes`] の擬似種別: `204 No Content` を返す（文書にならない遷移。`wait` の試験用）。
 const NO_CONTENT: &str = "no-content";
+/// [`serve_routes`] の擬似種別: [`HELD_RELEASE`] が立つまで応答を止める（文書の `load` を遅らせ、読み込み中の文書での
+/// `wait` の時間切れを試す）。[`SLOW_HTML`] とは別の旗にする（並行するテストの解放に影響されないように）。
+const HELD_IMAGE: &str = "held-image";
+/// [`HELD_IMAGE`] の応答を解放する。使うのは `interactive_wait_times_out_while_loading` だけ。
+static HELD_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// [`serve_routes`] の擬似種別: [`SLOW_RELEASE`] が立つまで応答を止め、その後に本文を `text/html` で返す（`act` の遷移の
 /// 待ちの打ち切りの試験用。実時間の差に頼らず「遷移の完了前に `act` が戻る」ことを確かめる）。
 const SLOW_HTML: &str = "slow-html";
@@ -2795,6 +2812,54 @@ fn interactive_wait_after_no_content_navigation() {
         id + 11
     ));
     let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
+    finish_host(h, id + 12);
+}
+
+/// AISNAP-18・TASK-129・MS-11: 読み込み中の文書（画像の応答を止めて `load` を遅らせる）では、短い期限の待機は
+/// `timeout` で、ホストはページを保つ。応答を解放すると、同じホストで次の待機が成功する。
+#[test]
+fn interactive_wait_times_out_while_loading() {
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "/from".to_owned(),
+        ("text/html", b"<!doctype html><a id=go href=\"/to\" style=\"display:block;width:200px;height:30px\">go</a>".to_vec()),
+    );
+    m.insert(
+        "/to".to_owned(),
+        (
+            "text/html",
+            b"<!doctype html><p>loading</p><img src=\"/held\">".to_vec(),
+        ),
+    );
+    m.insert("/held".to_owned(), (HELD_IMAGE, Vec::new()));
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/from"), proxy);
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "go"),
+        r#"{"tag":"a","id":"go"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    assert_eq!(r["result"]["navigated"], true, "{r}");
+    let page = r["result"]["page"].to_string();
+    let wait = |h: &mut Host, id: u64, ms: u64| -> serde_json::Value {
+        h.send(&format!(
+            r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":{ms}}}}}"#
+        ));
+        serde_json::from_str(&h.recv()).unwrap()
+    };
+    let started = std::time::Instant::now();
+    let w = wait(&mut h, id + 10, 300);
+    assert_eq!(w["error"]["kind"], "timeout", "{w}");
+    assert!(started.elapsed() >= Duration::from_millis(300), "{w}");
+    HELD_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let w = wait(&mut h, id + 11, 10_000);
     assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
     finish_host(h, id + 12);
 }
