@@ -2811,14 +2811,7 @@ fn interactive_wait_after_no_content_navigation() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["result"]["navigated"], false, "{r}");
-    let page = r["result"]["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":2000}}}}"#,
-        id + 11
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
-    // クリックが `/nc` へ届き、`204` を返した経路を通ったこと（要求が出なくても上の成功は成り立つため）。
+    // クリックが `/nc` へ届き、`204` を返してから待つ（要求が出る前の待機は、前の文書の完了だけで成功するため）。
     let until = std::time::Instant::now() + Duration::from_secs(5);
     while !NO_CONTENT_SERVED.load(std::sync::atomic::Ordering::SeqCst)
         && std::time::Instant::now() < until
@@ -2829,6 +2822,13 @@ fn interactive_wait_after_no_content_navigation() {
         NO_CONTENT_SERVED.load(std::sync::atomic::Ordering::SeqCst),
         "no 204 response was served"
     );
+    let page = r["result"]["page"].to_string();
+    h.send(&format!(
+        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":2000}}}}"#,
+        id + 11
+    ));
+    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
     finish_host(h, id + 12);
 }
 
