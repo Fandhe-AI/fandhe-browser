@@ -2211,8 +2211,6 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
-    // 遷移先の文書の page と組んだ遷移前の取得の拒否は、遷移先を取得できる `interactive_act_reports_navigation` で
-    // 確かめる（ここの遷移先は `dom_snapshot` で断るため、その時点の page を得られない）。
     // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は成功し、
     // 入れ替わりの最中の取得はページを捨てうるため、ページを捨てない撮影（JS を評価しない）で遷移先の赤い背景が
     // 描画されるまで待ってから取得する。
@@ -2225,6 +2223,24 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         [255, 0, 0, 255],
         "target document must be painted"
     );
+    // 遷移の前の取得の要素へは、遷移先の文書の page と組んでも操作を届けない（取得した文書の番号の照合。確かめていない
+    // 文書。SEC-5）。遷移先の取得は断られ、その前に取得すると最新の取得が入れ替わって照合を素通りするため、遷移先の page は
+    // 観測しない。Servo は URL の変更と読み込みの開始で番号を 1 つずつ進めるため、遷移先の番号はクリックの応答の番号から
+    // 2 つ先までにある。その全部と組んで `stale` を確かめる（現在の番号と一致する組で、取得の番号の照合だけが断る）。
+    let clicked = r["result"]["page"]["doc_seq"].as_u64().unwrap();
+    for (n, seq) in (clicked..=clicked + 2).enumerate() {
+        let mut old = snap.clone();
+        old["page"]["doc_seq"] = seq.into();
+        let a = act_req(
+            &mut h,
+            40 + n as u64,
+            &old,
+            node_of(&html, "go"),
+            r#"{"tag":"a","id":"go"}"#,
+            r#"{"kind":"click"}"#,
+        );
+        assert_eq!(a["error"]["kind"], "stale", "doc_seq {seq}: {a}");
+    }
     let r = request(&mut h, 10, "dom_snapshot");
     assert_eq!(r["error"]["kind"], "unsupported", "{r}");
     let r = request(&mut h, 11, "dom_snapshot");
@@ -2763,11 +2779,7 @@ fn interactive_act_reports_navigation() {
     );
     m.insert(
         "/to".to_owned(),
-        // 背景は赤（遷移先の文書が描画されたことを撮影で確かめる）。
-        (
-            "text/html",
-            b"<!doctype html><body style=\"background:#f00\"><p id=arrived>ok</p></body>".to_vec(),
-        ),
+        ("text/html", b"<!doctype html><p id=arrived>ok</p>".to_vec()),
     );
     let _stop = serve_routes(l, std::sync::Arc::new(m));
     let (proxy, _pstop) = serve_forwarding_proxy();
@@ -2787,32 +2799,7 @@ fn interactive_act_reports_navigation() {
         r["result"]["page"]["doc_seq"].as_u64().unwrap() > before,
         "{r}"
     );
-    // 遷移先が描画されるまで、ページを捨てない撮影（JS を評価しない）で待ってから取得する（Servo は URL の変更と
-    // 読み込みの開始の両方で文書番号を進めるため、クリックの応答の page はまだ遷移先の文書のものとは限らない）。
-    let mut sid = id + 10;
-    let (img, _) = poll_shot(&mut h, &mut sid, |i| {
-        i.get_pixel(5, i.height() - 5).0 == [255, 0, 0, 255]
-    });
-    assert_eq!(
-        img.get_pixel(5, img.height() - 5).0,
-        [255, 0, 0, 255],
-        "target document must be painted"
-    );
-    let next = request(&mut h, sid + 1, "dom_snapshot")["result"].clone();
-    assert!(next["url"].as_str().unwrap().ends_with("/to"), "{next}");
-    // 遷移の前の取得の要素へは、遷移先の文書と一致する page と組んでも操作を届けない（取得の照合。確かめていない文書）。
-    let mut old = snap.clone();
-    old["page"] = next["page"].clone();
-    let a = act_req(
-        &mut h,
-        sid + 2,
-        &old,
-        node_of(&html, "go"),
-        r#"{"tag":"a","id":"go"}"#,
-        r#"{"kind":"click"}"#,
-    );
-    assert_eq!(a["error"]["kind"], "stale", "{a}");
-    finish_host(h, sid + 3);
+    finish_host(h, id + 1);
 }
 
 /// RENDER-10・TASK-126・MS-11（#1592 の残り）: フォーカスの無い欄への `press` はクリックしてから送る、折り返したリンクは
