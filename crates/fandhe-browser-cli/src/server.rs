@@ -1043,6 +1043,114 @@ pub(crate) mod tests {
                 .expect("conflict");
             assert!(matches!(err, StartupError::RouteConflict(_)));
         }
+
+        /// `load_interactive` が呼ばれた回数を数え、`SessionLost` を返す偽の描画層（許可の結合テスト用）。
+        #[derive(Default)]
+        struct CountingRenderer {
+            loads: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Renderer for CountingRenderer {
+            fn capture_screenshot(
+                &self,
+                _: &fandhe_browser_core::render::ScreenshotOptions,
+            ) -> Result<
+                fandhe_browser_core::render::Screenshot,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn element_visibility(
+                &self,
+                _: &fandhe_browser_core::render::ElementRef,
+            ) -> Result<
+                fandhe_browser_core::render::ElementVisibility,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn bounding_box(
+                &self,
+                _: &fandhe_browser_core::render::ElementRef,
+            ) -> Result<
+                fandhe_browser_core::render::BoundingBox,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn load_interactive(
+                &self,
+                _: &fandhe_browser_core::render::PageRef,
+            ) -> Result<
+                fandhe_browser_core::render::InteractivePageLoad,
+                fandhe_browser_core::render::RenderError,
+            > {
+                self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(fandhe_browser_core::render::RenderError::SessionLost)
+            }
+        }
+
+        /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11 の結合テスト: 設定から本番と同じ
+        /// [`open_app_state_from_config`] と合成ルーターで立てた本体へ `POST /ai/navigate`（`mode: "interactive"`）を
+        /// 送る。省略・`false` は 409 `interactive_unavailable` で描画層を呼ばず、`true` は描画層まで届く
+        /// （偽の描画層の `SessionLost` が 409 `session_lost` として返る）。
+        #[tokio::test]
+        async fn aisnap16_config_gates_interactive_navigate_over_http() {
+            for (toml, want_code, want_loads) in [
+                ("", "interactive_unavailable", 0),
+                (
+                    "[rendering]\ninteractive = false\n",
+                    "interactive_unavailable",
+                    0,
+                ),
+                ("[rendering]\ninteractive = true\n", "session_lost", 1),
+            ] {
+                let config = Config::from_toml_str(toml).unwrap();
+                let dir = TempDir::new();
+                let renderer = Arc::new(CountingRenderer::default());
+                let app = open_app_state_from_config(
+                    &FixedStore(dir.path.clone()),
+                    &config,
+                    Arc::clone(&renderer) as Arc<dyn Renderer>,
+                )
+                .unwrap();
+                let (bound, _cdp) = bind(
+                    &app,
+                    "127.0.0.1:0".parse().unwrap(),
+                    default_router_factories(),
+                )
+                .await
+                .unwrap();
+                let addr = bound.local_addr().unwrap();
+                tokio::spawn(bound.run());
+
+                let body = r#"{"url":"https://a.example/","mode":"interactive"}"#;
+                let (status, _, resp) = blocking(move || {
+                    http(
+                        addr,
+                        format!(
+                            "POST /ai/navigate HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                             Content-Type: application/json\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            addr.port(),
+                            body.len()
+                        ),
+                    )
+                })
+                .await;
+                let v: Value = serde_json::from_str(&resp).unwrap();
+                assert_eq!(
+                    (status, v["code"].as_str()),
+                    (409, Some(want_code)),
+                    "{toml:?}"
+                );
+                assert_eq!(
+                    renderer.loads.load(std::sync::atomic::Ordering::SeqCst),
+                    want_loads,
+                    "{toml:?}"
+                );
+            }
+        }
     }
 
     /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11: 設定キー `[rendering] interactive` の値が、本番の `run` と同じ
