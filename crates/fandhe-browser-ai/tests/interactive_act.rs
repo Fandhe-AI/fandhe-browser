@@ -541,19 +541,19 @@ async fn aisnap17_act_gate_rejects_page_changed_after_check() {
     let other = InteractivePageId::new("s1", 2).unwrap();
     assert_ne!(page, other);
     assert!(matches!(
-        s.app().act(old, &req(other)),
+        s.app().act_at(old, &req(other)),
         Err(RenderError::Stale)
     ));
     let g2 = nav.begin_navigation().unwrap();
     nav.commit_navigation(g2, NavigationResult::new("https://a.example/", "<p>x</p>"))
         .unwrap();
     assert!(matches!(
-        s.app().act(old, &req(page.clone())),
+        s.app().act_at(old, &req(page.clone())),
         Err(RenderError::Stale)
     ));
     // 新しい世代でも静的モードなら送らない。
     assert!(matches!(
-        s.app().act(g2, &req(page)),
+        s.app().act_at(g2, &req(page)),
         Err(RenderError::Stale)
     ));
     assert!(host.acts().is_empty());
@@ -583,4 +583,12 @@ async fn aisnap17_resync_before_act_is_pinned_to_the_generation() {
         .latest_with_generation()
         .expect("not invalidated");
     assert_eq!(g.get(), g2);
+    // 新しい navigate が始まって確定結果が無い間も、世代が違えば `Stale`（`Ok`・`session_lost` にしない）。
+    let _ = s.app().navigation().begin_navigation().unwrap();
+    assert!(s.app().navigation().latest().is_none());
+    assert_eq!(
+        sync_interactive_now_at(s.app(), s.sync_tracker(), old),
+        Err(SyncFailure::Stale)
+    );
+    assert_eq!(host.snapshots(), fetched);
 }

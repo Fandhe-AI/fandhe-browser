@@ -304,7 +304,7 @@ pub fn act(state: &AiState, body: &[u8]) -> Result<ActOk, ActError> {
             nav.mark_redact_all(generation)
                 .map_err(|_| ActError::Stale)?;
         }
-        let out = app.act(generation, &req).map_err(|e| {
+        let out = app.act_at(generation, &req).map_err(|e| {
             let err = ActError::from_render(&e);
             if err == ActError::SessionLost {
                 // ホストが失われた。古い内容を今のページと取り違えないよう確定結果を無効にする（`AISNAP-20`）。

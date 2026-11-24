@@ -1175,13 +1175,19 @@ impl AppState {
             .load_interactive(&self.navigation, generation, page)
     }
 
-    /// 操作モードのページの要素を操作する（TASK-128・`AISNAP-17`・MS-11）。描画系と同じゲートを通し、撮影などと直列にする
-    /// （操作モードのページは読み直さない）。ゲートの中で最新の確定結果が `generation` の操作モードでないか、要求のページ
-    /// 識別子が確定結果の文書のものでなければ、静的ページを読み込まずホストへ送らずに [`RenderError::Stale`]（ai が世代を
-    /// 確かめた後に静的な navigate が確定した場合。[`Self::wait`] と同じ。#1637）。ページが無ければ
-    /// [`RenderError::PageNotLoaded`]。呼び出し元は ai の `POST /ai/act`（直前に同期し、写しの上で対象を解決してから呼ぶ）。
-    /// ブロッキングの注意は [`Self::capture_screenshot`] と同じ。
-    pub fn act(
+    /// 操作モードのページの要素を操作する（TASK-128・`AISNAP-17`・MS-11）。いまの世代で [`Self::act_at`] を呼ぶ。
+    pub fn act(&self, request: &ActRequest) -> Result<ActOutcome, RenderError> {
+        self.act_at(self.navigation.current_generation(), request)
+    }
+
+    /// 操作モードのページの要素を、確定結果が `generation` のときだけ操作する（TASK-128・`AISNAP-17`・MS-11・#1637）。
+    /// 描画系と同じゲートを通し、撮影などと直列にする（操作モードのページは読み直さない）。ゲートの中で確定結果が
+    /// 無いか、最新の確定結果が `generation` の操作モードでないか、要求のページ識別子が確定結果の文書のものでなければ、
+    /// 静的ページを読み込まずホストへ送らずに [`RenderError::Stale`]（ai が世代を確かめた後に静的な navigate が確定した
+    /// 場合。[`Self::wait`] と同じ）。照合を通った後はホストの応答をそのまま返す（ホストに現在のページが無ければ
+    /// [`RenderError::PageNotLoaded`]）。呼び出し元は ai の `POST /ai/act`（直前に同期し、写しの上で対象を解決してから
+    /// 呼ぶ）。ブロッキングの注意は [`Self::capture_screenshot`] と同じ。
+    pub fn act_at(
         &self,
         generation: NavigationGeneration,
         request: &ActRequest,

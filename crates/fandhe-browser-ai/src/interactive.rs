@@ -151,6 +151,11 @@ fn sync_inner(
     let mut last = tracker.last.lock().unwrap_or_else(PoisonError::into_inner);
     let nav = app.navigation();
     let Some((generation, latest)) = nav.latest_with_generation() else {
+        // 確定結果が無いのは、新しい navigate が始まったか、無効にしたかのどちらか。世代は戻らないため、無いと
+        // 見た後に読んだ世代が `expected` と違えば前者（新しいページの状態を返さない。#1637）。
+        if expected.is_some_and(|g| g != nav.current_generation()) {
+            return Err(SyncFailure::Stale);
+        }
         // 前の同期の失敗で無効にしたページは、新しい navigate まで失われたまま（`AISNAP-21`）。
         return if nav.interactive_lost() {
             Err(SyncFailure::SessionLost)
