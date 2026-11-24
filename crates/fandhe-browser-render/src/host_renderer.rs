@@ -495,6 +495,11 @@ fn act_params(request: &ActRequest) -> Result<ActParams, RenderError> {
     let action = match request.action() {
         ActAction::Click => Action::Click,
         ActAction::Fill { text, sensitive } => Action::fill(text, *sensitive).map_err(invalid)?,
+        ActAction::Select { values } => {
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            Action::select(&values).map_err(invalid)?
+        }
+        ActAction::Press { key } => Action::press(key).map_err(invalid)?,
         _ => return Err(RenderError::InvalidParams),
     };
     ActParams::new(page, request.snapshot(), request.node(), expect, action).map_err(invalid)
@@ -521,6 +526,54 @@ mod tests {
         assert_eq!(
             fandhe_browser_core::render::MAX_ACT_TAG_BYTES,
             crate::protocol::MAX_EXPECT_TAG_BYTES
+        );
+    }
+
+    /// #1632・`AISNAP-17`: core が検査する `fill`・`select`・`press` の上限は protocol の上限と同じ。
+    #[test]
+    fn aisnap17_act_action_limits_match_protocol() {
+        use crate::protocol as p;
+        use fandhe_browser_core::render as core;
+        assert_eq!(
+            (
+                core::MAX_FILL_TEXT_BYTES,
+                core::MAX_SELECT_VALUES,
+                core::MAX_SELECT_VALUE_BYTES,
+                core::MAX_PRESS_KEY_BYTES
+            ),
+            (
+                p::MAX_FILL_TEXT_BYTES,
+                p::MAX_SELECT_VALUES,
+                p::MAX_SELECT_VALUE_BYTES,
+                p::MAX_KEY_BYTES
+            )
+        );
+    }
+
+    /// #1632・`AISNAP-17`: `select`・`press` はプロトコルの同じ操作へ写す。
+    #[test]
+    fn aisnap17_act_params_maps_select_and_press() {
+        let params = |action: ActAction| {
+            let req = ActRequest::new(
+                InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
+                "s1",
+                3,
+                "select",
+                [None; 3],
+                action,
+            )
+            .unwrap();
+            act_params(&req).unwrap().action().clone()
+        };
+        assert!(
+            params(ActAction::Select {
+                values: vec!["a".into(), "b".into()]
+            }) == Action::select(&["a", "b"]).unwrap()
+        );
+        assert!(
+            params(ActAction::Press {
+                key: "Enter".into()
+            }) == Action::press("Enter").unwrap()
         );
     }
 

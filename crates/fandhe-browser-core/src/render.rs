@@ -180,8 +180,17 @@ pub const MAX_EXPECT_VALUE_BYTES: usize = 256;
 /// 照合値の要素名の上限（バイト。ホストの照合値 `tag` の上限と同じ。設計 §14.4）。
 pub const MAX_ACT_TAG_BYTES: usize = 64;
 
-/// 操作の種類（`AISNAP-17`。2026-11-19 のオーナー判断で、最初は `click`・`fill` だけを入れる。
-/// `select`・`press` は後続）。`Debug` は入力文字列を出さない。
+/// `select` の値の件数の上限（ホストの `select` の `values` と同じ。設計 §14.6）。
+pub const MAX_SELECT_VALUES: usize = 32;
+
+/// `select` の値 1 件の上限（バイト。ホストと同じ。設計 §14.6）。
+pub const MAX_SELECT_VALUE_BYTES: usize = 512;
+
+/// `press` のキーの上限（バイト。ホストと同じ。キーの一覧はホストが検査する。設計 §14.4）。
+pub const MAX_PRESS_KEY_BYTES: usize = 32;
+
+/// 操作の種類（`AISNAP-17`。2026-11-19 のオーナー判断で `click`・`fill` を先に入れ、`select`・`press` は
+/// #1632 で足した）。`Debug` は入力文字列を出さない。
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ActAction {
@@ -194,6 +203,32 @@ pub enum ActAction {
         /// 伏せる対象として扱うか。
         sensitive: bool,
     },
+    /// `select` の選択肢を選ぶ（`option` の `value`。1〜[`MAX_SELECT_VALUES`] 件・各
+    /// [`MAX_SELECT_VALUE_BYTES`] 以下）。単一選択に 2 件以上を渡すとホストが `invalid_params` で断る。
+    Select {
+        /// 選ぶ値。
+        values: Vec<String>,
+    },
+    /// キーの押下（1〜[`MAX_PRESS_KEY_BYTES`] バイト。キー名か 1 文字かはホストが検査する）。
+    Press {
+        /// キー。
+        key: String,
+    },
+}
+
+impl ActAction {
+    /// 上限を満たすか（[`ActRequest::new`] と `/ai/act` の本文の検査が使う）。
+    pub fn within_limits(&self) -> bool {
+        match self {
+            Self::Click => true,
+            Self::Fill { text, .. } => text.len() <= MAX_FILL_TEXT_BYTES,
+            Self::Select { values } => {
+                (1..=MAX_SELECT_VALUES).contains(&values.len())
+                    && values.iter().all(|v| v.len() <= MAX_SELECT_VALUE_BYTES)
+            }
+            Self::Press { key } => (1..=MAX_PRESS_KEY_BYTES).contains(&key.len()),
+        }
+    }
 }
 
 impl std::fmt::Debug for ActAction {
@@ -205,6 +240,11 @@ impl std::fmt::Debug for ActAction {
                 .field("text_len", &text.len())
                 .field("sensitive", sensitive)
                 .finish(),
+            Self::Select { values } => f
+                .debug_struct("Select")
+                .field("values_len", &values.len())
+                .finish(),
+            Self::Press { .. } => f.write_str("Press"),
         }
     }
 }
@@ -224,7 +264,7 @@ pub struct ActRequest {
 }
 
 impl ActRequest {
-    /// 作る。`fill` の文字列は [`MAX_FILL_TEXT_BYTES`] 以下（超えれば [`RenderError::InvalidParams`]）。
+    /// 作る。操作が上限（[`ActAction::within_limits`]）を外れれば [`RenderError::InvalidParams`]。
     /// `tag` は写しのローカル名をそのまま渡す（ホストは `localName` と厳密に比べるため、SVG の
     /// `foreignObject` のような大小混じりを変えない）。空か [`MAX_ACT_TAG_BYTES`] を超える要素は照合値を
     /// 作れないため [`RenderError::NotActionable`]。`id`・`name`・`type` は [`MAX_EXPECT_VALUE_BYTES`] を
@@ -240,9 +280,7 @@ impl ActRequest {
         if tag.is_empty() || tag.len() > MAX_ACT_TAG_BYTES {
             return Err(RenderError::NotActionable);
         }
-        if let ActAction::Fill { text, .. } = &action
-            && text.len() > MAX_FILL_TEXT_BYTES
-        {
+        if !action.within_limits() {
             return Err(RenderError::InvalidParams);
         }
         let keep = |v: Option<&str>| {
@@ -1039,6 +1077,40 @@ mod tests {
             sensitive: true,
         };
         assert!(!format!("{secret:?}").contains("hunter2"));
+        // #1632: `select`・`press` の上限。`Debug` は値を出さない。
+        let select = |n: usize, len: usize| ActAction::Select {
+            values: vec!["v".repeat(len); n],
+        };
+        let press = |n: usize| ActAction::Press { key: "k".repeat(n) };
+        let req = |a: ActAction| ActRequest::new(page(), "snap", 3, "select", [None; 3], a);
+        for ok in [
+            select(1, 0),
+            select(MAX_SELECT_VALUES, MAX_SELECT_VALUE_BYTES),
+            press(1),
+            press(MAX_PRESS_KEY_BYTES),
+        ] {
+            assert!(req(ok.clone()).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            select(0, 1),
+            select(MAX_SELECT_VALUES + 1, 1),
+            select(1, MAX_SELECT_VALUE_BYTES + 1),
+            press(0),
+            press(MAX_PRESS_KEY_BYTES + 1),
+        ] {
+            assert!(
+                matches!(req(bad.clone()), Err(RenderError::InvalidParams)),
+                "{bad:?}"
+            );
+        }
+        let dbg = format!(
+            "{:?} {:?}",
+            ActAction::Select {
+                values: vec!["secret-opt".into()]
+            },
+            ActAction::Press { key: "Q".into() }
+        );
+        assert_eq!(dbg, "Select { values_len: 1 } Press");
         assert_eq!(
             RenderError::Stale.to_string(),
             "target changed after the snapshot"

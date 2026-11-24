@@ -6,7 +6,9 @@
 //!
 //! # 2026-11-19 のオーナー判断（TASK-128・#1617）
 //!
-//! - 最初は `click` と `fill` だけを入れる（段階導入）。`select`・`press` は [`ActError::NotImplemented`]（501）
+//! - 最初は `click` と `fill` だけを入れる（段階導入）。`select`・`press` は #1632 で足した（上限は core の
+//!   [`ActAction::within_limits`]。`press` のキーの一覧と、単一選択に 2 件以上の `select` はホストが検査して
+//!   `invalid_params`）
 //! - `sensitive`: `sensitive` の `fill`、または解決した時点で伏せる対象だった要素への操作があった世代では、以後
 //!   その世代の間、すべての入力欄の値を要約・CDP に出さない（ホストの番号は取得ごとに変わり、次の取得で同じ
 //!   要素を特定できないため）。印（core の `NavigationState::mark_redact_all`）は操作をホストへ送る前に付ける
@@ -41,7 +43,7 @@ use std::sync::TryLockError;
 
 use fandhe_browser_core::NavigationGeneration;
 use fandhe_browser_core::interactive::is_redaction_target;
-use fandhe_browser_core::render::{ActAction, ActRequest, MAX_FILL_TEXT_BYTES, RenderError};
+use fandhe_browser_core::render::{ActAction, ActRequest, MAX_SELECT_VALUES, RenderError};
 use fandhe_browser_core::state::PageMode;
 use serde_json::{Map, Value};
 
@@ -50,8 +52,9 @@ use crate::interactive::{
 };
 use crate::plugin_api::AiState;
 
-/// 本文の上限（バイト）。`fill` の文字列（8192 バイト。JSON のエスケープで最大 6 倍）と対象の指定に余裕を足す。
-pub const MAX_ACT_BODY_BYTES: usize = 64 * 1024;
+/// 本文の上限（バイト）。`select` の値（32 件 × 512 バイト = 16 KiB。JSON のエスケープで最大 6 倍）と対象の
+/// 指定に余裕を足す（`fill` の 8192 バイトも収まる）。
+pub const MAX_ACT_BODY_BYTES: usize = 128 * 1024;
 
 /// 操作の成功結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,8 +82,6 @@ impl ActOk {
 pub enum ActError {
     /// 本文の不正（JSON・未知のキー・型・ref とセレクタの両方か無し・長さ・セレクタの構文）。
     InvalidParams,
-    /// `select`・`press`（2026-11-19 の判断で後続）。
-    NotImplemented,
     /// 別の操作の実行中。
     Busy,
     /// 直近のナビゲート結果が無い。
@@ -112,7 +113,6 @@ impl ActError {
     pub fn status_and_code(self) -> (u16, &'static str) {
         match self {
             Self::InvalidParams => (400, "invalid_params"),
-            Self::NotImplemented => (501, "not_implemented"),
             Self::NotFound => (404, "not_found"),
             Self::Busy => (409, "busy"),
             Self::NoNavigation => (409, "no_navigation"),
@@ -157,7 +157,6 @@ impl fmt::Display for ActError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidParams => "invalid act parameters",
-            Self::NotImplemented => "this action is not implemented yet",
             Self::Busy => "another operation is in progress",
             Self::NoNavigation => "no navigation has been performed yet",
             Self::NotInteractive => "page is not in interactive mode",
@@ -221,9 +220,6 @@ fn parse(body: &[u8]) -> Result<Request, ActError> {
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or(ActError::InvalidParams)?;
-            if text.len() > MAX_FILL_TEXT_BYTES {
-                return Err(ActError::InvalidParams);
-            }
             let sensitive = match action.get("sensitive") {
                 None => false,
                 Some(Value::Bool(b)) => *b,
@@ -234,9 +230,37 @@ fn parse(body: &[u8]) -> Result<Request, ActError> {
                 sensitive,
             }
         }
-        Some("select" | "press") => return Err(ActError::NotImplemented),
+        Some("select") => {
+            only_keys(action, &["type", "values"])?;
+            let values = action
+                .get("values")
+                .and_then(Value::as_array)
+                .ok_or(ActError::InvalidParams)?;
+            // 件数を確かめてから確保する（上限の外は下の `within_limits` でも断るが、先に切る）。
+            if values.len() > MAX_SELECT_VALUES {
+                return Err(ActError::InvalidParams);
+            }
+            let values = values
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or(ActError::InvalidParams))
+                .collect::<Result<_, _>>()?;
+            ActAction::Select { values }
+        }
+        Some("press") => {
+            only_keys(action, &["type", "key"])?;
+            let key = action
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or(ActError::InvalidParams)?;
+            ActAction::Press {
+                key: key.to_owned(),
+            }
+        }
         _ => return Err(ActError::InvalidParams),
     };
+    if !action.within_limits() {
+        return Err(ActError::InvalidParams);
+    }
     Ok(Request {
         target,
         generation,
@@ -353,8 +377,11 @@ pub(crate) fn check_current(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fandhe_browser_core::render::{
+        MAX_FILL_TEXT_BYTES, MAX_PRESS_KEY_BYTES, MAX_SELECT_VALUE_BYTES,
+    };
 
-    /// `AISNAP-17`・2026-11-19 の判断: 本文の検査。ref とセレクタは片方だけ、`select`・`press` は 501。
+    /// `AISNAP-17`・2026-11-19 の判断・#1632: 本文の検査。ref とセレクタは片方だけ。
     #[test]
     fn aisnap17_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
@@ -379,12 +406,19 @@ mod tests {
                 }
             })
         );
-        for body in [
-            r#"{"ref":"e1","generation":1,"action":{"type":"select","values":["a"]}}"#,
-            r#"{"ref":"e1","generation":1,"action":{"type":"press","key":"Enter"}}"#,
-        ] {
-            assert_eq!(p(body), Err(ActError::NotImplemented), "{body}");
-        }
+        let act = |body: &str| p(body).map(|r| r.action);
+        assert_eq!(
+            act(r#"{"ref":"e1","generation":1,"action":{"type":"select","values":["a","b"]}}"#),
+            Ok(ActAction::Select {
+                values: vec!["a".into(), "b".into()]
+            })
+        );
+        assert_eq!(
+            act(r#"{"ref":"e1","generation":1,"action":{"type":"press","key":"Enter"}}"#),
+            Ok(ActAction::Press {
+                key: "Enter".into()
+            })
+        );
         for body in [
             r#"{"ref":"e1","selector":"a","generation":1,"action":{"type":"click"}}"#,
             r#"{"generation":1,"action":{"type":"click"}}"#,
@@ -395,6 +429,15 @@ mod tests {
             r#"{"ref":"e1","generation":1,"action":{"type":"fill"}}"#,
             r#"{"ref":"e1","generation":1,"action":{"type":"fill","text":"a","sensitive":"yes"}}"#,
             r#"{"ref":"e1","generation":1,"action":{"type":"hover"}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"select"}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"select","values":[]}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"select","values":"a"}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"select","values":[1]}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"select","values":["a"],"key":"x"}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"press"}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"press","key":""}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"press","key":1}}"#,
+            r#"{"ref":"e1","generation":1,"action":{"type":"press","key":"a","text":"x"}}"#,
             r#"{"ref":"e1","generation":1,"action":{"type":"click"},"x":1}"#,
             "[]",
         ] {
@@ -410,6 +453,34 @@ mod tests {
             "a".repeat(MAX_TARGET_BYTES + 1)
         );
         assert_eq!(p(&long_ref), Err(ActError::InvalidParams));
+        // `select`・`press` の上限（core の上限と同じ値）。
+        let select = |n: usize, len: usize| {
+            let v = serde_json::to_string(&vec!["v".repeat(len); n]).unwrap();
+            format!(r#"{{"ref":"e1","generation":1,"action":{{"type":"select","values":{v}}}}}"#)
+        };
+        let press = |n: usize| {
+            format!(
+                r#"{{"ref":"e1","generation":1,"action":{{"type":"press","key":"{}"}}}}"#,
+                "k".repeat(n)
+            )
+        };
+        for ok in [
+            select(MAX_SELECT_VALUES, MAX_SELECT_VALUE_BYTES),
+            press(MAX_PRESS_KEY_BYTES),
+        ] {
+            assert!(p(&ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            select(MAX_SELECT_VALUES + 1, 1),
+            select(1, MAX_SELECT_VALUE_BYTES + 1),
+            press(MAX_PRESS_KEY_BYTES + 1),
+        ] {
+            assert_eq!(p(&bad), Err(ActError::InvalidParams));
+        }
+        // 上限いっぱいの `select` を最大のエスケープで書いても本文の上限に収まる。
+        let escaped = select(MAX_SELECT_VALUES, MAX_SELECT_VALUE_BYTES).replace('v', "\\u0076");
+        assert!(escaped.len() <= MAX_ACT_BODY_BYTES, "{}", escaped.len());
+        assert!(p(&escaped).is_ok());
     }
 
     /// 2026-11-19 の判断の HTTP の表（`not_found` 404・状態は 409・失敗は 502）。
@@ -419,7 +490,6 @@ mod tests {
         assert_eq!(NotFound.status_and_code(), (404, "not_found"));
         assert_eq!(Busy.status_and_code(), (409, "busy"));
         assert_eq!(InvalidParams.status_and_code(), (400, "invalid_params"));
-        assert_eq!(NotImplemented.status_and_code(), (501, "not_implemented"));
         assert_eq!(Failed.status_and_code(), (502, "act_failed"));
         for e in [
             NotInteractive,
