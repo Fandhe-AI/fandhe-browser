@@ -545,7 +545,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | `timeout` | ホスト | `wait`、`dom_snapshot`・`act` の時間切れ（`dom_snapshot`・`act` では本体がホストを破棄して `session_lost` にする） |
 | `session_lost`・`busy` | 本体（render） | ホストの破棄・再起動の後、同時実行の超過 |
 | `not_interactive`・`rendering_disabled`・`interactive_unavailable` | 本体（ai） | `AISNAP-21` |
-| `timeout`・`wait_failed`（409・502） | 本体（ai） | `/ai/wait` の時間切れ（`timeout`・409）・それ以外の失敗（`wait_failed`・502）。条件を受け付けるまでは返らない（§14.5）。render はホストが申告した要求の上限を超える `wait` を送らずに `invalid_params`（400）にする（`AISNAP-18`・TASK-129・MS-11） |
+| `timeout`・`wait_failed`（409・502） | 本体（ai） | `/ai/wait` の時間切れ（`timeout`・409）・それ以外の失敗（`wait_failed`・502）。条件を受け付けるまでは返らない（§14.5）。`wait` を実装したときは、render はホストが申告した要求の上限を超える `wait` を送らずに `invalid_params`（400）にする（いまの `HostRenderer::wait` は固定の上限で引数を検査し、範囲内でも申告値を見ずに `Unsupported`。§14.5・`AISNAP-18`・TASK-129・MS-11・#1653） |
 | `stale`・`sync_failed`（409・502） | 本体（ai） | `/ai/snapshot` の同期の失敗。`stale` は同期の途中で新しい navigate が始まった、`sync_failed` はそれ以外の取得・検査の失敗。`stale` 以外では確定結果を無効にする（`AISNAP-20`。2026-11-19 のオーナー判断・TASK-125） |
 
 - ホストが返す kind はスキーマの `Error.kind` に足した。本体側の kind はホストとの間を流れないため、スキーマに載せない
