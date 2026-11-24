@@ -1011,6 +1011,9 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                         };
                         let _ = conn.write_all(head.as_bytes());
                         let _ = conn.write_all(&body);
+                        if ct == NO_CONTENT {
+                            NO_CONTENT_SERVED.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
@@ -1026,6 +1029,8 @@ const REDIRECT: &str = "redirect";
 const REFRESH: &str = "refresh";
 /// [`serve_routes`] の擬似種別: `204 No Content` を返す（文書にならない遷移。`wait` の試験用）。
 const NO_CONTENT: &str = "no-content";
+/// [`NO_CONTENT`] の応答を送ったら立つ。使うのは `interactive_wait_after_no_content_navigation` だけ。
+static NO_CONTENT_SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// [`serve_routes`] の擬似種別: [`HELD_RELEASE`] が立つまで応答を止める（文書の `load` を遅らせ、読み込み中の文書での
 /// `wait` の時間切れを試す）。[`SLOW_HTML`] とは別の旗にする（並行するテストの解放に影響されないように）。
 const HELD_IMAGE: &str = "held-image";
@@ -2813,6 +2818,17 @@ fn interactive_wait_after_no_content_navigation() {
     ));
     let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
+    // クリックが `/nc` へ届き、`204` を返した経路を通ったこと（要求が出なくても上の成功は成り立つため）。
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !NO_CONTENT_SERVED.load(std::sync::atomic::Ordering::SeqCst)
+        && std::time::Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        NO_CONTENT_SERVED.load(std::sync::atomic::Ordering::SeqCst),
+        "no 204 response was served"
+    );
     finish_host(h, id + 12);
 }
 
