@@ -16,7 +16,7 @@ spec 対応: `OSS-5`（`04-behavior/oss-licensing.md`）/ TASK-79（79.4・79.h1
 2. 正式な報告窓口は GitHub の Private Vulnerability Reporting。リポジトリの Security タブの「Report a vulnerability」から送る
    （<https://github.com/Fandhe-AI/fandhe-browser/security/advisories/new>）
 3. 次の情報を含める
-   - 対象のコミット SHA
+   - 対象の版（crates.io の公開版は crate 名とバージョン、ソースからのビルドはコミット SHA）
    - OS とアーキテクチャ
    - ビルド構成（feature・JS エンジン〔V8 / boa〕・`rendering` の有無）
    - 再現手順または最小の PoC

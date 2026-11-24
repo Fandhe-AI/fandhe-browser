@@ -36,7 +36,7 @@ Rust 製の軽量・ミニマムなブラウザの実装リポジトリです。
 
 ## ステータス
 
-workspace と crate 骨格（`crates/fandhe-browser-*`）の実装段階です。エンドユーザー向け CLI はまだ提供していません（TASK-41 で追加予定）。個別タスクの進捗は GitHub Issues で管理しています。タスク定義は spec リポの [`05-tasks.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/05-tasks.md)（TASK-1〜105）、マイルストーンは [`06-roadmap.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/06-roadmap.md)（MS-1〜9）を参照してください。
+開発段階です。CLI（`fandhe-browser-cli`）は crates.io で公開しています（[インストール](#インストールcratesio)）。個別タスクの進捗は GitHub Issues で管理しています。タスク定義は spec リポの [`05-tasks.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/05-tasks.md)（TASK-1〜105）、マイルストーンは [`06-roadmap.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/06-roadmap.md)（MS-1〜9）を参照してください。
 
 ## 実装方針（要点）
 
@@ -62,7 +62,7 @@ workspace と crate 骨格（`crates/fandhe-browser-*`）の実装段階です�
 | `fandhe-browser-cdp` | CDP（Chrome DevTools Protocol）互換サーバー。Playwright / Puppeteer 互換 |
 | `fandhe-browser-render` | Servo ホストへの IPC クライアント（core の `Renderer` を実装する `HostRenderer`・子プロセス管理・プロトコルコーデック）。Servo 系には依存しない。cli が無条件に依存し、ホストパスが設定されたときだけ有効（`RENDER-1`、TASK-33/34/38・MS-1/MS-4） |
 | `fandhe-browser-profile` | プロファイル（ユーザーデータディレクトリ）分離 |
-| `fandhe-browser-cli`（予定） | CLI 本体 |
+| `fandhe-browser-cli` | CLI 本体 |
 | `fandhe-browser-mcp` | MCP 参照プラグイン（別バイナリ） |
 
 `servo-host/` は上の crate 一覧（本体 workspace）の外にある別 workspace で、バイナリ `fandhe-browser-servo-host` を作ります（ルート `Cargo.toml` の `exclude`）。
