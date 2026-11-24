@@ -198,13 +198,16 @@ pub fn fake_host() -> ! {
     if interactive && scenario != "int-no-caps" {
         if let Some(caps) = hello["data"]["capabilities"].as_array_mut() {
             for m in ["dom_snapshot", "act", "wait"] {
-                caps.push(json!(m));
+                // `int-no-wait` は `wait` を申告しないホスト（いまの実ホスト。#1653）を装う。
+                if !(m == "wait" && scenario == "int-no-wait") {
+                    caps.push(json!(m));
+                }
             }
         }
         hello["data"]["limits"]["dom_snapshot_frame_bytes"] = json!(12_582_912);
     }
     // 要求の上限を小さく申告する（`load` は通り、`wait` は送信前に断られる大きさ。TASK-129）。
-    if scenario == "int-small-request" {
+    if scenario == "int-small-request" || scenario == "int-no-wait" {
         hello["data"]["limits"]["request_frame_bytes"] = json!(130);
     }
     let page_of =

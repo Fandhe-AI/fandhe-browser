@@ -59,8 +59,8 @@ use fandhe_browser_core::render::{
 
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
-    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadParams, MethodResult,
-    PageInfo, Request, ScreenshotParams, VisibilityParams, WaitCondition, WaitParams,
+    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadParams, Method,
+    MethodResult, PageInfo, Request, ScreenshotParams, VisibilityParams, WaitCondition, WaitParams,
 };
 
 /// PNG ファイルの先頭 8 バイト。
@@ -460,6 +460,15 @@ impl Renderer for HostRenderer {
         let mut inner = self.lock()?;
         if !inner.interactive_loaded {
             return Err(RenderError::NotInteractive);
+        }
+        // `wait` を申告しないホスト（いまの実ホスト。#1653）へは送らない。要求の上限の検査より先に断り、未対応と引数の
+        // 誤りを分ける。`hello` が無ければ（ホストが居ない）`call_interactive` が `SessionLost` を返す。
+        if inner
+            .interactive
+            .hello()
+            .is_some_and(|h| !h.capabilities.iter().any(|c| c == Method::Wait.as_str()))
+        {
+            return Err(RenderError::Unsupported);
         }
         let result = inner
             .interactive

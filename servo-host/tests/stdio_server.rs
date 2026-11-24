@@ -2293,6 +2293,10 @@ fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
     assert!(caps.contains(&serde_json::json!("act")), "{hello}");
     // `wait` はまだ実装しない（`AISNAP-18`・TASK-129・#1652・#1653）。
     assert!(!caps.contains(&serde_json::json!("wait")), "{hello}");
+    assert!(
+        hello["data"]["limits"]["wait_timeout_max_ms"].is_null(),
+        "{hello}"
+    );
     assert_eq!(hello["data"]["limits"]["act_timeout_ms"], 10_000);
     h.send(&load_req(1, url, 20_000));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();

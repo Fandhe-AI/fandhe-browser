@@ -1439,6 +1439,14 @@ fn t_renderer_interactive_wait() {
         .expect("load_interactive");
     let got = r.wait(&request());
     assert!(matches!(got, Err(RenderError::InvalidParams)), "{got:?}");
+    // `wait` を申告しないホストには、要求の上限の検査より先に `Unsupported`（同じ小さい上限でも `InvalidParams` にしない）。
+    let Some((_root, r)) = interactive_renderer("rwait-nocap", "int-no-wait") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let got = r.wait(&request());
+    assert!(matches!(got, Err(RenderError::Unsupported)), "{got:?}");
     // 要求に続かないページの成功応答は契約違反。ホストを破棄して `SessionLost`（以後も同じページへは送らない）。
     let Some((_root, r)) = interactive_renderer("rwait-old", "int-wold") else {
         return;

@@ -874,3 +874,18 @@ fn interactive_hello_matches_fixture() {
         fx["message"]["data"]["limits"]
     );
 }
+
+/// TASK-129・`AISNAP-18`: `wait_timeout_max_ms` は `wait` を載せるホストだけが申告する（`act` の有無に連動させない）。
+#[test]
+fn hello_declares_wait_limit_only_with_wait() {
+    let limit =
+        |caps: &[Method]| hello_message(caps)["data"]["limits"]["wait_timeout_max_ms"].clone();
+    assert_eq!(
+        limit(&[Method::Load, Method::DomSnapshot, Method::Act]),
+        Value::Null
+    );
+    assert_eq!(
+        limit(&[Method::Load, Method::Wait]),
+        json!(WAIT_TIMEOUT_MAX_MS)
+    );
+}

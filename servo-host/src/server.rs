@@ -407,8 +407,14 @@ fn hello_message(caps: &[Method]) -> Value {
             .and_then(Value::as_object_mut)
     {
         limits.insert("act_timeout_ms".into(), ACT_TIMEOUT_MS.into());
-        limits.insert("wait_timeout_max_ms".into(), WAIT_TIMEOUT_MAX_MS.into());
         limits.insert("fill_text_bytes".into(), MAX_FILL_TEXT_BYTES.into());
+    }
+    if caps.contains(&Method::Wait)
+        && let Some(limits) = msg
+            .pointer_mut("/data/limits")
+            .and_then(Value::as_object_mut)
+    {
+        limits.insert("wait_timeout_max_ms".into(), WAIT_TIMEOUT_MAX_MS.into());
     }
     msg
 }
