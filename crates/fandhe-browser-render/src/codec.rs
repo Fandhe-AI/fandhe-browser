@@ -119,16 +119,41 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value, ProtocolError> {
 }
 
 /// 要求を JSON バイト列にする。64 KiB を超える場合はエラー。
+///
+/// 上限は直列化しながら当てる（上限 + 1 バイトを超えて確保しない）。`select` の値は件数・長さの上限の内でも、
+/// 制御文字のエスケープで符号化後に上限を超えうる（`AISNAP-17`・TASK-128・MS-11・#1632）。超えたときの
+/// `len` は上限 + 1（全体の長さは数えない）。
 pub fn encode_request(id: RequestId, request: &Request) -> Result<Vec<u8>, ProtocolError> {
-    let bytes = serde_json::to_vec(&request.to_json(id))
-        .map_err(|_| ProtocolError::InvalidParams("request is not serializable"))?;
-    if bytes.len() > MAX_REQUEST_FRAME_BYTES {
-        return Err(ProtocolError::FrameTooLarge {
-            len: bytes.len() as u64,
-            max: MAX_REQUEST_FRAME_BYTES,
-        });
+    let mut out = Capped(Vec::new());
+    if serde_json::to_writer(&mut out, &request.to_json(id)).is_err() {
+        if out.0.len() > MAX_REQUEST_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                len: out.0.len() as u64,
+                max: MAX_REQUEST_FRAME_BYTES,
+            });
+        }
+        return Err(ProtocolError::InvalidParams("request is not serializable"));
     }
-    Ok(bytes)
+    Ok(out.0)
+}
+
+/// 上限 + 1 バイトまでしか受け付けない書き出し先（[`encode_request`] が使う）。
+struct Capped(Vec<u8>);
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = (MAX_REQUEST_FRAME_BYTES + 1).saturating_sub(self.0.len());
+        let n = buf.len().min(room);
+        self.0.extend_from_slice(buf.get(..n).unwrap_or_default());
+        if self.0.len() > MAX_REQUEST_FRAME_BYTES {
+            return Err(std::io::Error::other("request frame too large"));
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// 要求をフレームとして書く。

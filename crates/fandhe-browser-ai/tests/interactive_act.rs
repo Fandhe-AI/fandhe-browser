@@ -281,7 +281,7 @@ async fn aisnap17_click_and_fill_are_reflected_in_snapshot() {
     assert_eq!(host.acts().last().unwrap().node, 5);
 }
 
-/// `AISNAP-17`・#1632: `select`・`press` も直前に取り直して解決し、番号と照合値でホストへ送る。ホストの
+/// `AISNAP-17`・TASK-128・MS-11・#1632: `select`・`press` も直前に取り直して解決し、番号と照合値でホストへ送る。ホストの
 /// `invalid_params`（単一選択に 2 件・一覧に無いキー）は 400 で返す。
 #[tokio::test]
 async fn aisnap17_select_and_press_are_sent_to_host() {

@@ -1419,8 +1419,8 @@ fn t_renderer_interactive_act() {
         .expect("load_interactive");
     let out = r.act(&request()).expect("act");
     assert_eq!((out.page().doc_seq(), out.navigated()), (1, false));
-    // #1632: 件数・長さの上限の内でも、制御文字のエスケープで要求フレームの上限（64 KiB）を超える `select` は
-    // 送らずに `InvalidParams`（ホストは保つ）。
+    // `AISNAP-17`・TASK-128・MS-11・#1632: 件数・長さの上限の内でも、制御文字のエスケープで要求フレームの上限
+    // （64 KiB）を超える `select` は送らずに `InvalidParams`（ホストは保つ）。
     let big = ActRequest::new(
         InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
         "s1",
