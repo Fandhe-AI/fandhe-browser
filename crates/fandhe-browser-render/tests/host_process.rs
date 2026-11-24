@@ -1076,7 +1076,7 @@ fn t_interactive_crash_during_screenshot_is_session_lost() {
     assert_eq!(h.pid(), None);
 }
 
-/// `AISNAP-18`・`RENDER-10`・TASK-129・#1653: `wait` は、ホストが `hello` に載せていても送らずに `MethodUnsupported`（main の旧ホストも同じ
+/// `AISNAP-18`・`RENDER-10`・TASK-129・MS-11・#1653: `wait` は、ホストが `hello` に載せていても送らずに `MethodUnsupported`（main の旧ホストも同じ
 /// プロトコル v1 で `wait` を申告し、直した版と区別できない）。偽ホストは送られれば `timeout` を返す。ホストとページは保つ。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_wait_is_not_sent() {
@@ -1110,7 +1110,7 @@ fn t_interactive_wait_is_not_sent() {
     h.shutdown();
 }
 
-/// `RENDER-10`・TASK-129: `hello` に申告のないメソッド（ここでは `act`）は送らずに `MethodUnsupported`。偽ホストは届けば終わる。
+/// `RENDER-10`・TASK-129・MS-11: `hello` に申告のないメソッド（ここでは `act`）は送らずに `MethodUnsupported`。偽ホストは届けば終わる。
 /// ホストとページは保ち、続けて使える。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_unadvertised_method_is_unsupported() {
@@ -1143,7 +1143,7 @@ fn t_interactive_unadvertised_method_is_unsupported() {
     h.shutdown();
 }
 
-/// `RENDER-10`・TASK-129: 操作モードの `call_on_page` も、`hello` に申告のない描画要求（ここでは `screenshot`）は送らずに
+/// `RENDER-10`・TASK-129・MS-11: 操作モードの `call_on_page` も、`hello` に申告のない描画要求（ここでは `screenshot`）は送らずに
 /// `MethodUnsupported`。偽ホストは届けば終わる。ホストとページは保ち、続けて使える。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_unadvertised_render_request_is_unsupported() {

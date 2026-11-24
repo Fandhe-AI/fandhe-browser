@@ -104,7 +104,7 @@ pub const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
 /// 待機の条件（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。
 ///
 /// スタブ: 型はいまは `load_complete` だけで、ai はまだどの条件も受け付けず、ホストは `wait` を実装しない（入口だけ）。
-/// セレクタ・テキストの条件（`AISNAP-18` の残り）は、ページの JS の外で、本体が伏せた写しに対して判定する形で最初に
+/// セレクタ・テキストの条件（`AISNAP-18`（MS-11）の残り）は、ページの JS の外で、本体が伏せた写しに対して判定する形で最初に
 /// 足す（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や条件の文字列に触れうるため。#1652）。
 /// `load_complete` は遷移の応答を egress の中継で観測する形で戻す（#1653）。`ref` での待機も後続。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +114,7 @@ pub enum WaitCondition {
     LoadComplete,
 }
 
-/// 待機の要求（`AISNAP-18`）。ページ識別子は確定結果の文書のもの（ホストは文書番号を下限として受ける）。
+/// 待機の要求（`AISNAP-18`・MS-11）。ページ識別子は確定結果の文書のもの（ホストは文書番号を下限として受ける）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WaitRequest {
@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(format!("{:?}", RenderError::Unsupported), "Unsupported");
     }
 
-    /// AISNAP-18・TASK-129: 待機の要求の検査。上限時間は 1〜60,000 ms。
+    /// AISNAP-18・TASK-129・MS-11: 待機の要求の検査。上限時間は 1〜60,000 ms。
     #[test]
     fn aisnap18_wait_request_validation() {
         let page = || InteractivePageId::new("s", 1).unwrap();

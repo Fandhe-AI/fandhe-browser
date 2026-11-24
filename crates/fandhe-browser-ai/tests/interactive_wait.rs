@@ -1,4 +1,4 @@
-//! `POST /ai/wait`（操作モードの待機）を、偽の描画ホストで HTTP の層から確かめる結合テスト（TASK-129・`AISNAP-18`・
+//! `POST /ai/wait`（操作モードの待機）を、偽の描画ホストで HTTP の層から確かめる結合テスト（TASK-129・`AISNAP-18`・MS-11・
 //! `AISNAP-21`・MS-11）。
 //!
 //! 偽ホストは `dom_snapshot` で固定の HTML と設定した文書番号を返し、`wait` の要求を記録する。条件はまだどれも
@@ -192,7 +192,7 @@ async fn aisnap18_wait_refuses_conditions_without_reaching_the_host() {
     assert_eq!(post(&s, "/ai/act", &click).await.status, 200);
 }
 
-/// `AISNAP-18`・`AISNAP-21`: 本文の不正（未ナビゲートで送り前提の検査と区別）・世代違い・静的モードの写像と受け口の検査。
+/// `AISNAP-18`・`AISNAP-21`・MS-11: 本文の不正（未ナビゲートで送り前提の検査と区別）・世代違い・静的モードの写像と受け口の検査。
 #[tokio::test]
 async fn aisnap21_wait_error_mapping() {
     let dir = TempDir::new();
@@ -245,7 +245,7 @@ async fn aisnap21_wait_error_mapping() {
     assert!(host.waits().is_empty());
 }
 
-/// `AISNAP-18`: 操作の実行中の待機は、待たせずに `busy`（`/ai/act` と同じ排他）。
+/// `AISNAP-18`・MS-11: 操作の実行中の待機は、待たせずに `busy`（`/ai/act` と同じ排他）。
 #[tokio::test]
 async fn aisnap18_busy_while_acting() {
     let dir = TempDir::new();

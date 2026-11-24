@@ -197,12 +197,12 @@ pub fn fake_host() -> ! {
     let interactive = std::env::args().any(|a| a == "--interactive");
     if interactive && scenario != "int-no-caps" {
         if let Some(caps) = hello["data"]["capabilities"].as_array_mut() {
-            // `int-no-shot` は `screenshot` を申告しない（`call_on_page` も申告を確かめること。TASK-129）。
+            // `int-no-shot` は `screenshot` を申告しない（`call_on_page` も申告を確かめること。TASK-129・MS-11）。
             if scenario == "int-no-shot" {
                 caps.retain(|c| c != "screenshot");
             }
             for m in ["dom_snapshot", "act", "wait"] {
-                // `int-no-act` は `act` を申告しない（申告のないメソッドを本体が送らないこと。TASK-129）。
+                // `int-no-act` は `act` を申告しない（申告のないメソッドを本体が送らないこと。TASK-129・MS-11）。
                 if scenario == "int-no-act" && m == "act" {
                     continue;
                 }

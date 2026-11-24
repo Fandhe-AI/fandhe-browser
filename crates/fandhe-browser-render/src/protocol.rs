@@ -647,7 +647,7 @@ pub struct HelloLimits {
     pub max_in_flight: u64,
     /// `dom_snapshot` 応答フレーム上限（`--interactive` のホストだけが申告する。設計 §14.6）。
     pub dom_snapshot_frame_bytes: Option<u64>,
-    /// `wait` の上限時間の最大（ミリ秒。`--interactive` のホストだけが申告する。設計 §14.5・`AISNAP-18`・TASK-129）。
+    /// `wait` の上限時間の最大（ミリ秒。`--interactive` のホストだけが申告する。設計 §14.5・`AISNAP-18`・TASK-129・MS-11）。
     pub wait_timeout_max_ms: Option<u64>,
 }
 

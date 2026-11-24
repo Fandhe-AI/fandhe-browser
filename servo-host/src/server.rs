@@ -275,7 +275,7 @@ pub(crate) trait Handler {
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
-    /// 待機（操作モードだけ。`AISNAP-18`・TASK-129。設計 §14.5）。既定は `unsupported`（`ServoHandler` はまだ実装しない）。
+    /// 待機（操作モードだけ。`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。既定は `unsupported`（`ServoHandler` はまだ実装しない）。
     fn wait(&mut self, _p: &WaitParams) -> Result<WaitResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }

@@ -9,7 +9,7 @@
 //! 条件はまだどれも受け付けない。本文と前提の検査を通った要求も `invalid_params`（400）で断り、ホストへ `wait` を
 //! 送らない（ホストも `wait` を capabilities に載せない）。最初に足す実条件はセレクタ・テキストの条件で、ページの JS
 //! の外で伏せた写しに対して判定する（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や条件の文字列に
-//! 触れうるため。TASK-130 の指摘 S-8・#1652）。`load_complete` は、クリックの遷移で前の文書の完了と取り違えうるため
+//! 触れうるため。TASK-130（MS-11）の指摘 S-8・#1652）。`load_complete` は、クリックの遷移で前の文書の完了と取り違えうるため
 //! （Servo は URL の変更を読み込みの開始より先に届ける）、遷移の応答を egress の中継で観測する形で戻す（#1653）。
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
@@ -22,7 +22,7 @@
 //! # `busy`
 //!
 //! 待機の間は `/ai/act` と同じ排他を書き込みで持つ。待機中の別の待機・操作・操作モードの `/ai/snapshot` は、待たせずに
-//! `busy`（409）になる（`AISNAP-18`）。撮影の入口（TASK-134）を足すときは、同じ排他を読み取りで取って `busy` を返すこと。
+//! `busy`（409）になる（`AISNAP-18`・MS-11）。撮影の入口（TASK-134）を足すときは、同じ排他を読み取りで取って `busy` を返すこと。
 
 use std::fmt;
 use std::sync::TryLockError;
@@ -51,7 +51,7 @@ impl WaitOk {
     }
 }
 
-/// `POST /ai/wait` の失敗（`AISNAP-18`・`AISNAP-21`）。[`Self::status_and_code`] が HTTP へ写す。
+/// `POST /ai/wait` の失敗（`AISNAP-18`・`AISNAP-21`・MS-11）。[`Self::status_and_code`] が HTTP へ写す。
 /// `Display` は固定の英文で、条件の文字列を含めない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -218,7 +218,7 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
 mod tests {
     use super::*;
 
-    /// `AISNAP-18`: 本文の検査。条件は `type` で選び（いまは `load_complete` だけ）、上限時間は 1〜60,000 ms で必須。
+    /// `AISNAP-18`・MS-11: 本文の検査。条件は `type` で選び（いまは `load_complete` だけ）、上限時間は 1〜60,000 ms で必須。
     #[test]
     fn aisnap18_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
@@ -257,7 +257,7 @@ mod tests {
         );
     }
 
-    /// `AISNAP-18`・`AISNAP-21`: 写像の表（`timeout`・状態は 409、`invalid_params` 400、失敗は 502）。
+    /// `AISNAP-18`・`AISNAP-21`・MS-11: 写像の表（`timeout`・状態は 409、`invalid_params` 400、失敗は 502）。
     #[test]
     fn aisnap18_status_table() {
         use WaitError::*;

@@ -466,7 +466,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 - 追加するメソッドは `dom_snapshot`（TASK-122）・`act`・`wait`（TASK-126）の 3 つ。いまのホストは `wait` を実装せず capabilities に載せない（§14.5。#1653）。撮影の範囲（`RENDER-9`・TASK-134）と画面サイズ（`RENDER-8`・TASK-133）は含めない
 - プロトコルの版（`v`）は 1 のまま。追加のメソッドは `hello` の `capabilities` で知らせ、載せていないホストは `unsupported` を返す（§2.2 と同じ）
-- ホストは固定の起動引数 `--interactive` のときだけ操作モードのメソッドを `capabilities` に載せて受け付け、`hello` の `limits` に §14.6 の項目を足す（fixture `hello-interactive-ok` は `wait` を実装したホストの hello。いまのホストは `dom_snapshot`・`act` だけを載せ、いまのホストの hello は fixture `hello-interactive-current` で、servo-host の結合テスト `interactive_page` が実ホストの hello と比べる。§14.5）。`--interactive` は egress の引数（`--egress-proxy-port`・`--egress-relay-uds`。§2.6）と一緒のときだけ受け付け、単独なら起動を拒否する（fail-closed）
+- ホストは固定の起動引数 `--interactive` のときだけ操作モードのメソッドを `capabilities` に載せて受け付け、`hello` の `limits` に §14.6 の項目を足す（fixture `hello-interactive-ok` は `wait` を実装したホストの hello。いまのホストは `dom_snapshot`・`act` だけを載せ、いまのホストの hello は fixture `hello-interactive-current` で、servo-host の単体テストが実ハンドラの hello と比べる。§14.5）。`--interactive` は egress の引数（`--egress-proxy-port`・`--egress-relay-uds`。§2.6）と一緒のときだけ受け付け、単独なら起動を拒否する（fail-closed）
 - 本体は、いま動いているホストの実際の隔離状態が `Isolated` で、`allow_private_network_access = false` のときだけ `--interactive` を付けて起動する（確定条件 7・`AISNAP-16`）。ホスト側の上の条件は本体の検査の重ねで、隔離の成立を証明するものではない。内部アドレスへの接続は egress プロキシが止める（TASK-120 の前提）
 
 ### 14.2 ページ識別子（確定条件 3）
@@ -510,7 +510,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`・TASK-129・MS-11）
 
-- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130 の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版とメソッド名は変えない（`v` は 1・ワイヤ上の名前は `wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）。いまの実ホストは `wait` を `hello` の `capabilities` に載せない（次項）
+- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130（MS-11）の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版とメソッド名は変えない（`v` は 1・ワイヤ上の名前は `wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）。いまの実ホストは `wait` を `hello` の `capabilities` に載せない（次項）
 - 以下と次々項は `wait` を実装したときの契約（いまは送らない。次項）。`page` は同じセッションで、`doc_seq` は現在以下（下限。現在より先なら `stale`）。本体は待つ前に DOM を取り直さず、確定結果の文書の識別子を送る（`load_complete` の判定に DOM は要らず、大きい文書の取得の失敗で待機が止まらないように）
 - 現状（2026-11-24 の利用者の判断。#1636）: 入口だけを入れる。ホストは `wait` をまだ実装せず capabilities に載せない。要求はまず形を検査し、いまの形（`load_complete`）に合う要求は `unsupported`、合わない要求（セレクタ・テキストの条件・未知の `kind`・範囲外の `timeout_ms` 等）は `invalid_params` を返す。本体の `/ai/wait` は本文と前提（操作の排他・確定結果・世代）を検査したうえで、`load_complete` を含めて条件を受け付けず `invalid_params`（400）で断り、ホストへ送らない。描画層も `wait` をどの経路でも送らない（`HostRenderer::wait` は引数を検査したうえで常に `Unsupported`、`HostProcess::call_interactive` は `MethodUnsupported`、`call_on_page` は `InvalidRequest`。main の旧ホストも同じプロトコル v1 で `wait` を載せ、`hello` だけでは直した版と区別できないため。版で区別する仕組みは #1653 で決める）。最初に足す実条件はセレクタ・テキストの条件（#1652）。`load_complete` は、クリックの遷移で Servo が URL の変更（`notify_url_changed`）を読み込みの開始（`LoadStatus::Started`）より先に届け、遷移元の文書の完了と取り違えうるため、egress 中継で主フレームの遷移の応答を観測する形で戻す（#1653）
 - 実装したときは、条件が成立すれば `page` を返し、`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。いまのホストは `unsupported`（前項）

@@ -239,7 +239,7 @@ pub enum HostProcessError {
     /// 自動で読み直さない（`AISNAP-21`・TASK-121 の確定条件 3）。新しい `load` まで続く。
     SessionLost,
     /// ホストが `hello` の `capabilities` に載せないメソッド、または `wait` を、操作モードのページへ送ろうとした（送らない。
-    /// ホストは保つ。TASK-129・#1653）。
+    /// ホストは保つ。TASK-129・MS-11・#1653）。
     MethodUnsupported,
 }
 
@@ -852,7 +852,7 @@ impl HostProcess {
             ) {
                 return Err(HostProcessError::SessionLost);
             }
-            // `hello` に載せない描画要求は送らない（`call_interactive` と同じ検査。TASK-129）。
+            // `hello` に載せない描画要求は送らない（`call_interactive` と同じ検査。TASK-129・MS-11）。
             if !self.advertises(request.method()) {
                 return Err(HostProcessError::MethodUnsupported);
             }
@@ -884,7 +884,7 @@ impl HostProcess {
     }
 
     /// ホストが `hello` の `capabilities` に `method` を載せているか（操作モードで送る前の検査。`call_interactive`・
-    /// `call_on_page` が共有する。TASK-129）。
+    /// `call_on_page` が共有する。TASK-129・MS-11）。
     fn advertises(&self, method: Method) -> bool {
         self.hello()
             .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
@@ -918,7 +918,7 @@ impl HostProcess {
         }
         self.ensure_loaded_session()?;
         // `wait` と `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、
-        // 未対応と引数の誤りを分ける（TASK-129・#1653）。
+        // 未対応と引数の誤りを分ける（TASK-129・MS-11・#1653）。
         if method == Method::Wait || !self.advertises(method) {
             return Err(HostProcessError::MethodUnsupported);
         }
