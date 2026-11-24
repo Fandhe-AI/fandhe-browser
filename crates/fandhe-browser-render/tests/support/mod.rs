@@ -198,17 +198,10 @@ pub fn fake_host() -> ! {
     if interactive && scenario != "int-no-caps" {
         if let Some(caps) = hello["data"]["capabilities"].as_array_mut() {
             for m in ["dom_snapshot", "act", "wait"] {
-                // `int-no-wait` は `wait` を申告しないホスト（いまの実ホスト。#1653）を装う。
-                if !(m == "wait" && scenario == "int-no-wait") {
-                    caps.push(json!(m));
-                }
+                caps.push(json!(m));
             }
         }
         hello["data"]["limits"]["dom_snapshot_frame_bytes"] = json!(12_582_912);
-    }
-    // 要求の上限を小さく申告する（`load` は通り、`wait` は送信前に断られる大きさ。TASK-129）。
-    if scenario == "int-small-request" || scenario == "int-no-wait" {
-        hello["data"]["limits"]["request_frame_bytes"] = json!(130);
     }
     let page_of =
         |loads: usize| json!({"session": "0123456789abcdef0123456789abcdef", "doc_seq": loads});
@@ -333,9 +326,7 @@ pub fn fake_host() -> ! {
                 send_error(&mut stdout, id, "timeout");
                 continue;
             }
-            ("int-hang-dom", "dom_snapshot") | ("int-hang-wait", "wait") => {
-                std::thread::sleep(Duration::from_secs(60))
-            }
+            ("int-hang-dom", "dom_snapshot") => std::thread::sleep(Duration::from_secs(60)),
             // `act` に指定の kind のエラーを返す（`ia-<kind>`。Linux の relay UDS のパス上限に収めるため短い接頭辞。TASK-128）。
             (sc, "act") if sc.starts_with("ia-") => {
                 send_error(&mut stdout, id, &sc["ia-".len()..]);

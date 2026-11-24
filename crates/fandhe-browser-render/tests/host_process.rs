@@ -993,7 +993,7 @@ fn wait_load(h: &HostProcess) -> Request {
     Request::Wait(WaitParams::new(int_page(h), WaitCondition::LoadComplete, 1000).unwrap())
 }
 
-/// TASK-123: 操作モードのページへ dom_snapshot・act・wait を送る。ホストが dom_snapshot に timeout を
+/// TASK-123: 操作モードのページへ dom_snapshot・act を送る。ホストが dom_snapshot に timeout を
 /// 返したらホストを破棄して `SessionLost`。以後は読み直さず（ホストも起動しない）`SessionLost` を返し、
 /// 新しい `load` で戻る（`AISNAP-17`・`AISNAP-21`・確定条件 3）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1012,10 +1012,6 @@ fn t_interactive_session_lost_is_not_reloaded() {
         Ok(MethodResult::Act(a)) => assert!(!a.navigated()),
         other => panic!("act: {other:?}"),
     }
-    assert!(matches!(
-        h.call_interactive(wait_load(&h)),
-        Ok(MethodResult::Wait(_))
-    ));
     assert!(matches!(
         h.call_interactive(Request::DomSnapshot),
         Err(HostProcessError::SessionLost)
@@ -1080,33 +1076,29 @@ fn t_interactive_crash_during_screenshot_is_session_lost() {
     assert_eq!(h.pid(), None);
 }
 
-/// TASK-123: wait の timeout はホストを保ったまま返す（`AISNAP-18`）。dom_snapshot の結果を解釈する。
+/// TASK-129・#1653: `wait` は、ホストが `hello` に載せていても送らずに `MethodUnsupported`（main の旧ホストも同じ
+/// プロトコル v1 で `wait` を申告し、直した版と区別できない）。偽ホストは送られれば `timeout` を返す。ホストとページは保つ。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn t_interactive_wait_timeout_keeps_host() {
+fn t_interactive_wait_is_not_sent() {
     let Some((_root, mut h)) = interactive_host("int-wait", "int-wait-timeout", base_timeouts())
     else {
         return;
     };
     h.load(&page(), 1).expect("load");
+    assert!(
+        h.hello()
+            .is_some_and(|x| x.capabilities.iter().any(|c| c == "wait")),
+        "fake host advertises wait"
+    );
     let pid = h.pid();
-    match h.call_interactive(wait_load(&h)) {
-        Err(HostProcessError::Host(e)) => {
-            assert_eq!(
-                e.kind(),
-                fandhe_browser_render::protocol::HostErrorKind::Timeout
-            )
-        }
-        other => panic!("wait: {other:?}"),
-    }
+    let got = h.call_interactive(wait_load(&h));
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
     assert_eq!(h.pid(), pid, "host must be kept");
     match h.call_interactive(Request::DomSnapshot) {
-        Ok(MethodResult::DomSnapshot(d)) => {
-            assert_eq!(
-                (d.element_count(), d.snapshot(), d.url()),
-                (1, "s1", "https://example.com/")
-            );
-            assert_eq!(d.page().doc_seq(), 1);
-        }
+        Ok(MethodResult::DomSnapshot(d)) => assert_eq!(d.page().doc_seq(), 1),
         other => panic!("dom_snapshot: {other:?}"),
     }
     h.shutdown();
@@ -1130,47 +1122,6 @@ fn t_interactive_hang_destroys_host() {
     ));
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(h.pid(), None);
-}
-
-/// TASK-129・`AISNAP-18`・`AISNAP-21`: `wait` に応答しないホストは、要求の上限時間 + 猶予でホストを破棄して
-/// `SessionLost`（ホストの `timeout` 応答と違い、ホストを保たない）。後続の要求も同じページへは送らない。
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn t_interactive_wait_hang_destroys_host() {
-    let timeouts = base_timeouts().with_interactive_grace(Duration::from_millis(100));
-    let Some((_root, mut h)) = interactive_host("int-hangw", "int-hang-wait", timeouts) else {
-        return;
-    };
-    h.load(&page(), 1).expect("load");
-    let started = Instant::now();
-    let got = h.call_interactive(wait_load(&h));
-    assert!(matches!(got, Err(HostProcessError::SessionLost)), "{got:?}");
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(h.pid(), None);
-    let got = h.call_interactive(Request::DomSnapshot);
-    assert!(matches!(got, Err(HostProcessError::SessionLost)), "{got:?}");
-}
-
-/// TASK-129: `hello` に `wait` を載せないホストへ `call_interactive` で直接送っても、要求の上限の検査より先に
-/// `MethodUnsupported`（`InvalidRequest` にしない）。送らないためホストとページは保つ。
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn t_interactive_unadvertised_method_is_unsupported() {
-    let Some((_root, mut h)) = interactive_host("int-nowait", "int-no-wait", base_timeouts())
-    else {
-        return;
-    };
-    h.load(&page(), 1).expect("load");
-    let pid = h.pid();
-    let got = h.call_interactive(wait_load(&h));
-    assert!(
-        matches!(got, Err(HostProcessError::MethodUnsupported)),
-        "{got:?}"
-    );
-    assert_eq!(h.pid(), pid, "host must be kept");
-    assert!(matches!(
-        h.call_interactive(Request::DomSnapshot),
-        Ok(MethodResult::DomSnapshot(_))
-    ));
-    h.shutdown();
 }
 
 /// TASK-123: hello が操作モードのメソッドを載せないホスト（版の不一致など）は使わない。
@@ -1568,20 +1519,12 @@ fn main() {
             t_interactive_session_lost_is_not_reloaded,
         ));
         tests.push((
-            "interactive_wait_timeout_keeps_host",
-            t_interactive_wait_timeout_keeps_host,
+            "interactive_wait_is_not_sent",
+            t_interactive_wait_is_not_sent,
         ));
         tests.push((
             "interactive_hang_destroys_host",
             t_interactive_hang_destroys_host,
-        ));
-        tests.push((
-            "interactive_wait_hang_destroys_host",
-            t_interactive_wait_hang_destroys_host,
-        ));
-        tests.push((
-            "interactive_unadvertised_method_is_unsupported",
-            t_interactive_unadvertised_method_is_unsupported,
         ));
         tests.push((
             "interactive_host_died_between_calls",

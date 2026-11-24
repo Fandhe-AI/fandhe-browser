@@ -121,8 +121,8 @@ use crate::egress_proxy::{
 };
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, LoadParams, LoadResult, MAX_LOAD_TIMEOUT_MS,
-    MAX_SELECTOR_BYTES, MAX_URL_BYTES, MAX_WAIT_TIMEOUT_MS, Method, MethodResult, PROTOCOL_VERSION,
-    PageInfo, ProtocolError, Request, RequestId,
+    MAX_SELECTOR_BYTES, MAX_URL_BYTES, Method, MethodResult, PROTOCOL_VERSION, ProtocolError,
+    Request, RequestId,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -176,7 +176,7 @@ pub enum TimeoutPhase {
     DomSnapshot,
     /// `act`（操作モード）。
     Act,
-    /// `wait`（操作モード）。
+    /// `wait`（操作モード）。いまは使わない（`wait` は送らない。#1653）。
     Wait,
     /// `shutdown`。
     Shutdown,
@@ -238,8 +238,8 @@ pub enum HostProcessError {
     /// 操作モードのページを保っていたホストが破棄・再起動された（時間切れ・クラッシュ・上限超過を含む）。
     /// 自動で読み直さない（`AISNAP-21`・TASK-121 の確定条件 3）。新しい `load` まで続く。
     SessionLost,
-    /// ホストが `hello` の `capabilities` に載せないメソッドを、操作モードのページへ送ろうとした（送らない。ホストは保つ。
-    /// TASK-129・#1653。いまの実ホストの `wait`）。
+    /// ホストが `hello` の `capabilities` に載せないメソッド、または `wait` を、操作モードのページへ送ろうとした（送らない。
+    /// ホストは保つ。TASK-129・#1653）。
     MethodUnsupported,
 }
 
@@ -656,7 +656,7 @@ impl fmt::Debug for HostProcess {
     }
 }
 
-/// 要求フレーム長と URL・セレクタ長・`wait` の上限時間が、固定上限とホスト申告値の小さい方（実効上限）に
+/// 要求フレーム長と URL・セレクタ長が、固定上限とホスト申告値の小さい方（実効上限）に
 /// 収まるか。`limits` が無い（hello 前）場合は固定上限だけで判定する。
 fn request_within_limits(
     limits: Option<&HelloLimits>,
@@ -673,29 +673,14 @@ fn request_within_limits(
         Request::Load(p) => p.url().len() <= url_max,
         Request::Visibility(p) => p.selector().len() <= selector_max,
         Request::BoundingBox(p) => p.selector().len() <= selector_max,
-        // `wait` の上限時間はホストの申告（`wait_timeout_max_ms`）が固定上限より小さいことがある（設計 §14.5・§14.7）。
-        Request::Wait(p) => {
-            let max = effective_limit(
-                MAX_WAIT_TIMEOUT_MS as usize,
-                limits.and_then(|l| l.wait_timeout_max_ms),
-            );
-            usize::try_from(p.timeout_ms()).is_ok_and(|t| t <= max)
-        }
-        // ほかの操作モードの要求は、各コンストラクタが上限（設計 §14.6）を検証済み。フレーム長だけを見る。
-        Request::Screenshot(_) | Request::Shutdown | Request::DomSnapshot | Request::Act(_) => true,
+        // 操作モードの要求は、各コンストラクタが上限（設計 §14.6）を検証済み。フレーム長だけを見る（`wait` は送らない）。
+        Request::Screenshot(_)
+        | Request::Shutdown
+        | Request::DomSnapshot
+        | Request::Act(_)
+        | Request::Wait(_) => true,
     };
     param_ok && frame_len <= frame_max
-}
-
-/// `wait` の成功応答のページが要求に続くか（`AISNAP-18`・TASK-129・MS-11）。セッションは同じ、文書番号は要求以上
-/// （`load_complete` は待機中の遷移を許す）。条件を足すときは、文書の変化を `stale` にする条件では同じ文書番号を求めること。
-fn wait_page_follows(request: &Request, got: &PageInfo) -> bool {
-    match request {
-        Request::Wait(p) => {
-            p.page().session() == got.session() && got.doc_seq() >= p.page().doc_seq()
-        }
-        _ => true,
-    }
 }
 
 /// 段階タイムアウトの上限（1 時間）。設定値がこれを超えても丸める。
@@ -894,15 +879,16 @@ impl HostProcess {
         self.exchange(&request, wait, phase)
     }
 
-    /// 操作モードの要求（`dom_snapshot`・`act`・`wait`）を、読み込み済みのページに送る（TASK-123・設計 §14）。
+    /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・設計 §14）。`wait` は送らずに
+    /// [`HostProcessError::MethodUnsupported`]（main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの
+    /// 完了を遷移先の完了と取り違えるため、`hello` だけでは直した版と区別できない。#1653 で版の区別と一緒に戻す）。
     /// 読み取りだけの描画要求（`screenshot`・`visibility`・`bounding_box`）も同じページへ送る（TASK-127。
     /// 操作モードのホストは `capabilities` に載せている。§14.3）。
     ///
     /// ホストを起動せず、ページを読み直さない。ページを読み込んだホストが居なくなっていれば
     /// [`HostProcessError::SessionLost`]。時間切れ・クラッシュ・プロトコル違反はホストを破棄して
     /// `SessionLost` にする（`timeout` は返さない。`AISNAP-17`）。ホストが `dom_snapshot`・`act` に
-    /// `timeout` を返したときも同じく破棄する。`wait` の `timeout` はホストを保ったまま返す（`AISNAP-18`）。
-    /// 読み取りだけの描画要求の `timeout` も、ホストが応答できているため破棄しない。
+    /// `timeout` を返したときも同じく破棄する。読み取りだけの描画要求の `timeout` は、ホストが応答できているため破棄しない。
     pub fn call_interactive(&mut self, request: Request) -> Result<MethodResult, HostProcessError> {
         if !self.config.interactive {
             return Err(HostProcessError::NotInteractive);
@@ -920,24 +906,17 @@ impl HostProcess {
             return Err(HostProcessError::InvalidRequest);
         }
         self.ensure_loaded_session()?;
-        // `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、未対応と
-        // 引数の誤りを分ける（TASK-129。いまの実ホストは `wait` を載せない。#1653）。
-        if !self
-            .hello()
-            .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
+        // `wait` と `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、
+        // 未対応と引数の誤りを分ける（TASK-129・#1653）。
+        if method == Method::Wait
+            || !self
+                .hello()
+                .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
         {
             return Err(HostProcessError::MethodUnsupported);
         }
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase) {
-            // `wait` の成功応答のページが要求に続かない（別セッション・古い文書）のは契約違反。ほかの応答の不正と同じく
-            // ホストを破棄する（`AISNAP-18`・TASK-129・設計 §2.5）。
-            Ok(MethodResult::Wait(w)) if !wait_page_follows(&request, w.page()) => {
-                let _ = self.discard(HostProcessError::ProtocolViolation(
-                    ProtocolError::InvalidMessage("wait page mismatch"),
-                ));
-                Err(HostProcessError::SessionLost)
-            }
             Ok(m) => Ok(m),
             Err(HostProcessError::Host(e))
                 if e.kind() == HostErrorKind::Timeout
@@ -1043,11 +1022,6 @@ impl HostProcess {
                 TimeoutPhase::DomSnapshot,
             ),
             Request::Act(_) => (t.act.saturating_add(t.interactive_grace), TimeoutPhase::Act),
-            Request::Wait(p) => (
-                Duration::from_millis(u64::from(p.timeout_ms()))
-                    .saturating_add(t.interactive_grace),
-                TimeoutPhase::Wait,
-            ),
             _ => (t.element_query, TimeoutPhase::ElementQuery),
         }
     }
@@ -1661,7 +1635,7 @@ fn reap(child: &Mutex<Child>, exceeded: &AtomicBool) -> Reaped {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{VisibilityParams, WaitCondition, WaitParams};
+    use crate::protocol::VisibilityParams;
 
     /// 止めるまで動き続ける子（このテストバイナリの、待ち続けるテストを起こす。3 OS で動く）。
     fn running_child() -> Arc<Mutex<Child>> {
@@ -2043,22 +2017,15 @@ mod tests {
         );
     }
 
-    /// TASK-123・設計 §14.6: 操作モードの期限（dom_snapshot 30 s・act 10 s・wait は要求の値、いずれも + 5 s）。
+    /// TASK-123・設計 §14.6: 操作モードの期限（dom_snapshot 30 s + 5 s）。
     #[test]
     fn render10_interactive_deadlines() {
-        use crate::protocol::{PageInfo, WaitCondition, WaitParams};
         let exe = std::env::current_exe().unwrap();
         let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
         let h = HostProcess::new(HostProcessConfig::new(bin));
         assert_eq!(
             h.wait_for(&Request::DomSnapshot),
             (Duration::from_secs(35), TimeoutPhase::DomSnapshot)
-        );
-        let page = PageInfo::new("s", 1).unwrap();
-        let wait = Request::Wait(WaitParams::new(page, WaitCondition::LoadComplete, 1500).unwrap());
-        assert_eq!(
-            h.wait_for(&wait),
-            (Duration::from_millis(6500), TimeoutPhase::Wait)
         );
         assert_eq!(response_frame_limit(Method::DomSnapshot), 12 * 1024 * 1024);
     }
@@ -2124,35 +2091,6 @@ mod tests {
             11
         ));
         assert!(request_within_limits(None, &Request::Shutdown, 11));
-    }
-
-    /// ホストが申告した `wait_timeout_max_ms` を固定上限より優先して送信前に効かせる（`AISNAP-18`・TASK-129・設計 §14.7）。
-    #[test]
-    fn aisnap18_wait_timeout_uses_min_of_fixed_and_declared() {
-        let page = PageInfo::new("s1", 1).unwrap();
-        let wait =
-            Request::Wait(WaitParams::new(page, WaitCondition::LoadComplete, 5_000).unwrap());
-        let declared = |max: Option<u64>| HelloLimits {
-            wait_timeout_max_ms: max,
-            ..limits(65536, 2048, 1024)
-        };
-        assert!(!request_within_limits(
-            Some(&declared(Some(1_000))),
-            &wait,
-            100
-        ));
-        assert!(request_within_limits(
-            Some(&declared(Some(5_000))),
-            &wait,
-            100
-        ));
-        // 申告が無い・固定上限より大きいときは固定上限（60 秒）。
-        assert!(request_within_limits(Some(&declared(None)), &wait, 100));
-        assert!(request_within_limits(
-            Some(&declared(Some(u64::MAX))),
-            &wait,
-            100
-        ));
     }
 
     /// RENDER-3・#1498・#1502: コールバックが無いとき、tmpfs の上限なしの警告は理由ごとの固定文言を
