@@ -122,7 +122,7 @@ use crate::egress_proxy::{
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, LoadParams, LoadResult, MAX_LOAD_TIMEOUT_MS,
     MAX_SELECTOR_BYTES, MAX_URL_BYTES, MAX_WAIT_TIMEOUT_MS, Method, MethodResult, PROTOCOL_VERSION,
-    ProtocolError, Request, RequestId,
+    PageInfo, ProtocolError, Request, RequestId,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -682,6 +682,17 @@ fn request_within_limits(
     param_ok && frame_len <= frame_max
 }
 
+/// `wait` の成功応答のページが要求に続くか（`AISNAP-18`・TASK-129・MS-11）。セッションは同じ、文書番号は要求以上
+/// （`load_complete` は待機中の遷移を許す）。条件を足すときは、文書の変化を `stale` にする条件では同じ文書番号を求めること。
+fn wait_page_follows(request: &Request, got: &PageInfo) -> bool {
+    match request {
+        Request::Wait(p) => {
+            p.page().session() == got.session() && got.doc_seq() >= p.page().doc_seq()
+        }
+        _ => true,
+    }
+}
+
 /// 段階タイムアウトの上限（1 時間）。設定値がこれを超えても丸める。
 const MAX_STAGE_TIMEOUT: Duration = Duration::from_secs(3600);
 
@@ -909,6 +920,14 @@ impl HostProcess {
         }
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase) {
+            // `wait` の成功応答のページが要求に続かない（別セッション・古い文書）のは契約違反。ほかの応答の不正と同じく
+            // ホストを破棄する（`AISNAP-18`・TASK-129・設計 §2.5）。
+            Ok(MethodResult::Wait(w)) if !wait_page_follows(&request, w.page()) => {
+                let _ = self.discard(HostProcessError::ProtocolViolation(
+                    ProtocolError::InvalidMessage("wait page mismatch"),
+                ));
+                Err(HostProcessError::SessionLost)
+            }
             Ok(m) => Ok(m),
             Err(HostProcessError::Host(e))
                 if e.kind() == HostErrorKind::Timeout
@@ -1623,7 +1642,7 @@ fn reap(child: &Mutex<Child>, exceeded: &AtomicBool) -> Reaped {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{PageInfo, VisibilityParams, WaitCondition, WaitParams};
+    use crate::protocol::{VisibilityParams, WaitCondition, WaitParams};
 
     /// 止めるまで動き続ける子（このテストバイナリの、待ち続けるテストを起こす。3 OS で動く）。
     fn running_child() -> Arc<Mutex<Child>> {

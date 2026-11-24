@@ -473,23 +473,10 @@ impl Renderer for HostRenderer {
         let MethodResult::Wait(w) = result? else {
             return Err(RenderError::ProtocolMismatch);
         };
+        // 要求に続かないページの応答は `host_process` がホストを破棄して `SessionLost` にする（`wait_page_follows`）。
         let id = InteractivePageId::new(w.page().session(), w.page().doc_seq())
             .map_err(|_| RenderError::ProtocolMismatch)?;
-        check_wait_page(request, &id)?;
         Ok(WaitOutcome::new(id))
-    }
-}
-
-/// 待機の成功応答のページが要求と合うかを確かめる（`AISNAP-18`・TASK-129・MS-11）。セッションは常に同じ、文書番号は
-/// 要求以上（`load_complete` は待機中の遷移を許す）。違えば応答の不正。条件を足すときは、文書の変化を `stale` に
-/// する条件では同じ文書番号を求めること。
-fn check_wait_page(request: &WaitRequest, got: &InteractivePageId) -> Result<(), RenderError> {
-    let want = request.page();
-    // 文書番号は単調に増える。要求より古い文書の応答は契約違反。
-    if got.session() == want.session() && got.doc_seq() >= want.doc_seq() {
-        Ok(())
-    } else {
-        Err(RenderError::ProtocolMismatch)
     }
 }
 
@@ -536,27 +523,6 @@ mod tests {
     use crate::host_process::{InvalidBinaryReason, TimeoutPhase};
     use crate::protocol::{Method, Response};
     use serde_json::json;
-
-    /// `AISNAP-18`・TASK-129・MS-11: 待機の成功応答は、要求と同じセッションで、要求以上の文書番号。
-    #[test]
-    fn aisnap18_wait_response_page_must_match_request() {
-        let page = |s: &str, d: u64| InteractivePageId::new(s, d).unwrap();
-        let req = |c: CoreWaitCondition| WaitRequest::new(page("s1", 2), c, 100).unwrap();
-        let load = || CoreWaitCondition::LoadComplete;
-        assert!(check_wait_page(&req(load()), &page("s1", 5)).is_ok());
-        assert!(check_wait_page(&req(load()), &page("s1", 2)).is_ok());
-        assert!(
-            matches!(
-                check_wait_page(&req(load()), &page("s1", 1)),
-                Err(RenderError::ProtocolMismatch)
-            ),
-            "an older document is a protocol violation"
-        );
-        assert!(matches!(
-            check_wait_page(&req(load()), &page("s2", 5)),
-            Err(RenderError::ProtocolMismatch)
-        ));
-    }
 
     /// `AISNAP-18`・TASK-129: core が検査する待機の上限は protocol の上限と同じ（食い違うと正しい要求が送る直前に断られる）。
     #[test]

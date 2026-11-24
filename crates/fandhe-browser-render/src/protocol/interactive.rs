@@ -450,6 +450,11 @@ impl WaitParams {
         })
     }
 
+    /// 待つページ（文書番号は下限）。
+    pub fn page(&self) -> &PageInfo {
+        &self.page
+    }
+
     /// 上限時間（ミリ秒）。
     pub fn timeout_ms(&self) -> u32 {
         self.timeout_ms

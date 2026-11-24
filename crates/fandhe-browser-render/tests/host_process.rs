@@ -1431,6 +1431,16 @@ fn t_renderer_interactive_wait() {
         .expect("load_interactive");
     let got = r.wait(&request());
     assert!(matches!(got, Err(RenderError::InvalidParams)), "{got:?}");
+    // 要求に続かないページの成功応答は契約違反。ホストを破棄して `SessionLost`（以後も同じページへは送らない）。
+    let Some((_root, r)) = interactive_renderer("rwait-old", "int-wold") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let got = r.wait(&request());
+    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
+    let got = r.dom_snapshot();
+    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
 }
 
 /// TASK-127: 隔離が成立しない設定では、操作モードのホストを起動せず `InteractiveUnavailable`

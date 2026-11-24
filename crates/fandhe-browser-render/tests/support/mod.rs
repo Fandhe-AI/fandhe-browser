@@ -406,6 +406,12 @@ pub fn fake_host() -> ! {
                 id,
                 json!({"page": page_of(count(&root, "loads")), "navigated": false}),
             ),
+            // 要求に続かない（別セッションの）ページを返す（本体がホストを破棄すること。TASK-129）。
+            "wait" if scenario == "int-wold" => send(
+                &mut stdout,
+                id,
+                json!({"page": {"session": "fedcba9876543210fedcba9876543210", "doc_seq": 1}}),
+            ),
             "wait" => send(
                 &mut stdout,
                 id,
