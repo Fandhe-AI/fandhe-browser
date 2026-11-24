@@ -28,7 +28,7 @@ targets = [
 unused-ignored-advisory = "deny"
 version = 2
 ignore = [
-  { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 は webrender 0.70.0 経由の servo 推移依存（unmaintained のみ）。上流に更新版が無く、servo の更新で解消し #228 で追跡する" },
+  { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 は webrender 0.70.1 経由の servo 推移依存（unmaintained のみ）。上流に更新版が無く、servo の更新で解消し #228 で追跡する" },
   { id = "RUSTSEC-2025-0081", reason = "unic-char-property 0.9.0 は urlpattern 0.3.0 経由の servo 推移依存（unmaintained のみ）。上流に更新版が無く、servo の更新で解消し #228 で追跡する" },
   { id = "RUSTSEC-2025-0075", reason = "unic-char-range 0.9.0 は urlpattern 0.3.0 経由の servo 推移依存（unmaintained のみ）。上流に更新版が無く、servo の更新で解消し #228 で追跡する" },
   { id = "RUSTSEC-2025-0080", reason = "unic-common 0.9.0 は urlpattern 0.3.0 経由の servo 推移依存（unmaintained のみ）。上流に更新版が無く、servo の更新で解消し #228 で追跡する" },
