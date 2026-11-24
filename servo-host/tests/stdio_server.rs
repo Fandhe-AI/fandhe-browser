@@ -2222,7 +2222,18 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(a["error"]["kind"], "stale", "{a}");
-    let r = request(&mut h, 10, "dom_snapshot");
+    // Servo は遷移先の読み込みの開始より先に URL の変更を届けうるため、遷移元の文書が残る間の
+    // 取得は成功する。遷移先の文書に替わる（成功でなくなる）まで期限つきで取り直す。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut rid = 30;
+    let r = loop {
+        let r = request(&mut h, rid, "dom_snapshot");
+        rid += 1;
+        if !r["result"].is_object() || std::time::Instant::now() > deadline {
+            break r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     assert_eq!(r["error"]["kind"], "unsupported", "{r}");
     let r = request(&mut h, 11, "dom_snapshot");
     assert_eq!(r["error"]["kind"], "not_loaded", "{r}");
