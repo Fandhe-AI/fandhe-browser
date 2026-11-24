@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use fandhe_backend_http::request::{ParseOutcome, parse_request_head};
 use fandhe_backend_http::response::Response;
+use fandhe_browser_ai::act::ActError;
 use fandhe_browser_ai::api::router_with_state;
+use fandhe_browser_ai::interactive::{SyncFailure, sync_interactive_now_at};
 use fandhe_browser_ai::plugin_api::AiState;
 use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
 use fandhe_browser_core::render::{
@@ -481,8 +483,104 @@ async fn aisnap17_busy_while_acting() {
     .await;
     assert_eq!(code(&res), (409, "busy".into()));
     release_tx.send(()).unwrap();
-    assert!(running.join().unwrap().is_ok());
+    // 実行中に navigate が始まったため、操作は `stale`（#1637。`aisnap17_act_is_stale_when_navigate_starts_during_act`）。
+    assert_eq!(running.join().unwrap().map(|_| ()), Err(ActError::Stale));
     // 操作が終われば `busy` ではない（確定結果は上の navigate で消えている）。
     assert_ne!(code(&snapshot(&s).await).1, "busy");
     assert_eq!(host.acts().len(), 1);
+}
+
+/// `AISNAP-17`・`AISNAP-20`・TASK-128・MS-11（#1637）: 操作がホストにある間に新しい navigate が始まったら（`/ai/navigate` は
+/// 操作の排他を取らず、描画ゲートより前に世代を進める）、ホストの応答が成功でも `stale`（409）で返す。
+#[tokio::test]
+async fn aisnap17_act_is_stale_when_navigate_starts_during_act() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    let g = navigate(&s).await;
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *host.act_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let running = {
+        let s = Arc::clone(&s);
+        let body = act_body(g, r##""selector":"#go""##, r#"{"type":"click"}"#);
+        std::thread::spawn(move || fandhe_browser_ai::act::act(&s, body.as_bytes()))
+    };
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the operation did not reach the host");
+    let _ = s.app().navigation().begin_navigation().unwrap();
+    release_tx.send(()).unwrap();
+    let got = running.join().unwrap();
+    assert_eq!(got.map_err(|e| e.status_and_code()), Err((409, "stale")));
+    assert_eq!(host.acts().len(), 1, "the host received the operation");
+}
+
+/// `AISNAP-17`・TASK-128・MS-11（#1637）: ai が世代を確かめた後に静的な navigate が確定していたら、描画ゲートの中で
+/// 気づき、静的ページを読み込まず、ホストへ操作を送らずに `Stale`。確定結果の文書と違うページ識別子の要求も送らない。
+#[tokio::test]
+async fn aisnap17_act_gate_rejects_page_changed_after_check() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    navigate(&s).await;
+    let nav = s.app().navigation();
+    let (old, latest) = nav.latest_with_generation().unwrap();
+    let req = |page: InteractivePageId| {
+        ActRequest::new(
+            page,
+            "snap",
+            5,
+            "button",
+            [Some("go"), None, None],
+            ActAction::Click,
+        )
+        .unwrap()
+    };
+    let page = latest.interactive().unwrap().page().clone();
+    let other = InteractivePageId::new("s1", 2).unwrap();
+    assert_ne!(page, other);
+    assert!(matches!(
+        s.app().act(old, &req(other)),
+        Err(RenderError::Stale)
+    ));
+    let g2 = nav.begin_navigation().unwrap();
+    nav.commit_navigation(g2, NavigationResult::new("https://a.example/", "<p>x</p>"))
+        .unwrap();
+    assert!(matches!(
+        s.app().act(old, &req(page.clone())),
+        Err(RenderError::Stale)
+    ));
+    // 新しい世代でも静的モードなら送らない。
+    assert!(matches!(
+        s.app().act(g2, &req(page)),
+        Err(RenderError::Stale)
+    ));
+    assert!(host.acts().is_empty());
+}
+
+/// `AISNAP-17`・`AISNAP-20`・TASK-128・MS-11（#1637）: 操作の直前の取り直しは要求の世代に固定する。確かめた後に新しい
+/// ページが確定していたら、そのページを取り直さず、無効にもせずに `Stale`。
+#[tokio::test]
+async fn aisnap17_resync_before_act_is_pinned_to_the_generation() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    navigate(&s).await;
+    let old = s.app().navigation().latest_with_generation().unwrap().0;
+    let g2 = navigate(&s).await;
+    let fetched = host.snapshots();
+    // 取り直すと失敗する状態にしておく（固定していなければ新しいページを取り直し、失敗で無効にする）。
+    *host.snapshot_error.lock().unwrap() = Some(RenderError::Timeout);
+    assert_eq!(
+        sync_interactive_now_at(s.app(), s.sync_tracker(), old),
+        Err(SyncFailure::Stale)
+    );
+    assert_eq!(host.snapshots(), fetched, "did not re-sync the newer page");
+    let (g, _) = s
+        .app()
+        .navigation()
+        .latest_with_generation()
+        .expect("not invalidated");
+    assert_eq!(g.get(), g2);
 }
