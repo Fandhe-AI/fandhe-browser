@@ -2023,11 +2023,15 @@ fn interactive_dom_snapshot_follows_document_changes() {
 }
 
 /// RENDER-11: HTML が 8 MiB を超えるページは、切り詰めずに too_large。
+/// 中身は `hidden` の要素に置き、レイアウトと描画をさせない（#1659）。見える 8 MiB の文字列は読み込みの
+/// 大半をレイアウトと描画に使い、macOS の CI で `load` の 60 秒を超えていた（手元の単独実行で 49 秒。
+/// `hidden` では 8 秒で、16 バイトのページの 7 秒とほぼ同じ）。届く HTML の大きさと、直列化が通る
+/// テキストの経路は変わらない。
 #[test]
 fn interactive_dom_snapshot_rejects_oversized_html() {
     let (l, port) = bind_loopback();
     let mut m = std::collections::HashMap::new();
-    let mut page = String::from("<p>");
+    let mut page = String::from("<p hidden>");
     page.push_str(&"a".repeat(8 * 1024 * 1024 + 16));
     page.push_str("</p>");
     m.insert("/big".to_owned(), ("text/html", page.into_bytes()));
