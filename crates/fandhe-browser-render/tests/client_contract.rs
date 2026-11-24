@@ -587,6 +587,37 @@ fn render10_interactive_invalid_requests_cannot_be_built() {
     assert!(WaitParams::new(page, WaitCondition::LoadComplete, 60001).is_err());
 }
 
+/// `AISNAP-18`・TASK-129・MS-11: hello の `wait_timeout_max_ms` をクライアントが読む（申告ありは `Some`、省略は
+/// `None`、0・整数でない値は拒否）。
+#[test]
+fn aisnap18_hello_wait_timeout_max_ms() {
+    let msg = interactive("hello-interactive-ok")["message"].clone();
+    let with = |v: Option<Value>| {
+        let mut m = msg.clone();
+        let lim = m["data"]["limits"].as_object_mut().unwrap();
+        match v {
+            Some(v) => lim.insert("wait_timeout_max_ms".into(), v),
+            None => lim.remove("wait_timeout_max_ms"),
+        };
+        decode_hello(&serde_json::to_vec(&m).unwrap())
+    };
+    assert_eq!(
+        decode_hello(&serde_json::to_vec(&msg).unwrap())
+            .unwrap()
+            .limits
+            .wait_timeout_max_ms,
+        Some(60_000)
+    );
+    assert_eq!(with(None).unwrap().limits.wait_timeout_max_ms, None);
+    for bad in [
+        serde_json::json!(0),
+        serde_json::json!("60000"),
+        serde_json::json!(-1),
+    ] {
+        assert!(with(Some(bad.clone())).is_err(), "{bad}");
+    }
+}
+
 /// TASK-123: `interactive/` の応答・hello の fixture をクライアントが期待どおりに読む（valid は受理、
 /// invalid は拒否。新しい kind は対応する `HostErrorKind` に写る）。
 #[test]
