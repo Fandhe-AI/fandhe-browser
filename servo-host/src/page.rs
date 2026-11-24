@@ -665,6 +665,7 @@ impl Handler for ServoHandler {
         let complete = || page.webview.load_status() == LoadStatus::Complete;
         // 最初の判定の前に、届いているイベントを処理する。クリックの遷移では URL の変更と読み込みの開始が別の処理で
         // 届くことがあり、その間に `act` が返ると、処理する前の状態は前の文書の `Complete` のまま残るため。
+        // 取り違えを減らすだけで、`Started` がまだ届いていなければ防げない（既知の制約。設計 §14.5・#1653）。
         engine.servo().spin_event_loop();
         // 完了を観測した時刻は、直前のイベント処理の直後（状態はイベント処理でだけ変わる。休止の後ではない）。
         let mut observed = Instant::now();
