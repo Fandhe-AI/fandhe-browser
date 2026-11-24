@@ -970,14 +970,6 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                                 std::thread::sleep(Duration::from_millis(20));
                             }
                         }
-                        if ct == HELD_IMAGE {
-                            let until = std::time::Instant::now() + Duration::from_secs(30);
-                            while !HELD_RELEASE.load(std::sync::atomic::Ordering::SeqCst)
-                                && std::time::Instant::now() < until
-                            {
-                                std::thread::sleep(Duration::from_millis(20));
-                            }
-                        }
                         let to = String::from_utf8_lossy(&body);
                         let (head, body) = match ct {
                             REDIRECT => (
@@ -992,18 +984,10 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                                 ),
                                 Vec::new(),
                             ),
-                            NO_CONTENT => (
-                                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned(),
-                                Vec::new(),
-                            ),
                             _ => (
                                 format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    if ct == SLOW_HTML || ct == HELD_IMAGE {
-                                        "text/html"
-                                    } else {
-                                        ct
-                                    },
+                                    if ct == SLOW_HTML { "text/html" } else { ct },
                                     body.len()
                                 ),
                                 body,
@@ -1011,9 +995,6 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                         };
                         let _ = conn.write_all(head.as_bytes());
                         let _ = conn.write_all(&body);
-                        if ct == NO_CONTENT {
-                            NO_CONTENT_SERVED.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
                     });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
@@ -1027,15 +1008,6 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
 const REDIRECT: &str = "redirect";
 /// [`serve_routes`] の擬似種別: `Refresh` ヘッダで本文の URL へ移す。
 const REFRESH: &str = "refresh";
-/// [`serve_routes`] の擬似種別: `204 No Content` を返す（文書にならない遷移。`wait` の試験用）。
-const NO_CONTENT: &str = "no-content";
-/// [`NO_CONTENT`] の応答を送ったら立つ。使うのは `interactive_wait_after_no_content_navigation` だけ。
-static NO_CONTENT_SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// [`serve_routes`] の擬似種別: [`HELD_RELEASE`] が立つまで応答を止める（文書の `load` を遅らせ、読み込み中の文書での
-/// `wait` の時間切れを試す）。[`SLOW_HTML`] とは別の旗にする（並行するテストの解放に影響されないように）。
-const HELD_IMAGE: &str = "held-image";
-/// [`HELD_IMAGE`] の応答を解放する。使うのは `interactive_wait_times_out_while_loading` だけ。
-static HELD_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// [`serve_routes`] の擬似種別: [`SLOW_RELEASE`] が立つまで応答を止め、その後に本文を `text/html` で返す（`act` の遷移の
 /// 待ちの打ち切りの試験用。実時間の差に頼らず「遷移の完了前に `act` が戻る」ことを確かめる）。
 const SLOW_HTML: &str = "slow-html";
@@ -2051,11 +2023,15 @@ fn interactive_dom_snapshot_follows_document_changes() {
 }
 
 /// RENDER-11: HTML が 8 MiB を超えるページは、切り詰めずに too_large。
+/// 中身は `hidden` の要素に置き、レイアウトと描画をさせない（#1659）。見える 8 MiB の文字列は読み込みの
+/// 大半をレイアウトと描画に使い、macOS の CI で `load` の 60 秒を超えていた（手元の単独実行で 49 秒。
+/// `hidden` では 8 秒で、16 バイトのページの 7 秒とほぼ同じ）。届く HTML の大きさと、直列化が通る
+/// テキストの経路は変わらない。
 #[test]
 fn interactive_dom_snapshot_rejects_oversized_html() {
     let (l, port) = bind_loopback();
     let mut m = std::collections::HashMap::new();
-    let mut page = String::from("<p>");
+    let mut page = String::from("<p hidden>");
     page.push_str(&"a".repeat(8 * 1024 * 1024 + 16));
     page.push_str("</p>");
     m.insert("/big".to_owned(), ("text/html", page.into_bytes()));
@@ -2234,15 +2210,9 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
-    let new_page = r["result"]["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":8,"method":"wait","params":{{"page":{new_page},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert!(w["result"].is_object(), "{w}");
     // 遷移の前の取得の要素へは、新しい page と組んでも操作を届けない（確かめていない文書）。
     let mut old = snap.clone();
-    old["page"] = w["result"]["page"].clone();
+    old["page"] = r["result"]["page"].clone();
     let a = act_req(
         &mut h,
         9,
@@ -2289,7 +2259,6 @@ const ACT_PAGE: &str = concat!(
     "<select id=hid style=\"display:none\"><option value=a>A</option></select>",
     "<button id=edge style=\"position:fixed;left:300px;top:790px\" onclick=\"document.getElementById('out').textContent='edge'\">E</button>",
     "<button id=far style=\"margin-top:3000px\" onclick=\"document.getElementById('out').textContent='far'\">F</button>",
-    "<script>setTimeout(function(){var d=document.createElement('div');d.id='late';document.body.appendChild(d);},300);</script>",
     "</body></html>"
 );
 
@@ -2309,7 +2278,8 @@ fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
     let (mut h, hello) = spawn_interactive(proxy);
     let caps = hello["data"]["capabilities"].as_array().unwrap();
     assert!(caps.contains(&serde_json::json!("act")), "{hello}");
-    assert!(caps.contains(&serde_json::json!("wait")), "{hello}");
+    // `wait` はまだ実装しない（`AISNAP-18`・TASK-129・#1652・#1653）。
+    assert!(!caps.contains(&serde_json::json!("wait")), "{hello}");
     assert_eq!(hello["data"]["limits"]["act_timeout_ms"], 10_000);
     h.send(&load_req(1, url, 20_000));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
@@ -2686,26 +2656,14 @@ fn interactive_act_operates_elements_and_rejects_unsafe_targets() {
     assert_eq!(kind(&r), "invalid_params", "{r}");
     id += 1;
 
-    // 待機: 読み込みの完了。セレクタ・テキストの条件は受け付けない（後続。TASK-130 の指摘 S-8）。
+    // 待機はまだ実装しない（capabilities に無いため unsupported。`AISNAP-18`・TASK-129・#1652・#1653）。
     let page = snap["page"].to_string();
-    let wait = |h: &mut Host, id: u64, cond: &str, ms: u64| -> serde_json::Value {
-        h.send(&format!(
-            r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{cond},"timeout_ms":{ms}}}}}"#
-        ));
-        serde_json::from_str(&h.recv()).unwrap()
-    };
-    let r = wait(&mut h, id, r#"{"kind":"load_complete"}"#, 1000);
-    assert!(r["result"]["page"].is_object(), "{r}");
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":1000}}}}"#
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(kind(&r), "unsupported", "{r}");
     id += 1;
-    for cond in [
-        r##"{"kind":"selector_present","selector":"#late"}"##,
-        r##"{"kind":"selector_absent","selector":"#late"}"##,
-        r#"{"kind":"text_present","text":"far"}"#,
-    ] {
-        let r = wait(&mut h, id, cond, 1000);
-        assert_eq!(kind(&r), "invalid_params", "{cond}: {r}");
-        id += 1;
-    }
 
     h.send(&format!(r#"{{"v":1,"id":{id},"method":"shutdown"}}"#));
     let _ = h.recv();
@@ -2787,108 +2745,6 @@ fn interactive_cookies_do_not_outlive_the_host() {
     assert!(hits.is_empty(), "cookie value persisted: {hits:?}");
 }
 
-/// AISNAP-18・TASK-129・MS-11: 文書にならない遷移（`204`）の後も、待機はいまの文書の完了で成功する（取り消しは
-/// Servo から通知されないため、遷移を待つ印を残すと `timeout` が続く。設計 §14.5・#1636）。
-#[test]
-fn interactive_wait_after_no_content_navigation() {
-    let (l, port) = bind_loopback();
-    let mut m = std::collections::HashMap::new();
-    m.insert(
-        "/from".to_owned(),
-        ("text/html", b"<!doctype html><a id=go href=\"/nc\" style=\"display:block;width:200px;height:30px\">go</a>".to_vec()),
-    );
-    m.insert("/nc".to_owned(), (NO_CONTENT, Vec::new()));
-    let _stop = serve_routes(l, std::sync::Arc::new(m));
-    let (proxy, _pstop) = serve_forwarding_proxy();
-    let (mut h, id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/from"), proxy);
-    let html = snap["html"].as_str().unwrap().to_owned();
-    let r = act_req(
-        &mut h,
-        id,
-        &snap,
-        node_of(&html, "go"),
-        r#"{"tag":"a","id":"go"}"#,
-        r#"{"kind":"click"}"#,
-    );
-    assert_eq!(r["result"]["navigated"], false, "{r}");
-    // クリックが `/nc` へ届き、`204` を返してから待つ（要求が出る前の待機は、前の文書の完了だけで成功するため）。
-    let until = std::time::Instant::now() + Duration::from_secs(5);
-    while !NO_CONTENT_SERVED.load(std::sync::atomic::Ordering::SeqCst)
-        && std::time::Instant::now() < until
-    {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        NO_CONTENT_SERVED.load(std::sync::atomic::Ordering::SeqCst),
-        "no 204 response was served"
-    );
-    let page = r["result"]["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":2000}}}}"#,
-        id + 11
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert_eq!(w["result"]["page"], r["result"]["page"], "{w}");
-    finish_host(h, id + 12);
-}
-
-/// AISNAP-18・TASK-129・MS-11: 読み込み中の文書（画像の応答を止めて `load` を遅らせる）では、短い期限の待機は
-/// `timeout` で、ホストはページを保つ。応答を解放すると、同じホストで次の待機が成功する。
-#[test]
-fn interactive_wait_times_out_while_loading() {
-    let (l, port) = bind_loopback();
-    let mut m = std::collections::HashMap::new();
-    m.insert(
-        "/from".to_owned(),
-        ("text/html", b"<!doctype html><a id=go href=\"/to\" style=\"display:block;width:200px;height:30px\">go</a>".to_vec()),
-    );
-    m.insert(
-        "/to".to_owned(),
-        (
-            "text/html",
-            b"<!doctype html><p>loading</p><img src=\"/held\">".to_vec(),
-        ),
-    );
-    m.insert("/held".to_owned(), (HELD_IMAGE, Vec::new()));
-    let _stop = serve_routes(l, std::sync::Arc::new(m));
-    let (proxy, _pstop) = serve_forwarding_proxy();
-    let (mut h, id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/from"), proxy);
-    let html = snap["html"].as_str().unwrap().to_owned();
-    let r = act_req(
-        &mut h,
-        id,
-        &snap,
-        node_of(&html, "go"),
-        r#"{"tag":"a","id":"go"}"#,
-        r#"{"kind":"click"}"#,
-    );
-    assert_eq!(r["result"]["navigated"], true, "{r}");
-    let page = r["result"]["page"].to_string();
-    let wait = |h: &mut Host, id: u64, ms: u64| -> serde_json::Value {
-        h.send(&format!(
-            r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":{ms}}}}}"#
-        ));
-        serde_json::from_str(&h.recv()).unwrap()
-    };
-    let started = std::time::Instant::now();
-    let w = wait(&mut h, id + 10, 300);
-    assert_eq!(w["error"]["kind"], "timeout", "{w}");
-    assert!(started.elapsed() >= Duration::from_millis(300), "{w}");
-    HELD_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
-    let w = wait(&mut h, id + 11, 10_000);
-    // 同じホスト（同じ `session`）で成功する。遷移は URL の変更と読み込みの開始で文書番号を 2 度上げ、後者が
-    // `act` の応答の後に届くことがあるため、文書番号は `act` の値以上を確かめる。
-    assert_eq!(
-        w["result"]["page"]["session"], r["result"]["page"]["session"],
-        "{w}"
-    );
-    assert!(
-        w["result"]["page"]["doc_seq"].as_u64() >= r["result"]["page"]["doc_seq"].as_u64(),
-        "{w}"
-    );
-    finish_host(h, id + 12);
-}
-
 /// RENDER-10・TASK-126: クリックで遷移したら `navigated` が真になり、`page` の `doc_seq` が進む。
 #[test]
 fn interactive_act_reports_navigation() {
@@ -2920,32 +2776,7 @@ fn interactive_act_reports_navigation() {
         r["result"]["page"]["doc_seq"].as_u64().unwrap() > before,
         "{r}"
     );
-    // 遷移の後は、返った page でも前の page でも待てる（文書番号は下限。本体は待つ前に取り直さない）。現在より先の
-    // 文書番号は `stale`。
-    let new_page = r["result"]["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{new_page},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
-        id + 10
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert!(w["result"]["page"].is_object(), "{w}");
-    let page = snap["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
-        id + 1
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert!(w["result"]["page"].is_object(), "{w}");
-    // 現在より先の番号は、直前に成功した待機が返した（いまの）文書番号から作る。
-    let mut ahead = w["result"]["page"].clone();
-    ahead["doc_seq"] = (ahead["doc_seq"].as_u64().unwrap() + 1).into();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{ahead},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
-        id + 2
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert_eq!(w["error"]["kind"], "stale", "{w}");
-    finish_host(h, id + 3);
+    finish_host(h, id + 1);
 }
 
 /// RENDER-10・TASK-126・MS-11（#1592 の残り）: フォーカスの無い欄への `press` はクリックしてから送る、折り返したリンクは

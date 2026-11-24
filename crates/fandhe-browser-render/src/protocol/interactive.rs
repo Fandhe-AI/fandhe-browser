@@ -404,10 +404,11 @@ impl ActResult {
     }
 }
 
-/// `wait` の条件（`AISNAP-18`）。
+/// `wait` の条件（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。
 ///
-/// スタブ: いまは `load_complete` だけ。セレクタ・テキストの条件（`AISNAP-18` の残り）はホストの
-/// ページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す（TASK-130 の指摘 S-8）。
+/// スタブ: いまは `load_complete` だけ（ホストはまだ `wait` を capabilities に載せない。#1653）。セレクタ・テキストの
+/// 条件（`AISNAP-18` の残り）はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す
+/// （TASK-130 の指摘 S-8・#1652）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WaitCondition {

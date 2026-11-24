@@ -68,8 +68,10 @@ pub(crate) struct ActParams {
     pub action: Action,
 }
 
-/// `wait` のパラメータ（設計 §14.5）。条件はいまは `{"kind":"load_complete"}` だけ（セレクタ・テキストの条件は
-/// ページの JS では評価しない。本体が伏せた写しで判定する形で後続。TASK-130 の指摘 S-8）。
+/// `wait` のパラメータ（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。条件はいまは `{"kind":"load_complete"}` だけ
+/// （セレクタ・テキストの条件はページの JS では評価しない。本体が伏せた写しで判定する形で後続。TASK-130 の指摘 S-8・
+/// #1652）。スタブ: 要求の形の検証だけで、`ServoHandler` は `wait` を実装せず capabilities に載せない（#1653）。
+#[expect(dead_code, reason = "wait の実装（#1652・#1653）まで読む側が無い")]
 pub(crate) struct WaitParams {
     pub page: PageInfo,
     pub timeout: Duration,

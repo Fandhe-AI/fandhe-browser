@@ -10,8 +10,8 @@
 //! 操作モード（`--interactive`。TASK-122・設計 §14）では、DOM の取得（`dom_snapshot`）も同じ経路で行い
 //! （直列化のスクリプトと結果の解釈は `dom`）、ページ識別子（起動ごとの `session` と文書番号 `doc_seq`）を持つ。
 //! `doc_seq` は `load`・URL 変更の通知・新しい文書の読み込みの開始で上げる（#1582 の判断 A）。
-//! 操作（`act`）と待機（`wait`）も同じ現在ページの上で行う（TASK-126。スクリプトは `act`、クリックの判定は
-//! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4・§14.5）。
+//! 操作（`act`）も同じ現在ページの上で行う（TASK-126。スクリプトは `act`、クリックの判定は
+//! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4）。`wait` はまだ実装せず capabilities に載せない（`AISNAP-18`・TASK-129・MS-11。#1652・#1653）。
 //!
 //! 待機の方針（PoC-13 の失敗の再発防止）: 条件は「`LoadStatus::Complete` かつ受信フレーム数が 1 以上」。
 //! Complete より前に届いたフレームも数え、「Complete より後の新しいフレーム」は要求しない
@@ -49,7 +49,7 @@ use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
     DomSnapshotResult, ErrorKind, Handler, HandlerError, LoadParams, LoadResult, MAX_URL_BYTES,
     Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams, VisibilityResult,
-    WaitParams, WaitResult, is_valid_url,
+    is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -97,11 +97,6 @@ impl PageError {
     }
 }
 
-/// ポーリングの休止の長さ（[`POLL_INTERVAL`] を `until` までの残り時間に切り詰める。休止で期限を越えない）。
-fn rest(until: Instant) -> Duration {
-    POLL_INTERVAL.min(until.saturating_duration_since(Instant::now()))
-}
-
 /// `poll` が値を返すまでイベントループを回して待つ。`deadline` 超過は `Timeout`、
 /// `crashed` が真なら `Crashed`（フレーム・コールバックが来ない場合も待ち続けない。`RENDER-4`）。
 ///
@@ -123,45 +118,6 @@ fn wait_until<T>(
             return Err(PageError::Timeout);
         }
         spin();
-    }
-}
-
-/// `wait(load_complete)` の待機（`AISNAP-18`・TASK-129）。完了で `Ok`、期限超過は `Timeout`、クラッシュは `Crashed`。
-/// Servo に依存しない形にして単体テストできる（[`wait_until`] と同じ）。
-///
-/// - 最初の判定の前に、届いているイベントを処理する。クリックの遷移では URL の変更と読み込みの開始が別の処理で
-///   届くことがあり、その間に `act` が返ると、処理する前の状態は前の文書の `Complete` のまま残るため。取り違えを
-///   減らすだけで、`Started` がまだ届いていなければ防げない（既知の制約。設計 §14.5・#1653）
-/// - 最初の処理の後は、期限をまたいでいても 1 回は判定する（最初から完了している文書を、処理の時間だけで
-///   時間切れにしない）。最初の処理の前の状態では成功にしない
-/// - 以後の完了は、観測した時刻（直前のイベント処理の直後。状態はイベント処理でだけ変わる）が期限内のときだけ成功
-fn wait_load_complete(
-    deadline: Instant,
-    complete: impl Fn() -> bool,
-    crashed: impl Fn() -> bool,
-    mut spin: impl FnMut(),
-) -> Result<(), PageError> {
-    spin();
-    let mut first = true;
-    let mut observed = Instant::now();
-    loop {
-        if crashed() {
-            return Err(PageError::Crashed);
-        }
-        if (first || observed <= deadline) && complete() {
-            return Ok(());
-        }
-        first = false;
-        // 次のイベント処理を始めてよいかは今の時刻で決める（休止で期限を使い切った後に処理を始めない）。
-        if Instant::now() >= deadline {
-            return Err(PageError::Timeout);
-        }
-        // 休止の前にイベントを処理する（届いている完了の通知を、休止で期限を使い切ってから見ることがないように）。
-        spin();
-        observed = Instant::now();
-        if !crashed() && !complete() {
-            std::thread::sleep(rest(deadline));
-        }
     }
 }
 
@@ -531,7 +487,6 @@ impl Handler for ServoHandler {
                 Method::BoundingBox,
                 Method::DomSnapshot,
                 Method::Act,
-                Method::Wait,
             ]
         } else {
             &[
@@ -682,38 +637,6 @@ impl Handler for ServoHandler {
             page: self.page_info(),
             navigated: self.doc_seq.get() != start,
         })
-    }
-
-    /// 読み込みの完了を待つ（`AISNAP-18`・TASK-126・TASK-129・MS-11。設計 §14.5）。
-    ///
-    /// 完了すれば `page`（待機中の遷移を許す）、`timeout_ms` までに完了しなければ `timeout`（ホストは破棄しない）。
-    /// 見るのはいまの文書の読み込みの完了だけで、まだ始まっていない遷移は待たない（Servo は遷移の取り消しを
-    /// 埋め込み側へ通知せず、遷移の進行を正確に持てないため。呼び出し側は `act` の `navigated` と返る `page` の
-    /// `doc_seq` で見分ける。遷移の完了を待つのは #1653）。要求の `page` は同じセッションで、文書番号は現在以下
-    /// （本体は待つ前に DOM を取り直さないため、`act` の後の遷移で進んでいてよい）。
-    /// スタブ: 条件は `load_complete` だけ。セレクタ・テキストの条件はページの JS では評価せず、本体が伏せた写しで
-    /// 判定する形で後続に足す（ページが判定を差し替えうるため。TASK-130 の指摘 S-8・#1652）。
-    fn wait(&mut self, p: &WaitParams) -> Result<WaitResult, HandlerError> {
-        let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
-            return Err(HandlerError(ErrorKind::NotLoaded));
-        };
-        if p.page.session != self.session || p.page.doc_seq > self.doc_seq.get() {
-            return Err(HandlerError(ErrorKind::Stale));
-        }
-        let deadline = Instant::now() + p.timeout;
-        let complete = || page.webview.load_status() == LoadStatus::Complete;
-        let crashed = || page.delegate.crashed.get();
-        let spin = || engine.servo().spin_event_loop();
-        match wait_load_complete(deadline, complete, crashed, spin) {
-            Ok(()) => Ok(WaitResult {
-                page: self.page_info(),
-            }),
-            Err(PageError::Crashed) => {
-                self.page = None;
-                Err(HandlerError(ErrorKind::LoadFailed))
-            }
-            Err(e) => Err(HandlerError(e.kind())),
-        }
     }
 
     /// 現在ページのビューポート（固定 1280x800）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
@@ -1073,46 +996,7 @@ mod tests {
         assert_eq!(PageError::WebdriverUnset.kind(), ErrorKind::Unsupported);
     }
 
-    /// `AISNAP-18`・TASK-129: 最初のイベント処理が期限をまたいでも、その後に完了していれば成功する。以後の
-    /// イベント処理が期限をまたいだ後の完了は時間切れ。完了しなければ時間切れ、クラッシュは `Crashed`。
-    #[test]
-    fn wait_load_complete_checks_once_after_the_first_spin() {
-        let slow = || std::thread::sleep(Duration::from_millis(5));
-        let soon = || Instant::now() + Duration::from_millis(1);
-        assert_eq!(wait_load_complete(soon(), || true, || false, slow), Ok(()));
-        let calls = Cell::new(0);
-        let late = wait_load_complete(
-            Instant::now() + Duration::from_millis(3),
-            || calls.get() >= 2,
-            || false,
-            || {
-                calls.set(calls.get() + 1);
-                slow();
-            },
-        );
-        assert_eq!(late, Err(PageError::Timeout));
-        assert_eq!(
-            wait_load_complete(soon(), || false, || false, || {}),
-            Err(PageError::Timeout)
-        );
-        assert_eq!(
-            wait_load_complete(soon(), || true, || true, || {}),
-            Err(PageError::Crashed)
-        );
-    }
-
     /// RENDER-4: 来ないフレーム・コールバックを待ち続けず、期限で Timeout を返す。
-    /// `AISNAP-18`・TASK-129: 休止は期限を越えない（過ぎていれば 0、十分に先なら `POLL_INTERVAL`）。
-    #[test]
-    fn rest_is_clamped_to_the_remaining_time() {
-        assert_eq!(rest(Instant::now()), Duration::ZERO);
-        assert_eq!(
-            rest(Instant::now() + Duration::from_secs(60)),
-            POLL_INTERVAL
-        );
-        assert!(rest(Instant::now() + Duration::from_millis(2)) <= Duration::from_millis(2));
-    }
-
     #[test]
     fn wait_until_times_out_when_nothing_arrives() {
         let started = Instant::now();
