@@ -2297,15 +2297,33 @@ fn node_of(html: &str, id: &str) -> u64 {
 /// 操作モードのホストでページを読み込み、`dom_snapshot` を取る。戻り値は (ホスト, 次の id, 取得結果)。
 fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
     let (mut h, hello) = spawn_interactive(proxy);
-    let caps = hello["data"]["capabilities"].as_array().unwrap();
-    assert!(caps.contains(&serde_json::json!("act")), "{hello}");
-    // `wait` はまだ実装しない（`AISNAP-18`・TASK-129・#1652・#1653）。
-    assert!(!caps.contains(&serde_json::json!("wait")), "{hello}");
-    assert!(
-        hello["data"]["limits"]["wait_timeout_max_ms"].is_null(),
+    // 実ホストの hello は契約 fixture `hello-interactive-current` と同じ capabilities（集合）・limits を申告する。
+    // `wait` はまだ載せない（`AISNAP-18`・TASK-129・#1652・#1653）。
+    let fx: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../crates/fandhe-browser-render/tests/fixtures/protocol/interactive")
+                .join("hello-interactive-current.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let set = |v: &serde_json::Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        set(&hello["data"]["capabilities"]),
+        set(&fx["message"]["data"]["capabilities"]),
         "{hello}"
     );
-    assert_eq!(hello["data"]["limits"]["act_timeout_ms"], 10_000);
+    assert_eq!(
+        hello["data"]["limits"], fx["message"]["data"]["limits"],
+        "{hello}"
+    );
     h.send(&load_req(1, url, 20_000));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert!(r["result"].is_object(), "{r}");

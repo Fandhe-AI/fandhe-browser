@@ -609,6 +609,11 @@ fn aisnap18_hello_wait_timeout_max_ms() {
         Some(60_000)
     );
     assert_eq!(with(None).unwrap().limits.wait_timeout_max_ms, None);
+    // いまのホスト（`wait` を載せない）の hello は申告なし。
+    let current = interactive("hello-interactive-current")["message"].clone();
+    let h = decode_hello(&serde_json::to_vec(&current).unwrap()).unwrap();
+    assert_eq!(h.limits.wait_timeout_max_ms, None);
+    assert!(!h.capabilities.iter().any(|c| c == "wait"));
     for bad in [
         serde_json::json!(0),
         serde_json::json!("60000"),
