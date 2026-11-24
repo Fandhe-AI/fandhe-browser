@@ -43,5 +43,6 @@ enabled = false
 # interactive_unavailable になる。true でも mode を省略した navigate は操作モードに入らない。
 # 前提: 描画ホスト（環境変数 FANDHE_BROWSER_RENDER_HOST）が設定され、起動時に egress 隔離が成立すること。
 # egress_isolation が "best-effort" でも、隔離できない環境では操作モードだけは拒否される（静的な描画は動く）。
+# 拒否された操作モードの navigate でも、それまでのページは捨てられる（静的な描画に戻るには navigate し直す）。
 # AISNAP-16・AISNAP-21・TASK-131・MS-11。
 # interactive = false
