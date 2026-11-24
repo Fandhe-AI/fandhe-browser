@@ -245,7 +245,7 @@
       "additionalProperties": true
     },
     "PageRef": {
-      "description": "要求側のページ識別子（設計 §14.2・TASK-121 の確定条件 3）。session はホストの起動ごとに変わる値、doc_seq は文書番号（load・URL 変更の通知・新しい文書の読み込みで上がる）。act・wait で使い、現在値と違えばホストは stale を返す。",
+      "description": "要求側のページ識別子（設計 §14.2・TASK-121 の確定条件 3）。session はホストの起動ごとに変わる値、doc_seq は文書番号（load・URL 変更の通知・新しい文書の読み込みで上がる）。act・wait で使う。照合の条件はメソッドごとに ActParams・WaitParams に書く。",
       "type": "object",
       "additionalProperties": false,
       "required": ["session", "doc_seq"],
@@ -296,7 +296,7 @@
       }
     },
     "ActParams": {
-      "description": "要素への操作（RENDER-10・TASK-126。設計 §14.4）。snapshot と node で dom_snapshot の時点の要素そのものを指す。expect は照合値で、一致しなければ stale。セレクタはホストへ渡さない（本体が写しの上で解決する。確定条件 8）。入力文字は入力イベントで渡し、評価する JS へ連結しない。",
+      "description": "要素への操作（RENDER-10・TASK-126。設計 §14.4）。page は現在値（session・doc_seq の両方）と一致しなければ stale。snapshot と node で dom_snapshot の時点の要素そのものを指し、その取得の文書番号が現在と違えば stale。expect は照合値で、一致しなければ stale。セレクタはホストへ渡さない（本体が写しの上で解決する。確定条件 8）。入力文字は入力イベントで渡し、評価する JS へ連結しない。",
       "type": "object",
       "additionalProperties": false,
       "required": ["page", "snapshot", "node", "expect", "action"],
