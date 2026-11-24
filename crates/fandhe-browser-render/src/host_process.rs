@@ -890,7 +890,7 @@ impl HostProcess {
             .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
     }
 
-    /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・設計 §14）。`wait` は送らずに
+    /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・MS-10・設計 §14）。`wait` は送らずに
     /// [`HostProcessError::MethodUnsupported`]（main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの
     /// 完了を遷移先の完了と取り違えるため、`hello` だけでは直した版と区別できない。#1653 で版の区別と一緒に戻す）。
     /// 読み取りだけの描画要求（`screenshot`・`visibility`・`bounding_box`）も同じページへ送る（TASK-127。
@@ -2024,7 +2024,7 @@ mod tests {
         );
     }
 
-    /// TASK-123・設計 §14.6: 操作モードの期限（dom_snapshot 30 s + 5 s）。
+    /// TASK-123・MS-10・設計 §14.6: 操作モードの期限（dom_snapshot 30 s + 5 s）。
     #[test]
     fn render10_interactive_deadlines() {
         let exe = std::env::current_exe().unwrap();

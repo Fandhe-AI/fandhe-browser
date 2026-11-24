@@ -407,7 +407,7 @@ impl ActResult {
 /// `wait` の条件（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。
 ///
 /// スタブ: いまは `load_complete` だけ（ホストはまだ `wait` を capabilities に載せない。#1653）。セレクタ・テキストの
-/// 条件（`AISNAP-18`（MS-11）の残り）はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す
+/// 条件（`AISNAP-18`（TASK-129・MS-11）の残り）はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す
 /// （TASK-130（MS-11）の指摘 S-8・#1652）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -588,7 +588,7 @@ mod tests {
         assert!(PageInfo::new("s", MAX_REQUEST_ID + 1).is_err());
     }
 
-    /// AISNAP-18・MS-11: wait の上限時間。
+    /// AISNAP-18・TASK-129・MS-11: wait の上限時間。
     #[test]
     fn aisnap18_wait_params_boundaries() {
         let ok = WaitCondition::LoadComplete;

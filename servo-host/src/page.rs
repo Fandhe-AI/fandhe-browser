@@ -10,7 +10,7 @@
 //! 操作モード（`--interactive`。TASK-122・設計 §14）では、DOM の取得（`dom_snapshot`）も同じ経路で行い
 //! （直列化のスクリプトと結果の解釈は `dom`）、ページ識別子（起動ごとの `session` と文書番号 `doc_seq`）を持つ。
 //! `doc_seq` は `load`・URL 変更の通知・新しい文書の読み込みの開始で上げる（#1582 の判断 A）。
-//! 操作（`act`）も同じ現在ページの上で行う（TASK-126。スクリプトは `act`、クリックの判定は
+//! 操作（`act`）も同じ現在ページの上で行う（TASK-126・MS-11。スクリプトは `act`、クリックの判定は
 //! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4）。`wait` はまだ実装せず capabilities に載せない（`AISNAP-18`・TASK-129・MS-11。#1652・#1653）。
 //!
 //! 待機の方針（PoC-13 の失敗の再発防止）: 条件は「`LoadStatus::Complete` かつ受信フレーム数が 1 以上」。
@@ -390,7 +390,7 @@ struct Snapshot {
 }
 
 /// `act` の対象の要素 ID。最新の取得の識別子が `id` で、取得した文書の番号が現在の番号 `doc_seq` のときだけ返す
-/// （取得の後に遷移・URL の変更があった取得の要素へは、現在のページ識別子と組んでも操作を届けない。SEC-5・#1609）。
+/// （取得の後に遷移・URL の変更があった取得の要素へは、現在のページ識別子と組んでも操作を届けない。SEC-5・TASK-126・MS-11・#1609）。
 fn snapshot_element<'a>(
     latest: Option<&'a Snapshot>,
     id: &str,
@@ -991,7 +991,7 @@ impl ServoHandler {
 mod tests {
     use super::*;
 
-    /// SEC-5・#1609: `act` は最新の取得の識別子と、取得した文書の番号の両方が合うときだけ要素を返す（識別子が合っても、
+    /// SEC-5・TASK-126・MS-11・#1609: `act` は最新の取得の識別子と、取得した文書の番号の両方が合うときだけ要素を返す（識別子が合っても、
     /// 取得の後に番号が進んでいれば返さない）。
     #[test]
     fn sec5_snapshot_element_requires_snapshot_doc_seq() {

@@ -464,7 +464,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.1 範囲と起動
 
-- 追加するメソッドは `dom_snapshot`（TASK-122）・`act`・`wait`（TASK-126）の 3 つ。いまのホストは `wait` を実装せず capabilities に載せない（§14.5。#1653）。撮影の範囲（`RENDER-9`・TASK-134）と画面サイズ（`RENDER-8`・TASK-133）は含めない
+- 追加するメソッドは `dom_snapshot`（TASK-122・MS-10）・`act`・`wait`（TASK-126・MS-11）の 3 つ。いまのホストは `wait` を実装せず capabilities に載せない（§14.5。#1653）。撮影の範囲（`RENDER-9`・TASK-134・MS-12）と画面サイズ（`RENDER-8`・TASK-133）は含めない
 - プロトコルの版（`v`）は 1 のまま。追加のメソッドは `hello` の `capabilities` で知らせ、載せていないホストは `unsupported` を返す（§2.2 と同じ）
 - ホストは固定の起動引数 `--interactive` のときだけ操作モードのメソッドを `capabilities` に載せて受け付け、`hello` の `limits` に §14.6 の項目を足す（fixture `hello-interactive-ok` は `wait` を実装したホストの hello。いまのホストは `dom_snapshot`・`act` だけを載せ、いまのホストの hello は fixture `hello-interactive-current` で、servo-host の単体テストが実ハンドラの hello と比べる。§14.5）。`--interactive` は egress の引数（`--egress-proxy-port`・`--egress-relay-uds`。§2.6）と一緒のときだけ受け付け、単独なら起動を拒否する（fail-closed）
 - 本体は、いま動いているホストの実際の隔離状態が `Isolated` で、`allow_private_network_access = false` のときだけ `--interactive` を付けて起動する（確定条件 7・`AISNAP-16`）。ホスト側の上の条件は本体の検査の重ねで、隔離の成立を証明するものではない。内部アドレスへの接続は egress プロキシが止める（TASK-120 の前提）

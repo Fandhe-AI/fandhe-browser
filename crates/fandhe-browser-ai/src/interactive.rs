@@ -282,7 +282,7 @@ mod tests {
         build_interactive_document(snap).unwrap()
     }
 
-    /// `AISNAP-20`・`AISNAP-18`・MS-11: 描画ゲートの中で別の世代に変わっていた取得（`Stale`）は同期の `Stale`
+    /// `AISNAP-20`・`AISNAP-18`・TASK-129・MS-11: 描画ゲートの中で別の世代に変わっていた取得（`Stale`）は同期の `Stale`
     /// （失敗の `Failed` にしない。`wait_failed`・`act_failed` と区別する）。
     #[test]
     fn aisnap20_render_stale_is_sync_stale() {

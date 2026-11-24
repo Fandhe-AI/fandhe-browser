@@ -51,7 +51,7 @@ impl WaitOk {
     }
 }
 
-/// `POST /ai/wait` の失敗（`AISNAP-18`・`AISNAP-21`・MS-11）。[`Self::status_and_code`] が HTTP へ写す。
+/// `POST /ai/wait` の失敗（`AISNAP-18`・`AISNAP-21`・TASK-129・MS-11）。[`Self::status_and_code`] が HTTP へ写す。
 /// `Display` は固定の英文で、条件の文字列を含めない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -218,7 +218,7 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
 mod tests {
     use super::*;
 
-    /// `AISNAP-18`・MS-11: 本文の検査。条件は `type` で選び（いまは `load_complete` だけ）、上限時間は 1〜60,000 ms で必須。
+    /// `AISNAP-18`・TASK-129・MS-11: 本文の検査。条件は `type` で選び（いまは `load_complete` だけ）、上限時間は 1〜60,000 ms で必須。
     #[test]
     fn aisnap18_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
@@ -257,7 +257,7 @@ mod tests {
         );
     }
 
-    /// `AISNAP-18`・`AISNAP-21`・MS-11: 写像の表（`timeout`・状態は 409、`invalid_params` 400、失敗は 502）。
+    /// `AISNAP-18`・`AISNAP-21`・TASK-129・MS-11: 写像の表（`timeout`・状態は 409、`invalid_params` 400、失敗は 502）。
     #[test]
     fn aisnap18_status_table() {
         use WaitError::*;

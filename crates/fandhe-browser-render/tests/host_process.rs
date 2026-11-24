@@ -993,7 +993,7 @@ fn wait_load(h: &HostProcess) -> Request {
     Request::Wait(WaitParams::new(int_page(h), WaitCondition::LoadComplete, 1000).unwrap())
 }
 
-/// TASK-123: 操作モードのページへ dom_snapshot・act を送る。ホストが dom_snapshot に timeout を
+/// TASK-123・MS-10: 操作モードのページへ dom_snapshot・act を送る。ホストが dom_snapshot に timeout を
 /// 返したらホストを破棄して `SessionLost`。以後は読み直さず（ホストも起動しない）`SessionLost` を返し、
 /// 新しい `load` で戻る（`AISNAP-17`・`AISNAP-21`・確定条件 3）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]

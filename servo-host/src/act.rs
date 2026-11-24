@@ -1,4 +1,4 @@
-//! 操作モードの `act` で評価する固定のスクリプトと、結果の解釈（TASK-126・`RENDER-10`。
+//! 操作モードの `act` で評価する固定のスクリプトと、結果の解釈（TASK-126・MS-11・`RENDER-10`。
 //! 設計 `docs/design/servo-host-design.md` §14.4）。
 //!
 //! 役割: `page` の `ServoHandler` が、要素の照合・`select` の選択肢の引き当てを
