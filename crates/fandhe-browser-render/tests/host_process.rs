@@ -1132,6 +1132,24 @@ fn t_interactive_hang_destroys_host() {
     assert_eq!(h.pid(), None);
 }
 
+/// TASK-129・`AISNAP-18`・`AISNAP-21`: `wait` に応答しないホストは、要求の上限時間 + 猶予でホストを破棄して
+/// `SessionLost`（ホストの `timeout` 応答と違い、ホストを保たない）。後続の要求も同じページへは送らない。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_wait_hang_destroys_host() {
+    let timeouts = base_timeouts().with_interactive_grace(Duration::from_millis(100));
+    let Some((_root, mut h)) = interactive_host("int-hangw", "int-hang-wait", timeouts) else {
+        return;
+    };
+    h.load(&page(), 1).expect("load");
+    let started = Instant::now();
+    let got = h.call_interactive(wait_load(&h));
+    assert!(matches!(got, Err(HostProcessError::SessionLost)), "{got:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(h.pid(), None);
+    let got = h.call_interactive(Request::DomSnapshot);
+    assert!(matches!(got, Err(HostProcessError::SessionLost)), "{got:?}");
+}
+
 /// TASK-123: hello が操作モードのメソッドを載せないホスト（版の不一致など）は使わない。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_requires_host_support() {
@@ -1396,16 +1414,20 @@ fn t_renderer_interactive_wait() {
         )
         .unwrap()
     };
-    let Some((_root, r)) = interactive_renderer("rwait-ok", "ok") else {
-        return;
-    };
-    assert!(matches!(
-        r.wait(&request()),
-        Err(RenderError::NotInteractive)
-    ));
-    r.load_interactive(&PageRef::new("https://example.com/a"))
-        .expect("load_interactive");
-    assert_eq!(r.wait(&request()).expect("wait").page().doc_seq(), 1);
+    // 同じシナリオ（`ok`）を後でも使う。Linux の作業ディレクトリはシナリオ名で決まるため、ここでホストと `Root` を
+    // 破棄してから次へ進む（動作中のホストのリレーソケットを消さない）。
+    {
+        let Some((_root, r)) = interactive_renderer("rwait-ok", "ok") else {
+            return;
+        };
+        assert!(matches!(
+            r.wait(&request()),
+            Err(RenderError::NotInteractive)
+        ));
+        r.load_interactive(&PageRef::new("https://example.com/a"))
+            .expect("load_interactive");
+        assert_eq!(r.wait(&request()).expect("wait").page().doc_seq(), 1);
+    }
     // ホストがページを失った（`not_loaded`）ら、最初の失敗で `SessionLost`（`AISNAP-21`）。
     let Some((_root, r)) = interactive_renderer("rwait-nl", "iw-not_loaded") else {
         return;
@@ -1643,6 +1665,10 @@ fn main() {
         tests.push((
             "interactive_hang_destroys_host",
             t_interactive_hang_destroys_host,
+        ));
+        tests.push((
+            "interactive_wait_hang_destroys_host",
+            t_interactive_wait_hang_destroys_host,
         ));
         tests.push((
             "interactive_host_died_between_calls",

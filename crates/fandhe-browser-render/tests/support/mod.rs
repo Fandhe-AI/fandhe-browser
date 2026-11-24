@@ -337,7 +337,9 @@ pub fn fake_host() -> ! {
                 send_error(&mut stdout, id, "timeout");
                 continue;
             }
-            ("int-hang-dom", "dom_snapshot") => std::thread::sleep(Duration::from_secs(60)),
+            ("int-hang-dom", "dom_snapshot") | ("int-hang-wait", "wait") => {
+                std::thread::sleep(Duration::from_secs(60))
+            }
             // `wait` に指定の kind のエラーを返す（`iw-<kind>`。TASK-129）。
             (sc, "wait") if sc.starts_with("iw-") => {
                 send_error(&mut stdout, id, &sc["iw-".len()..]);
