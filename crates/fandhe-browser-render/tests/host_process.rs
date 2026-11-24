@@ -1110,6 +1110,39 @@ fn t_interactive_wait_is_not_sent() {
     h.shutdown();
 }
 
+/// TASK-129: `hello` に申告のないメソッド（ここでは `act`）は送らずに `MethodUnsupported`。偽ホストは届けば終わる。
+/// ホストとページは保ち、続けて使える。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_unadvertised_method_is_unsupported() {
+    let Some((_root, mut h)) = interactive_host("int-na", "int-no-act", base_timeouts()) else {
+        return;
+    };
+    h.load(&page(), 1).expect("load");
+    assert!(
+        h.hello()
+            .is_some_and(|x| !x.capabilities.iter().any(|c| c == "act")),
+        "fake host does not advertise act"
+    );
+    let pid = h.pid();
+    let got = h.call_interactive(click(&h));
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), pid, "host must be kept");
+    match h.call_interactive(Request::DomSnapshot) {
+        Ok(MethodResult::DomSnapshot(d)) => {
+            assert_eq!(
+                (d.element_count(), d.snapshot(), d.url()),
+                (1, "s1", "https://example.com/")
+            );
+            assert_eq!(d.page().doc_seq(), 1);
+        }
+        other => panic!("dom_snapshot: {other:?}"),
+    }
+    h.shutdown();
+}
+
 /// TASK-123: 応答しない dom_snapshot は本体の期限（30 秒 + 5 秒。ここでは短縮値）でホストを破棄し、
 /// `SessionLost` を返す（`timeout` は返さない。確定条件 6）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1527,6 +1560,10 @@ fn main() {
         tests.push((
             "interactive_wait_is_not_sent",
             t_interactive_wait_is_not_sent,
+        ));
+        tests.push((
+            "interactive_unadvertised_method_is_unsupported",
+            t_interactive_unadvertised_method_is_unsupported,
         ));
         tests.push((
             "interactive_hang_destroys_host",
