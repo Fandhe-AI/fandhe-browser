@@ -268,8 +268,6 @@ impl CurrentPage {
     ///
     /// エラー詳細（メッセージ・スタック）はセレクタ等を含みうるため捨てる。呼び出しごとに新しい
     /// スロットを使い、期限後に届いたコールバックは捨てられたスロットへ書くだけで実害はない。
-    /// イベントループの処理で結果が届いたら休止せずに返す（呼び出し元が届いた直後の時刻で期限を判定できるように。
-    /// `wait` の期限の契約。設計 §14.5・`AISNAP-18`）。休止は残り時間までに切り詰める。
     fn evaluate(
         &self,
         engine: &Engine,
@@ -278,22 +276,16 @@ impl CurrentPage {
     ) -> Result<JSValue, PageError> {
         let slot: Rc<Cell<Option<Result<JSValue, JavaScriptEvaluationError>>>> =
             Rc::new(Cell::new(None));
-        let arrived = Rc::new(Cell::new(false));
         let writer = slot.clone();
-        let flag = arrived.clone();
-        self.webview.evaluate_javascript(script, move |r| {
-            writer.set(Some(r));
-            flag.set(true);
-        });
+        self.webview
+            .evaluate_javascript(script, move |r| writer.set(Some(r)));
         let result = wait_until(
             deadline,
             || slot.take(),
             || self.delegate.crashed.get(),
             || {
                 engine.servo().spin_event_loop();
-                if !arrived.get() {
-                    std::thread::sleep(rest(deadline));
-                }
+                std::thread::sleep(POLL_INTERVAL);
             },
         )?;
         result.map_err(|e| match e {
