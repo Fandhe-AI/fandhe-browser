@@ -107,7 +107,7 @@ fandhe-browser screenshot https://example.com example.png
 - Servo のフルビルドのため時間とディスクを多く使います（CI の macOS release ビルドで約 24 分）
 - Linux の前提（apt・clang・`LIBCLANG_PATH`）と詳細は `servo-host/README.md` を参照してください
 - 外部サイトを描画するなら、設定ファイルに `[rendering]` の `egress_isolation = "required"` を書き、絶対パスを `FANDHE_BROWSER_CONFIG` で渡すことを勧めます。既定の `best-effort` は隔離できないと警告だけ出して動きます
-- 同梱の Servo は LTS ではない月次版 `=0.8.0` で、セキュリティ修正が戻りません（#1300）。信頼できないページの描画には注意してください
+- 同梱の Servo は LTS ではない月次版 `=0.8.0` で、セキュリティ修正が戻りません（TASK-38・#1300）。信頼できないページの描画には注意してください
 
 ## クイックスタート
 
