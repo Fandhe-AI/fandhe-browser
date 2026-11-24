@@ -11,9 +11,10 @@
 //!   （ai は cdp に依存しない）。core へ移すのは別 issue
 //! - ホストが主フレームの `navigator.webdriver` の確認で断った場合（SEC-5・#1609）は、`interactive_unavailable`
 //!   （409）で返し、message で区別する
-//! - 操作モードは、設定（テストの入口 `allow_interactive_for_tests`。設定キーは TASK-131）で許されていて、
+//! - 操作モードは、設定（`[rendering] interactive`。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）で許されていて、
 //!   ホストの実際の隔離状態が `Isolated` で、内部アドレスを許さない設定のときだけ始める。満たさなければ
-//!   `interactive_unavailable` で、静的モードへ黙って落とさない
+//!   `interactive_unavailable` で、静的モードへ黙って落とさない。描画ホストが未設定（描画層が無効）のときは、設定で
+//!   許されていても 409 `rendering_disabled` で、`interactive_unavailable` とは区別する
 //!
 //! # 既知の制約（TASK-130 へ引き継ぐ）
 //!

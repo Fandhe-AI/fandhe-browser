@@ -26,8 +26,8 @@
 //! - `POST /ai/navigate`（TASK-127・`AISNAP-16`）は操作モードだけ。`mode` の省略・`static` は 501
 //!   `not_implemented`（2026-11-19 のオーナー判断）。本文の検査と失敗の写像は [`crate::navigate`]。前段の検査は
 //!   register と同じ（Host → `Origin` 付きは 403 → `Content-Type` が JSON でなければ 415）。成功は
-//!   `{"ok": true, "url", "generation", "mode": "interactive"}`。操作モードへ入れるのはテストの入口
-//!   （`allow_interactive_for_tests`）だけで、設定キーは TASK-131
+//!   `{"ok": true, "url", "generation", "mode": "interactive"}`。操作モードへ入れるのは設定キー
+//!   `[rendering] interactive = true` のときだけ（`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）
 //! - 同期の失敗のうち、ホストの `navigator.webdriver` の確認の失敗（SEC-5・#1609）は `interactive_unavailable`
 //!   （409）で返す（2026-11-19 のオーナー判断）
 //! - 未ナビゲート時は 409 と `{"code":"no_navigation","message":...}` を返す（成功を装わない。

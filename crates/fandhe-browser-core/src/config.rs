@@ -15,7 +15,8 @@
 //! 読めるのは `[profile]`（保存先 `root`・分離強度 `isolation`。TASK-91（91.1）・
 //! Issue #214）、`[js]`（`engine`。TASK-91（91.2）・Issue #215）、`[rendering]`
 //! （`enabled`。TASK-91（91.3）・Issue #216。`egress_isolation` は Servo ホストの egress 隔離の
-//! 要求水準 `best-effort`（既定）/ `required`。`RENDER-3`・TASK-38・#1436）。リポジトリ直下の
+//! 要求水準 `best-effort`（既定）/ `required`。`RENDER-3`・TASK-38・#1436。`interactive` は操作モードを許すか
+//! 〔既定 `false`〕。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11・#1620）。リポジトリ直下の
 //! `fandhe-browser.toml` は全セクションを説明した設定サンプルである。
 //!
 //! トップレベル・各セクションとも未知キーを `deny_unknown_fields` で拒否する
@@ -371,6 +372,7 @@ impl Config {
 pub struct RenderingConfig {
     enabled: bool,
     egress_isolation: EgressIsolationMode,
+    interactive: bool,
 }
 
 impl RenderingConfig {
@@ -383,6 +385,13 @@ impl RenderingConfig {
     /// [`EgressIsolationMode::BestEffort`]。`RENDER-3`・TASK-38・#1436）。
     pub fn egress_isolation(&self) -> EgressIsolationMode {
         self.egress_isolation
+    }
+
+    /// 操作モード（`POST /ai/navigate` の `mode: "interactive"`）を許すか（`[rendering] interactive`。既定 `false`。
+    /// `AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）。`false` なら操作モードは `interactive_unavailable` で、`true` でも
+    /// 入るのは `mode` を明示したときだけ。cli の起動が `AppState::with_interactive` へ渡す。`enabled` とは独立。
+    pub fn interactive(&self) -> bool {
+        self.interactive
     }
 }
 
@@ -437,9 +446,13 @@ const RENDERING_COMPILED: bool = false;
 /// （モジュール doc「`[rendering] enabled` の解決規則」）。
 /// `compiled` を引数にして、同梱時の分岐も単体テストできるようにしている。
 fn resolve_rendering(raw: Option<RawRendering>, compiled: bool) -> Result<RenderingConfig> {
-    let (enabled, egress) = match raw {
-        Some(r) => (r.enabled.unwrap_or(false), r.egress_isolation),
-        None => (false, None),
+    let (enabled, egress, interactive) = match raw {
+        Some(r) => (
+            r.enabled.unwrap_or(false),
+            r.egress_isolation,
+            r.interactive.unwrap_or(false),
+        ),
+        None => (false, None, false),
     };
     if enabled && !compiled {
         return Err(Error::from(ConfigError::RenderingNotCompiled));
@@ -451,6 +464,7 @@ fn resolve_rendering(raw: Option<RawRendering>, compiled: bool) -> Result<Render
     Ok(RenderingConfig {
         enabled,
         egress_isolation,
+        interactive,
     })
 }
 
@@ -919,6 +933,7 @@ struct RawConfig {
 struct RawRendering {
     enabled: Option<bool>,
     egress_isolation: Option<String>,
+    interactive: Option<bool>,
 }
 
 /// `[js]` セクションの生 TOML 構造（非公開）。
@@ -1522,6 +1537,7 @@ mod tests {
         let raw = Some(RawRendering {
             enabled: Some(true),
             egress_isolation: None,
+            interactive: None,
         });
         let config = resolve_rendering(raw, true).expect("同梱なら受理");
         assert!(config.enabled());
@@ -1554,18 +1570,26 @@ mod tests {
         assert_eq!(EgressIsolationMode::BestEffort.as_str(), "best-effort");
     }
 
-    /// TASK-124・AISNAP-16: 操作モードの設定キー `[rendering] interactive` は TASK-131 まで受理せず、
-    /// 書かれていたら起動エラー（既存の未知キーの扱いと同じ）。
+    /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11: `[rendering] interactive` は省略・`false` で許さず、`true` で許す。
+    /// 型違いは構文エラー（黙って無視しない）。
     #[test]
-    fn aisnap16_interactive_key_is_rejected_until_task131() {
-        for input in [
-            "[rendering]\ninteractive = true\n",
-            "[rendering]\ninteractive = false\n",
+    fn aisnap16_interactive_key_defaults_to_false() {
+        for input in ["", "[rendering]\n", "[rendering]\ninteractive = false\n"] {
+            let config = Config::from_toml_str(input).expect("読める");
+            assert!(!config.rendering().interactive(), "{input:?}");
+            assert_eq!(config, Config::default(), "{input:?}");
+        }
+        let config = Config::from_toml_str("[rendering]\ninteractive = true\n").expect("true");
+        assert!(config.rendering().interactive());
+        assert!(!config.rendering().enabled(), "independent of enabled");
+        for bad in [
+            "[rendering]\ninteractive = \"true\"\n",
+            "[rendering]\ninteractive = 1\n",
         ] {
-            let err = Config::from_toml_str(input).expect_err("interactive は未受理");
+            let err = Config::from_toml_str(bad).expect_err("型違いは拒否");
             assert!(
                 matches!(err, Error::Config(ConfigError::Syntax { .. })),
-                "{input}: {err:?}"
+                "{bad}: {err:?}"
             );
         }
     }

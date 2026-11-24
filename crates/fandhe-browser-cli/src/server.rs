@@ -42,7 +42,7 @@ use fandhe_backend_core::server::{BoundServer, Server};
 use fandhe_backend_routes::{Router, RouterMergeError};
 use fandhe_browser_cdp::{CdpState, WsConfigError, endpoints};
 use fandhe_browser_core::render::Renderer;
-use fandhe_browser_core::{AppState, PageScriptHandle, ScriptContextHandle};
+use fandhe_browser_core::{AppState, Config, PageScriptHandle, ScriptContextHandle};
 use fandhe_browser_profile::{ProfileError, ProfileStore};
 use fandhe_browser_render::host_process::{EgressIsolationUnavailable, HostProcessError};
 
@@ -203,12 +203,13 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
         PageScriptHandle::disabled(),
         ScriptContextHandle::disabled(),
         Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+        false,
     )
 }
 
 /// [`open_app_state`] に、ページスクリプト実行アクターのハンドルを渡す版（TASK-112・`JS-1`・`JS-4`）。
 ///
-/// ハンドルは `main` が設定 `[js] execute_page_scripts` から構築する（無効なら無効ハンドル）。
+/// ハンドルは [`open_app_state_from_config`] が設定 `[js] execute_page_scripts` から構築する（無効なら無効ハンドル）。
 /// `AppState` → `CdpState::app_state()` 経由で cdp の `Page.navigate` 経路から到達できる
 /// （cdp の `navigate_gated` へ接続済み。TASK-112・#785）。ハンドルを渡してもスレッドは起動しない（遅延起動）。
 ///
@@ -219,18 +220,43 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
 ///
 /// `renderer` は `main` が `render_host` で選んだ描画実装（ホスト解決時のみ `HostRenderer`、
 /// 未設定なら無効レンダラー。TASK-38.7・#236・`RENDER-3`）。
+///
+/// `interactive` は設定キー `[rendering] interactive`（操作モードを許すか。既定 false。`AISNAP-16`・`AISNAP-21`・
+/// TASK-131・MS-11）。
 pub(crate) fn open_app_state_with(
     store: &dyn ProfileStore,
     page_scripts: PageScriptHandle,
     script_contexts: ScriptContextHandle,
     renderer: Arc<dyn Renderer>,
+    interactive: bool,
 ) -> Result<Arc<AppState>, StartupError> {
     let profile = store.open_or_create().map_err(StartupError::Profile)?;
     Ok(Arc::new(
         AppState::new(Arc::new(profile), renderer)
             .with_page_scripts(page_scripts)
-            .with_script_contexts(script_contexts),
+            .with_script_contexts(script_contexts)
+            .with_interactive(interactive),
     ))
+}
+
+/// 起動時の設定 `config` から [`open_app_state_with`] の引数を組み立てて開く（本番の起動経路。`run` から呼ばれる）。
+///
+/// ページスクリプト実行アクターのハンドルは `[js] execute_page_scripts` から（TASK-112・`JS-1`・`JS-4`）、
+/// 評価コンテキストは同じ `[js] engine` の解決結果から（TASK-44.9・#1220・`CDP-2`）、操作モードの許可は
+/// `[rendering] interactive` から作る（`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）。構築だけではスレッドも子プロセスも作らない
+/// （遅延起動。`PERF-7`）。
+pub(crate) fn open_app_state_from_config(
+    store: &dyn ProfileStore,
+    config: &Config,
+    renderer: Arc<dyn Renderer>,
+) -> Result<Arc<AppState>, StartupError> {
+    open_app_state_with(
+        store,
+        crate::page_scripts::handle_from_config(config.js()),
+        ScriptContextHandle::new(config.js()),
+        renderer,
+        config.rendering().interactive(),
+    )
 }
 
 /// loopback 以外（`0.0.0.0`・`::`・LAN アドレス）を bind 前に拒否する。
@@ -287,11 +313,10 @@ pub(crate) async fn run(
     store: &dyn ProfileStore,
     addr: SocketAddr,
     extra: Vec<RouterFactory>,
-    page_scripts: PageScriptHandle,
-    script_contexts: ScriptContextHandle,
+    config: &Config,
     renderer: Arc<dyn Renderer>,
 ) -> Result<(), StartupError> {
-    let app = open_app_state_with(store, page_scripts, script_contexts, renderer)?;
+    let app = open_app_state_from_config(store, config, renderer)?;
     let (bound, cdp) = bind(&app, addr, extra).await?;
     let local = bound.local_addr().map_err(StartupError::Bind)?;
     eprintln!("{}", listening_line(local, cdp.browser_id().as_str()));
@@ -584,6 +609,7 @@ pub(crate) mod tests {
                 handle,
                 ScriptContextHandle::disabled(),
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+                false,
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -611,6 +637,7 @@ pub(crate) mod tests {
                 PageScriptHandle::disabled(),
                 handle,
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+                false,
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -1016,6 +1043,135 @@ pub(crate) mod tests {
                 .expect("conflict");
             assert!(matches!(err, StartupError::RouteConflict(_)));
         }
+
+        /// `load_interactive` が呼ばれた回数を数え、`SessionLost` を返す偽の描画層（許可の結合テスト用）。
+        #[derive(Default)]
+        struct CountingRenderer {
+            loads: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Renderer for CountingRenderer {
+            fn capture_screenshot(
+                &self,
+                _: &fandhe_browser_core::render::ScreenshotOptions,
+            ) -> Result<
+                fandhe_browser_core::render::Screenshot,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn element_visibility(
+                &self,
+                _: &fandhe_browser_core::render::ElementRef,
+            ) -> Result<
+                fandhe_browser_core::render::ElementVisibility,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn bounding_box(
+                &self,
+                _: &fandhe_browser_core::render::ElementRef,
+            ) -> Result<
+                fandhe_browser_core::render::BoundingBox,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn load_interactive(
+                &self,
+                _: &fandhe_browser_core::render::PageRef,
+            ) -> Result<
+                fandhe_browser_core::render::InteractivePageLoad,
+                fandhe_browser_core::render::RenderError,
+            > {
+                self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(fandhe_browser_core::render::RenderError::SessionLost)
+            }
+        }
+
+        /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11 の結合テスト: 設定から本番と同じ
+        /// [`open_app_state_from_config`] と合成ルーターで立てた本体へ `POST /ai/navigate`（`mode: "interactive"`）を
+        /// 送る。省略・`false` は 409 `interactive_unavailable` で描画層を呼ばず、`true` は描画層まで届く
+        /// （偽の描画層の `SessionLost` が 409 `session_lost` として返る）。
+        #[tokio::test]
+        async fn aisnap16_config_gates_interactive_navigate_over_http() {
+            for (toml, want_code, want_loads) in [
+                ("", "interactive_unavailable", 0),
+                (
+                    "[rendering]\ninteractive = false\n",
+                    "interactive_unavailable",
+                    0,
+                ),
+                ("[rendering]\ninteractive = true\n", "session_lost", 1),
+            ] {
+                let config = Config::from_toml_str(toml).unwrap();
+                let dir = TempDir::new();
+                let renderer = Arc::new(CountingRenderer::default());
+                let app = open_app_state_from_config(
+                    &FixedStore(dir.path.clone()),
+                    &config,
+                    Arc::clone(&renderer) as Arc<dyn Renderer>,
+                )
+                .unwrap();
+                let (bound, _cdp) = bind(
+                    &app,
+                    "127.0.0.1:0".parse().unwrap(),
+                    default_router_factories(),
+                )
+                .await
+                .unwrap();
+                let addr = bound.local_addr().unwrap();
+                tokio::spawn(bound.run());
+
+                let body = r#"{"url":"https://a.example/","mode":"interactive"}"#;
+                let (status, _, resp) = blocking(move || {
+                    http(
+                        addr,
+                        format!(
+                            "POST /ai/navigate HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                             Content-Type: application/json\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            addr.port(),
+                            body.len()
+                        ),
+                    )
+                })
+                .await;
+                let v: Value = serde_json::from_str(&resp).unwrap();
+                assert_eq!(
+                    (status, v["code"].as_str()),
+                    (409, Some(want_code)),
+                    "{toml:?}"
+                );
+                assert_eq!(
+                    renderer.loads.load(std::sync::atomic::Ordering::SeqCst),
+                    want_loads,
+                    "{toml:?}"
+                );
+            }
+        }
+    }
+
+    /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11: 設定キー `[rendering] interactive` の値が、本番の `run` と同じ
+    /// [`open_app_state_from_config`] を通って共通状態の操作モードの許可になる（省略・`false` は許さない）。
+    #[test]
+    fn aisnap16_interactive_permission_follows_config() {
+        for (toml, want) in [
+            ("", false),
+            ("[rendering]\ninteractive = false\n", false),
+            ("[rendering]\ninteractive = true\n", true),
+        ] {
+            let config = fandhe_browser_core::Config::from_toml_str(toml).unwrap();
+            let dir = support::TempDir::new();
+            let app = open_app_state_from_config(
+                &support::FixedStore(dir.path.clone()),
+                &config,
+                Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+            )
+            .unwrap();
+            assert_eq!(app.interactive_allowed(), want, "{toml:?}");
+        }
     }
 
     /// SEC-4・TASK-127 の受け入れ条件: `bind` は loopback 以外のアドレスを bind の前に拒否する（`/ai/navigate`
@@ -1034,8 +1190,8 @@ pub(crate) mod tests {
     }
 
     /// 定例の撮影用の内部の入口（TASK-127・#1616。2026-11-19 のオーナー判断で、cli の `#[ignore]` テストにした。
-    /// 配布するバイナリと通常のビルドには入らない〔ソースは crate にテストコードとして含まれる〕。操作モードの
-    /// 設定キーは TASK-131 まで受理しない）。
+    /// 配布するバイナリと通常のビルドには入らない〔ソースは crate にテストコードとして含まれる〕。設定ファイルを
+    /// 読まずに操作モードを許す）。
     ///
     /// 実ホスト（`FANDHE_BROWSER_RENDER_HOST`）を egress 隔離つき（`required`）でつなぎ、操作モードを許した
     /// 本体を loopback に立てて、止められるまで待つ。bind 先は `127.0.0.1` 固定で、ポートは
