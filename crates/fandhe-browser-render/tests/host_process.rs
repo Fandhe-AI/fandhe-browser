@@ -1449,6 +1449,22 @@ fn t_renderer_interactive_wait() {
     assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
     let got = r.dom_snapshot();
     assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
+    // 同じセッションで要求より古い文書番号の応答も契約違反（偽ホストは読み込み回数 1 を文書番号で返す）。
+    let Some((_root, r)) = interactive_renderer("rwait-seq", "ok") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let ahead = WaitRequest::new(
+        InteractivePageId::new("0123456789abcdef0123456789abcdef", 2).unwrap(),
+        WaitCondition::LoadComplete,
+        1000,
+    )
+    .unwrap();
+    let got = r.wait(&ahead);
+    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
+    let got = r.dom_snapshot();
+    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
 }
 
 /// TASK-127: 隔離が成立しない設定では、操作モードのホストを起動せず `InteractiveUnavailable`
