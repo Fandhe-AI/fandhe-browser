@@ -914,10 +914,7 @@ impl HostProcess {
         ) {
             return Err(HostProcessError::InvalidRequest);
         }
-        self.ensure_interactive_session()?;
-        if self.loaded.as_ref().map(|l| l.host_generation) != Some(self.host_generation) {
-            return Err(HostProcessError::SessionLost);
-        }
+        self.ensure_loaded_session()?;
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase) {
             // `wait` の成功応答のページが要求に続かない（別セッション・古い文書）のは契約違反。ほかの応答の不正と同じく
@@ -940,6 +937,28 @@ impl HostProcess {
             // exchange は失敗時にホストを破棄済み。
             Err(_) => Err(HostProcessError::SessionLost),
         }
+    }
+
+    /// 操作モードのページを保つホストが生きていることを確かめてから、そのホストが `method` を `hello` の
+    /// `capabilities` に載せたかを返す（TASK-129。載せないメソッドを要求の上限の検査より先に断るため）。
+    /// ホストが居ない・合間に死んでいた・ページを読み込んだホストでなければ [`HostProcessError::SessionLost`]。
+    pub fn interactive_supports(&mut self, method: Method) -> Result<bool, HostProcessError> {
+        if !self.config.interactive {
+            return Err(HostProcessError::NotInteractive);
+        }
+        self.ensure_loaded_session()?;
+        Ok(self
+            .hello()
+            .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str())))
+    }
+
+    /// 操作モードで、ページを読み込んだホストが生きていることを確かめる。そうでなければ `SessionLost`。
+    fn ensure_loaded_session(&mut self) -> Result<(), HostProcessError> {
+        self.ensure_interactive_session()?;
+        if self.loaded.as_ref().map(|l| l.host_generation) != Some(self.host_generation) {
+            return Err(HostProcessError::SessionLost);
+        }
+        Ok(())
     }
 
     /// 操作モードで、ページを保つホストが生きていることを確かめる。居ない・合間に死んでいたら

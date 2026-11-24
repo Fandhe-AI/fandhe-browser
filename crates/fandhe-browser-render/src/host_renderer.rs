@@ -461,12 +461,12 @@ impl Renderer for HostRenderer {
         if !inner.interactive_loaded {
             return Err(RenderError::NotInteractive);
         }
-        // `wait` を申告しないホスト（いまの実ホスト。#1653）へは送らない。要求の上限の検査より先に断り、未対応と引数の
-        // 誤りを分ける。`hello` が無ければ（ホストが居ない）`call_interactive` が `SessionLost` を返す。
-        if inner
+        // `wait` を申告しないホスト（いまの実ホスト。#1653）へは送らない。ホストの生存を確かめてから（居なければ
+        // `SessionLost`。`AISNAP-21`）、要求の上限の検査より先に断り、未対応と引数の誤りを分ける。
+        if !inner
             .interactive
-            .hello()
-            .is_some_and(|h| !h.capabilities.iter().any(|c| c == Method::Wait.as_str()))
+            .interactive_supports(Method::Wait)
+            .map_err(map_host_error)?
         {
             return Err(RenderError::Unsupported);
         }

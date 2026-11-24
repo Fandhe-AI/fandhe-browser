@@ -1447,6 +1447,45 @@ fn t_renderer_interactive_wait() {
         .expect("load_interactive");
     let got = r.wait(&request());
     assert!(matches!(got, Err(RenderError::Unsupported)), "{got:?}");
+    // `wait` を申告しないホストでも、ホストが居なくなっていれば capability より先に `SessionLost`（`AISNAP-21`）。
+    // 偽ホストは `dom_snapshot` の応答の直後に終わる。終了が観測されるまでは `Unsupported` のため、期限つきで待つ。
+    let Some((_root, r)) = interactive_renderer("rwait-nocap-exit", "int-no-wait-exit") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    r.dom_snapshot().expect("dom_snapshot");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let got = loop {
+        match r.wait(&request()) {
+            Err(RenderError::Unsupported) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => break other,
+        }
+    };
+    assert!(matches!(got, Err(RenderError::SessionLost)), "{got:?}");
+    // ホストが申告した上限時間（`wait_timeout_max_ms`）は IPC の hello から読む。申告値ちょうどは送り、超えると送らずに
+    // `InvalidParams`（ホストと確定結果は保つ）。
+    let Some((_root, r)) = interactive_renderer("rwait-max", "int-wait-max") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let with_timeout = |ms| {
+        WaitRequest::new(
+            InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
+            WaitCondition::LoadComplete,
+            ms,
+        )
+        .unwrap()
+    };
+    let got = r.wait(&with_timeout(501));
+    assert!(matches!(got, Err(RenderError::InvalidParams)), "{got:?}");
+    assert_eq!(
+        r.wait(&with_timeout(500)).expect("wait").page().doc_seq(),
+        1
+    );
     // 要求に続かないページの成功応答は契約違反。ホストを破棄して `SessionLost`（以後も同じページへは送らない）。
     let Some((_root, r)) = interactive_renderer("rwait-old", "int-wold") else {
         return;
