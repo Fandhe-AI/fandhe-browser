@@ -65,6 +65,8 @@ struct FakeHost {
     snapshot_error: Mutex<Option<RenderError>>,
     /// 置くと、次の `act` は入ったことを知らせ、解放されるまで止まる（sleep に頼らず実行中を作る）。
     act_gate: Mutex<Option<(SyncSender<()>, Receiver<()>)>>,
+    /// `act_gate` と同じ形で、次の `dom_snapshot` を止める。
+    snapshot_gate: Mutex<Option<(SyncSender<()>, Receiver<()>)>>,
 }
 
 impl FakeHost {
@@ -105,6 +107,11 @@ impl Renderer for FakeHost {
     }
     fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
+        let gate = self.snapshot_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }
         if let Some(e) = self.snapshot_error.lock().unwrap().take() {
             return Err(e);
         }
@@ -591,4 +598,31 @@ async fn aisnap17_resync_before_act_is_pinned_to_the_generation() {
         Err(SyncFailure::Stale)
     );
     assert_eq!(host.snapshots(), fetched);
+}
+
+/// `AISNAP-17`・`AISNAP-20`・TASK-128・MS-11（#1637）: 操作の直前の取り直しがホストにある間に新しい navigate が始まり、
+/// 取り直しが失敗しても、`session_lost` ではなく `stale` で返す（操作は送らない）。
+#[tokio::test]
+async fn aisnap17_act_is_stale_when_navigate_starts_during_resync() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    let g = navigate(&s).await;
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *host.snapshot_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    *host.snapshot_error.lock().unwrap() = Some(RenderError::SessionLost);
+    let running = {
+        let s = Arc::clone(&s);
+        let body = act_body(g, r##""selector":"#go""##, r#"{"type":"click"}"#);
+        std::thread::spawn(move || fandhe_browser_ai::act::act(&s, body.as_bytes()))
+    };
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the re-sync did not reach the host");
+    let _ = s.app().navigation().begin_navigation().unwrap();
+    release_tx.send(()).unwrap();
+    let got = running.join().unwrap();
+    assert_eq!(got.map_err(|e| e.status_and_code()), Err((409, "stale")));
+    assert!(host.acts().is_empty());
 }

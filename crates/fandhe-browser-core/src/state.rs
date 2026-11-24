@@ -1175,9 +1175,12 @@ impl AppState {
             .load_interactive(&self.navigation, generation, page)
     }
 
-    /// 操作モードのページの要素を操作する（TASK-128・`AISNAP-17`・MS-11）。いまの世代で [`Self::act_at`] を呼ぶ。
+    /// 操作モードのページの要素を操作する（TASK-128・`AISNAP-17`）。描画系と同じゲートを通し、撮影などと直列にする
+    /// （操作モードのページは読み直さない）。ページが無ければ [`RenderError::PageNotLoaded`]。世代を固定しないため、
+    /// 確定結果が静的ページに変わっていれば読み込んでから送る。世代を確かめてから操作する呼び出し元（ai の
+    /// `POST /ai/act`）は [`Self::act_at`] を使う。ブロッキングの注意は [`Self::capture_screenshot`] と同じ。
     pub fn act(&self, request: &ActRequest) -> Result<ActOutcome, RenderError> {
-        self.act_at(self.navigation.current_generation(), request)
+        self.render.with_page(&self.navigation, |r| r.act(request))
     }
 
     /// 操作モードのページの要素を、確定結果が `generation` のときだけ操作する（TASK-128・`AISNAP-17`・MS-11・#1637）。

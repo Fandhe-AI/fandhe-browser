@@ -314,13 +314,14 @@ pub fn act(state: &AiState, body: &[u8]) -> Result<ActOk, ActError> {
         });
         // 成否によらず、次の `/ai/snapshot` で取り直させる（途中まで入力されうるため）。
         state.sync_tracker().clear();
-        // `/ai/navigate` は操作の排他を取らず、描画ゲートより前に世代を進める。操作の間に新しい navigate が
-        // 始まっていたら、操作したページはもう最新でないため、ホストの応答によらず `stale` で返す（#1637）。
-        if nav.current_generation() != generation {
-            return Err(ActError::Stale);
-        }
         out
-    })?;
+    });
+    // `/ai/navigate` は操作の排他を取らず、描画ゲートより前に世代を進める。取り直し・解決・操作の間に新しい
+    // navigate が始まっていたら、対象のページはもう最新でないため、成否によらず `stale` で返す（#1637）。
+    if nav.current_generation() != generation {
+        return Err(ActError::Stale);
+    }
+    let result = result?;
     Ok(ActOk {
         generation,
         navigated: result.navigated(),
