@@ -2277,9 +2277,14 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
     let mut sid = 60;
-    poll_shot(&mut h, &mut sid, |i| {
+    let (img, _) = poll_shot(&mut h, &mut sid, |i| {
         i.get_pixel(5, i.height() - 5).0 == [0, 255, 0, 255]
     });
+    assert_eq!(
+        img.get_pixel(5, img.height() - 5).0,
+        [0, 255, 0, 255],
+        "target document must be painted"
+    );
     let clicked = r["result"]["page"]["doc_seq"].as_u64().unwrap();
     for (n, seq) in (clicked..=clicked + 2).enumerate() {
         let mut old = snap.clone();
@@ -2295,6 +2300,15 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         assert_eq!(a["error"]["kind"], "stale", "doc_seq {seq}: {a}");
     }
     let dest = request(&mut h, sid, "dom_snapshot");
+    // 観測したのは遷移先の文書の番号（遷移元が残っていない）。
+    assert!(
+        dest["result"]["html"]
+            .as_str()
+            .unwrap()
+            .contains("background:#0f0"),
+        "{dest}"
+    );
+    assert_eq!(dest["result"]["url"], url("/dest"), "{dest}");
     let cur = dest["result"]["page"]["doc_seq"].as_u64().unwrap();
     assert!(
         (clicked..=clicked + 2).contains(&cur),
