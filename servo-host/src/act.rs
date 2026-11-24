@@ -1,8 +1,8 @@
-//! 操作モードの `act`・`wait` で評価する固定のスクリプトと、結果の解釈（TASK-126・`RENDER-10`・`AISNAP-18`。
-//! 設計 `docs/design/servo-host-design.md` §14.4・§14.5）。
+//! 操作モードの `act` で評価する固定のスクリプトと、結果の解釈（TASK-126・MS-11・`RENDER-10`。
+//! 設計 `docs/design/servo-host-design.md` §14.4）。
 //!
-//! 役割: `page` の `ServoHandler` が、要素の照合・`select` の選択肢の引き当て・待機の条件を
-//! `evaluate_javascript` で調べ、`select` の選択肢を設定するためのスクリプトを作る。値（要素 ID・照合値・`values`・セレクタ・テキスト）は
+//! 役割: `page` の `ServoHandler` が、要素の照合・`select` の選択肢の引き当てを
+//! `evaluate_javascript` で調べ、`select` の選択肢を設定するためのスクリプトを作る。値（要素 ID・照合値・`values`）は
 //! `serde_json` で JSON のリテラルにしてから固定の関数式へ渡し、連結しない（確定条件 8）。スクリプトはページの
 //! グローバルへ書き込まない。ページは prototype や `window.webdriverElement` を書き換えられるため、結果は自己申告
 //! として扱う（照合・フォーカスの確認は、操作してよいかの判定にだけ使う。設計 §14.4）。
@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 use servo::{JSValue, Key};
 
-use crate::server::{ActExpect, WaitCondition};
+use crate::server::ActExpect;
 
 /// 照合の結果（[`expect_script`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,42 +78,6 @@ return 'ok';}})({},{})",
     )
 }
 
-/// 待機の条件を 1 回調べるスクリプト（真偽値を返す。`load_complete` は `page` が読み込みの状態で判定する）。
-pub(crate) fn condition_script(c: &WaitCondition) -> Option<String> {
-    Some(match c {
-        WaitCondition::SelectorPresent(s) => format!(
-            "(function(s){{try{{return document.querySelector(s)!==null;}}catch(e){{return 'invalid';}}}})({})",
-            Value::from(s.as_str())
-        ),
-        WaitCondition::SelectorAbsent(s) => format!(
-            "(function(s){{try{{return document.querySelector(s)===null;}}catch(e){{return 'invalid';}}}})({})",
-            Value::from(s.as_str())
-        ),
-        WaitCondition::TextPresent(t) => format!(
-            "(function(t){{var b=document.body||document.documentElement;return !!b&&String(b.innerText||b.textContent||'').indexOf(t)>=0;}})({})",
-            Value::from(t.as_str())
-        ),
-        WaitCondition::LoadComplete => return None,
-    })
-}
-
-/// 条件スクリプトの結果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConditionOutcome {
-    Met,
-    NotYet,
-    /// セレクタの構文が不正（`invalid_params`）。
-    Invalid,
-}
-
-pub(crate) fn parse_condition(v: &JSValue) -> ConditionOutcome {
-    match v {
-        JSValue::Boolean(true) => ConditionOutcome::Met,
-        JSValue::String(s) if s == "invalid" => ConditionOutcome::Invalid,
-        _ => ConditionOutcome::NotYet,
-    }
-}
-
 /// `press` で受け付ける名前つきのキー（スキーマの「固定の一覧」。編集・移動・確定に使うものだけ）。
 const NAMED_KEYS: &[&str] = &[
     "Enter",
@@ -164,9 +128,6 @@ mod tests {
         assert!(s.contains(r#""name":"q\"');alert(1)//""#), "{s}");
         let o = select_script("x", &["v\"".to_owned()]);
         assert!(o.ends_with(r#"("x",["v\""])"#), "{o}");
-        let c = condition_script(&WaitCondition::SelectorPresent("a\"b".into())).unwrap();
-        assert!(c.ends_with(r#"("a\"b")"#), "{c}");
-        assert!(condition_script(&WaitCondition::LoadComplete).is_none());
     }
 
     /// `RENDER-10`: 想定外の結果は推測で操作しない側（`stale`・未成立）に倒す。
@@ -181,18 +142,6 @@ mod tests {
             ExpectOutcome::Disabled
         );
         assert_eq!(parse_expect(&JSValue::Boolean(true)), ExpectOutcome::Stale);
-        assert_eq!(
-            parse_condition(&JSValue::Boolean(true)),
-            ConditionOutcome::Met
-        );
-        assert_eq!(
-            parse_condition(&JSValue::Boolean(false)),
-            ConditionOutcome::NotYet
-        );
-        assert_eq!(
-            parse_condition(&JSValue::String("invalid".into())),
-            ConditionOutcome::Invalid
-        );
     }
 
     /// `RENDER-10`: `press` は固定の一覧のキー名か 1 文字だけを受け付ける。

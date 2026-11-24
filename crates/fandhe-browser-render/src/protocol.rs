@@ -24,8 +24,8 @@ use serde_json::{Map, Value, json};
 pub use interactive::{
     ActExpect, ActParams, ActResult, Action, DomSnapshotResult, MAX_DOM_SNAPSHOT_HTML_BYTES,
     MAX_EXPECT_ATTR_BYTES, MAX_EXPECT_TAG_BYTES, MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_NODE,
-    MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SESSION_BYTES, MAX_WAIT_CONDITION_BYTES,
-    MAX_WAIT_TIMEOUT_MS, PageInfo, WaitCondition, WaitParams, WaitResult,
+    MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SESSION_BYTES, MAX_WAIT_TIMEOUT_MS, PageInfo,
+    WaitCondition, WaitParams, WaitResult,
 };
 
 /// 本クライアントが話すプロトコル版（`v`）。
@@ -647,6 +647,8 @@ pub struct HelloLimits {
     pub max_in_flight: u64,
     /// `dom_snapshot` 応答フレーム上限（`--interactive` のホストだけが申告する。設計 §14.6）。
     pub dom_snapshot_frame_bytes: Option<u64>,
+    /// `wait` の上限時間の最大（ミリ秒。`--interactive` のホストだけが申告する。設計 §14.5・`AISNAP-18`・TASK-129・MS-11）。
+    pub wait_timeout_max_ms: Option<u64>,
 }
 
 /// 起動直後にホストが送る `hello`。
@@ -931,6 +933,11 @@ impl Hello {
             },
             dom_snapshot_frame_bytes: if lim.contains_key("dom_snapshot_frame_bytes") {
                 Some(req("dom_snapshot_frame_bytes")?)
+            } else {
+                None
+            },
+            wait_timeout_max_ms: if lim.contains_key("wait_timeout_max_ms") {
+                Some(req("wait_timeout_max_ms")?)
             } else {
                 None
             },

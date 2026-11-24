@@ -54,12 +54,13 @@ use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
 use fandhe_browser_core::render::{
     ActAction, ActOutcome, ActRequest, BoundingBox, ElementRef, ElementVisibility, ImageFormat,
     InteractivePageLoad, PageLoad, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
+    WaitCondition as CoreWaitCondition, WaitOutcome, WaitRequest,
 };
 
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
     ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadParams, MethodResult,
-    PageInfo, Request, ScreenshotParams, VisibilityParams,
+    PageInfo, Request, ScreenshotParams, VisibilityParams, WaitCondition, WaitParams,
 };
 
 /// PNG ファイルの先頭 8 バイト。
@@ -271,6 +272,8 @@ fn map_host_error(err: HostProcessError) -> RenderError {
         HostProcessError::NotInteractive => RenderError::NotInteractive,
         HostProcessError::InteractiveUnavailable(_) => RenderError::InteractiveUnavailable,
         HostProcessError::SessionLost => RenderError::SessionLost,
+        // `wait` を申告しないホスト（いまの実ホスト。#1653）。`call_interactive` が生存の確認の後、上限の検査より先に断る。
+        HostProcessError::MethodUnsupported => RenderError::Unsupported,
     }
 }
 
@@ -450,6 +453,27 @@ impl Renderer for HostRenderer {
             .map_err(|_| RenderError::ProtocolMismatch)?;
         Ok(ActOutcome::new(id, a.navigated()))
     }
+
+    /// 待機（TASK-129・`AISNAP-18`・MS-11）。スタブ: 引数を検査して、常に [`RenderError::Unsupported`]（ホストへ送らない）。
+    /// main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの完了を遷移先の完了と取り違えるため、
+    /// `hello` の申告だけでは直した版と区別できない。版で区別する仕組みと送信は #1653 で戻す。
+    fn wait(&self, request: &WaitRequest) -> Result<WaitOutcome, RenderError> {
+        wait_params(request)?;
+        Err(RenderError::Unsupported)
+    }
+}
+
+/// core の待機の要求をプロトコルの `wait` のパラメータにする。検査に通らなければ [`RenderError::InvalidParams`]
+/// （ホストへ送らない）。
+fn wait_params(request: &WaitRequest) -> Result<WaitParams, RenderError> {
+    let invalid = |_| RenderError::InvalidParams;
+    let page =
+        PageInfo::new(request.page().session(), request.page().doc_seq()).map_err(invalid)?;
+    let condition = match request.condition() {
+        CoreWaitCondition::LoadComplete => WaitCondition::LoadComplete,
+        _ => return Err(RenderError::InvalidParams),
+    };
+    WaitParams::new(page, condition, request.timeout_ms()).map_err(invalid)
 }
 
 /// core の操作の要求をプロトコルの `act` のパラメータにする。検査に通らなければ [`RenderError::InvalidParams`]
@@ -482,6 +506,13 @@ mod tests {
     use crate::host_process::{InvalidBinaryReason, TimeoutPhase};
     use crate::protocol::{Method, Response};
     use serde_json::json;
+
+    /// `AISNAP-18`・TASK-129・MS-11: core が検査する待機の上限は protocol の上限と同じ（食い違うと正しい要求が送る直前に断られる）。
+    #[test]
+    fn task129_wait_limits_match_protocol() {
+        use fandhe_browser_core::render::MAX_WAIT_TIMEOUT_MS;
+        assert_eq!(MAX_WAIT_TIMEOUT_MS, crate::protocol::MAX_WAIT_TIMEOUT_MS);
+    }
 
     /// TASK-128: core が照合値の要素名を検査する上限は、protocol の上限と同じ（食い違うと正しい要求が
     /// 送る直前に `invalid_params` で断られる）。
@@ -539,6 +570,7 @@ mod tests {
             (host_error("invalid_state"), R::InvalidState),
             (host_error("too_large"), R::TooLarge),
             (HostProcessError::SessionLost, R::SessionLost),
+            (HostProcessError::MethodUnsupported, R::Unsupported),
             (HostProcessError::NotInteractive, R::NotInteractive),
             (
                 HostProcessError::InteractiveUnavailable(

@@ -36,7 +36,7 @@ Rust 製の軽量・ミニマムなブラウザの実装リポジトリです。
 
 ## ステータス
 
-workspace と crate 骨格（`crates/fandhe-browser-*`）の実装段階です。エンドユーザー向け CLI はまだ提供していません（TASK-41 で追加予定）。個別タスクの進捗は GitHub Issues で管理しています。タスク定義は spec リポの [`05-tasks.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/05-tasks.md)（TASK-1〜105）、マイルストーンは [`06-roadmap.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/06-roadmap.md)（MS-1〜9）を参照してください。
+開発段階です。CLI（`fandhe-browser-cli`）は crates.io で公開しています（[インストール](#インストールcratesio)）。個別タスクの進捗は GitHub Issues で管理しています。タスク定義は spec リポの [`05-tasks.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/05-tasks.md)（TASK-1〜105）、マイルストーンは [`06-roadmap.md`](https://github.com/Fandhe-AI/fandhe-browser-spec/blob/main/06-roadmap.md)（MS-1〜9）を参照してください。
 
 ## 実装方針（要点）
 
@@ -62,27 +62,27 @@ workspace と crate 骨格（`crates/fandhe-browser-*`）の実装段階です�
 | `fandhe-browser-cdp` | CDP（Chrome DevTools Protocol）互換サーバー。Playwright / Puppeteer 互換 |
 | `fandhe-browser-render` | Servo ホストへの IPC クライアント（core の `Renderer` を実装する `HostRenderer`・子プロセス管理・プロトコルコーデック）。Servo 系には依存しない。cli が無条件に依存し、ホストパスが設定されたときだけ有効（`RENDER-1`、TASK-33/34/38・MS-1/MS-4） |
 | `fandhe-browser-profile` | プロファイル（ユーザーデータディレクトリ）分離 |
-| `fandhe-browser-cli`（予定） | CLI 本体 |
+| `fandhe-browser-cli` | CLI 本体 |
 | `fandhe-browser-mcp` | MCP 参照プラグイン（別バイナリ） |
 
 `servo-host/` は上の crate 一覧（本体 workspace）の外にある別 workspace で、バイナリ `fandhe-browser-servo-host` を作ります（ルート `Cargo.toml` の `exclude`）。
 
 ## インストール（crates.io）
 
-crates.io への公開後は、次のコマンドで CLI（`fandhe-browser`）を導入できます（#1531。公開は `.github/workflows/release.yml` で、オーナーが承認して実行します）。
+CLI（`fandhe-browser`）は crates.io で公開しており、次のコマンドで導入できます（#1531。公開は `.github/workflows/release.yml` で、オーナーが承認して実行します）。
 
 ```bash
 cargo install fandhe-browser-cli --locked
 ```
 
 - Rust（stable）と C ツールチェーンが要ります（macOS は Xcode Command Line Tools、Linux は `build-essential` 相当）。既定ビルドは V8 の prebuilt 静的ライブラリをダウンロードするため、crates.io と GitHub Releases への接続が要ります
-- 公開対象は 8 crate（`fandhe-browser-profile`・`-js`・`-core`・`-ai`・`-cdp`・`-render`・`-cli`・`-mcp`）で、版は共通です。別 workspace の `fandhe-browser-servo-host`（描画ホスト。macOS・Linux 向け）も同じ版で公開します（初回は 0.1.1。公開パイプライン `release.yml` は 9 件を扱う。#1543）
+- 公開対象は 8 crate（`fandhe-browser-profile`・`-js`・`-core`・`-ai`・`-cdp`・`-render`・`-cli`・`-mcp`）で、版は共通です。別 workspace の `fandhe-browser-servo-host`（描画ホスト。macOS・Linux 向け）も同じ版で公開しています（初回は 0.1.1。公開パイプライン `release.yml` は 9 件を扱う。#1543）
 
 ### 描画ホスト（screenshot）
 
 `query`・`navigate`・`launch` は描画ホストなしで動きます。`screenshot` には描画ホスト `fandhe-browser-servo-host` の導入が必要で、無いと `rendering is not available` で失敗します。
 
-- 公開状況: ホストは 0.1.1 から公開する予定で、公開されるまで `cargo install` できません。公開済みの 0.1.0 の CLI に対応するホストはありません
+- 公開状況: ホストは 0.1.1 から crates.io で公開しています。0.1.1 以前には脆弱性があります（GHSA-pxmc-hqwc-jh66: `fandhe-browser-servo-host`・`fandhe-browser-cli`、GHSA-fr63-ff25-v69j: `fandhe-browser-render`・`fandhe-browser-cli`。修正は 0.1.2）。最新版を使い、CLI とホストは同じ版にしてください
 - 対象 OS: macOS・Linux。Windows は対象外です（`cargo install` は ANGLE の `libEGL.dll`・`libGLESv2.dll` を置かず、egress 隔離も未実装で GA の対象外のため。#1524）
 - ライセンス: ホストの crate は Servo（MPL-2.0）のソースを含まず `MIT OR Apache-2.0` ですが、ビルドしたバイナリには MPL-2.0 が適用されます（`NOTICE` 参照）
 
@@ -100,7 +100,7 @@ fandhe-browser-servo-host --selftest   # stdout が selftest ok: で始まれば
 fandhe-browser screenshot https://example.com example.png
 ```
 
-- 導入済みの版は `fandhe-browser --version` で確認します（この機能を持たない古い版は `cargo install --list` で確認します）。ずれたときは `cargo install fandhe-browser-servo-host --version <CLI の版> --locked --force` で揃えます
+- 導入済みの版は `fandhe-browser --version` で確認します（この機能を持たない古い版は `cargo install --list` で確認します）。ずれたときは CLI とホストの両方を同じ最新版へ `cargo install ... --version <最新版> --locked --force` で入れ直します（古い版へ戻さないでください）
 - 両方を `cargo install` すると同じディレクトリに入り、本体がホストを隣から見つけるため環境変数は不要です。`--root` などで別の場所に入れたときは `FANDHE_BROWSER_RENDER_HOST` にホストの絶対パスを渡します
 - 出力先に既存ファイルがあると上書きせず失敗します
 - Homebrew の llvm を PATH に足さないでください（Apple clang を覆います）

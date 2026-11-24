@@ -13,9 +13,7 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 
-use super::{
-    MAX_REQUEST_ID, MAX_SELECTOR_BYTES, MAX_URL_BYTES, ProtocolError, bad, str_field, uint_field,
-};
+use super::{MAX_REQUEST_ID, MAX_URL_BYTES, ProtocolError, bad, str_field, uint_field};
 
 /// `dom_snapshot` の HTML の上限（UTF-8 のバイト。8 MiB。`RENDER-11`）。
 pub const MAX_DOM_SNAPSHOT_HTML_BYTES: usize = 8_388_608;
@@ -35,8 +33,6 @@ pub const MAX_SELECT_VALUES: usize = 32;
 pub const MAX_SELECT_VALUE_BYTES: usize = 512;
 /// `press` の `key` の上限。
 pub const MAX_KEY_BYTES: usize = 32;
-/// `wait` の条件の文字列（セレクタ・テキスト）の上限。
-pub const MAX_WAIT_CONDITION_BYTES: usize = MAX_SELECTOR_BYTES;
 /// `wait` の `timeout_ms` の上限（`AISNAP-18`）。
 pub const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
 
@@ -408,51 +404,22 @@ impl ActResult {
     }
 }
 
-/// `wait` の条件（`AISNAP-18`）。文字列はセレクタ・テキストとも 1〜1024 バイト。`Debug` に文字列は出さない。
-#[derive(Clone, PartialEq, Eq)]
+/// `wait` の条件（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。
+///
+/// スタブ: いまは `load_complete` だけ（ホストはまだ `wait` を capabilities に載せない。#1653）。セレクタ・テキストの
+/// 条件（`AISNAP-18`（TASK-129・MS-11）の残り）はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す
+/// （TASK-130（MS-11）の指摘 S-8・#1652）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WaitCondition {
-    /// セレクタに一致する要素が現れる。
-    SelectorPresent(String),
-    /// セレクタに一致する要素が無くなる。
-    SelectorAbsent(String),
-    /// テキストが現れる。
-    TextPresent(String),
     /// 読み込みの完了。
     LoadComplete,
-}
-
-impl fmt::Debug for WaitCondition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::SelectorPresent(_) => "SelectorPresent",
-            Self::SelectorAbsent(_) => "SelectorAbsent",
-            Self::TextPresent(_) => "TextPresent",
-            Self::LoadComplete => "LoadComplete",
-        })
-    }
 }
 
 impl WaitCondition {
     fn to_json(&self) -> Value {
         match self {
-            Self::SelectorPresent(s) => json!({ "kind": "selector_present", "selector": s }),
-            Self::SelectorAbsent(s) => json!({ "kind": "selector_absent", "selector": s }),
-            Self::TextPresent(t) => json!({ "kind": "text_present", "text": t }),
             Self::LoadComplete => json!({ "kind": "load_complete" }),
-        }
-    }
-
-    fn validate(&self) -> Result<(), ProtocolError> {
-        match self {
-            Self::SelectorPresent(s) | Self::SelectorAbsent(s) | Self::TextPresent(s)
-                if s.is_empty() || s.len() > MAX_WAIT_CONDITION_BYTES =>
-            {
-                Err(ProtocolError::InvalidParams(
-                    "wait condition length out of range",
-                ))
-            }
-            _ => Ok(()),
         }
     }
 }
@@ -467,13 +434,12 @@ pub struct WaitParams {
 }
 
 impl WaitParams {
-    /// 作る（条件の長さと上限時間を検証する）。
+    /// 作る（上限時間を検証する）。
     pub fn new(
         page: PageInfo,
         condition: WaitCondition,
         timeout_ms: u32,
     ) -> Result<Self, ProtocolError> {
-        condition.validate()?;
         if timeout_ms == 0 || timeout_ms > MAX_WAIT_TIMEOUT_MS {
             return Err(ProtocolError::InvalidParams("wait timeout_ms out of range"));
         }
@@ -482,6 +448,11 @@ impl WaitParams {
             condition,
             timeout_ms,
         })
+    }
+
+    /// 待つページ（文書番号は下限）。
+    pub fn page(&self) -> &PageInfo {
+        &self.page
     }
 
     /// 上限時間（ミリ秒）。
@@ -617,24 +588,14 @@ mod tests {
         assert!(PageInfo::new("s", MAX_REQUEST_ID + 1).is_err());
     }
 
-    /// AISNAP-18: wait の条件の長さと上限時間。
+    /// AISNAP-18・TASK-129・MS-11: wait の上限時間。
     #[test]
     fn aisnap18_wait_params_boundaries() {
-        let ok = WaitCondition::SelectorPresent("#a".into());
+        let ok = WaitCondition::LoadComplete;
         assert!(WaitParams::new(page(), ok.clone(), 1).is_ok());
         assert!(WaitParams::new(page(), ok.clone(), MAX_WAIT_TIMEOUT_MS).is_ok());
         assert!(WaitParams::new(page(), ok.clone(), 0).is_err());
         assert!(WaitParams::new(page(), ok, MAX_WAIT_TIMEOUT_MS + 1).is_err());
-        assert!(WaitParams::new(page(), WaitCondition::TextPresent(String::new()), 1).is_err());
-        assert!(
-            WaitParams::new(
-                page(),
-                WaitCondition::SelectorAbsent("a".repeat(MAX_WAIT_CONDITION_BYTES + 1)),
-                1
-            )
-            .is_err()
-        );
-        assert!(WaitParams::new(page(), WaitCondition::LoadComplete, 1).is_ok());
     }
 
     /// 入力値（fill の text・select の値・照合値の属性）を Debug に出さない。

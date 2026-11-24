@@ -149,8 +149,7 @@
         "dom_snapshot_timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 },
         "act_timeout_ms": { "type": "integer", "minimum": 1, "default": 10000 },
         "wait_timeout_max_ms": { "type": "integer", "minimum": 1, "default": 60000 },
-        "fill_text_bytes": { "type": "integer", "minimum": 1, "default": 8192 },
-        "wait_condition_bytes": { "type": "integer", "minimum": 1, "default": 1024 }
+        "fill_text_bytes": { "type": "integer", "minimum": 1, "default": 8192 }
       }
     },
     "LoadParams": {
@@ -246,7 +245,7 @@
       "additionalProperties": true
     },
     "PageRef": {
-      "description": "要求側のページ識別子（設計 §14.2・TASK-121 の確定条件 3）。session はホストの起動ごとに変わる値、doc_seq は文書番号（load・URL 変更の通知・新しい文書の読み込みで上がる）。act・wait で使い、現在値と違えばホストは stale を返す。",
+      "description": "要求側のページ識別子（設計 §14.2・TASK-121 の確定条件 3）。session はホストの起動ごとに変わる値、doc_seq は文書番号（load・URL 変更の通知・新しい文書の読み込みで上がる）。act・wait で使う（RENDER-10・AISNAP-18・TASK-129・MS-11）。照合の条件はメソッドごとに ActParams・WaitParams に書く。",
       "type": "object",
       "additionalProperties": false,
       "required": ["session", "doc_seq"],
@@ -297,7 +296,7 @@
       }
     },
     "ActParams": {
-      "description": "要素への操作（RENDER-10・TASK-126。設計 §14.4）。snapshot と node で dom_snapshot の時点の要素そのものを指す。expect は照合値で、一致しなければ stale。セレクタはホストへ渡さない（本体が写しの上で解決する。確定条件 8）。入力文字は入力イベントで渡し、評価する JS へ連結しない。",
+      "description": "要素への操作（RENDER-10・TASK-126・MS-11。設計 §14.4）。page は現在値（session・doc_seq の両方）と一致しなければ stale。snapshot と node で dom_snapshot の時点の要素そのものを指し、その取得の文書番号が現在と違えば stale。expect は照合値で、一致しなければ stale。セレクタはホストへ渡さない（本体が写しの上で解決する。確定条件 8）。入力文字は入力イベントで渡し、評価する JS へ連結しない。",
       "type": "object",
       "additionalProperties": false,
       "required": ["page", "snapshot", "node", "expect", "action"],
@@ -383,38 +382,14 @@
       }
     },
     "WaitParams": {
-      "description": "条件の成立を待つ（AISNAP-18・TASK-126。設計 §14.5）。timeout_ms は必須で最大 60 秒。selector と text は同じ検証（1024 B 以下）をかけ、ホストは JSON の文字列リテラルとして評価する JS へ渡す（連結しない。確定条件 8）。",
+      "description": "条件の成立を待つ（AISNAP-18・TASK-126・TASK-129・MS-11。設計 §14.5）。timeout_ms は必須で最大 60 秒。page は同じセッションで、doc_seq は現在以下（下限。現在より先なら stale）。条件はいまは load_complete だけ（セレクタ・テキストの条件はホストのページの JS では評価せず、本体が伏せた写しに対して判定する形で後続に足す。TASK-130 の指摘 S-8・#1652）。実装したときの要求の契約で、いまのホストは wait を capabilities に載せず unsupported を返す（#1653）。",
       "type": "object",
       "additionalProperties": false,
       "required": ["page", "condition", "timeout_ms"],
       "properties": {
         "page": { "$ref": "#/$defs/PageRef" },
-        "condition": {
-          "oneOf": [
-            { "$ref": "#/$defs/SelectorCondition" },
-            { "$ref": "#/$defs/TextCondition" },
-            { "$ref": "#/$defs/LoadCompleteCondition" }
-          ]
-        },
+        "condition": { "$ref": "#/$defs/LoadCompleteCondition" },
         "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000 }
-      }
-    },
-    "SelectorCondition": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "selector"],
-      "properties": {
-        "kind": { "enum": ["selector_present", "selector_absent"] },
-        "selector": { "type": "string", "minLength": 1, "maxLength": 1024 }
-      }
-    },
-    "TextCondition": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "text"],
-      "properties": {
-        "kind": { "const": "text_present" },
-        "text": { "type": "string", "minLength": 1, "maxLength": 1024 }
       }
     },
     "LoadCompleteCondition": {
