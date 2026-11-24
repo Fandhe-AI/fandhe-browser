@@ -21,7 +21,7 @@
 
 ## ビルド・テスト・回帰確認コマンド（REPAIR-7・TASK-8）
 
-ローカルゲート・feature 分離の検証・ライセンス検査・`make check-mcp-envelope` は CI（`ci.yml` の各ジョブ）が PR ごとに実行して機械判定するため、レビューでは実行結果を確認しない。**CI 設定（`ci.yml`・`Makefile`・`scripts/`）を変更する差分では、これらのコマンドが該当ジョブから外れていないか・弱められていないかに加え、該当ジョブの起動条件（`scripts/ci-changes.sh` の判定・ジョブとステップの `if`）を狭めて対象の PR で検査が走らなくなっていないかを確認する。** CI に含まれない計測（`make measure-mcp-envelope`・`make measure-plugin-overhead`）は、計測の結果を変えうる差分（MCP 応答の形・mcp プラグインの起動と呼び出しの経路）で実行し、各レポート（`docs/design/mcp-envelope-report.md`・`docs/design/plugin-overhead-report.md`）の再生成として diff に残しているかを確認する。`make check-plugin-overhead`（e2e smoke）は CI に含まれず、結果は本レビューでは確認できないため人が確かめる。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
+ローカルゲート・feature 分離の検証・ライセンス検査・`make check-mcp-envelope` は CI（`ci.yml` の各ジョブ）が PR ごとに実行して機械判定するため、レビューでは実行結果を確認しない。**CI 設定（`ci.yml`・`Makefile`・`scripts/`）と CI が読む検査設定（`deny.toml`・`servo-host/deny.toml`・`rust-toolchain.toml`・lint の設定ファイル等）を変更する差分では、これらのコマンドが該当ジョブから外れていないか・検査の条件や範囲が緩められていないかに加え、該当ジョブの起動条件（`scripts/ci-changes.sh` の判定・ジョブとステップの `if`）を狭めて対象の PR で検査が走らなくなっていないかを確認する。** CI に含まれない計測（`make measure-mcp-envelope`・`make measure-plugin-overhead`）は、計測の結果を変えうる差分（MCP 応答の形・mcp プラグインの起動と呼び出しの経路）で実行し、各レポート（`docs/design/mcp-envelope-report.md`・`docs/design/plugin-overhead-report.md`）の再生成として diff に残しているかを確認する。`make check-plugin-overhead`（e2e smoke）は CI に含まれず、結果は本レビューでは確認できないため人が確かめる。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
 
 ### ローカルゲート（コミット・PR 前に必ず通す。REPAIR-5・REPAIR-6）
 
