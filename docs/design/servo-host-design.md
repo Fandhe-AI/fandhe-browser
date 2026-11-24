@@ -510,7 +510,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`・TASK-129・MS-11）
 
-- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130 の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版と capability は変えない（`v` は 1・`wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）
+- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130 の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版とメソッド名は変えない（`v` は 1・ワイヤ上の名前は `wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）。いまの実ホストは `wait` を `hello` の `capabilities` に載せない（次項）
 - `page` は同じセッションで、`doc_seq` は現在以下（下限。現在より先なら `stale`）。本体は待つ前に DOM を取り直さず、確定結果の文書の識別子を送る（`load_complete` の判定に DOM は要らず、大きい文書の取得の失敗で待機が止まらないように）
 - 現状（2026-11-24 の利用者の判断。#1636）: 入口だけを入れる。ホストは `wait` をまだ実装せず capabilities に載せない（要求は `unsupported`）。本体の `/ai/wait` は本文と前提（操作の排他・確定結果・世代）を検査したうえで、`load_complete` を含めて条件を受け付けず `invalid_params`（400）で断り、ホストへ送らない。最初に足す実条件はセレクタ・テキストの条件（#1652）。`load_complete` は、クリックの遷移で Servo が URL の変更（`notify_url_changed`）を読み込みの開始（`LoadStatus::Started`）より先に届け、遷移元の文書の完了と取り違えうるため、egress 中継で主フレームの遷移の応答を観測する形で戻す（#1653）
 - 条件が成立すれば `page` を返す。`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）
