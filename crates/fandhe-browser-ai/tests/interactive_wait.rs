@@ -263,12 +263,23 @@ async fn aisnap18_busy_while_acting() {
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the operation did not reach the host");
-    assert_eq!(
-        code(&post(&s, "/ai/wait", &wait_body(g, LOAD, 100)).await),
-        (409, "busy".into())
-    );
+    // 待機は別スレッドで送り、期限を設ける（排他が待つ取得に変わる退行でも互いを待ち続けず、操作を解放してから報告する）。
+    let (done_tx, done_rx) = sync_channel(1);
+    let waiting = {
+        let s = Arc::clone(&s);
+        let body = wait_body(g, LOAD, 100);
+        std::thread::spawn(move || {
+            let r = fandhe_browser_ai::wait::wait(&s, body.as_bytes())
+                .map(|_| ())
+                .map_err(|e| e.status_and_code());
+            let _ = done_tx.send(r);
+        })
+    };
+    let got = done_rx.recv_timeout(std::time::Duration::from_secs(10));
     release_tx.send(()).unwrap();
+    assert_eq!(got, Ok(Err((409, "busy"))));
     assert!(running.join().unwrap().is_ok());
+    waiting.join().unwrap();
     assert!(host.waits().is_empty());
 }
 
