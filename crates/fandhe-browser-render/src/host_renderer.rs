@@ -59,8 +59,8 @@ use fandhe_browser_core::render::{
 
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
-    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadParams, Method,
-    MethodResult, PageInfo, Request, ScreenshotParams, VisibilityParams, WaitCondition, WaitParams,
+    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadParams, MethodResult,
+    PageInfo, Request, ScreenshotParams, VisibilityParams, WaitCondition, WaitParams,
 };
 
 /// PNG ファイルの先頭 8 バイト。
@@ -272,6 +272,8 @@ fn map_host_error(err: HostProcessError) -> RenderError {
         HostProcessError::NotInteractive => RenderError::NotInteractive,
         HostProcessError::InteractiveUnavailable(_) => RenderError::InteractiveUnavailable,
         HostProcessError::SessionLost => RenderError::SessionLost,
+        // `wait` を申告しないホスト（いまの実ホスト。#1653）。`call_interactive` が生存の確認の後、上限の検査より先に断る。
+        HostProcessError::MethodUnsupported => RenderError::Unsupported,
     }
 }
 
@@ -461,15 +463,6 @@ impl Renderer for HostRenderer {
         if !inner.interactive_loaded {
             return Err(RenderError::NotInteractive);
         }
-        // `wait` を申告しないホスト（いまの実ホスト。#1653）へは送らない。ホストの生存を確かめてから（居なければ
-        // `SessionLost`。`AISNAP-21`）、要求の上限の検査より先に断り、未対応と引数の誤りを分ける。
-        if !inner
-            .interactive
-            .interactive_supports(Method::Wait)
-            .map_err(map_host_error)?
-        {
-            return Err(RenderError::Unsupported);
-        }
         let result = inner
             .interactive
             .call_interactive(Request::Wait(params))
@@ -601,6 +594,7 @@ mod tests {
             (host_error("invalid_state"), R::InvalidState),
             (host_error("too_large"), R::TooLarge),
             (HostProcessError::SessionLost, R::SessionLost),
+            (HostProcessError::MethodUnsupported, R::Unsupported),
             (HostProcessError::NotInteractive, R::NotInteractive),
             (
                 HostProcessError::InteractiveUnavailable(

@@ -1150,6 +1150,29 @@ fn t_interactive_wait_hang_destroys_host() {
     assert!(matches!(got, Err(HostProcessError::SessionLost)), "{got:?}");
 }
 
+/// TASK-129: `hello` に `wait` を載せないホストへ `call_interactive` で直接送っても、要求の上限の検査より先に
+/// `MethodUnsupported`（`InvalidRequest` にしない）。送らないためホストとページは保つ。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_unadvertised_method_is_unsupported() {
+    let Some((_root, mut h)) = interactive_host("int-nowait", "int-no-wait", base_timeouts())
+    else {
+        return;
+    };
+    h.load(&page(), 1).expect("load");
+    let pid = h.pid();
+    let got = h.call_interactive(wait_load(&h));
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), pid, "host must be kept");
+    assert!(matches!(
+        h.call_interactive(Request::DomSnapshot),
+        Ok(MethodResult::DomSnapshot(_))
+    ));
+    h.shutdown();
+}
+
 /// TASK-123: hello が操作モードのメソッドを載せないホスト（版の不一致など）は使わない。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_requires_host_support() {
@@ -1669,6 +1692,10 @@ fn main() {
         tests.push((
             "interactive_wait_hang_destroys_host",
             t_interactive_wait_hang_destroys_host,
+        ));
+        tests.push((
+            "interactive_unadvertised_method_is_unsupported",
+            t_interactive_unadvertised_method_is_unsupported,
         ));
         tests.push((
             "interactive_host_died_between_calls",

@@ -238,6 +238,9 @@ pub enum HostProcessError {
     /// 操作モードのページを保っていたホストが破棄・再起動された（時間切れ・クラッシュ・上限超過を含む）。
     /// 自動で読み直さない（`AISNAP-21`・TASK-121 の確定条件 3）。新しい `load` まで続く。
     SessionLost,
+    /// ホストが `hello` の `capabilities` に載せないメソッドを、操作モードのページへ送ろうとした（送らない。ホストは保つ。
+    /// TASK-129・#1653。いまの実ホストの `wait`）。
+    MethodUnsupported,
 }
 
 impl fmt::Display for HostProcessError {
@@ -262,6 +265,7 @@ impl fmt::Display for HostProcessError {
             Self::NotInteractive => "render host is not in interactive mode",
             Self::InteractiveUnavailable(_) => "render host interactive mode is unavailable",
             Self::SessionLost => "render host session was lost",
+            Self::MethodUnsupported => "render host does not support the method",
         })
     }
 }
@@ -292,6 +296,7 @@ impl fmt::Debug for HostProcessError {
                 f.debug_tuple("InteractiveUnavailable").field(r).finish()
             }
             Self::SessionLost => f.write_str("SessionLost"),
+            Self::MethodUnsupported => f.write_str("MethodUnsupported"),
         }
     }
 }
@@ -915,6 +920,14 @@ impl HostProcess {
             return Err(HostProcessError::InvalidRequest);
         }
         self.ensure_loaded_session()?;
+        // `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、未対応と
+        // 引数の誤りを分ける（TASK-129。いまの実ホストは `wait` を載せない。#1653）。
+        if !self
+            .hello()
+            .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
+        {
+            return Err(HostProcessError::MethodUnsupported);
+        }
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase) {
             // `wait` の成功応答のページが要求に続かない（別セッション・古い文書）のは契約違反。ほかの応答の不正と同じく
@@ -937,19 +950,6 @@ impl HostProcess {
             // exchange は失敗時にホストを破棄済み。
             Err(_) => Err(HostProcessError::SessionLost),
         }
-    }
-
-    /// 操作モードのページを保つホストが生きていることを確かめてから、そのホストが `method` を `hello` の
-    /// `capabilities` に載せたかを返す（TASK-129。載せないメソッドを要求の上限の検査より先に断るため）。
-    /// ホストが居ない・合間に死んでいた・ページを読み込んだホストでなければ [`HostProcessError::SessionLost`]。
-    pub fn interactive_supports(&mut self, method: Method) -> Result<bool, HostProcessError> {
-        if !self.config.interactive {
-            return Err(HostProcessError::NotInteractive);
-        }
-        self.ensure_loaded_session()?;
-        Ok(self
-            .hello()
-            .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str())))
     }
 
     /// 操作モードで、ページを読み込んだホストが生きていることを確かめる。そうでなければ `SessionLost`。
