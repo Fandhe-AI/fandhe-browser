@@ -464,16 +464,16 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.1 範囲と起動
 
-- 追加するメソッドは `dom_snapshot`（TASK-122）・`act`・`wait`（TASK-126）の 3 つ。撮影の範囲（`RENDER-9`・TASK-134）と画面サイズ（`RENDER-8`・TASK-133）は含めない
+- 追加するメソッドは `dom_snapshot`（TASK-122・MS-10）・`act`・`wait`（TASK-126・MS-11）の 3 つ。いまのホストは `wait` を実装せず capabilities に載せない（§14.5。#1653）。撮影の範囲（`RENDER-9`・TASK-134・MS-12）と画面サイズ（`RENDER-8`・TASK-133）は含めない
 - プロトコルの版（`v`）は 1 のまま。追加のメソッドは `hello` の `capabilities` で知らせ、載せていないホストは `unsupported` を返す（§2.2 と同じ）
-- ホストは固定の起動引数 `--interactive` のときだけ 3 つを `capabilities` に載せて受け付け、`hello` の `limits` に §14.6 の項目を足す（fixture `hello-interactive-ok`）。`--interactive` は egress の引数（`--egress-proxy-port`・`--egress-relay-uds`。§2.6）と一緒のときだけ受け付け、単独なら起動を拒否する（fail-closed）
+- ホストは固定の起動引数 `--interactive` のときだけ操作モードのメソッドを `capabilities` に載せて受け付け、`hello` の `limits` に §14.6 の項目を足す（fixture `hello-interactive-ok` は `wait` を実装したホストの hello。いまのホストは `dom_snapshot`・`act` だけを載せ、いまのホストの hello は fixture `hello-interactive-current` で、servo-host の単体テストが実ハンドラの hello と比べる。§14.5）。`--interactive` は egress の引数（`--egress-proxy-port`・`--egress-relay-uds`。§2.6）と一緒のときだけ受け付け、単独なら起動を拒否する（fail-closed）
 - 本体は、いま動いているホストの実際の隔離状態が `Isolated` で、`allow_private_network_access = false` のときだけ `--interactive` を付けて起動する（確定条件 7・`AISNAP-16`）。ホスト側の上の条件は本体の検査の重ねで、隔離の成立を証明するものではない。内部アドレスへの接続は egress プロキシが止める（TASK-120 の前提）
 
 ### 14.2 ページ識別子（確定条件 3）
 
 - `page` は `{"session": <文字列>, "doc_seq": <整数>}`。`session` はホストの起動ごとに変わる値（1〜64 文字。ホストが起動時に作る）で、予測できないことは求めない（同じ値を再び使わないことだけ）。`doc_seq` は 0 から始まる文書番号
 - `doc_seq` は、`load`・URL 変更の通知（`notify_url_changed`）・新しい文書の読み込みの開始で 1 上げる（2026-11-18 の判断。#1582）。同じ文書の中の `pushState`・`replaceState`・hash の変更でも上がる。SPA で取り直しが重い場合は、後から同じ文書の中の変更を除く方向で緩める。通知を受けるため `servo-host` に `url =2.5.8` を足す（承認済み。TASK-122）
-- `--interactive` のホストは `load` の結果に `page` を足す（fixture `response-load-interactive-ok`）。`act`・`wait` は要求に `page` を持ち、ホストは現在の値と違えば処理せずに `stale` を返す。応答は処理の後の `page`
+- `--interactive` のホストは `load` の結果に `page` を足す（fixture `response-load-interactive-ok`）。`act`・`wait` は要求に `page` を持つ。`act` は現在の値と完全に一致しなければ処理せずに `stale` を返す。`wait` は同じ `session` で `doc_seq` が現在以下なら受け、現在より先なら `stale`（下限。§14.5・`AISNAP-18`・TASK-129・MS-11。`wait` を実装したときの契約で、いまのホストは形に合う要求に `unsupported` を返す。§14.5）。応答は処理の後の `page`
 - 同期の取り直し: ページが `load` の応答の後に `pushState`・hash の変更・スクリプト起点の遷移を行うと、`doc_seq` はホスト側だけで上がる。`dom_snapshot` は `page` を照合せずにいまの文書の DOM と `page` を返すため、本体は `stale` を受けたら `dom_snapshot` で取り直して続けられる（再 `load` は要らない）。本体は返った `page` を保存済みの値と比べ、違えば文書が変わったとして確定結果を差し替える（TASK-124）。`act` は本体が直前に取り直す（`AISNAP-17`）ので、照合の厳密さは保たれる
 - `session_lost` はクライアント側の kind。ホストの破棄・再起動の後、クライアントは自動で `load` し直さず、新しい navigate まで `session_lost` を返す（`AISNAP-21`）。確定条件 3 の「テストで固定する」は、クライアントを実装する TASK-123 のテストで行う（本タスクは契約までで、クライアントの実装を含まないため）
 - 判断: ページ識別子をホストが持つのは、文書が変わったこと（戻る・進む・スクリプト起点の遷移）を本体が知る手段がホストの通知しかないため。本体のナビゲーション世代（`generation`）とは別の値で、対応づけは TASK-124 の確定結果が持つ
@@ -508,11 +508,12 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 - 入力文字は入力イベント（`notify_input_event`）で渡し、評価する JS へ連結しない。`text` と `press` の値、遷移先の URL のクエリを、ログ・エラー・応答に出さない（応答は `page` と `navigated` だけ）
 - 人の操作に見せるための遅延・軌跡・乱数は入れない（`SEC-2`）
 
-### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`）
+### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`・TASK-129・MS-11）
 
-- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` は `selector_present`・`selector_absent`（`selector`）、`text_present`（`text`）、`load_complete` のどれか
-- `selector` と `text` には同じ検証（1〜1024 バイト）をかけ、ホストは `serde_json` で JSON の文字列リテラルにしてから固定のスクリプトへ渡す（連結しない）
-- 成立すれば `page` を返す。`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。待機中に `doc_seq` が変わったら `stale`（`load_complete` を除く）
+- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` はいまは `load_complete` だけ（スタブ。`AISNAP-18` の残り）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価しない。ページが判定のスクリプトを差し替えうるため（TASK-130（MS-11）の指摘 S-8）、本体が伏せた写しで判定する形で後続に足す（#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版とメソッド名は変えない（`v` は 1・ワイヤ上の名前は `wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）。いまの実ホストは `wait` を `hello` の `capabilities` に載せない（次項）
+- 以下と次々項は `wait` を実装したときの契約（いまは送らない。次項）。`page` は同じセッションで、`doc_seq` は現在以下（下限。現在より先なら `stale`）。本体は待つ前に DOM を取り直さず、確定結果の文書の識別子を送る（`load_complete` の判定に DOM は要らず、大きい文書の取得の失敗で待機が止まらないように）
+- 現状（2026-11-24 の利用者の判断。#1636）: 入口だけを入れる。ホストは `wait` をまだ実装せず capabilities に載せない。要求はまず形を検査し、いまの形（`load_complete`）に合う要求は `unsupported`、合わない要求（セレクタ・テキストの条件・未知の `kind`・範囲外の `timeout_ms` 等）は `invalid_params` を返す。本体の `/ai/wait` は本文と前提（操作の排他・確定結果・世代）を検査したうえで、`load_complete` を含めて条件を受け付けず `invalid_params`（400）で断り、ホストへ送らない。描画層も `wait` をどの経路でも送らない（`HostRenderer::wait` は引数を検査したうえで常に `Unsupported`、`HostProcess::call_interactive` は `MethodUnsupported`、`call_on_page` は `InvalidRequest`。main の旧ホストも同じプロトコル v1 で `wait` を載せ、`hello` だけでは直した版と区別できないため。版で区別する仕組みは #1653 で決める）。最初に足す実条件はセレクタ・テキストの条件（#1652）。`load_complete` は、クリックの遷移で Servo が URL の変更（`notify_url_changed`）を読み込みの開始（`LoadStatus::Started`）より先に届け、遷移元の文書の完了と取り違えうるため、egress 中継で主フレームの遷移の応答を観測する形で戻す（#1653）
+- 実装したときは、条件が成立すれば `page` を返し、`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。いまのホストは `unsupported`（前項）
 - 同時に待てるのは 1 件（`max_in_flight` が 1）。待機中の他の要求を `busy` で返すのは本体（`AISNAP-18`）
 
 ### 14.6 上限・時間切れ・メモリ（確定条件 4〜6）
@@ -526,7 +527,6 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | `wait` の上限時間 | 最大 60 秒 | spec `AISNAP-18`（`load` の上限と同じ） |
 | `fill` の `text` | 8192 バイト | 要求フレーム 64 KiB に収める。release ビルド（macOS arm64）で 8192 バイトの ASCII は 4.1 秒、2730 文字の「あ」（8190 バイト）は 2.0〜2.1 秒で `act` の期限内に入る（#1592）。ASCII では 2000 文字 0.69 秒・4000 文字 1.35 秒・8192 文字 4.1 秒で、文字数に対して線形より速く伸びた。debug ビルドでは ASCII 4000 文字で期限に届く |
 | `select` の `values` | 32 件・各 512 バイト | 同上（通常は封筒を含めて 64 KiB に収まる。制御文字が多く符号化後に 64 KiB を超える要求は、本体が送らずに `invalid_params` にする） |
-| `wait` の条件の文字列 | 1024 バイト | spec `AISNAP-18` |
 | 読み取り契機の同期の最小間隔 | 1 秒 | 直前の同期から 1 秒未満で、その間に `act`・`wait` が無ければ取り直さない（TASK-125） |
 
 - 時間切れでの破棄（確定条件 6・`AISNAP-17`）: `dom_snapshot` と `act` は、本体が上の時間に 5 秒の余裕を足した期限で待ち、過ぎたらホストを破棄して `session_lost` を返す。ホストは `act` の時間（10 秒）を過ぎたら `timeout` を返し、本体は `act` の `timeout` もホストの破棄と `session_lost` にする（TASK-123・TASK-126）。`dom_snapshot` はホスト側の 30 秒の期限でも `timeout` を返し、本体は同じく破棄する（TASK-122）。破棄の後は自動で読み直さない（§14.2）
@@ -545,6 +545,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | `timeout` | ホスト | `wait`、`dom_snapshot`・`act` の時間切れ（`dom_snapshot`・`act` では本体がホストを破棄して `session_lost` にする） |
 | `session_lost`・`busy` | 本体（render） | ホストの破棄・再起動の後、同時実行の超過 |
 | `not_interactive`・`rendering_disabled`・`interactive_unavailable` | 本体（ai） | `AISNAP-21` |
+| `timeout`・`wait_failed`（409・502） | 本体（ai） | `/ai/wait` の時間切れ（`timeout`・409）・それ以外の失敗（`wait_failed`・502）。条件を受け付けるまでは返らない（§14.5）。`wait` を実装したときは、render はホストが申告した要求の上限を超える `wait` を送らずに `invalid_params`（400）にする（いまの `HostRenderer::wait` は固定の上限で引数を検査し、範囲内でも申告値を見ずに `Unsupported`。§14.5・`AISNAP-18`・TASK-129・MS-11・#1653） |
 | `stale`・`sync_failed`（409・502） | 本体（ai） | `/ai/snapshot` の同期の失敗。`stale` は同期の途中で新しい navigate が始まった、`sync_failed` はそれ以外の取得・検査の失敗。`stale` 以外では確定結果を無効にする（`AISNAP-20`。2026-11-19 のオーナー判断・TASK-125） |
 
 - ホストが返す kind はスキーマの `Error.kind` に足した。本体側の kind はホストとの間を流れないため、スキーマに載せない
@@ -552,7 +553,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.8 契約 fixture
 
-- 操作モードの fixture は `crates/fandhe-browser-render/tests/fixtures/protocol/interactive/` に置く（32 件。各メソッドの正常・不正な要求、結果、`--interactive` の `hello`、ホストが返す新しい kind）。`tests/protocol_fixtures.rs` がスキーマとの整合と網羅を検証する
+- 操作モードの fixture は `crates/fandhe-browser-render/tests/fixtures/protocol/interactive/` に置く（各メソッドの正常・不正な要求、結果、`--interactive` の `hello`、ホストが返す新しい kind）。`tests/protocol_fixtures.rs` がスキーマとの整合と網羅を検証する
 - ホスト側（`servo-host/src/server/tests.rs`）とクライアント側（`tests/client_contract.rs`）で直下の fixture を全件読む既存の契約テスト（`request_fixtures_match_host_behavior`・`render3_*`）は、直下だけを読む。`interactive/` は操作モード用の別のテストに配線した: ホスト側は TASK-122 で `dom_snapshot` の要求（`interactive_dom_snapshot_fixtures_match_host_behavior`）、クライアント側は TASK-123 で正常な要求の JSON・応答・hello・新しい kind（`render10_interactive_requests_match_fixtures`・`render11_interactive_responses_match_fixtures`）。TASK-126 では、ホスト側の `interactive_request_fixtures_match_host_behavior` を `act`・`wait` の要求に広げ、操作モードの hello を `interactive_hello_matches_fixture` で照合した。直下の fixture を読む既存の契約テストは操作モードでないホストを前提にする（`act` 等は `unsupported`）ため、直下へは移さず `interactive/` のままにする（#1592）。不正な要求の fixture には `expected_response` を足し、ホスト側はそれと完全に一致する応答を返すことを確かめる
 
 ### 14.9 残る判断

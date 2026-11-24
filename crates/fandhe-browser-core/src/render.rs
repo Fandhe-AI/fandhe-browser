@@ -83,9 +83,92 @@ pub trait Renderer: Send + Sync {
         Err(RenderError::NotInteractive)
     }
 
+    /// 操作モードのページで条件の成立を待つ（TASK-129・`AISNAP-18`・MS-11。設計 §14.5）。
+    ///
+    /// 既定実装は [`RenderError::NotInteractive`]。上限時間までに成立しなければ [`RenderError::Timeout`]（ホストは
+    /// 保つ）、待機中に文書が変わったら [`RenderError::Stale`]（`load_complete` を除く）。ホストが応答しなければ
+    /// 実装がホストを破棄して [`RenderError::SessionLost`] にする。
+    fn wait(&self, request: &WaitRequest) -> Result<WaitOutcome, RenderError> {
+        let _ = request;
+        Err(RenderError::NotInteractive)
+    }
+
     /// 操作モードのページとホストを捨てる（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。確定結果が操作モードでなくなったときに
     /// [`crate::state::AppState`] の描画ゲートから呼ばれる。既定実装は何もしない（操作モードを持たない実装）。
     fn release_interactive(&self) {}
+}
+
+/// 待機の上限時間の最大（ミリ秒。ホストの `wait_timeout_max_ms` と同じ。`AISNAP-18`・TASK-129・MS-11）。
+pub const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
+
+/// 待機の条件（`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。
+///
+/// スタブ: 型はいまは `load_complete` だけで、ai はまだどの条件も受け付けず、ホストは `wait` を実装しない（入口だけ）。
+/// セレクタ・テキストの条件（`AISNAP-18`（TASK-129・MS-11）の残り）は、ページの JS の外で、本体が伏せた写しに対して判定する形で最初に
+/// 足す（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や条件の文字列に触れうるため。#1652）。
+/// `load_complete` は遷移の応答を egress の中継で観測する形で戻す（#1653）。`ref` での待機も後続。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WaitCondition {
+    /// 読み込みが終わる（待機中の文書の入れ替わりを失敗にしない）。
+    LoadComplete,
+}
+
+/// 待機の要求（`AISNAP-18`・TASK-129・MS-11）。ページ識別子は確定結果の文書のもの（ホストは文書番号を下限として受ける）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WaitRequest {
+    page: InteractivePageId,
+    condition: WaitCondition,
+    timeout_ms: u32,
+}
+
+impl WaitRequest {
+    /// 作る。上限時間は 1〜[`MAX_WAIT_TIMEOUT_MS`]（外れれば [`RenderError::InvalidParams`]）。
+    pub fn new(
+        page: InteractivePageId,
+        condition: WaitCondition,
+        timeout_ms: u32,
+    ) -> Result<Self, RenderError> {
+        if timeout_ms == 0 || timeout_ms > MAX_WAIT_TIMEOUT_MS {
+            return Err(RenderError::InvalidParams);
+        }
+        Ok(Self {
+            page,
+            condition,
+            timeout_ms,
+        })
+    }
+    /// 待機を始める文書のページ識別子。
+    pub fn page(&self) -> &InteractivePageId {
+        &self.page
+    }
+    /// 条件。
+    pub fn condition(&self) -> &WaitCondition {
+        &self.condition
+    }
+    /// 上限時間（ミリ秒）。
+    pub fn timeout_ms(&self) -> u32 {
+        self.timeout_ms
+    }
+}
+
+/// 待機の結果（条件が成立した時点のページ識別子）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WaitOutcome {
+    page: InteractivePageId,
+}
+
+impl WaitOutcome {
+    /// 作る（`HostRenderer` が成功結果を作る経路）。
+    pub fn new(page: InteractivePageId) -> Self {
+        Self { page }
+    }
+    /// 成立した時点のページ識別子。
+    pub fn page(&self) -> &InteractivePageId {
+        &self.page
+    }
 }
 
 /// `fill` の文字列の上限（バイト。ホストの `fill_text_bytes` と同じ。設計 §14.6）。
@@ -872,6 +955,21 @@ mod tests {
             "render host does not support the request"
         );
         assert_eq!(format!("{:?}", RenderError::Unsupported), "Unsupported");
+    }
+
+    /// AISNAP-18・TASK-129・MS-11: 待機の要求の検査。上限時間は 1〜60,000 ms。
+    #[test]
+    fn aisnap18_wait_request_validation() {
+        let page = || InteractivePageId::new("s", 1).unwrap();
+        let req = |c: WaitCondition, ms: u32| WaitRequest::new(page(), c, ms);
+        assert!(req(WaitCondition::LoadComplete, 1).is_ok());
+        assert!(req(WaitCondition::LoadComplete, MAX_WAIT_TIMEOUT_MS).is_ok());
+        for ms in [0, MAX_WAIT_TIMEOUT_MS + 1] {
+            assert!(matches!(
+                req(WaitCondition::LoadComplete, ms),
+                Err(RenderError::InvalidParams)
+            ));
+        }
     }
 
     /// AISNAP-17・TASK-128: 操作の要求の検査。`fill` の文字列の上限、照合値の長さ（超えた値は送らない）、

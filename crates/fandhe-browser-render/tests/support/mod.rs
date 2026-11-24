@@ -197,7 +197,15 @@ pub fn fake_host() -> ! {
     let interactive = std::env::args().any(|a| a == "--interactive");
     if interactive && scenario != "int-no-caps" {
         if let Some(caps) = hello["data"]["capabilities"].as_array_mut() {
+            // `int-no-shot` は `screenshot` を申告しない（`call_on_page` も申告を確かめること。TASK-129・MS-11）。
+            if scenario == "int-no-shot" {
+                caps.retain(|c| c != "screenshot");
+            }
             for m in ["dom_snapshot", "act", "wait"] {
+                // `int-no-act` は `act` を申告しない（申告のないメソッドを本体が送らないこと。TASK-129・MS-11）。
+                if scenario == "int-no-act" && m == "act" {
+                    continue;
+                }
                 caps.push(json!(m));
             }
         }
@@ -327,6 +335,8 @@ pub fn fake_host() -> ! {
                 continue;
             }
             ("int-hang-dom", "dom_snapshot") => std::thread::sleep(Duration::from_secs(60)),
+            // 申告していない `act`・`screenshot` が届いたら終わる（届かないことを、ホストが残ることで確かめる）。
+            ("int-no-act", "act") | ("int-no-shot", "screenshot") => std::process::exit(3),
             // `act` に指定の kind のエラーを返す（`ia-<kind>`。Linux の relay UDS のパス上限に収めるため短い接頭辞。TASK-128）。
             (sc, "act") if sc.starts_with("ia-") => {
                 send_error(&mut stdout, id, &sc["ia-".len()..]);

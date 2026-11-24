@@ -550,15 +550,13 @@ fn sec2_params_have_no_identity_surface() {
     let root = schema();
     let defs = root["$defs"].as_object().expect("$defs");
     // 要求の中に入れ子で現れる定義（操作モード）も、閉じていて識別面を持たないことを確かめる。
-    const NESTED_REQUEST_DEFS: [&str; 9] = [
+    const NESTED_REQUEST_DEFS: [&str; 7] = [
         "PageRef",
         "ActExpect",
         "ClickAction",
         "FillAction",
         "SelectAction",
         "PressAction",
-        "SelectorCondition",
-        "TextCondition",
         "LoadCompleteCondition",
     ];
     let mut seen = 0;
@@ -627,7 +625,7 @@ fn repair4_result_defs_allow_unknown_fields() {
 fn plug1_limits_defaults_are_consistent() {
     let root = schema();
     let lim = &def(&root, "HelloLimits")["properties"];
-    let expect: [(&str, u64); 21] = [
+    let expect: [(&str, u64); 20] = [
         ("request_frame_bytes", 65536),
         ("response_frame_bytes", 1_048_576),
         ("hello_frame_bytes", 16384),
@@ -648,7 +646,6 @@ fn plug1_limits_defaults_are_consistent() {
         ("act_timeout_ms", 10000),
         ("wait_timeout_max_ms", 60000),
         ("fill_text_bytes", 8192),
-        ("wait_condition_bytes", 1024),
     ];
     for (k, v) in expect {
         assert_eq!(lim[k]["default"].as_u64(), Some(v), "limit {k}");
@@ -667,8 +664,6 @@ fn plug1_limits_defaults_are_consistent() {
     // 操作モード（設計 §14.6）。スキーマの上限と申告の既定値を揃える。
     assert_eq!(d("DomSnapshotResult", "html", "maxLength"), Some(8_388_608));
     assert_eq!(d("FillAction", "text", "maxLength"), Some(8192));
-    assert_eq!(d("SelectorCondition", "selector", "maxLength"), Some(1024));
-    assert_eq!(d("TextCondition", "text", "maxLength"), Some(1024));
     assert_eq!(d("WaitParams", "timeout_ms", "maximum"), Some(60000));
     assert_eq!(d("ActParams", "node", "maximum"), Some(199_999));
 }

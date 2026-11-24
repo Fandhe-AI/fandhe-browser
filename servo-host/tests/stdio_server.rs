@@ -2133,7 +2133,8 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         "/nohead".to_owned(),
         (
             XHTML,
-            b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>x</p></body></html>".to_vec(),
+            // 背景は赤（遷移先の文書が描画されたことを撮影で確かめる）。
+            b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body style=\"background:#f00\"><p>x</p></body></html>".to_vec(),
         ),
     );
     m.insert(
@@ -2146,7 +2147,15 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     );
     m.insert(
         "/from".to_owned(),
-        ("text/html", b"<!doctype html><button id=ps onclick=\"history.pushState(null,'','/from?x')\" style=\"display:block;width:200px;height:30px\">P</button><a id=go href=\"/nohead\" style=\"display:block;width:200px;height:30px\">go</a>".to_vec()),
+        ("text/html", b"<!doctype html><button id=ps onclick=\"history.pushState(null,'','/from?x')\" style=\"display:block;width:200px;height:30px\">P</button><a id=go href=\"/nohead\" style=\"display:block;width:200px;height:30px\">go</a><a id=ok href=\"/dest\" style=\"display:block;width:200px;height:30px\">ok</a>".to_vec()),
+    );
+    m.insert(
+        "/dest".to_owned(),
+        // 検査を通る遷移先（背景は緑。描画されたことを撮影で確かめる）。
+        (
+            "text/html",
+            b"<!doctype html><body style=\"background:#0f0\"><p>d</p></body>".to_vec(),
+        ),
     );
     let _stop = serve_routes(l, std::sync::Arc::new(m));
     let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
@@ -2210,24 +2219,38 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
-    let new_page = r["result"]["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":8,"method":"wait","params":{{"page":{new_page},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert!(w["result"].is_object(), "{w}");
-    // 遷移の前の取得の要素へは、新しい page と組んでも操作を届けない（確かめていない文書）。
-    let mut old = snap.clone();
-    old["page"] = w["result"]["page"].clone();
-    let a = act_req(
-        &mut h,
-        9,
-        &old,
-        node_of(&html, "go"),
-        r#"{"tag":"a","id":"go"}"#,
-        r#"{"kind":"click"}"#,
+    // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は成功し、
+    // 入れ替わりの最中の取得はページを捨てうるため、ページを捨てない撮影（JS を評価しない）で遷移先の赤い背景が
+    // 描画されるまで待ってから取得する。
+    let mut sid = 30;
+    let (img, _) = poll_shot(&mut h, &mut sid, |i| {
+        i.get_pixel(5, i.height() - 5).0 == [255, 0, 0, 255]
+    });
+    assert_eq!(
+        img.get_pixel(5, img.height() - 5).0,
+        [255, 0, 0, 255],
+        "target document must be painted"
     );
-    assert_eq!(a["error"]["kind"], "stale", "{a}");
+    // 遷移の前の取得の要素へは、遷移先の文書の page と組んでも操作を届けない（取得した文書の番号の照合。確かめていない
+    // 文書。SEC-5・TASK-126・MS-11）。遷移先の取得は断られ、その前に取得すると最新の取得が入れ替わって照合を素通りするため、遷移先の page は
+    // 観測しない。Servo は URL の変更と読み込みの開始で番号を 1 つずつ進めるため、遷移先の番号はクリックの応答の番号から
+    // 2 つ先までにある。その全部と組んで `stale` を確かめる。遷移先の番号の観測は、検査を通る文書への遷移（後半の
+    // `/dest`）で行う。別文書では遷移先に遷移前の要素が無く要素の検索でも断るため、取得の番号の照合の分岐そのものは
+    // 前半の同じ文書の中の URL 変更（`ps`。観測した page と古い取得の組）が確かめる。
+    let clicked = r["result"]["page"]["doc_seq"].as_u64().unwrap();
+    for (n, seq) in (clicked..=clicked + 2).enumerate() {
+        let mut old = snap.clone();
+        old["page"]["doc_seq"] = seq.into();
+        let a = act_req(
+            &mut h,
+            40 + n as u64,
+            &old,
+            node_of(&html, "go"),
+            r#"{"tag":"a","id":"go"}"#,
+            r#"{"kind":"click"}"#,
+        );
+        assert_eq!(a["error"]["kind"], "stale", "doc_seq {seq}: {a}");
+    }
     let r = request(&mut h, 10, "dom_snapshot");
     assert_eq!(r["error"]["kind"], "unsupported", "{r}");
     let r = request(&mut h, 11, "dom_snapshot");
@@ -2236,7 +2259,63 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     h.send(&load_req(12, &url("/override"), 20_000));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert_eq!(r["error"]["kind"], "unsupported", "{r}");
-    finish_host(h, 13);
+    // 検査を通る文書へ遷移した場合は、断った後に遷移先を取得して現在の番号を観測し、その番号と遷移前の取得の組が
+    // 候補に含まれていた（現在のページ識別子と遷移前の取得の組が断られた）ことを確かめる（SEC-5・TASK-126・MS-11）。
+    // 取得は番号を進めないため、観測した番号は断った時点の番号と同じ。
+    h.send(&load_req(13, &url("/from"), 20_000));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(r["result"].is_object(), "{r}");
+    let snap = request(&mut h, 14, "dom_snapshot")["result"].clone();
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        15,
+        &snap,
+        node_of(&html, "ok"),
+        r#"{"tag":"a","id":"ok"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    assert_eq!(r["result"]["navigated"], true, "{r}");
+    let mut sid = 60;
+    let (img, _) = poll_shot(&mut h, &mut sid, |i| {
+        i.get_pixel(5, i.height() - 5).0 == [0, 255, 0, 255]
+    });
+    assert_eq!(
+        img.get_pixel(5, img.height() - 5).0,
+        [0, 255, 0, 255],
+        "target document must be painted"
+    );
+    let clicked = r["result"]["page"]["doc_seq"].as_u64().unwrap();
+    for (n, seq) in (clicked..=clicked + 2).enumerate() {
+        let mut old = snap.clone();
+        old["page"]["doc_seq"] = seq.into();
+        let a = act_req(
+            &mut h,
+            50 + n as u64,
+            &old,
+            node_of(&html, "ok"),
+            r#"{"tag":"a","id":"ok"}"#,
+            r#"{"kind":"click"}"#,
+        );
+        assert_eq!(a["error"]["kind"], "stale", "doc_seq {seq}: {a}");
+    }
+    let dest = request(&mut h, sid, "dom_snapshot");
+    // 観測したのは遷移先の文書の番号（遷移元が残っていない）。
+    assert!(
+        dest["result"]["html"]
+            .as_str()
+            .unwrap()
+            .contains("background:#0f0"),
+        "{dest}"
+    );
+    assert_eq!(dest["result"]["url"], url("/dest"), "{dest}");
+    let cur = dest["result"]["page"]["doc_seq"].as_u64().unwrap();
+    assert!(
+        (clicked..=clicked + 2).contains(&cur),
+        "current doc_seq {cur} must be one of the rejected candidates ({clicked}..={})",
+        clicked + 2
+    );
+    finish_host(h, sid + 1);
 }
 
 // ---- 操作モードの操作（act）と待機（wait）（RENDER-10・AISNAP-18・TASK-126） ----
@@ -2265,7 +2344,6 @@ const ACT_PAGE: &str = concat!(
     "<select id=hid style=\"display:none\"><option value=a>A</option></select>",
     "<button id=edge style=\"position:fixed;left:300px;top:790px\" onclick=\"document.getElementById('out').textContent='edge'\">E</button>",
     "<button id=far style=\"margin-top:3000px\" onclick=\"document.getElementById('out').textContent='far'\">F</button>",
-    "<script>setTimeout(function(){var d=document.createElement('div');d.id='late';document.body.appendChild(d);},300);</script>",
     "</body></html>"
 );
 
@@ -2283,10 +2361,54 @@ fn node_of(html: &str, id: &str) -> u64 {
 /// 操作モードのホストでページを読み込み、`dom_snapshot` を取る。戻り値は (ホスト, 次の id, 取得結果)。
 fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
     let (mut h, hello) = spawn_interactive(proxy);
-    let caps = hello["data"]["capabilities"].as_array().unwrap();
-    assert!(caps.contains(&serde_json::json!("act")), "{hello}");
-    assert!(caps.contains(&serde_json::json!("wait")), "{hello}");
-    assert_eq!(hello["data"]["limits"]["act_timeout_ms"], 10_000);
+    // `wait` はまだ載せない（`AISNAP-18`・TASK-129・MS-11・#1652・#1653）。期待値はパッケージ単体で通るよう
+    // ここに置く（契約 fixture `hello-interactive-current` との一致は `src/server/tests.rs` が確かめる）。
+    let caps: std::collections::BTreeSet<_> = hello["data"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        caps,
+        [
+            "load",
+            "screenshot",
+            "visibility",
+            "bounding_box",
+            "shutdown",
+            "dom_snapshot",
+            "act"
+        ]
+        .into_iter()
+        .collect(),
+        "{hello}"
+    );
+    assert_eq!(
+        hello["data"]["limits"],
+        serde_json::json!({
+            "request_frame_bytes": 65536,
+            "response_frame_bytes": 1048576,
+            "hello_frame_bytes": 16384,
+            "screenshot_frame_bytes": 25165824,
+            "url_bytes": 2048,
+            "selector_bytes": 1024,
+            "error_message_bytes": 512,
+            "max_in_flight": 1,
+            "handshake_timeout_ms": 10000,
+            "load_timeout_default_ms": 30000,
+            "load_timeout_max_ms": 60000,
+            "screenshot_timeout_ms": 20000,
+            "query_timeout_ms": 5000,
+            "shutdown_grace_ms": 3000,
+            "dom_snapshot_html_bytes": 8388608,
+            "dom_snapshot_frame_bytes": 12582912,
+            "dom_snapshot_timeout_ms": 30000,
+            "act_timeout_ms": 10000,
+            "fill_text_bytes": 8192
+        }),
+        "{hello}"
+    );
     h.send(&load_req(1, url, 20_000));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert!(r["result"].is_object(), "{r}");
@@ -2662,43 +2784,13 @@ fn interactive_act_operates_elements_and_rejects_unsafe_targets() {
     assert_eq!(kind(&r), "invalid_params", "{r}");
     id += 1;
 
-    // 待機: 遅れて現れる要素・すでに成立している条件・時間切れ・不正なセレクタ。
+    // 待機はまだ実装しない（capabilities に無いため unsupported。`AISNAP-18`・TASK-129・MS-11・#1652・#1653）。
     let page = snap["page"].to_string();
-    let wait = |h: &mut Host, id: u64, cond: &str, ms: u64| -> serde_json::Value {
-        h.send(&format!(
-            r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{cond},"timeout_ms":{ms}}}}}"#
-        ));
-        serde_json::from_str(&h.recv()).unwrap()
-    };
-    let r = wait(
-        &mut h,
-        id,
-        r##"{"kind":"selector_present","selector":"#late"}"##,
-        5000,
-    );
-    assert!(r["result"]["page"].is_object(), "{r}");
-    id += 1;
-    let r = wait(&mut h, id, r#"{"kind":"text_present","text":"far"}"#, 1000);
-    assert!(r["result"]["page"].is_object(), "{r}");
-    id += 1;
-    let r = wait(&mut h, id, r#"{"kind":"load_complete"}"#, 1000);
-    assert!(r["result"]["page"].is_object(), "{r}");
-    id += 1;
-    let r = wait(
-        &mut h,
-        id,
-        r##"{"kind":"selector_absent","selector":"#late"}"##,
-        300,
-    );
-    assert_eq!(kind(&r), "timeout", "{r}");
-    id += 1;
-    let r = wait(
-        &mut h,
-        id,
-        r#"{"kind":"selector_present","selector":"[["}"#,
-        1000,
-    );
-    assert_eq!(kind(&r), "invalid_params", "{r}");
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":1000}}}}"#
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(kind(&r), "unsupported", "{r}");
     id += 1;
 
     h.send(&format!(r#"{{"v":1,"id":{id},"method":"shutdown"}}"#));
@@ -2812,22 +2904,7 @@ fn interactive_act_reports_navigation() {
         r["result"]["page"]["doc_seq"].as_u64().unwrap() > before,
         "{r}"
     );
-    // 遷移の後は、返った page で待てる。前の page では待てない。
-    let new_page = r["result"]["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{new_page},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
-        id + 10
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert!(w["result"]["page"].is_object(), "{w}");
-    let page = snap["page"].to_string();
-    h.send(&format!(
-        r#"{{"v":1,"id":{},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":5000}}}}"#,
-        id + 1
-    ));
-    let w: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert_eq!(w["error"]["kind"], "stale", "{w}");
-    finish_host(h, id + 2);
+    finish_host(h, id + 1);
 }
 
 /// RENDER-10・TASK-126・MS-11（#1592 の残り）: フォーカスの無い欄への `press` はクリックしてから送る、折り返したリンクは

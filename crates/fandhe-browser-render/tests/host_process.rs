@@ -993,7 +993,7 @@ fn wait_load(h: &HostProcess) -> Request {
     Request::Wait(WaitParams::new(int_page(h), WaitCondition::LoadComplete, 1000).unwrap())
 }
 
-/// TASK-123: 操作モードのページへ dom_snapshot・act・wait を送る。ホストが dom_snapshot に timeout を
+/// TASK-123・MS-10: 操作モードのページへ dom_snapshot・act を送る。ホストが dom_snapshot に timeout を
 /// 返したらホストを破棄して `SessionLost`。以後は読み直さず（ホストも起動しない）`SessionLost` を返し、
 /// 新しい `load` で戻る（`AISNAP-17`・`AISNAP-21`・確定条件 3）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1012,10 +1012,6 @@ fn t_interactive_session_lost_is_not_reloaded() {
         Ok(MethodResult::Act(a)) => assert!(!a.navigated()),
         other => panic!("act: {other:?}"),
     }
-    assert!(matches!(
-        h.call_interactive(wait_load(&h)),
-        Ok(MethodResult::Wait(_))
-    ));
     assert!(matches!(
         h.call_interactive(Request::DomSnapshot),
         Err(HostProcessError::SessionLost)
@@ -1080,24 +1076,92 @@ fn t_interactive_crash_during_screenshot_is_session_lost() {
     assert_eq!(h.pid(), None);
 }
 
-/// TASK-123: wait の timeout はホストを保ったまま返す（`AISNAP-18`）。dom_snapshot の結果を解釈する。
+/// `AISNAP-18`・`RENDER-10`・TASK-129・MS-11・#1653: `wait` は、ホストが `hello` に載せていても送らずに `MethodUnsupported`（main の旧ホストも同じ
+/// プロトコル v1 で `wait` を申告し、直した版と区別できない）。偽ホストは送られれば `timeout` を返す。ホストとページは保つ。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn t_interactive_wait_timeout_keeps_host() {
+fn t_interactive_wait_is_not_sent() {
     let Some((_root, mut h)) = interactive_host("int-wait", "int-wait-timeout", base_timeouts())
     else {
         return;
     };
     h.load(&page(), 1).expect("load");
+    assert!(
+        h.hello()
+            .is_some_and(|x| x.capabilities.iter().any(|c| c == "wait")),
+        "fake host advertises wait"
+    );
     let pid = h.pid();
-    match h.call_interactive(wait_load(&h)) {
-        Err(HostProcessError::Host(e)) => {
+    let got = h.call_interactive(wait_load(&h));
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), pid, "host must be kept");
+    match h.call_interactive(Request::DomSnapshot) {
+        Ok(MethodResult::DomSnapshot(d)) => {
             assert_eq!(
-                e.kind(),
-                fandhe_browser_render::protocol::HostErrorKind::Timeout
-            )
+                (d.element_count(), d.snapshot(), d.url()),
+                (1, "s1", "https://example.com/")
+            );
+            assert_eq!(d.page().doc_seq(), 1);
         }
-        other => panic!("wait: {other:?}"),
+        other => panic!("dom_snapshot: {other:?}"),
     }
+    h.shutdown();
+}
+
+/// `RENDER-10`・TASK-129・MS-11: `hello` に申告のないメソッド（ここでは `act`）は送らずに `MethodUnsupported`。偽ホストは届けば終わる。
+/// ホストとページは保ち、続けて使える。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_unadvertised_method_is_unsupported() {
+    let Some((_root, mut h)) = interactive_host("int-na", "int-no-act", base_timeouts()) else {
+        return;
+    };
+    h.load(&page(), 1).expect("load");
+    assert!(
+        h.hello()
+            .is_some_and(|x| !x.capabilities.iter().any(|c| c == "act")),
+        "fake host does not advertise act"
+    );
+    let pid = h.pid();
+    let got = h.call_interactive(click(&h));
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), pid, "host must be kept");
+    match h.call_interactive(Request::DomSnapshot) {
+        Ok(MethodResult::DomSnapshot(d)) => {
+            assert_eq!(
+                (d.element_count(), d.snapshot(), d.url()),
+                (1, "s1", "https://example.com/")
+            );
+            assert_eq!(d.page().doc_seq(), 1);
+        }
+        other => panic!("dom_snapshot: {other:?}"),
+    }
+    h.shutdown();
+}
+
+/// `RENDER-10`・TASK-129・MS-11: 操作モードの `call_on_page` も、`hello` に申告のない描画要求（ここでは `screenshot`）は送らずに
+/// `MethodUnsupported`。偽ホストは届けば終わる。ホストとページは保ち、続けて使える。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_unadvertised_render_request_is_unsupported() {
+    let Some((_root, mut h)) = interactive_host("int-ns", "int-no-shot", base_timeouts()) else {
+        return;
+    };
+    h.load(&page(), 1).expect("load");
+    assert!(
+        h.hello()
+            .is_some_and(|x| !x.capabilities.iter().any(|c| c == "screenshot")),
+        "fake host does not advertise screenshot"
+    );
+    let pid = h.pid();
+    let got = h.call_on_page(&page(), 1, shot());
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
     assert_eq!(h.pid(), pid, "host must be kept");
     match h.call_interactive(Request::DomSnapshot) {
         Ok(MethodResult::DomSnapshot(d)) => {
@@ -1382,6 +1446,28 @@ fn t_renderer_interactive_act() {
     }
 }
 
+/// `AISNAP-18`・TASK-129・MS-11: `HostRenderer::wait` はスタブ。`wait` を申告するホストでも送らずに `Unsupported`
+/// （旧ホストも v1 で `wait` を申告し、直した版と区別できない。#1653）。ホストとページは保つ。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_renderer_interactive_wait() {
+    use fandhe_browser_core::interactive::InteractivePageId;
+    use fandhe_browser_core::render::{PageRef, RenderError, Renderer, WaitCondition, WaitRequest};
+    let Some((_root, r)) = interactive_renderer("rwait-stub", "ok") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let request = WaitRequest::new(
+        InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
+        WaitCondition::LoadComplete,
+        1000,
+    )
+    .unwrap();
+    let got = r.wait(&request);
+    assert!(matches!(got, Err(RenderError::Unsupported)), "{got:?}");
+    r.dom_snapshot().expect("host kept");
+}
+
 /// TASK-127: 隔離が成立しない設定では、操作モードのホストを起動せず `InteractiveUnavailable`
 /// （静的モードのホストへ落とさない。確定条件 7）。
 #[cfg(unix)]
@@ -1505,8 +1591,16 @@ fn main() {
             t_interactive_session_lost_is_not_reloaded,
         ));
         tests.push((
-            "interactive_wait_timeout_keeps_host",
-            t_interactive_wait_timeout_keeps_host,
+            "interactive_wait_is_not_sent",
+            t_interactive_wait_is_not_sent,
+        ));
+        tests.push((
+            "interactive_unadvertised_method_is_unsupported",
+            t_interactive_unadvertised_method_is_unsupported,
+        ));
+        tests.push((
+            "interactive_unadvertised_render_request_is_unsupported",
+            t_interactive_unadvertised_render_request_is_unsupported,
         ));
         tests.push((
             "interactive_hang_destroys_host",
@@ -1531,6 +1625,7 @@ fn main() {
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
         tests.push(("stop_counts_crashed_host", t_stop_counts_crashed_host));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));
+        tests.push(("renderer_interactive_wait", t_renderer_interactive_wait));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tests.push(("rss_limit", t_rss_limit));

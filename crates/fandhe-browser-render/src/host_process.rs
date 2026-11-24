@@ -176,7 +176,7 @@ pub enum TimeoutPhase {
     DomSnapshot,
     /// `act`（操作モード）。
     Act,
-    /// `wait`（操作モード）。
+    /// `wait`（操作モード）。いまは使わない（`wait` は送らない。#1653）。
     Wait,
     /// `shutdown`。
     Shutdown,
@@ -238,6 +238,9 @@ pub enum HostProcessError {
     /// 操作モードのページを保っていたホストが破棄・再起動された（時間切れ・クラッシュ・上限超過を含む）。
     /// 自動で読み直さない（`AISNAP-21`・TASK-121 の確定条件 3）。新しい `load` まで続く。
     SessionLost,
+    /// ホストが `hello` の `capabilities` に載せないメソッド、または `wait` を、操作モードのページへ送ろうとした（送らない。
+    /// ホストは保つ。TASK-129・MS-11・#1653）。
+    MethodUnsupported,
 }
 
 impl fmt::Display for HostProcessError {
@@ -262,6 +265,7 @@ impl fmt::Display for HostProcessError {
             Self::NotInteractive => "render host is not in interactive mode",
             Self::InteractiveUnavailable(_) => "render host interactive mode is unavailable",
             Self::SessionLost => "render host session was lost",
+            Self::MethodUnsupported => "render host does not support the method",
         })
     }
 }
@@ -292,6 +296,7 @@ impl fmt::Debug for HostProcessError {
                 f.debug_tuple("InteractiveUnavailable").field(r).finish()
             }
             Self::SessionLost => f.write_str("SessionLost"),
+            Self::MethodUnsupported => f.write_str("MethodUnsupported"),
         }
     }
 }
@@ -668,7 +673,7 @@ fn request_within_limits(
         Request::Load(p) => p.url().len() <= url_max,
         Request::Visibility(p) => p.selector().len() <= selector_max,
         Request::BoundingBox(p) => p.selector().len() <= selector_max,
-        // 操作モードの要求は、各コンストラクタが上限（設計 §14.6）を検証済み。フレーム長だけを見る。
+        // 操作モードの要求は、各コンストラクタが上限（設計 §14.6）を検証済み。フレーム長だけを見る（`wait` は送らない）。
         Request::Screenshot(_)
         | Request::Shutdown
         | Request::DomSnapshot
@@ -847,6 +852,10 @@ impl HostProcess {
             ) {
                 return Err(HostProcessError::SessionLost);
             }
+            // `hello` に載せない描画要求は送らない（`call_interactive` と同じ検査。TASK-129・MS-11）。
+            if !self.advertises(request.method()) {
+                return Err(HostProcessError::MethodUnsupported);
+            }
             let (wait, phase) = self.wait_for(&request);
             return match self.exchange(&request, wait, phase) {
                 Ok(m) => Ok(m),
@@ -874,15 +883,23 @@ impl HostProcess {
         self.exchange(&request, wait, phase)
     }
 
-    /// 操作モードの要求（`dom_snapshot`・`act`・`wait`）を、読み込み済みのページに送る（TASK-123・設計 §14）。
+    /// ホストが `hello` の `capabilities` に `method` を載せているか（操作モードで送る前の検査。`call_interactive`・
+    /// `call_on_page` が共有する。TASK-129・MS-11）。
+    fn advertises(&self, method: Method) -> bool {
+        self.hello()
+            .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
+    }
+
+    /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・MS-10・設計 §14）。`wait` は送らずに
+    /// [`HostProcessError::MethodUnsupported`]（main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの
+    /// 完了を遷移先の完了と取り違えるため、`hello` だけでは直した版と区別できない。#1653 で版の区別と一緒に戻す）。
     /// 読み取りだけの描画要求（`screenshot`・`visibility`・`bounding_box`）も同じページへ送る（TASK-127。
     /// 操作モードのホストは `capabilities` に載せている。§14.3）。
     ///
     /// ホストを起動せず、ページを読み直さない。ページを読み込んだホストが居なくなっていれば
     /// [`HostProcessError::SessionLost`]。時間切れ・クラッシュ・プロトコル違反はホストを破棄して
     /// `SessionLost` にする（`timeout` は返さない。`AISNAP-17`）。ホストが `dom_snapshot`・`act` に
-    /// `timeout` を返したときも同じく破棄する。`wait` の `timeout` はホストを保ったまま返す（`AISNAP-18`）。
-    /// 読み取りだけの描画要求の `timeout` も、ホストが応答できているため破棄しない。
+    /// `timeout` を返したときも同じく破棄する。読み取りだけの描画要求の `timeout` は、ホストが応答できているため破棄しない。
     pub fn call_interactive(&mut self, request: Request) -> Result<MethodResult, HostProcessError> {
         if !self.config.interactive {
             return Err(HostProcessError::NotInteractive);
@@ -899,9 +916,11 @@ impl HostProcess {
         ) {
             return Err(HostProcessError::InvalidRequest);
         }
-        self.ensure_interactive_session()?;
-        if self.loaded.as_ref().map(|l| l.host_generation) != Some(self.host_generation) {
-            return Err(HostProcessError::SessionLost);
+        self.ensure_loaded_session()?;
+        // `wait` と `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、
+        // 未対応と引数の誤りを分ける（TASK-129・MS-11・#1653）。
+        if method == Method::Wait || !self.advertises(method) {
+            return Err(HostProcessError::MethodUnsupported);
         }
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase) {
@@ -917,6 +936,15 @@ impl HostProcess {
             // exchange は失敗時にホストを破棄済み。
             Err(_) => Err(HostProcessError::SessionLost),
         }
+    }
+
+    /// 操作モードで、ページを読み込んだホストが生きていることを確かめる。そうでなければ `SessionLost`。
+    fn ensure_loaded_session(&mut self) -> Result<(), HostProcessError> {
+        self.ensure_interactive_session()?;
+        if self.loaded.as_ref().map(|l| l.host_generation) != Some(self.host_generation) {
+            return Err(HostProcessError::SessionLost);
+        }
+        Ok(())
     }
 
     /// 操作モードで、ページを保つホストが生きていることを確かめる。居ない・合間に死んでいたら
@@ -1001,11 +1029,6 @@ impl HostProcess {
                 TimeoutPhase::DomSnapshot,
             ),
             Request::Act(_) => (t.act.saturating_add(t.interactive_grace), TimeoutPhase::Act),
-            Request::Wait(p) => (
-                Duration::from_millis(u64::from(p.timeout_ms()))
-                    .saturating_add(t.interactive_grace),
-                TimeoutPhase::Wait,
-            ),
             _ => (t.element_query, TimeoutPhase::ElementQuery),
         }
     }
@@ -2001,22 +2024,15 @@ mod tests {
         );
     }
 
-    /// TASK-123・設計 §14.6: 操作モードの期限（dom_snapshot 30 s・act 10 s・wait は要求の値、いずれも + 5 s）。
+    /// TASK-123・MS-10・設計 §14.6: 操作モードの期限（dom_snapshot 30 s + 5 s）。
     #[test]
     fn render10_interactive_deadlines() {
-        use crate::protocol::{PageInfo, WaitCondition, WaitParams};
         let exe = std::env::current_exe().unwrap();
         let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
         let h = HostProcess::new(HostProcessConfig::new(bin));
         assert_eq!(
             h.wait_for(&Request::DomSnapshot),
             (Duration::from_secs(35), TimeoutPhase::DomSnapshot)
-        );
-        let page = PageInfo::new("s", 1).unwrap();
-        let wait = Request::Wait(WaitParams::new(page, WaitCondition::LoadComplete, 1500).unwrap());
-        assert_eq!(
-            h.wait_for(&wait),
-            (Duration::from_millis(6500), TimeoutPhase::Wait)
         );
         assert_eq!(response_frame_limit(Method::DomSnapshot), 12 * 1024 * 1024);
     }
@@ -2032,6 +2048,7 @@ mod tests {
             error_message_bytes: 512,
             max_in_flight: 1,
             dom_snapshot_frame_bytes: None,
+            wait_timeout_max_ms: None,
         }
     }
 

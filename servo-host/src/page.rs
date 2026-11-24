@@ -10,8 +10,8 @@
 //! 操作モード（`--interactive`。TASK-122・設計 §14）では、DOM の取得（`dom_snapshot`）も同じ経路で行い
 //! （直列化のスクリプトと結果の解釈は `dom`）、ページ識別子（起動ごとの `session` と文書番号 `doc_seq`）を持つ。
 //! `doc_seq` は `load`・URL 変更の通知・新しい文書の読み込みの開始で上げる（#1582 の判断 A）。
-//! 操作（`act`）と待機（`wait`）も同じ現在ページの上で行う（TASK-126。スクリプトは `act`、クリックの判定は
-//! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4・§14.5）。
+//! 操作（`act`）も同じ現在ページの上で行う（TASK-126・MS-11。スクリプトは `act`、クリックの判定は
+//! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4）。`wait` はまだ実装せず capabilities に載せない（`AISNAP-18`・TASK-129・MS-11。#1652・#1653）。
 //!
 //! 待機の方針（PoC-13 の失敗の再発防止）: 条件は「`LoadStatus::Complete` かつ受信フレーム数が 1 以上」。
 //! Complete より前に届いたフレームも数え、「Complete より後の新しいフレーム」は要求しない
@@ -38,7 +38,7 @@ use servo::{
 use servo_base::generic_channel::{TryReceiveError, channel, oneshot};
 use servo_base::id::BrowsingContextId;
 
-use crate::act::{self, ConditionOutcome, ExpectOutcome};
+use crate::act::{self, ExpectOutcome};
 use crate::engine::VIEWPORT;
 
 use crate::dom;
@@ -49,7 +49,7 @@ use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
     DomSnapshotResult, ErrorKind, Handler, HandlerError, LoadParams, LoadResult, MAX_URL_BYTES,
     Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams, VisibilityResult,
-    WaitCondition, WaitParams, WaitResult, is_valid_url,
+    is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -389,6 +389,19 @@ struct Snapshot {
     element_ids: Vec<String>,
 }
 
+/// `act` の対象の要素 ID。最新の取得の識別子が `id` で、取得した文書の番号が現在の番号 `doc_seq` のときだけ返す
+/// （取得の後に遷移・URL の変更があった取得の要素へは、現在のページ識別子と組んでも操作を届けない。SEC-5・TASK-126・MS-11・#1609）。
+fn snapshot_element<'a>(
+    latest: Option<&'a Snapshot>,
+    id: &str,
+    doc_seq: u64,
+    node: usize,
+) -> Option<&'a String> {
+    latest
+        .filter(|s| s.id == id && s.doc_seq == doc_seq)
+        .and_then(|s| s.element_ids.get(node))
+}
+
 impl ServoHandler {
     pub(crate) fn new(proxy: Option<LoopbackProxy>, interactive: bool) -> Self {
         Self {
@@ -487,7 +500,6 @@ impl Handler for ServoHandler {
                 Method::BoundingBox,
                 Method::DomSnapshot,
                 Method::Act,
-                Method::Wait,
             ]
         } else {
             &[
@@ -608,11 +620,7 @@ impl Handler for ServoHandler {
         if p.page.session != self.session || p.page.doc_seq != start {
             return Err(HandlerError(ErrorKind::Stale));
         }
-        let element = self
-            .snapshot
-            .as_ref()
-            .filter(|s| s.id == p.snapshot && s.doc_seq == start)
-            .and_then(|s| s.element_ids.get(p.node))
+        let element = snapshot_element(self.snapshot.as_ref(), &p.snapshot, start, p.node)
             .ok_or(HandlerError(ErrorKind::Stale))?
             .clone();
         let deadline = Instant::now() + Duration::from_millis(ACT_TIMEOUT_MS);
@@ -638,68 +646,6 @@ impl Handler for ServoHandler {
             page: self.page_info(),
             navigated: self.doc_seq.get() != start,
         })
-    }
-
-    /// 条件の成立を待つ（`AISNAP-18`・TASK-126。設計 §14.5）。
-    ///
-    /// 成立すれば `page`、`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。待機中に文書が
-    /// 変わったら `stale`（`load_complete` を除く）。セレクタの構文が不正なら `invalid_params`。
-    fn wait(&mut self, p: &WaitParams) -> Result<WaitResult, HandlerError> {
-        let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
-            return Err(HandlerError(ErrorKind::NotLoaded));
-        };
-        let start = self.doc_seq.get();
-        if p.page.session != self.session || p.page.doc_seq != start {
-            return Err(HandlerError(ErrorKind::Stale));
-        }
-        let deadline = Instant::now() + p.timeout;
-        let script = act::condition_script(&p.condition);
-        loop {
-            if page.delegate.crashed.get() {
-                self.page = None;
-                return Err(HandlerError(ErrorKind::LoadFailed));
-            }
-            let met = match &script {
-                None => page.webview.load_status() == LoadStatus::Complete,
-                Some(s) => {
-                    let until = deadline.min(Instant::now() + layout::QUERY_TIMEOUT);
-                    match page.evaluate(engine, s.clone(), until) {
-                        Ok(v) => match act::parse_condition(&v) {
-                            ConditionOutcome::Met => true,
-                            ConditionOutcome::NotYet => false,
-                            ConditionOutcome::Invalid => {
-                                return Err(HandlerError(ErrorKind::InvalidParams));
-                            }
-                        },
-                        // 文書の入れ替えの途中は評価できないことがある。文書番号の検査に任せる。
-                        Err(PageError::DocumentGone | PageError::Script) => false,
-                        Err(PageError::Timeout) => false,
-                        Err(e) => {
-                            if e == PageError::Crashed {
-                                self.page = None;
-                            }
-                            return Err(HandlerError(e.kind()));
-                        }
-                    }
-                }
-            };
-            if !matches!(p.condition, WaitCondition::LoadComplete) && self.doc_seq.get() != start {
-                return Err(HandlerError(ErrorKind::Stale));
-            }
-            if met {
-                return Ok(WaitResult {
-                    page: self.page_info(),
-                });
-            }
-            if Instant::now() >= deadline {
-                return Err(HandlerError(ErrorKind::Timeout));
-            }
-            let until = (Instant::now() + WAIT_POLL).min(deadline);
-            while Instant::now() < until {
-                engine.servo().spin_event_loop();
-                std::thread::sleep(POLL_INTERVAL);
-            }
-        }
     }
 
     /// 現在ページのビューポート（固定 1280x800）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
@@ -749,8 +695,6 @@ impl Handler for ServoHandler {
     }
 }
 
-/// 待機の間にイベントループを回す間隔（`wait` の条件を調べ直す間隔でもある）。
-const WAIT_POLL: Duration = Duration::from_millis(50);
 /// 入力イベントの処理が済んでから、遷移の要求の通知を受け取るために回す時間。
 const ACT_SETTLE: Duration = Duration::from_millis(100);
 /// 遷移の要求を許可した後、新しい文書の読み込みの開始を待つ上限。`act` は読み込みを待たない（設計 §14.6）ため
@@ -1046,6 +990,26 @@ impl ServoHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-5・TASK-126・MS-11・#1609: `act` は最新の取得の識別子と、取得した文書の番号の両方が合うときだけ要素を返す（識別子が合っても、
+    /// 取得の後に番号が進んでいれば返さない）。
+    #[test]
+    fn sec5_snapshot_element_requires_snapshot_doc_seq() {
+        let snap = Snapshot {
+            id: "s1".into(),
+            doc_seq: 3,
+            element_ids: vec!["e0".into(), "e1".into()],
+        };
+        assert_eq!(
+            snapshot_element(Some(&snap), "s1", 3, 1).map(String::as_str),
+            Some("e1")
+        );
+        assert_eq!(snapshot_element(Some(&snap), "s1", 4, 1), None);
+        assert_eq!(snapshot_element(Some(&snap), "s1", 5, 0), None);
+        assert_eq!(snapshot_element(Some(&snap), "s0", 3, 1), None);
+        assert_eq!(snapshot_element(Some(&snap), "s1", 3, 2), None);
+        assert_eq!(snapshot_element(None, "s1", 3, 0), None);
+    }
 
     /// RENDER-4: ページ層のエラーはプロトコルの kind へ固定で対応する。
     #[test]

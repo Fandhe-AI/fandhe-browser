@@ -42,10 +42,9 @@
         "dom_snapshot_timeout_ms": 30000,
         "act_timeout_ms": 10000,
         "wait_timeout_max_ms": 60000,
-        "fill_text_bytes": 8192,
-        "wait_condition_bytes": 1024
+        "fill_text_bytes": 8192
       }
     }
   },
-  "note": "--interactive で起動したホストの hello（設計 §14.1）"
+  "note": "wait を実装した --interactive のホストの hello（設計 §14.1）。いまのホストの hello は hello-interactive-current（#1653）"
 }

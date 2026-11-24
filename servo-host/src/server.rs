@@ -27,8 +27,7 @@ use serde_json::{Value, json};
 
 pub(crate) use request::is_valid_url;
 pub(crate) use request::{
-    ActExpect, ActParams, Action, LoadParams, ScreenshotParams, SelectorParams, WaitCondition,
-    WaitParams,
+    ActExpect, ActParams, Action, LoadParams, ScreenshotParams, SelectorParams, WaitParams,
 };
 use request::{Request, parse_request};
 
@@ -66,8 +65,6 @@ pub(crate) const ACT_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const WAIT_TIMEOUT_MAX_MS: u64 = 60_000;
 /// `fill` の `text` の上限（バイト）。
 pub(crate) const MAX_FILL_TEXT_BYTES: usize = 8192;
-/// `wait` の `selector`・`text` の上限（バイト）。
-pub(crate) const MAX_WAIT_CONDITION_BYTES: usize = 1024;
 /// `select` の `values` の件数と各値の上限。
 pub(crate) const MAX_SELECT_VALUES: usize = 32;
 pub(crate) const MAX_SELECT_VALUE_BYTES: usize = 512;
@@ -278,7 +275,7 @@ pub(crate) trait Handler {
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
-    /// 待機（操作モードだけ。設計 §14.5）。既定は `unsupported`。
+    /// 待機（操作モードだけ。`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。既定は `unsupported`（`ServoHandler` はまだ実装しない）。
     fn wait(&mut self, _p: &WaitParams) -> Result<WaitResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
@@ -410,12 +407,14 @@ fn hello_message(caps: &[Method]) -> Value {
             .and_then(Value::as_object_mut)
     {
         limits.insert("act_timeout_ms".into(), ACT_TIMEOUT_MS.into());
-        limits.insert("wait_timeout_max_ms".into(), WAIT_TIMEOUT_MAX_MS.into());
         limits.insert("fill_text_bytes".into(), MAX_FILL_TEXT_BYTES.into());
-        limits.insert(
-            "wait_condition_bytes".into(),
-            MAX_WAIT_CONDITION_BYTES.into(),
-        );
+    }
+    if caps.contains(&Method::Wait)
+        && let Some(limits) = msg
+            .pointer_mut("/data/limits")
+            .and_then(Value::as_object_mut)
+    {
+        limits.insert("wait_timeout_max_ms".into(), WAIT_TIMEOUT_MAX_MS.into());
     }
     msg
 }
