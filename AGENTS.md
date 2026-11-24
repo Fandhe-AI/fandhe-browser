@@ -110,7 +110,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 
 | 危険 | 受け入れる範囲 | 決定記録 |
 | ---- | -------------- | -------- |
-| 操作モードのホストの停止が同期で、止まるまで同じ実行スレッドの他の接続も止まる（#1649。#1647 をまとめる。`AISNAP-16`・TASK-130・MS-11） | CDP の `Page.navigate` → `NavigationState::begin_navigation` → `HostRenderer::release_interactive` の、描画ゲートが空いている場合に限るその場での同期の停止。期限のある処理（macOS の RSS 測定のポーリング 500 ms・stderr の回収 500 ms）と、期限の無い処理（RSS の監視スレッドの `join`・kill の後の子の `wait`・作業ディレクトリの削除）の現行の形に限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
+| 操作モードのホストの停止が同期で、止まるまで同じ実行スレッドの他の接続も止まる（#1649。#1647 をまとめる。`AISNAP-16`・TASK-130・MS-11） | CDP の `Page.navigate` → `NavigationState::begin_navigation` → `HostRenderer::release_interactive` の、描画ゲートが空いている場合に限るその場での同期の停止。期限のある処理（macOS の RSS 測定のポーリング 500 ms・stderr の回収 500 ms）と、期限の無い処理（RSS の監視スレッドの `join`・kill の後の子の `wait`・egress プロキシの破棄〔起動時に egress プロキシを作った場合。`HostProcess::teardown` の `drop(r)` が accept スレッドの終了を期限なしで `join` する〕・作業ディレクトリの削除）の現行の形に限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
 | 止める直前の自然な終了をサーキットブレーカーに数え漏らす（#1646。`RENDER-4`） | `HostProcess::stop` の `try_wait` から `kill` までの隙間に子が自然に終わった場合の、停止 1 回につき最大 1 件の取りこぼしに限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
 
 次は受け入れに含めず、従来どおりの基準で指摘する。
