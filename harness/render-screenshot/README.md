@@ -332,8 +332,10 @@ servoshell 系（TASK-36 で確定したオプション名に合わせて読み�
 ## 保存済みページの隔離撮影（`--saved-pages`。Issue #1281・TASK-37・`RENDER-5`）
 
 Issue #55 のオーナー判断（2026-10-27）に基づく測定モード。現行の `fandhe-browser-servo-host`
-（servo 0.8.0）は proxy 系の Preferences を空に固定しており、検証プロキシ経由で実サイトを撮る
-従来経路は Servo では成り立たない。そこで、オフラインで保存したページを
+（servo 0.8.0）は proxy 系の Preferences を本体の egress 隔離が渡すループバックのプロキシ
+（`--egress-proxy-port`）にしか向けず、任意の検証プロキシを指定する手段（`--proxy` 対応の差分を
+当てた `servo-embed` にあった指定）を持たない。そのため、検証プロキシ経由で実サイトを撮る従来経路は
+Servo では成り立たない。そこで、オフラインで保存したページを
 `docker run --network none` のコンテナ内の loopback HTTP サーバーから配り、Servo（cli
 `screenshot`）と Chromium の両方に同じ `http://pages.test:<port>/...` を渡して撮る。
 手順は [RUNBOOK.md](RUNBOOK.md)。
