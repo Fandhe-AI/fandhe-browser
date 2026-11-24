@@ -127,8 +127,7 @@ impl ActError {
         }
     }
 
-    /// 同期の失敗を写す（[`crate::wait`] も使う）。
-    pub(crate) fn from_sync(e: SyncFailure) -> Self {
+    fn from_sync(e: SyncFailure) -> Self {
         match e {
             SyncFailure::SessionLost => Self::SessionLost,
             SyncFailure::RenderingDisabled => Self::RenderingDisabled,

@@ -82,8 +82,6 @@ pub enum WaitError {
     RenderingDisabled,
     /// ホストが破棄・再起動された（新しい navigate まで戻らない）。
     SessionLost,
-    /// ページが操作モードの条件を満たさなくなった（`navigator.webdriver`。SEC-5）。
-    Unavailable,
     /// ホストへの待機に失敗した。
     Failed,
 }
@@ -100,7 +98,6 @@ impl WaitError {
             Self::Timeout => (409, "timeout"),
             Self::RenderingDisabled => (409, "rendering_disabled"),
             Self::SessionLost => (409, "session_lost"),
-            Self::Unavailable => (409, "interactive_unavailable"),
             Self::Failed => (502, "wait_failed"),
         }
     }
@@ -127,7 +124,6 @@ impl From<ActError> for WaitError {
             ActError::Stale => Self::Stale,
             ActError::RenderingDisabled => Self::RenderingDisabled,
             ActError::SessionLost => Self::SessionLost,
-            ActError::Unavailable => Self::Unavailable,
             _ => Self::Failed,
         }
     }
@@ -144,7 +140,6 @@ impl fmt::Display for WaitError {
             Self::Timeout => "condition was not met within the timeout",
             Self::RenderingDisabled => "rendering is disabled",
             Self::SessionLost => "rendering host session was lost",
-            Self::Unavailable => "page does not meet interactive mode requirements",
             Self::Failed => "failed to wait for the condition",
         })
     }
@@ -316,7 +311,6 @@ mod tests {
             Stale,
             RenderingDisabled,
             SessionLost,
-            Unavailable,
         ] {
             assert_eq!(e.status_and_code().0, 409, "{e:?}");
         }
