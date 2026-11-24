@@ -44,5 +44,5 @@
       }
     }
   },
-  "note": "いまの --interactive のホストの hello（wait を載せない。§14.1・§14.5・#1653）。servo-host/tests/stdio_server.rs の interactive_page が実ホストの capabilities（集合）と limits をこれと比べる"
+  "note": "いまの --interactive のホストの hello（wait を載せない。§14.1・§14.5・#1653）。servo-host/src/server/tests.rs が実ハンドラ（ServoHandler）の hello の capabilities（集合）と limits をこれと比べる"
 }

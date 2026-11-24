@@ -710,7 +710,7 @@ fn interactive_byte_limits_count_utf8_bytes() {
     let input = [
         jframe(&json!({"v":1,"id":1,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"input"},"action":{"kind":"fill","text":"あ".repeat(2731)}}})),
         jframe(&json!({"v":1,"id":2,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"input"},"action":{"kind":"fill","text":"あ".repeat(2730)}}})),
-        // `wait` のセレクタ・テキストの条件は受け付けない（後続。TASK-130 の指摘 S-8）。
+        // `wait` のセレクタ・テキストの条件は受け付けない（後続。TASK-130（MS-11）の指摘 S-8）。
         jframe(&json!({"v":1,"id":3,"method":"wait","params":{"page":page,"condition":{"kind":"text_present","text":"a"},"timeout_ms":100}})),
         // select の値は 1 件ずつ 512 バイトまで（多バイトの境界をまたぐ 512 は受理、513 は拒否）。
         jframe(&json!({"v":1,"id":4,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"select"},"action":{"kind":"select","values":[format!("ab{}", "あ".repeat(170))]}}})),
@@ -875,7 +875,28 @@ fn interactive_hello_matches_fixture() {
     );
 }
 
-/// TASK-129・`AISNAP-18`: `wait_timeout_max_ms` は `wait` を載せるホストだけが申告する（`act` の有無に連動させない）。
+/// TASK-129・`AISNAP-18`・MS-11: 実ハンドラ（`ServoHandler` の操作モード）の hello は、契約 fixture
+/// `hello-interactive-current` と同じ capabilities（集合）・limits を申告する（`wait` はまだ載せない。#1653）。
+#[test]
+fn servo_handler_interactive_hello_matches_current_fixture() {
+    let caps = crate::page::ServoHandler::new(None, true).capabilities();
+    let msg = hello_message(caps);
+    let fx = load_fixture("interactive/hello-interactive-current.json");
+    let set = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        set(&msg["data"]["capabilities"]),
+        set(&fx["message"]["data"]["capabilities"])
+    );
+    assert_eq!(msg["data"]["limits"], fx["message"]["data"]["limits"]);
+}
+
+/// TASK-129・`AISNAP-18`・MS-11: `wait_timeout_max_ms` は `wait` を載せるホストだけが申告する（`act` の有無に連動させない）。
 #[test]
 fn hello_declares_wait_limit_only_with_wait() {
     let limit =

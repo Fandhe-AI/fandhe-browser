@@ -2297,31 +2297,52 @@ fn node_of(html: &str, id: &str) -> u64 {
 /// 操作モードのホストでページを読み込み、`dom_snapshot` を取る。戻り値は (ホスト, 次の id, 取得結果)。
 fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
     let (mut h, hello) = spawn_interactive(proxy);
-    // 実ホストの hello は契約 fixture `hello-interactive-current` と同じ capabilities（集合）・limits を申告する。
-    // `wait` はまだ載せない（`AISNAP-18`・TASK-129・#1652・#1653）。
-    let fx: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../crates/fandhe-browser-render/tests/fixtures/protocol/interactive")
-                .join("hello-interactive-current.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let set = |v: &serde_json::Value| {
-        v.as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x.as_str().unwrap().to_owned())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
+    // `wait` はまだ載せない（`AISNAP-18`・TASK-129・MS-11・#1652・#1653）。期待値はパッケージ単体で通るよう
+    // ここに置く（契約 fixture `hello-interactive-current` との一致は `src/server/tests.rs` が確かめる）。
+    let caps: std::collections::BTreeSet<_> = hello["data"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
     assert_eq!(
-        set(&hello["data"]["capabilities"]),
-        set(&fx["message"]["data"]["capabilities"]),
+        caps,
+        [
+            "load",
+            "screenshot",
+            "visibility",
+            "bounding_box",
+            "shutdown",
+            "dom_snapshot",
+            "act"
+        ]
+        .into_iter()
+        .collect(),
         "{hello}"
     );
     assert_eq!(
-        hello["data"]["limits"], fx["message"]["data"]["limits"],
+        hello["data"]["limits"],
+        serde_json::json!({
+            "request_frame_bytes": 65536,
+            "response_frame_bytes": 1048576,
+            "hello_frame_bytes": 16384,
+            "screenshot_frame_bytes": 25165824,
+            "url_bytes": 2048,
+            "selector_bytes": 1024,
+            "error_message_bytes": 512,
+            "max_in_flight": 1,
+            "handshake_timeout_ms": 10000,
+            "load_timeout_default_ms": 30000,
+            "load_timeout_max_ms": 60000,
+            "screenshot_timeout_ms": 20000,
+            "query_timeout_ms": 5000,
+            "shutdown_grace_ms": 3000,
+            "dom_snapshot_html_bytes": 8388608,
+            "dom_snapshot_frame_bytes": 12582912,
+            "dom_snapshot_timeout_ms": 30000,
+            "act_timeout_ms": 10000,
+            "fill_text_bytes": 8192
+        }),
         "{hello}"
     );
     h.send(&load_req(1, url, 20_000));
@@ -2699,7 +2720,7 @@ fn interactive_act_operates_elements_and_rejects_unsafe_targets() {
     assert_eq!(kind(&r), "invalid_params", "{r}");
     id += 1;
 
-    // 待機はまだ実装しない（capabilities に無いため unsupported。`AISNAP-18`・TASK-129・#1652・#1653）。
+    // 待機はまだ実装しない（capabilities に無いため unsupported。`AISNAP-18`・TASK-129・MS-11・#1652・#1653）。
     let page = snap["page"].to_string();
     h.send(&format!(
         r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":1000}}}}"#
