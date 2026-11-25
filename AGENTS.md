@@ -194,7 +194,7 @@ spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と
 | 観点 | 確認内容 | 優先度 |
 | ---- | -------- | ------ |
 | 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
-| Conventional Commits | PR タイトルは本レビューに渡らず、コミットメッセージの形式は CI の `lint-docs`（commitlint）が検査するため、レビューでは確認しない | 指摘しない（CI が検査） |
+| Conventional Commits | コミットメッセージと PR タイトルの type（`commitlint.config.mjs` の 9 種）と形式は CI が commitlint で検査する（コミットは `ci.yml` の `lint-docs`〔PR のコミット範囲〕、PR タイトルは `pr-title.yml` の `pr-title`〔タイトルの編集でも走る〕。squash マージで PR タイトルが main のコミットになるため）。説明文が日本語かは CI が検査せず、マージする人が見る（#1655）。PR タイトルは本レビューに渡らないため、レビューでは確認しない。`commitlint.config.mjs`・`scripts/lint-docs.sh`・両 workflow の変更で、検査の対象（コミット範囲・PR タイトル）・type の範囲・起動条件（`pull_request` の `edited` を含む）を狭めていないかは「CI・ワークフロー」と同じく確認する | 指摘しない（CI が検査）。検査を狭める変更は P1 |
 
 ### CI・ワークフロー
 
