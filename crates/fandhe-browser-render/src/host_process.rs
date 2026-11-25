@@ -63,6 +63,8 @@
 //! - 時間切れでの破棄: `dom_snapshot`（30 s）・`act`（10 s）・`wait`（要求の `timeout_ms`）に 5 s を足した期限で
 //!   待ち、過ぎたらホストを破棄して `SessionLost`（`timeout` は返さない）。ホストが `dom_snapshot`・`act` に
 //!   `timeout` を返したときも破棄する。`wait` の `timeout` はホストを保ったまま返す（`AISNAP-18`）
+//! - 応答の `page` の照合: `act`・`wait` の成功の応答の `page` が要求と別のセッション・要求より古い文書番号なら、
+//!   ホストを破棄して `SessionLost`（ページを確かめられないホストへ後続の要求を送らない。#1663）
 //! - 応答フレームの上限: `dom_snapshot` は 12 MiB（ホストの申告との小さい方）、`act`・`wait` は 1 MiB
 //!
 //! core の `Renderer` から操作モードを呼ぶ入口と、`RenderError` の対応する variant は TASK-124 で足す。
@@ -900,6 +902,8 @@ impl HostProcess {
     /// [`HostProcessError::SessionLost`]。時間切れ・クラッシュ・プロトコル違反はホストを破棄して
     /// `SessionLost` にする（`timeout` は返さない。`AISNAP-17`）。ホストが `dom_snapshot`・`act` に
     /// `timeout` を返したときも同じく破棄する。読み取りだけの描画要求の `timeout` は、ホストが応答できているため破棄しない。
+    /// `act`・`wait` の成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）ときも、ページを
+    /// 確かめられないホストへ後続の要求を送らないよう破棄して `SessionLost` にする（#1663）。
     pub fn call_interactive(&mut self, request: Request) -> Result<MethodResult, HostProcessError> {
         if !self.config.interactive {
             return Err(HostProcessError::NotInteractive);
@@ -924,6 +928,12 @@ impl HostProcess {
         }
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase) {
+            Ok(m) if !response_page_matches(&request, &m) => {
+                let _ = self.discard(HostProcessError::ProtocolViolation(
+                    ProtocolError::InvalidMessage("response page mismatch"),
+                ));
+                Err(HostProcessError::SessionLost)
+            }
             Ok(m) => Ok(m),
             Err(HostProcessError::Host(e))
                 if e.kind() == HostErrorKind::Timeout
@@ -1637,6 +1647,17 @@ fn reap(child: &Mutex<Child>, exceeded: &AtomicBool) -> Reaped {
     let _ = c.kill();
     let _ = c.wait();
     reaped
+}
+
+/// `act`・`wait` の成功の応答の `page` が、要求と同じセッションで文書番号が要求以上か（応答は処理の後の `page`。
+/// 遷移で文書番号は上がりうるが、下がらない。設計 §14.2・`AISNAP-17`・`AISNAP-18`）。他の要求は照合しない。
+fn response_page_matches(request: &Request, result: &MethodResult) -> bool {
+    let (sent, got) = match (request, result) {
+        (Request::Act(p), MethodResult::Act(r)) => (p.page(), r.page()),
+        (Request::Wait(p), MethodResult::Wait(r)) => (p.page(), r.page()),
+        _ => return true,
+    };
+    got.session() == sent.session() && got.doc_seq() >= sent.doc_seq()
 }
 
 #[cfg(test)]
@@ -2378,6 +2399,40 @@ mod tests {
             let got = run_failing_bwrap(mode, Some(body), true);
             assert_eq!(got.0.first().map(String::as_str), Some("ExitedBeforeHello"));
             assert_no_downgrade(got, 1, "ExitedBeforeHello", BREAKER_THRESHOLD);
+        }
+    }
+
+    /// `AISNAP-18`・TASK-129（#1663）: `wait` の応答の `page` は、要求と同じセッションで文書番号が要求以上のときだけ合う
+    /// （別のセッション・要求より古い文書番号は不一致。遷移で上がるのは合う）。
+    #[test]
+    fn response_page_matches_wait() {
+        use crate::protocol::{PageInfo, Response, WaitCondition, WaitParams};
+        const S: &str = "0123456789abcdef0123456789abcdef";
+        const OTHER: &str = "fedcba9876543210fedcba9876543210";
+        let req = Request::Wait(
+            WaitParams::new(
+                PageInfo::new(S, 3).expect("page"),
+                WaitCondition::LoadComplete,
+                1_000,
+            )
+            .expect("wait params"),
+        );
+        let cases = [(S, 3, true), (S, 4, true), (S, 2, false), (OTHER, 3, false)];
+        for (session, doc_seq, want) in cases {
+            let v = serde_json::json!({
+                "v": PROTOCOL_VERSION,
+                "id": 1,
+                "result": {"page": {"session": session, "doc_seq": doc_seq}},
+            });
+            let result = Response::from_json(&v, Method::Wait)
+                .expect("response")
+                .outcome
+                .expect("result");
+            assert_eq!(
+                response_page_matches(&req, &result),
+                want,
+                "{session} {doc_seq}"
+            );
         }
     }
 }
