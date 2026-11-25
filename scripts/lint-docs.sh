@@ -65,12 +65,19 @@ lint_commits() {
 # PR 題名（環境変数 PR_TITLE）を commits と同じ extends 構成で検証する（#1655）。設定は
 # commitlint.pr-title.config.mjs（ルールは commitlint.config.mjs と同じで、defaultIgnores を無効にしたもの）。
 # squash マージで PR 題名が main のコミットになるため。CI では ci.yml の lint-docs から呼ぶ（題名は API で取得）。
-# 空・未設定は検査対象が無いため失敗にする（fail-closed）。説明文が日本語かは検査しない（マージする人が見る）。
+# 空・未設定は検査対象が無いため、CR・LF を含む値は 1 行の題名でないため失敗にする（fail-closed）。説明文が日本語かは検査しない（マージする人が見る）。
 lint_pr_title() {
   if [ -z "${PR_TITLE:-}" ]; then
     echo "error: PR_TITLE is empty" >&2
     exit 1
   fi
+  # 改行を含む題名は commitlint が本文つきの複数行メッセージとして通すため、渡す前に断る
+  case "${PR_TITLE}" in
+    *$'\n'* | *$'\r'*)
+      echo "error: PR_TITLE must be a single line" >&2
+      exit 1
+      ;;
+  esac
   printf '%s\n' "${PR_TITLE}" | npx --yes -p "@commitlint/cli@${COMMITLINT_VERSION}" -p "@commitlint/config-conventional@${COMMITLINT_CONFIG_VERSION}" \
     commitlint --config commitlint.pr-title.config.mjs --extends @commitlint/config-conventional --verbose
 }
