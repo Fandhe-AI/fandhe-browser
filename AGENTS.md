@@ -22,7 +22,32 @@
 
 ## ビルド・テスト・回帰確認コマンド（REPAIR-7）
 
-ローカルゲート・feature 分離の検証・ライセンス検査・`make check-mcp-envelope` は CI（`ci.yml` の各ジョブ）が PR ごとに実行して機械判定するため、レビューでは実行結果を確認しない。**CI 設定（`ci.yml`・`Makefile`・`scripts/`）と CI が読む検査設定（`deny.toml`・`servo-host/deny.toml`・`rust-toolchain.toml`・lint の設定ファイル等）を変更する差分では、これらのコマンドが該当ジョブから外れていないか・検査の条件や範囲が緩められていないかに加え、該当ジョブの起動条件（`scripts/ci-changes.sh` の判定・ジョブとステップの `if`）を狭めて対象の PR で検査が走らなくなっていないかを確認する。** CI に含まれない計測（`make measure-mcp-envelope`・`make measure-plugin-overhead`）は、計測の結果を変えうる差分（MCP 応答の形・mcp プラグインの起動と呼び出しの経路）で実行し、各レポート（`docs/design/mcp-envelope-report.md`・`docs/design/plugin-overhead-report.md`）の再生成として diff に残しているかを確認する。`make check-plugin-overhead`（e2e smoke）は CI に含まれず、結果は本レビューでは確認できないため人が確かめる。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
+ローカルゲート・feature 分離の検証・ライセンス検査・`make check-mcp-envelope` は CI（`ci.yml` の各ジョブ）が起動条件（次の「CI の担当ジョブと起動条件」）を満たす PR で実行して機械判定するため、レビューでは実行結果を確認しない。**CI 設定（`ci.yml`・`Makefile`・`scripts/`）と CI が読む検査設定（`deny.toml`・`servo-host/deny.toml`・`rust-toolchain.toml`・lint の設定ファイル等）を変更する差分では、これらのコマンドが該当ジョブから外れていないか・検査の条件や範囲が緩められていないかに加え、該当ジョブの起動条件（`scripts/ci-changes.sh` の判定・ジョブとステップの `if`）を狭めて対象の PR で検査が走らなくなっていないかを確認する。** CI に含まれない計測（`make measure-mcp-envelope`・`make measure-plugin-overhead`）は、計測の結果を変えうる差分（MCP 応答の形・mcp プラグインの起動と呼び出しの経路）で実行し、各レポート（`docs/design/mcp-envelope-report.md`・`docs/design/plugin-overhead-report.md`）の再生成として diff に残しているかを確認する。`make check-plugin-overhead`（e2e smoke）は CI に含まれず、結果は本レビューでは確認できないため人が確かめる。本節の未達は、個別に優先度を明記した項目を除き既定で P1 とする。
+
+### CI の担当ジョブと起動条件
+
+PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイルから `rust`・`harness`・`servo`・`native` を判定し、各ジョブはその値で起動する。main への push と `workflow_dispatch` では `rust`・`harness`・`servo` が `true` になり、`native` の値によらず全ジョブが走る。`git diff` の失敗・SHA の欠落・判定スクリプトの異常終了・出力不正は 4 つとも `true` に倒す。
+
+| 検査 | 担当ジョブ（ステップ） | PR での起動条件 |
+| ---- | ---------------------- | --------------- |
+| `cargo fmt --all --check` | `rust-lint` | `rust` または `servo` |
+| clippy・`cargo test` | `rust-test-ubuntu` | `rust` |
+| clippy・`cargo test`（macOS・Windows ネイティブ） | `rust-test-macos`・`rust-test-windows` | `rust` かつ `native` |
+| feature 分離の検証（`scripts/check-render-isolation.sh` の A〜F。ホスト側の C〜E を含む） | `harness-ubuntu`（`[render-isolation]`） | `rust` または `harness` |
+| 同上（同じスクリプトを引数なしで実行） | `servo-host-ubuntu`（`[render-isolation]`） | `servo` |
+| Servo ホストの fmt・clippy・test | `servo-host-ubuntu`（`[servo-host]`） | `servo` |
+| `cargo deny check`・`make check-deny-license-reject` | `rust-lint` | `rust` または `servo` |
+| Servo ホストの `cargo deny`（`scripts/deny.sh servo-host`） | `rust-lint` のステップ | `servo` |
+| `make check-mcp-envelope` | `harness-ubuntu`（`[mcp-envelope-smoke]`） | `rust` または `harness` |
+
+`scripts/ci-changes.sh` の判定（要点）:
+
+- `rust=false` になるのは、変更ファイルがすべて docs 扱いの allowlist（`*.md`・`docs/`・`.claude/`・`.agents/` 等）、Rust から読まれないと確認済みの `harness/` のディレクトリ、`servo-host/`（`servo-host/deny.toml` を除く）のいずれかに収まるときだけ。`docs/design/`（`*.md` を含む）と `crates/` 配下の `*.md` は `rust=true`
+- 表のジョブがすべて skipped になるのは `rust`・`harness`・`servo` がすべて `false` のとき（例: ルートの `README.md` だけの変更）。`docs/design/render-host-protocol*` の変更は `rust=true`・`servo=true` になる
+- `harness/` 配下は `harness=true`。Rust から読まれないと確認済みのディレクトリ以外は `rust=true` も立てる
+- `servo-host/`・`crates/fandhe-browser-render/`・`docs/design/render-host-protocol*`・`scripts/`・`.github/`・`rust-toolchain.toml`・`.cargo/` は `servo=true`
+- `servo-host/` だけの変更は `rust=false`・`servo=true`（`servo-host/deny.toml` は例外で `rust=true`）。`servo-host/deny.toml` を含まないこのとき `harness-ubuntu` は skipped になり、分離検証は `servo-host-ubuntu` の `[render-isolation]` が担う。逆に `servo=false`・`rust=true`（例: ルートの `Cargo.lock` だけの変更）では `harness-ubuntu` の `[render-isolation]` が A〜F を実行する
+- `native=true` は、変更ファイルに `crates/fandhe-browser-profile/` か `.cargo/` 配下がある、または `*.rs` の差分の追加・削除行に単語境界つきの `windows`・`unix` か `target_os`・`target_family` があるときに立つ。`*.rs` の差分の取得失敗・diff ファイルが読めない・入力が空も `native=true`
 
 ### ローカルゲート（コミット・PR 前に必ず通す。REPAIR-5・REPAIR-6）
 
@@ -38,7 +63,7 @@ cargo test --workspace
 
 ### feature 分離の検証（RENDER-1）
 
-`fandhe-browser-render`（Servo 非依存の IPC クライアント。Servo 本体は `servo-host/` の別 workspace）に触れる変更では、既定ビルドで確認する。次のコマンドは CI の `harness-*` ジョブの `[render-isolation]` ステップが同じ `scripts/check-render-isolation.sh` を PR ごとに実行する。
+`fandhe-browser-render`（Servo 非依存の IPC クライアント。Servo 本体は `servo-host/` の別 workspace）に触れる変更では、既定ビルドで確認する。次のコマンドは CI の `harness-*` ジョブと `servo-host-ubuntu` の `[render-isolation]` ステップが同じ `scripts/check-render-isolation.sh` を実行する（起動条件は「CI の担当ジョブと起動条件」）。
 
 ```bash
 make check-render-isolation   # scripts/check-render-isolation.sh を実行し、既定ビルド（feature なし）
@@ -65,7 +90,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 
 ### 3 OS 一級対応
 
-- PR の CI は ubuntu のネイティブ実行のみで、macOS・Windows のネイティブジョブは skipped になる。代わりに `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外（`.claude/rules/ci.md`「3 OS CI」）
+- PR の CI は ubuntu のネイティブ実行が基本で、macOS・Windows のネイティブジョブは skipped になる。例外は `rust-test-macos`・`rust-test-windows` で、`rust` かつ `native` のときは PR でも起動する（「CI の担当ジョブと起動条件」）。それ以外の macOS・Windows のジョブ（`rust-features-macos`・`rust-features-windows-*`・`harness-macos`・`harness-windows`・`servo-host-macos`・`servo-host-windows`・`windows-servo-prereqs`）は PR では起動しない。代わりに `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外（`.claude/rules/ci.md`「3 OS CI」）
 - main への push と release 前（`gh workflow run ci.yml --ref <ref>` の `workflow_dispatch`）には、Linux・macOS・Windows の 3 OS ネイティブランナーでビルド・テストする（オーナー判断 2026-10-10）。PR で見落とすのは macOS・Windows 固有の実行時の誤りと、上記の対象外 crate の OS 固有コンパイル・lint の誤りで、main への push 後に判明する（待ち時間と引き換えにオーナーが判断した残存リスク）。main で macOS・Windows だけが失敗した場合は修正 PR で直す
 - main への新しい push は実行中の古い main の 3 OS の CI を取り消す（concurrency）。取り消された commit の macOS・Windows の結果は残らず、後続 commit の 3 OS 実行で検出する
 
