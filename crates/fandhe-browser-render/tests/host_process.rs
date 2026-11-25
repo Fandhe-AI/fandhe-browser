@@ -1410,7 +1410,8 @@ fn t_renderer_interactive_errors() {
 }
 
 /// TASK-128・`AISNAP-17`: `act` は最新の取得の番号と照合値で操作モードのホストへ送り、結果のページ識別子と
-/// `navigated` を返す。ホストの kind を写す（時間切れはホストを破棄して `SessionLost`）。読み込み前は `NotInteractive`。
+/// `navigated` を返す。ホストの kind を写す（時間切れ・応答の `page` の不一致はホストを破棄して `SessionLost`）。
+/// 読み込み前は `NotInteractive`。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_interactive_act() {
     use fandhe_browser_core::interactive::InteractivePageId;
@@ -1480,6 +1481,29 @@ fn t_renderer_interactive_act() {
             other => panic!("{kind}: unexpected {other:?}"),
         };
         assert_eq!(got, want, "{kind}");
+    }
+    // #1663: 成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）なら、ホストを破棄して
+    // `SessionLost`。以後も読み直さず `SessionLost`。
+    for scenario in ["ip-sess", "ip-old"] {
+        let Some((_root, r)) = interactive_renderer(&format!("ract-{scenario}"), scenario) else {
+            return;
+        };
+        r.load_interactive(&PageRef::new("https://example.com/a"))
+            .expect("load_interactive");
+        let got = r.act(&request());
+        assert!(
+            matches!(got, Err(RenderError::SessionLost)),
+            "{scenario}: {got:?}"
+        );
+        assert!(
+            r.interactive_host_for_tests().is_none(),
+            "{scenario}: host kept"
+        );
+        let got = r.dom_snapshot();
+        assert!(
+            matches!(got, Err(RenderError::SessionLost)),
+            "{scenario}: {got:?}"
+        );
     }
 }
 

@@ -369,6 +369,11 @@ impl ActParams {
         })
     }
 
+    /// 操作するページ（現在の値と完全に一致しなければホストは `stale` を返す）。
+    pub fn page(&self) -> &PageInfo {
+        &self.page
+    }
+
     /// 操作。
     pub fn action(&self) -> &Action {
         &self.action

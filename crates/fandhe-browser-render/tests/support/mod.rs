@@ -342,6 +342,21 @@ pub fn fake_host() -> ! {
             ("int-hang-dom", "dom_snapshot") => std::thread::sleep(Duration::from_secs(60)),
             // 申告していない `act`・`screenshot` が届いたら終わる（届かないことを、ホストが残ることで確かめる）。
             ("int-no-act", "act") | ("int-no-shot", "screenshot") => std::process::exit(3),
+            // `act` の成功の応答の `page` を要求と合わない値にする（`ip-sess`: 別のセッション、`ip-old`: 要求より古い
+            // 文書番号。本体がホストを破棄すること。#1663）。
+            ("ip-sess", "act") => {
+                let page = json!({"session": "fedcba9876543210fedcba9876543210", "doc_seq": count(&root, "loads")});
+                send(&mut stdout, id, json!({"page": page, "navigated": false}));
+                continue;
+            }
+            ("ip-old", "act") => {
+                send(
+                    &mut stdout,
+                    id,
+                    json!({"page": page_of(0), "navigated": false}),
+                );
+                continue;
+            }
             // `act` に指定の kind のエラーを返す（`ia-<kind>`。Linux の relay UDS のパス上限に収めるため短い接頭辞。TASK-128）。
             (sc, "act") if sc.starts_with("ia-") => {
                 send_error(&mut stdout, id, &sc["ia-".len()..]);
