@@ -1,4 +1,4 @@
-<!-- 決定記録。AGENTS.md（ai-review が base の版を読む）へは、本記録のマージ後に別の PR で写す。写すまでは AGENTS.md の現行の基準（「リソース上限」は P0）が正 -->
+<!-- 決定記録。AGENTS.md「セキュリティ」表の「リソース上限」の行へ写し済み。ai-review は base の AGENTS.md を読むため、両者が食い違えば AGENTS.md を正とする -->
 
 # harness/ の手元用スクリプトでは「リソース上限」を P2 とする
 
