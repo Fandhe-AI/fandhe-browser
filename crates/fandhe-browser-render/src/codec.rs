@@ -138,7 +138,7 @@ pub fn encode_request(id: RequestId, request: &Request) -> Result<Vec<u8>, Proto
 }
 
 /// 上限（[`MAX_REQUEST_FRAME_BYTES`]）を超える書き込みを断る書き出し先（[`encode_request`] が使う）。
-/// 長さは上限を超えないため、確保も上限の 2 の冪の切り上げ（64 KiB）に留まる。
+/// 容量は自分で倍に広げ、上限で頭打ちにする（`Vec` の自動の拡張に任せると上限を超えて確保しうる）。
 #[derive(Default)]
 struct Capped {
     buf: Vec<u8>,
@@ -147,9 +147,16 @@ struct Capped {
 
 impl Write for Capped {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > MAX_REQUEST_FRAME_BYTES {
+        let need = self.buf.len().saturating_add(data.len());
+        if need > MAX_REQUEST_FRAME_BYTES {
             self.over = true;
             return Err(std::io::Error::other("request frame too large"));
+        }
+        if need > self.buf.capacity() {
+            let cap = need
+                .max(self.buf.capacity().saturating_mul(2))
+                .min(MAX_REQUEST_FRAME_BYTES);
+            self.buf.reserve_exact(cap - self.buf.len());
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -295,6 +302,19 @@ mod tests {
         assert_eq!(v["id"], 7);
         assert_eq!(v["method"], "load");
         assert_eq!(v["params"]["url"], "https://example.com/");
+    }
+
+    /// `AISNAP-17`・TASK-128・MS-11・#1632: 書き出し先の容量は上限を超えず、上限を超える書き込みは断る。
+    #[test]
+    fn aisnap17_capped_writer_stays_within_limit() {
+        let mut out = Capped::default();
+        for _ in 0..MAX_REQUEST_FRAME_BYTES / 3 {
+            out.write_all(b"abc").unwrap();
+        }
+        assert!(out.buf.capacity() <= MAX_REQUEST_FRAME_BYTES);
+        assert!(out.write_all(b"abc").is_err());
+        assert!(out.over);
+        assert_eq!(out.buf.len(), MAX_REQUEST_FRAME_BYTES / 3 * 3);
     }
 
     #[test]
