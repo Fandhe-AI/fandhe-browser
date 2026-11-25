@@ -160,10 +160,12 @@ function finalize() {
   });
 }
 
+// 収集側の期限切れだけを表す。接続先が返した CDP エラーの本文で判定しないよう、型で見分ける。
+class StageTimeout extends Error {}
 const withTimeout = (p, label) => {
   let timer;
   const t = new Promise((_, rej) => {
-    timer = setTimeout(() => rej(new Error(`${label} timed out after ${args.timeout}ms`)), args.timeout);
+    timer = setTimeout(() => rej(new StageTimeout(`${label} timed out after ${args.timeout}ms`)), args.timeout);
   });
   return Promise.race([p, t]).finally(() => clearTimeout(timer));
 };
@@ -174,7 +176,7 @@ async function stage(name, fn) {
     push({ kind: "stage", name, ok: true });
     return { ok: true, value: v };
   } catch (e) {
-    if (/timed out after/.test(String(e.message))) timedOut ??= name;
+    if (e instanceof StageTimeout) timedOut ??= name;
     push({ kind: "stage", name, ok: false, error: normalizeString(String(e.message), port, host) });
     return { ok: false };
   }

@@ -6,6 +6,7 @@
 // - 記録は対象メソッドの送信と応答だけ。newPage のページ以外のターゲット宛ては捨てる。windowId は固定表現になる
 // - 書き出す送信の応答が欠けたら記録を残さず失敗する
 // - newPage のセッションを特定できなければ記録を残さず失敗する。body が無ければ selector 段階を失敗にする
+// - 接続先のエラー本文に「timed out after」があっても、収集側の期限切れとは扱わず段階の失敗として記録する
 // 使い方: node self-test.mjs（self-test.sh から呼ぶ）
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -67,7 +68,7 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
       line("recv", { id: 5, error: { code: -32601, message: "m" }, sessionId: "S1" });
       if (!process.env.OMIT_RECV) line("recv", { id: 4, result: {}, sessionId: "S1" });
       line("recv", { id: 3, result: {}, sessionId: "S1" });
-      return { goto: async () => ({}), $: async () => (process.env.NO_BODY ? null : {}) };
+      return { goto: async () => { if (process.env.GOTO_ERR) throw new Error("Protocol error: navigation timed out after 1ms"); return {}; }, $: async () => (process.env.NO_BODY ? null : {}) };
     } }; },
     close: async () => {},
   };
@@ -122,6 +123,12 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
   assert.equal(b.status, 0, b.stderr);
   assert.deepEqual(JSON.parse(readFileSync(out4, "utf8").trim().split("\n").at(-1)), { seq: 9, kind: "stage", name: "selector", ok: false, error: "selector did not match: body" });
   console.log("ok: a null body fails the selector stage");
+
+  const out5 = path.join(dir, "out5.jsonl");
+  const g = await run(["--library", "playwright", "--target", "fandhe-browser", "--endpoint", endpoint, "--module-dir", dir, "--version", "0.0.0", "--out", out5], { GOTO_ERR: "1" });
+  assert.equal(g.status, 0, g.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(out5, "utf8").trim().split("\n").at(-1)), { seq: 8, kind: "stage", name: "goto", ok: false, error: "Protocol error: navigation timed out after 1ms" });
+  console.log("ok: a target error mentioning 'timed out after' is recorded as a stage failure, not a collector timeout");
   console.log("viewport-trace self-test: all passed");
 } finally {
   server.close();

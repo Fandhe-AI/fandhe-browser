@@ -36,9 +36,15 @@ while [ $# -gt 0 ]; do
     *) echo "error: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-if [ -n "$CHROMIUM" ] && ! [ -x "$CHROMIUM" ]; then
-  echo "error: chromium executable not found or not executable: $CHROMIUM" >&2
-  exit 2
+if [ -n "$CHROMIUM" ]; then
+  # スラッシュの無い値は PATH から探す。解決したパスを検証と起動の両方に使う（別の実行ファイルを起動しないため）
+  resolved="$(command -v -- "$CHROMIUM" 2>/dev/null || true)"
+  if [ -z "$resolved" ] || [ -d "$resolved" ] || ! [ -x "$resolved" ]; then
+    echo "error: chromium executable not found or not executable: $CHROMIUM" >&2
+    exit 2
+  fi
+  case "$resolved" in /*) ;; *) resolved="$PWD/$resolved" ;; esac
+  CHROMIUM="$resolved"
 fi
 for cmd in node npm cargo; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "error: $cmd not found" >&2; exit 1; }

@@ -39,8 +39,11 @@ node harness/viewport-trace/self-test.mjs                               # 自己
 - 取得方法: Playwright は `DEBUG=pw:protocol` の stderr を解析する（`harness/playwright-trace` と同じ）。
   Puppeteer は `connect` の `transport` に送受信を記録する WebSocket を渡す。WebSocket は puppeteer-core の推移的依存の
   `ws`（導入済みの版）で、`maxPayload` により受信を組み立て前に 4 MiB で打ち切る
-- 上限: CDP メッセージ 1 件 4 MiB（stderr はチャンク単体と連結後も確保前に検査）・記録 1024 件・記録の合計 16 MiB。
-  超えたら記録を残さず失敗する。`newPage` が成功したのに新規ページのセッションを特定できない場合と、`selector` で
+- 上限（実際に効く場所）: 超えたら記録を残さず失敗する
+  - Playwright: 受信は playwright-core の内部で行われ、受信時の大きさは制限できない。効くのは出力を受け取る境界で、
+    `pw:protocol` の stderr 1 行（チャンク単体と連結後も分割の前に検査）4 MiB と、記録 1024 件・記録の合計 16 MiB
+  - Puppeteer: `ws` の `maxPayload` で受信メッセージ 1 件 4 MiB（組み立て前に打ち切る）と、記録 1024 件・記録の合計 16 MiB
+- `newPage` が成功したのに新規ページのセッションを特定できない場合と、`selector` で
   `body` が見つからない場合も失敗として扱う
 
 ## JSONL スキーマ（schema 1）
