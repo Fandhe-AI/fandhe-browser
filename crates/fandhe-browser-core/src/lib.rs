@@ -205,5 +205,5 @@ pub use script_context::{
 };
 pub use state::{
     AppState, InteractiveLoadError, NavigationGeneration, NavigationResult, NavigationScope,
-    NavigationState, ReleaseSettled, StateError,
+    NavigationState, StateError,
 };

@@ -30,11 +30,8 @@
 //! （[`Profile`] の共有）。
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
 
 use fandhe_browser_profile::Profile;
 
@@ -252,11 +249,12 @@ pub struct NavigationState {
 
 /// [`NavigationState`] の `left_interactive` の型。`register` は世代の更新と同じロックの中で呼ぶ（ロックを取らない
 /// 処理に限る。登録の前に操作モードの読み込みが割り込まないため）。`drain` はロックの外で呼ぶ（描画ゲートを試す）。
+/// `drain` の引数は、静的な navigate の開始・静的な結果の保存の経路か（専用のスレッドで止めてよい。#1649）。
 /// `confirm` は操作モードの確定結果を保存したのと同じロックの中で呼ぶ（ロックを取らない処理に限る。保存から
 /// 確定の記録までに次の navigate が割り込まないため）。
 struct LeftInteractiveHook {
     register: Box<dyn Fn(NavigationGeneration) + Send + Sync>,
-    drain: Box<dyn Fn() + Send + Sync>,
+    drain: Box<dyn Fn(bool) + Send + Sync>,
     confirm: Box<dyn Fn(NavigationGeneration) + Send + Sync>,
 }
 
@@ -324,10 +322,13 @@ impl NavigationState {
         }
     }
 
-    /// 登録した停止を、描画ゲートが空いていれば行う。ロックの外で呼ぶこと。
-    fn drain_left_interactive(&self) {
+    /// 登録した停止を、描画ゲートが空いていれば行う。ロックの外で呼ぶこと。`from_navigation` は静的な navigate の
+    /// 開始・静的な結果の保存の経路（CDP の実行スレッドから呼ばれうる。[`AppState::with_release_off_thread`] なら停止を
+    /// 専用のスレッドへ回す。#1649）。無効化・操作モードの navigate の失敗は ai のブロッキング用のスレッドから呼ばれ、
+    /// その場で止める。
+    fn drain_left_interactive(&self, from_navigation: bool) {
         if let Some(hook) = self.left_interactive.get() {
-            (hook.drain)();
+            (hook.drain)(from_navigation);
         }
     }
 
@@ -357,7 +358,7 @@ impl NavigationState {
     /// [`Self::begin_interactive_navigation`] を使う。
     pub fn begin_navigation(&self) -> Result<NavigationGeneration, StateError> {
         let next = self.begin_inner(true)?;
-        self.drain_left_interactive();
+        self.drain_left_interactive(true);
         Ok(next)
     }
 
@@ -533,7 +534,7 @@ impl NavigationState {
             .store(generation.get(), Ordering::SeqCst);
         self.register_left_interactive(generation);
         drop(guard);
-        self.drain_left_interactive();
+        self.drain_left_interactive(false);
         Ok(())
     }
 
@@ -644,7 +645,7 @@ impl NavigationState {
         then();
         drop(guard);
         if leaves {
-            self.drain_left_interactive();
+            self.drain_left_interactive(true);
         }
         Ok(())
     }
@@ -679,7 +680,7 @@ impl NavigationState {
         let guard = self.lock_for_stop();
         self.register_left_interactive(generation);
         drop(guard);
-        self.drain_left_interactive();
+        self.drain_left_interactive(false);
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Arc<NavigationResult>>> {
@@ -721,57 +722,6 @@ struct RenderGate {
     /// [`NavigationState`] から知らされた停止を、呼び出し元のスレッドでなく専用のスレッドで行うか
     /// （[`AppState::with_release_off_thread`]。#1649）。
     release_off_thread: AtomicBool,
-    /// 専用のスレッドで行っている停止の件数と、その終わりを待つ側（[`ReleaseSettled`]）。
-    stopping: Mutex<Stopping>,
-}
-
-/// [`RenderGate::stopping`] の中身。
-#[derive(Default)]
-struct Stopping {
-    running: usize,
-    waiters: Vec<Waker>,
-}
-
-/// 停止のスレッドの終わりに必ず件数を戻して待つ側を起こす（panic でも待ち手を残さない）。
-struct StopDone(Arc<RenderGate>);
-
-impl Drop for StopDone {
-    fn drop(&mut self) {
-        let mut s = self
-            .0
-            .stopping
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        s.running = s.running.saturating_sub(1);
-        if s.running == 0 {
-            for w in s.waiters.drain(..) {
-                w.wake();
-            }
-        }
-    }
-}
-
-/// 専用のスレッドで行っている操作モードのホストの停止がすべて終わるまで待つ future（#1649）。
-/// [`AppState::release_settled`] が返す。
-pub struct ReleaseSettled(Arc<RenderGate>);
-
-impl Future for ReleaseSettled {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut s = self
-            .0
-            .stopping
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if s.running == 0 {
-            return Poll::Ready(());
-        }
-        if !s.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-            s.waiters.push(cx.waker().clone());
-        }
-        Poll::Pending
-    }
 }
 
 impl RenderGate {
@@ -783,7 +733,6 @@ impl RenderGate {
             interactive_generation: AtomicU64::new(0),
             interactive_confirmed: AtomicU64::new(0),
             release_off_thread: AtomicBool::new(false),
-            stopping: Mutex::new(Stopping::default()),
         }
     }
 
@@ -808,50 +757,32 @@ impl RenderGate {
         }
     }
 
-    /// [`NavigationState`] から呼ばれる停止（静的な navigate の開始・静的な結果の保存・無効化・操作モードの navigate の
-    /// 失敗の後）。[`Self::release_off_thread`] が立っていなければ [`Self::drain_released`] と同じ。立っていれば、
-    /// 止めるホストがあるときだけ専用のスレッドで [`Self::drain_released`] を行い、すぐ戻る（#1649。CLI は CDP と
-    /// AI API を同じ `current_thread` のランタイムで動かすため、その場で止めると止めきるまで他の接続が進まない）。
+    /// 静的な navigate の開始・静的な結果の保存（[`NavigationState`] の実行スレッドから呼ばれうる経路）の後の停止。
+    /// [`Self::release_off_thread`] が立っていなければ [`Self::drain_released`] と同じ。立っていれば、止めるホストが
+    /// あるときだけ専用のスレッドで [`Self::drain_released`] を行い、すぐ戻る（#1649。CLI は CDP と AI API を同じ
+    /// `current_thread` のランタイムで動かすため、その場で止めると止めきるまで他の接続が進まない）。誰も停止の終わりを
+    /// 待たない（ゲートの使用中に保留を残して戻る場合と同じ扱い）。
     ///
-    /// 停止の登録（世代の更新と同じロックの中）はこの前に済んでいる。スレッドはゲートを持って止めるため、次のホストの
-    /// 起動（操作モードの読み込み。ゲートの中）は旧ホストの回収の終わりを待つ。スレッドがゲートを取る前に他の使用者が
-    /// ゲートを取った場合は、その使用者が保留を下ろして止める（[`Self::take_release_locked`]。どの使用者も要求の前に
-    /// 保留を見る）。スレッドを作れなければ、その場で止める。
+    /// 呼び出し元のスレッドはゲートに触れない。停止の登録（世代の更新と同じロックの中）はこの前に済んでおり、確認と
+    /// 停止はスレッドの中の 1 回のゲートの保持で行う。次のホストの起動（操作モードの読み込み。ゲートの中）は旧ホストの
+    /// 回収の終わりを待つ。スレッドより先に他の使用者がゲートを取った場合は、その使用者が保留を下ろして止める
+    /// （[`Self::take_release_locked`]。どの使用者も要求の前と出口で保留を見る）。`release_applies` が false なら、
+    /// ホストが無いか、読み込み中のゲートの持ち主が出口で止めるか、保留が古いかのどれかで、スレッドは要らない。
+    /// スレッドを作れなければ、その場で止める。
+    // ponytail: 止めるホストがある間の停止 1 回につきスレッド 1 本（begin と commit/clear が続くと 2 本。どちらもすぐ終わる）。
+    // 上限が要るなら `AtomicBool` で 1 本に絞る。
     fn drain_released_from_navigation(self: &Arc<Self>) {
         if !self.release_off_thread.load(Ordering::SeqCst) {
-            self.drain_released();
+            return self.drain_released();
+        }
+        if !self.release_applies() {
             return;
         }
-        loop {
-            if self.release_pending.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            let gate = match self.loaded.try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return,
-            };
-            if self.release_applies() {
-                drop(gate);
-                break;
-            }
-            // 止めるホストが無い（保留を下ろすだけ）。その場で行う。
-            self.take_release_locked();
-        }
-        self.stopping
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .running += 1;
-        let done = StopDone(Arc::clone(self));
         let gate = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("fandhe-release-interactive".to_owned())
-            .spawn(move || {
-                let _done = done;
-                gate.drain_released();
-            });
+            .spawn(move || gate.drain_released());
         if spawned.is_err() {
-            // 件数は `done`（クロージャごと破棄された）が戻している。
             self.drain_released();
         }
     }
@@ -1112,7 +1043,13 @@ impl AppState {
         // 新しく作った状態のため、フックは未設定（失敗しない）。
         let _ = navigation.left_interactive.set(LeftInteractiveHook {
             register: Box::new(move |g| gate.register_release(g)),
-            drain: Box::new(move || drain_gate.drain_released_from_navigation()),
+            drain: Box::new(move |from_navigation| {
+                if from_navigation {
+                    drain_gate.drain_released_from_navigation();
+                } else {
+                    drain_gate.drain_released();
+                }
+            }),
             confirm: Box::new(move |g| {
                 confirm_gate
                     .interactive_confirmed
@@ -1139,21 +1076,16 @@ impl AppState {
         self
     }
 
-    /// 操作モードのホストの停止を、遷移の状態を変えた呼び出し元のスレッドでなく専用のスレッドで行う（#1649・
-    /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11）。cli のサーバーの起動（`server::open_app_state_with`）が使う。CDP の
-    /// `Page.navigate` は async のハンドラから [`NavigationState::begin_navigation`] 等を呼ぶため、その場で止めると
-    /// 止めきるまで同じ実行スレッドの他の接続が進まない。停止の終わりは [`Self::release_settled`] で待てる。
-    /// 既定（呼ばない）はその場で止める。
+    /// 静的な navigate の開始・静的な結果の保存の後の操作モードのホストの停止を、呼び出し元のスレッドでなく専用の
+    /// スレッドで行う（#1649・TASK-130 の指摘 S-1・`AISNAP-16`・MS-11）。cli のサーバーの起動
+    /// （`server::open_app_state_with`）が使う。CDP の `Page.navigate` は async のハンドラから
+    /// [`NavigationState::begin_navigation`] 等を呼ぶため、その場で止めると止めきるまで同じ実行スレッドの他の接続が
+    /// 進まない。応答は停止の終わりを待たない（次のホストの起動は描画ゲートが回収の後にする）。無効化・操作モードの
+    /// navigate の失敗の停止は、ai のブロッキング用のスレッドでその場で行う。既定（呼ばない）はその場で止める。
     #[must_use]
     pub fn with_release_off_thread(self) -> Self {
         self.render.release_off_thread.store(true, Ordering::SeqCst);
         self
-    }
-
-    /// 専用のスレッドで行っている操作モードのホストの停止（[`Self::with_release_off_thread`]）がすべて終わるまで待つ
-    /// future を返す（#1649）。停止中のものが無ければすぐ終わる。CDP の `Page.navigate` が応答の前に待つ。
-    pub fn release_settled(&self) -> ReleaseSettled {
-        ReleaseSettled(Arc::clone(&self.render))
     }
 
     /// 操作モードを許す（テストの入口。TASK-124）。[`Self::with_interactive`] の `true` と同じ。
@@ -2314,7 +2246,7 @@ mod tests {
 
     /// #1649・TASK-130 の指摘 S-1・`AISNAP-16`・MS-11: 停止を専用のスレッドで行う（cli のサーバーの形）と、静的な navigate の
     /// 開始は停止の終わりを待たずに戻り、止めている間も同じ実行スレッドの他のタスク（別の接続の要求）が進む。次のホストの
-    /// 起動（操作モードの読み込み）は旧ホストの回収の終わりを待ち、停止の終わりは `release_settled` で待てる。
+    /// 起動（操作モードの読み込み）は旧ホストの回収の終わりを待つ。
     #[tokio::test(flavor = "current_thread")]
     async fn issue1649_release_off_thread_does_not_block_the_runtime() {
         let r = CountingRenderer::new();
@@ -2343,14 +2275,6 @@ mod tests {
             .expect("the release reached the renderer");
         let other = tokio::spawn(async { "other request" });
         assert_eq!(other.await.unwrap(), "other request");
-        let mut settled = std::pin::pin!(app.release_settled());
-        assert!(
-            settled
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending(),
-            "the release is still running off the calling thread"
-        );
 
         let a = Arc::clone(&app);
         let load = std::thread::spawn(move || {
@@ -2361,9 +2285,20 @@ mod tests {
         // 回帰（ゲートを持たずに止める）なら、この間に次のホストの読み込みが先に進む。
         std::thread::sleep(std::time::Duration::from_millis(50));
         go_tx.send(()).unwrap();
-        settled.await;
         assert!(load.join().unwrap());
         assert_eq!(*order.lock().unwrap(), ["released", "loaded"]);
+        assert_eq!(r.releases(), 1);
+    }
+
+    /// #1649・`AISNAP-20`: 停止を専用のスレッドへ回す形でも、無効化（ai のブロッキング用のスレッドから呼ばれる）の停止は
+    /// その場で行う（ai は停止を終えてから応答する）。
+    #[test]
+    fn issue1649_invalidate_releases_in_place_with_release_off_thread() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "release-off-thread-invalidate");
+        let app = app.with_release_off_thread();
+        let g = commit_interactive_page(&app);
+        app.navigation().invalidate_interactive(g).unwrap();
         assert_eq!(r.releases(), 1);
     }
 

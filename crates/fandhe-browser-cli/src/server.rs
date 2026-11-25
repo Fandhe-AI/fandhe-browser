@@ -1154,6 +1154,178 @@ pub(crate) mod tests {
                 );
             }
         }
+
+        /// 操作モードの読み込みと DOM の取得は成功し、ホストの停止は合図まで止まる偽の描画層（#1649 の結合テスト用）。
+        #[derive(Default)]
+        struct ParkedReleaseRenderer {
+            releases: std::sync::atomic::AtomicUsize,
+            entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            go: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+
+        impl Renderer for ParkedReleaseRenderer {
+            fn capture_screenshot(
+                &self,
+                _: &fandhe_browser_core::render::ScreenshotOptions,
+            ) -> Result<
+                fandhe_browser_core::render::Screenshot,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn element_visibility(
+                &self,
+                _: &fandhe_browser_core::render::ElementRef,
+            ) -> Result<
+                fandhe_browser_core::render::ElementVisibility,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn bounding_box(
+                &self,
+                _: &fandhe_browser_core::render::ElementRef,
+            ) -> Result<
+                fandhe_browser_core::render::BoundingBox,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Err(fandhe_browser_core::render::RenderError::RenderingDisabled)
+            }
+            fn load_interactive(
+                &self,
+                page: &fandhe_browser_core::render::PageRef,
+            ) -> Result<
+                fandhe_browser_core::render::InteractivePageLoad,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Ok(fandhe_browser_core::render::InteractivePageLoad::new(
+                    fandhe_browser_core::render::PageLoad::new(page.url()),
+                    fandhe_browser_core::interactive::InteractivePageId::new("s", 0).unwrap(),
+                ))
+            }
+            fn dom_snapshot(
+                &self,
+            ) -> Result<
+                fandhe_browser_core::interactive::HostDomSnapshot,
+                fandhe_browser_core::render::RenderError,
+            > {
+                Ok(fandhe_browser_core::interactive::HostDomSnapshot::new(
+                    fandhe_browser_core::interactive::InteractivePageId::new("s", 0).unwrap(),
+                    "https://a.example/",
+                    r#"<p data-fandhe-n="0">a</p>"#.to_owned(),
+                    1,
+                    "snap",
+                )
+                .unwrap())
+            }
+            fn release_interactive(&self) {
+                self.releases
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                // 期限を付ける（回帰で実行スレッドの上で止めても、テストが止まったままにならない）。
+                let go = self.go.lock().unwrap().take();
+                if let Some(rx) = go {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                if let Some(tx) = self.done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        /// #1649・TASK-130 の指摘 S-1・`AISNAP-16`・MS-11 の結合テスト: 本番と同じ [`open_app_state_from_config`]
+        /// （`[rendering] interactive = true`）と合成ルーターで立てた本体で、`POST /ai/navigate`（操作モード）の確定の後に
+        /// CDP の `Page.navigate`（`about:blank`）を送る。操作モードのホストの停止が止まったままでも、`Page.navigate` の
+        /// 応答と別の接続（`/json/version`）の応答は返る（停止は実行スレッドの外で行い、応答は停止を待たない）。停止は
+        /// 1 回だけ行われる。停止をその場で行う形に戻すと、実行スレッドが止まり WS の読み取りが期限切れで失敗する。
+        #[tokio::test]
+        async fn aisnap16_cdp_navigate_does_not_wait_for_interactive_host_release() {
+            let config = Config::from_toml_str("[rendering]\ninteractive = true\n").unwrap();
+            let dir = TempDir::new();
+            let renderer = Arc::new(ParkedReleaseRenderer::default());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (go_tx, go_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            *renderer.entered.lock().unwrap() = Some(entered_tx);
+            *renderer.go.lock().unwrap() = Some(go_rx);
+            *renderer.done.lock().unwrap() = Some(done_tx);
+            let app = open_app_state_from_config(
+                &FixedStore(dir.path.clone()),
+                &config,
+                Arc::clone(&renderer) as Arc<dyn Renderer>,
+            )
+            .unwrap();
+            let (bound, cdp) = bind(
+                &app,
+                "127.0.0.1:0".parse().unwrap(),
+                default_router_factories(),
+            )
+            .await
+            .unwrap();
+            let addr = bound.local_addr().unwrap();
+            let id = cdp.browser_id().as_str().to_string();
+            tokio::spawn(bound.run());
+
+            let body = r#"{"url":"https://a.example/","mode":"interactive"}"#;
+            let (status, _, resp) = blocking(move || {
+                http(
+                    addr,
+                    format!(
+                        "POST /ai/navigate HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                         Content-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+            })
+            .await;
+            assert_eq!(status, 200, "{resp}");
+
+            let frames = blocking(move || {
+                let mut s = ws_connect(addr, &id);
+                ws_send_text(
+                    &mut s,
+                    r#"{"id":1,"method":"Page.navigate","params":{"url":"about:blank"}}"#,
+                );
+                [
+                    ws_read_json(&mut s),
+                    ws_read_json(&mut s),
+                    ws_read_json(&mut s),
+                ]
+            })
+            .await;
+            assert_eq!(frames[0]["id"], 1);
+            assert!(
+                frames[0]["result"].get("errorText").is_none(),
+                "{}",
+                frames[0]
+            );
+            assert_eq!(frames[2]["method"], "Page.loadEventFired");
+            // 停止は描画層まで届き、まだ合図を待っている（応答はその終わりを待たずに返った）。
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the release reached the renderer");
+            assert!(done_rx.try_recv().is_err(), "the release is still parked");
+            let (status, _, _) = blocking(move || get(addr, "/json/version")).await;
+            assert_eq!(status, 200);
+
+            go_tx.send(()).unwrap();
+            blocking(move || done_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .expect("the release finished");
+            assert_eq!(
+                renderer.releases.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                app.navigation().latest().expect("latest").url(),
+                "about:blank"
+            );
+        }
     }
 
     /// TASK-131・`AISNAP-16`・`AISNAP-21`・MS-11: 設定キー `[rendering] interactive` の値が、本番の `run` と同じ
