@@ -242,6 +242,9 @@ pub struct NavigationState {
     /// [`AppState::new`] が描画層のゲートへつなぎ、操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・
     /// `AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
     left_interactive: std::sync::OnceLock<LeftInteractiveHook>,
+    /// 停止の登録がロックの競合を観測したことを知らせる先（テストの同期点。#1650）。
+    #[cfg(test)]
+    stop_lock_probe: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 /// [`NavigationState`] の `left_interactive` の型。`register` は世代の更新と同じロックの中で呼ぶ（ロックを取らない
@@ -290,7 +293,25 @@ impl NavigationState {
             // wrap は実用上起こらない（u64）。起きても scope が重なるだけで安全側（打ち切り過多）。
             scope: NavigationScope(NEXT_NAVIGATION_SCOPE.fetch_add(1, Ordering::Relaxed)),
             left_interactive: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            stop_lock_probe: std::sync::OnceLock::new(),
         }
+    }
+
+    /// 停止を登録するためのロックを取る。テストで同期点があれば、ロックが他で持たれていた（競合を観測した）ときに
+    /// 知らせてから待つ（#1650。テスト以外は [`Self::lock`] と同じ）。
+    fn lock_for_stop(&self) -> MutexGuard<'_, Option<Arc<NavigationResult>>> {
+        #[cfg(test)]
+        if let Some(tx) = self.stop_lock_probe.get() {
+            match self.latest.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        self.lock()
     }
 
     /// 確定結果が操作モードでなくなったことを登録する（フックが無ければ何もしない）。世代を更新したロックの中で呼ぶ。
@@ -345,7 +366,11 @@ impl NavigationState {
     }
 
     fn begin_inner(&self, leave_interactive: bool) -> Result<NavigationGeneration, StateError> {
-        let mut guard = self.lock();
+        let mut guard = if leave_interactive {
+            self.lock_for_stop()
+        } else {
+            self.lock()
+        };
         let next = self
             .generation
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
@@ -648,7 +673,7 @@ impl NavigationState {
     /// 操作モードの navigate が開始の後に失敗したことを、停止として登録する（登録は [`Self::reserve`] と同じロックの
     /// 中で行い、停止はロックの外で描画ゲートが空いていれば行う）。呼び出し元は [`AppState::release_failed_interactive`]。
     fn leave_failed_interactive(&self, generation: NavigationGeneration) {
-        let guard = self.lock();
+        let guard = self.lock_for_stop();
         self.register_left_interactive(generation);
         drop(guard);
         self.drain_left_interactive();
@@ -2059,15 +2084,24 @@ mod tests {
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
+            // 送り手を scope の中へ移す（途中の assert が失敗すると巻き戻しで落ち、予約が解ける）。
+            let go_tx = go_tx;
             let holder = s.spawn(move || {
                 app.navigation().reserve(|current, latest| {
                     let _ = entered_tx.send(());
-                    // 期限付き（回帰で途中の assert が失敗しても戻り、scope が終わる）。
-                    let _ = go_rx.recv_timeout(limit);
+                    // 検証が終わるまで期限なしで予約を持つ（期限で先に解けると、遅れた登録が競合を観測できない。#1650）。
+                    let _ = go_rx.recv();
                     current == g && latest.is_some_and(|l| l.mode() == PageMode::Interactive)
                 })
             });
             entered_rx.recv_timeout(limit).expect("reservation entered");
+            // 停止を登録する 2 スレッドが、予約の持つロックとの競合を観測したことを同期点で受けてから、待つことを確かめる
+            // （実行の遅れで、下の待ちが登録の前に終わらないように。#1641 の Codex の指摘 xCXr・#1650）。
+            let (locking_tx, locking_rx) = std::sync::mpsc::channel();
+            app.navigation()
+                .stop_lock_probe
+                .set(locking_tx)
+                .expect("probe set once");
             let navigated = done_tx.clone();
             s.spawn(move || {
                 app.navigation().begin_navigation().unwrap();
@@ -2077,6 +2111,11 @@ mod tests {
                 app.release_failed_interactive(g);
                 let _ = done_tx.send("failed");
             });
+            for _ in 0..2 {
+                locking_rx
+                    .recv_timeout(limit)
+                    .expect("stop registration contended for the lock");
+            }
             assert!(
                 done_rx
                     .recv_timeout(std::time::Duration::from_millis(200))
