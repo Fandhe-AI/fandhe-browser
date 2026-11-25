@@ -11,7 +11,7 @@ Playwright・Puppeteer を既定のビューポートで動かしたときに送
 | -------- | ---- |
 | `run.sh` | 接続先の起動・playwright-core と puppeteer-core の一時導入・`trace.mjs` の実行・後始末 |
 | `trace.mjs` | 実クライアントを段階実行し、対象メソッドの送受信を JSONL に書く |
-| `self-test.mjs` | オフライン自己テスト（偽 playwright-core と loopback の HTTP サーバー。ネットワーク不要） |
+| `self-test.mjs` | 自己テスト（偽 playwright-core と loopback の偽の接続先。中継と偽の接続先の `ws` は導入した puppeteer-core から引く） |
 | `results/<library>-<target>.jsonl` | 収集結果（コミット対象） |
 
 ## 使い方
@@ -19,7 +19,7 @@ Playwright・Puppeteer を既定のビューポートで動かしたときに送
 ```bash
 harness/viewport-trace/run.sh --force                                   # fandhe-browser のみ
 harness/viewport-trace/run.sh --force --chromium "<Chromium の実行ファイル>"  # Chromium の参照も取る
-node harness/viewport-trace/self-test.mjs                               # 自己テスト
+harness/viewport-trace/run.sh --self-test                               # 自己テスト（導入の後に self-test.mjs を実行）
 ```
 
 - 手動専用（npm レジストリへ出る。CI 対象外）。要 node 22 以降・npm・cargo
@@ -36,13 +36,12 @@ node harness/viewport-trace/self-test.mjs                               # 自己
 - 段階は `connect` →（Playwright のみ `newContext`）→ `newPage` → `goto`（`about:blank`）→ `selector`（`body`）。最初の失敗で止める
 - 既定のビューポートにするため、Playwright は `newContext` に `viewport` を渡さず、Puppeteer は `connect` に `defaultViewport` を渡さない。
   ダウンロードの条件（`noDefaults: true`・`acceptDownloads: false`）は `CDP-2` のまま
-- 取得方法: Playwright は `DEBUG=pw:protocol` の stderr を解析する（`harness/playwright-trace` と同じ）。
-  Puppeteer は `connect` の `transport` に送受信を記録する WebSocket を渡す。WebSocket は puppeteer-core の推移的依存の
-  `ws`（導入済みの版）で、`maxPayload` により受信を組み立て前に 4 MiB で打ち切る
-- 上限（実際に効く場所）: 超えたら記録を残さず失敗する
-  - Playwright: 受信は playwright-core の内部で行われ、受信時の大きさは制限できない。効くのは出力を受け取る境界で、
-    `pw:protocol` の stderr 1 行（チャンク単体と連結後も分割の前に検査）4 MiB と、記録 1024 件・記録の合計 16 MiB
-  - Puppeteer: `ws` の `maxPayload` で受信メッセージ 1 件 4 MiB（組み立て前に打ち切る）と、記録 1024 件・記録の合計 16 MiB
+- 取得方法: 両ライブラリとも `trace.mjs` が 127.0.0.1 の空きポートに立てる中継（WebSocket。1 接続だけ）へ接続させ、
+  中継が接続先との送受信を記録する。`ws` は puppeteer-core の推移的依存（導入済みの版。新しい依存は足さない）
+- 上限: 超えたら記録を残さず失敗する。ライブラリ内部の受信には上限をかけられないため、接続先からの受信は中継で止める
+  - 中継の両側の `maxPayload` で CDP メッセージ 1 件 4 MiB（組み立て前に打ち切る。圧縮なし）
+  - 中継の送信待ち（`bufferedAmount`）16 MiB
+  - 記録 1024 件・記録の合計 16 MiB
 - `newPage` が成功したのに新規ページのセッションを特定できない場合と、`selector` で
   `body` が見つからない場合も失敗として扱う
 
@@ -59,6 +58,8 @@ node harness/viewport-trace/self-test.mjs                               # 自己
 - 対象メソッドは `Emulation.*`・`Browser.getWindowForTarget`・`Browser.setWindowBounds` だけ（Chromium だとブラウザ固有の値が全体に混ざるため、問いに要る範囲へ絞る）
 - `newPage` で作ったページ以外のターゲット宛て（Chromium の起動時のページへの `Emulation.setUserAgentOverride` 等）は捨てる
 - `id`・`sessionId` は落とし、`windowId` は `<WINDOW_ID>`、ポートは `<PORT>` へ置き換える。2 回の実行で同一内容になることを確認した
+- ただし段階が失敗した後に届く並行要求の応答は、その段階の記録との前後が実行ごとに入れ替わり得る
+  （`puppeteer-fandhe-browser.jsonl` の `newPage` と `Emulation.setTouchEmulationEnabled` の応答）
 
 ## 収集結果（2026-11-25・macOS・Playwright 1.63.0・Puppeteer 25.12.0・Chrome 158.0.8127.37）
 

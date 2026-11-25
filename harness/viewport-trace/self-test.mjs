@@ -1,15 +1,19 @@
 // harness/viewport-trace のオフライン自己テスト（TASK-133・#1623、ビヘイビア RENDER-8）。
-// 実 Playwright・ネットワークは使わない。/json/version だけを返す loopback の HTTP サーバーと、pw:protocol 行を
-// 書くだけの偽 playwright-core で trace.mjs を動かし、次を確かめる:
+// 実 Playwright・ネットワークは使わない。/json/version と CDP の WebSocket を返す loopback の偽の接続先と、
+// 中継へ CDP を送るだけの偽 playwright-core で trace.mjs を動かし、次を確かめる:
 // - 引数の誤りは exit 2
 // - newContext に viewport を渡さない（既定のビューポート）。connectOverCDP には noDefaults: true
 // - 記録は対象メソッドの送信と応答だけ。newPage のページ以外のターゲット宛ては捨てる。windowId は固定表現になる
 // - 書き出す送信の応答が欠けたら記録を残さず失敗する
 // - newPage のセッションを特定できなければ記録を残さず失敗する。body が無ければ selector 段階を失敗にする
 // - 接続先のエラー本文に「timed out after」があっても、収集側の期限切れとは扱わず段階の失敗として記録する
-// 使い方: node self-test.mjs（self-test.sh から呼ぶ）
+// - 接続先から 4 MiB を超えるメッセージが来たら、中継が受信の時点で打ち切り、記録を残さず失敗する
+// 偽の接続先と中継の ws は、導入済みの puppeteer-core の推移的依存から引く（新しい依存は足さない）。
+// 使い方: run.sh --self-test（導入した puppeteer-core を --ws-module-dir に渡して本スクリプトを呼ぶ）
+//         node self-test.mjs --ws-module-dir <puppeteer-core を導入したディレクトリ>
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -17,11 +21,41 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TRACE = path.join(path.dirname(fileURLToPath(import.meta.url)), "trace.mjs");
+const wsIdx = process.argv.indexOf("--ws-module-dir");
+if (wsIdx < 0 || !process.argv[wsIdx + 1]) {
+  console.error("usage: node self-test.mjs --ws-module-dir <dir with puppeteer-core installed>");
+  process.exit(2);
+}
+const wsDir = path.resolve(process.argv[wsIdx + 1]);
+const { WebSocketServer } = createRequire(createRequire(path.join(wsDir, "noop.js")).resolve("puppeteer-core"))("ws");
 const dir = mkdtempSync(path.join(os.tmpdir(), "viewport-trace-selftest-"));
 const server = http.createServer((req, res) => {
   const { port } = server.address();
   res.setHeader("content-type", "application/json");
   res.end(JSON.stringify({ Browser: "Fake/1.0", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/x` }));
+});
+// 偽の接続先の CDP。応答の順序を固定するため、id 4 の応答は id 5 の応答の後に返す。
+// 子プロセスの環境変数は届かないため、挙動は接続ごとに URL ではなく mode で切り替える。
+let mode = {};
+const wss = new WebSocketServer({ server });
+wss.on("connection", (ws) => {
+  const send = (m) => ws.send(JSON.stringify(m));
+  let held = null;
+  ws.on("message", (d) => {
+    const m = JSON.parse(d.toString());
+    if (m.method === "Target.createTarget") {
+      if (mode.BIG) ws.send("x".repeat(5 * 1024 * 1024));
+      if (!mode.OMIT_ATTACH) send({ method: "Target.attachedToTarget", params: { sessionId: "S1", targetInfo: { targetId: "T1" } } });
+      send({ id: m.id, result: { targetId: "T1" } });
+    } else if (m.id === 4) {
+      held = { id: 4, result: {}, sessionId: "S1" };
+    } else if (m.id === 5) {
+      send({ id: 5, error: { code: -32601, message: "m" }, sessionId: "S1" });
+      if (held && !mode.OMIT_RECV) send(held);
+    } else {
+      send({ id: m.id, result: {}, sessionId: m.sessionId });
+    }
+  });
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const endpoint = `http://127.0.0.1:${server.address().port}`;
@@ -30,7 +64,8 @@ try {
   // 同じプロセスの HTTP サーバーが応答できるよう、子プロセスは非同期で待つ。
   const run = (extra, env = {}) =>
     new Promise((resolve) => {
-      const c = spawn(process.execPath, [TRACE, ...extra], { env: { ...process.env, OPTS_LOG: path.join(dir, "opts.log"), ...env } });
+      mode = env;
+      const c = spawn(process.execPath, [TRACE, ...extra, "--ws-module-dir", wsDir], { env: { ...process.env, OPTS_LOG: path.join(dir, "opts.log"), ...env } });
       let stderr = "";
       c.stderr.on("data", (d) => (stderr += d));
       c.on("close", (status) => resolve({ status, stderr }));
@@ -46,31 +81,30 @@ try {
     console.log(`ok: ${name} is rejected with exit 2`);
   }
 
-  // 偽 playwright-core: 送受信を pw:protocol 行で書く
+  // 偽 playwright-core: 中継の URL へ Node 組み込みの WebSocket でつなぎ、CDP を送る
   const mod = path.join(dir, "node_modules", "playwright-core");
   mkdirSync(mod, { recursive: true });
   writeFileSync(
     path.join(mod, "index.js"),
     `const fs = require("node:fs");
 const rec = (k, v) => fs.appendFileSync(process.env.OPTS_LOG, k + " " + JSON.stringify(v) + "\\n");
-const line = (dir, m) => process.stderr.write("t pw:protocol " + (dir === "send" ? "SEND \\u25ba " : "\\u25c0 RECV ") + JSON.stringify(m) + "\\n");
-exports.chromium = { connectOverCDP: async (_u, o) => {
+exports.chromium = { connectOverCDP: async (url, o) => {
   rec("connect", o);
+  const ws = new WebSocket(url);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = () => j(new Error("connect failed")); });
+  const waits = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(e.data); waits.get(m.id)?.(m); };
+  const call = (m, wait = true) => { ws.send(JSON.stringify(m)); return wait ? new Promise((r) => waits.set(m.id, r)) : undefined; };
   return {
     newContext: async (c) => { rec("context", c); return { newPage: async () => {
-      line("send", { id: 1, method: "Target.createTarget", params: { url: "about:blank" } });
-      if (!process.env.OMIT_ATTACH) line("recv", { method: "Target.attachedToTarget", params: { sessionId: "S1", targetInfo: { targetId: "T1" } } });
-      line("recv", { id: 1, result: { targetId: "T1" } });
-      line("send", { id: 2, method: "Emulation.setUserAgentOverride", params: { userAgent: "" }, sessionId: "S0" });
-      line("send", { id: 3, method: "Page.enable", sessionId: "S1" });
-      line("send", { id: 4, method: "Browser.setWindowBounds", params: { windowId: 7, bounds: { width: 1 } }, sessionId: "S1" });
-      line("send", { id: 5, method: "Emulation.setDeviceMetricsOverride", params: { width: 1, height: 2 }, sessionId: "S1" });
-      line("recv", { id: 5, error: { code: -32601, message: "m" }, sessionId: "S1" });
-      if (!process.env.OMIT_RECV) line("recv", { id: 4, result: {}, sessionId: "S1" });
-      line("recv", { id: 3, result: {}, sessionId: "S1" });
+      await call({ id: 1, method: "Target.createTarget", params: { url: "about:blank" } });
+      await call({ id: 2, method: "Emulation.setUserAgentOverride", params: { userAgent: "" }, sessionId: "S0" });
+      await call({ id: 3, method: "Page.enable", sessionId: "S1" });
+      call({ id: 4, method: "Browser.setWindowBounds", params: { windowId: 7, bounds: { width: 1 } }, sessionId: "S1" }, false);
+      await call({ id: 5, method: "Emulation.setDeviceMetricsOverride", params: { width: 1, height: 2 }, sessionId: "S1" });
       return { goto: async () => { if (process.env.GOTO_ERR) throw new Error("Protocol error: navigation timed out after 1ms"); return {}; }, $: async () => (process.env.NO_BODY ? null : {}) };
     } }; },
-    close: async () => {},
+    close: async () => ws.close(),
   };
 } };
 `,
@@ -129,8 +163,16 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
   assert.equal(g.status, 0, g.stderr);
   assert.deepEqual(JSON.parse(readFileSync(out5, "utf8").trim().split("\n").at(-1)), { seq: 8, kind: "stage", name: "goto", ok: false, error: "Protocol error: navigation timed out after 1ms" });
   console.log("ok: a target error mentioning 'timed out after' is recorded as a stage failure, not a collector timeout");
+
+  const out6 = path.join(dir, "out6.jsonl");
+  const big = await run(["--library", "playwright", "--target", "fandhe-browser", "--endpoint", endpoint, "--module-dir", dir, "--version", "0.0.0", "--out", out6], { BIG: "1" });
+  assert.equal(big.status, 1, big.stderr);
+  assert.match(big.stderr, /WebSocket error \(target\): Max payload size exceeded/);
+  assert.equal(existsSync(out6), false);
+  console.log("ok: a message over 4 MiB from the target is cut off by the relay at receive time");
   console.log("viewport-trace self-test: all passed");
 } finally {
+  wss.close();
   server.close();
   rmSync(dir, { recursive: true, force: true });
 }

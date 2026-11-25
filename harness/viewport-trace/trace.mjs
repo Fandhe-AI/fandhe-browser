@@ -12,11 +12,12 @@
 // - 記録するのは `Emulation.*` と `Browser.getWindowForTarget`・`Browser.setWindowBounds` の送信と、その応答だけ
 //   （接続先が Chromium だとブラウザ固有の値が全体に混ざるため、問いに要る範囲へ絞る）。`id`・`sessionId` は
 //   落とし、どのセッション宛てかを `session`（browser / newPage）で残す。newPage で作ったページ以外のターゲット宛ては捨てる。`windowId` は `<WINDOW_ID>` へ置き換える
-// - 取得方法: Playwright は `DEBUG=pw:protocol` の stderr を解析する（harness/playwright-trace と同じ。logger を
-//   公開しないため）。Puppeteer は connect の `transport` に送受信を記録する WebSocket を渡す
+// - 取得方法: 両ライブラリとも 127.0.0.1 の中継（WebSocket）へ接続させ、中継が接続先との送受信を記録する。
+//   中継は接続先からの受信を `ws` の maxPayload で組み立て前に打ち切る（ライブラリ内部の受信には上限をかけられないため、
+//   ライブラリへ届く前に中継で止める）。`ws` は puppeteer-core の推移的依存（導入済みの版。新しい依存は足さない）
 //
 // 使い方: node trace.mjs --library playwright|puppeteer --target fandhe-browser|chromium
-//         --endpoint http://127.0.0.1:<port> --module-dir <dir> --version <x.y.z> --out <path>
+//         --endpoint http://127.0.0.1:<port> --module-dir <dir> --ws-module-dir <dir> --version <x.y.z> --out <path>
 //         [--packages-file <json>] [--stage-timeout-ms N] [--force]
 
 import { createRequire } from "node:module";
@@ -37,16 +38,17 @@ const SCHEMA_VERSION = 1;
 const WINDOW_ID = "<WINDOW_ID>";
 // 段階の後、対象の要求の応答を待つ間隔。待ちの上限は段階の期限（--stage-timeout-ms）と同じ。
 const POLL_MS = 50;
-// CDP メッセージ 1 件（pw:protocol の 1 行・WebSocket の 1 フレーム）の上限。接続先が Chromium だと
+// CDP メッセージ 1 件（中継の WebSocket の 1 メッセージ）の上限。接続先が Chromium だと
 // Playwright の注入スクリプト（Runtime.evaluate）が playwright-trace の上限（128KiB）を超えるため、こちらは広く取る。
-// 解析の前に検証する（無制限確保の防止）。
+// 中継の両側の maxPayload で組み立て前に打ち切る（無制限確保の防止）。
 const MAX_PROTOCOL_LINE_BYTES = 4 * 1024 * 1024;
+// 中継の送信待ち（bufferedAmount）の上限。相手が読まないまま送り続けられても抱え込まない。
+const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 // 覚えておくターゲットの件数の上限（newPage のターゲットを Target.attachedToTarget から引くため）。
 const MAX_TARGETS = 64;
 // 保持する記録の合計バイト数（JSON 化した長さ）の上限。1 件の上限の数倍に留め、件数上限（MAX_RECORDS）との
 // 掛け算で数 GiB を抱え込めないようにする。正規化・JSONL 化のコピーもこの量に比例する。
 const MAX_TOTAL_RECORD_BYTES = 16 * 1024 * 1024;
-const PROTOCOL_LINE = /pw:protocol (SEND ►|◀ RECV) (\{.*\})\s*$/;
 
 /** 記録対象のメソッドか。画面サイズの指定に関わる送信だけに絞る。 */
 function isTracked(method) {
@@ -54,7 +56,7 @@ function isTracked(method) {
 }
 
 function parseArgs(argv) {
-  const keys = ["--library", "--target", "--endpoint", "--module-dir", "--version", "--out", "--packages-file", "--stage-timeout-ms"];
+  const keys = ["--library", "--target", "--endpoint", "--module-dir", "--ws-module-dir", "--version", "--out", "--packages-file", "--stage-timeout-ms"];
   const a = { force: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--force") a.force = true;
@@ -63,7 +65,9 @@ function parseArgs(argv) {
   }
   if (!["playwright", "puppeteer"].includes(a.library)) throw new Error("--library must be playwright or puppeteer");
   if (!["fandhe-browser", "chromium"].includes(a.target)) throw new Error("--target must be fandhe-browser or chromium");
-  if (typeof a["module-dir"] !== "string" || typeof a.version !== "string") throw new Error("--module-dir and --version are required");
+  if (typeof a["module-dir"] !== "string" || typeof a["ws-module-dir"] !== "string" || typeof a.version !== "string") {
+    throw new Error("--module-dir, --ws-module-dir and --version are required");
+  }
   a.endpoint = validateEndpoint(a.endpoint ?? "");
   if (a.endpoint.protocol !== "http:") throw new Error("--endpoint must be http://");
   validateOutPath(a.out);
@@ -88,9 +92,8 @@ try {
 const port = args.endpoint.port;
 const host = args.endpoint.hostname;
 const origin = `http://${host}:${port}`;
-const origWrite = process.stderr.write.bind(process.stderr);
 const fatal = (msg) => {
-  origWrite(`error: ${msg}; aborting without writing trace\n`);
+  process.stderr.write(`error: ${msg}; aborting without writing trace\n`);
   process.exit(1);
 };
 
@@ -183,6 +186,13 @@ async function stage(name, fn) {
 }
 
 const req = createRequire(path.join(path.resolve(args["module-dir"]), "noop.js"));
+// 中継に使う ws は puppeteer-core の推移的依存（run.sh が導入・検証した版）から引く。
+let wsLib;
+try {
+  wsLib = createRequire(createRequire(path.join(path.resolve(args["ws-module-dir"]), "noop.js")).resolve("puppeteer-core"))("ws");
+} catch (e) {
+  fatal(`cannot load ws via puppeteer-core in --ws-module-dir: ${e.message}`);
+}
 let packages = [];
 if (args["packages-file"]) {
   try {
@@ -193,88 +203,76 @@ if (args["packages-file"]) {
   }
 }
 
-/** Playwright: pw:protocol の stderr 行を横取りして解析する。収集停止後と対象外の行は捨てる。 */
-function hookPlaywrightProtocol() {
-  process.env.DEBUG = "pw:protocol";
-  process.env.DEBUG_COLORS = "no";
-  let rest = "";
-  process.stderr.write = (chunk, ...more) => {
-    if (capturing) {
-      // harness/playwright-trace の drainLines と同じく、連結・分割で確保する前にチャンク単体と連結後の大きさを検査する。
-      const chunkBytes = Buffer.byteLength(chunk);
-      if (chunkBytes > MAX_PROTOCOL_LINE_BYTES) fatal("protocol log chunk exceeds buffer limit");
-      if (Buffer.byteLength(rest) + chunkBytes > MAX_PROTOCOL_LINE_BYTES * 2) fatal("protocol log buffer exceeds limit");
-      const parts = (rest + chunk.toString()).split("\n");
-      rest = parts.pop();
-      if (Buffer.byteLength(rest) > MAX_PROTOCOL_LINE_BYTES) fatal("protocol log line exceeds buffer limit");
-      for (const line of parts) {
-        if (Buffer.byteLength(line) > MAX_PROTOCOL_LINE_BYTES) fatal("protocol log line exceeds buffer limit");
-        const m = PROTOCOL_LINE.exec(line);
-        // pw:protocol 行なのに形式が合わないまま捨てると記録が欠けるため失敗させる。
-        if (m === null && line.includes("pw:protocol")) fatal("unrecognized pw:protocol line format");
-        if (m === null) continue;
-        try {
-          onMessage(m[1] === "SEND ►" ? "send" : "recv", JSON.parse(m[2]));
-        } catch (e) {
-          fatal(`unparsable protocol line: ${e.message}`);
-        }
-      }
-    }
-    const cb = more.find((x) => typeof x === "function");
-    if (cb) cb();
-    return true;
-  };
-}
-
-/** WebSocket の 1 メッセージを解析する。受信側の上限は ws の maxPayload が組み立て前に効かせ、ここでは送信側も含めて再確認する。 */
-function parseFrame(data) {
-  if (typeof data !== "string" || Buffer.byteLength(data) > MAX_PROTOCOL_LINE_BYTES) fatal("CDP frame is not text or exceeds size limit");
+/** WebSocket の 1 メッセージを解析する。大きさは中継の maxPayload が組み立て前に効かせ、ここでは解析の前に再確認する。 */
+function parseFrame(data, isBinary) {
+  if (isBinary || !Buffer.isBuffer(data) || data.length > MAX_PROTOCOL_LINE_BYTES) fatal("CDP frame is not text or exceeds size limit");
+  const text = data.toString("utf8");
   try {
-    return JSON.parse(data);
+    return { text, msg: JSON.parse(text) };
   } catch (e) {
     fatal(`unparsable CDP frame: ${e.message}`);
   }
 }
 
 /**
- * Puppeteer: 送受信を記録する ConnectionTransport（send・close・onmessage・onclose）を作る。
- * WebSocket は puppeteer-core の推移的依存の `ws`（導入済みの版。新しい依存は足さない）を使い、`maxPayload` で
- * 受信メッセージの上限をフレームの組み立て前に効かせる（組み込みの WebSocket は上限を設定できない）。
- * 圧縮は切る（展開後の大きさで確保させないため）。上限超過は ws が error を出して閉じるので、収集を失敗させる。
+ * 記録する中継を立てる。先に接続先へつなぎ、127.0.0.1 の空きポートで 1 接続だけ受けて、両方向の送受信を
+ * onMessage に渡してから相手へ送る。両側とも maxPayload（組み立て前に打ち切る）・圧縮なし・送信待ちの上限を効かせる。
+ * 上限超過・異常は ws が error を出して閉じるので、収集を失敗させる。返り値は中継の URL。
  */
-function recordingTransport(url) {
-  const WebSocket = createRequire(req.resolve("puppeteer-core"))("ws");
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { maxPayload: MAX_PROTOCOL_LINE_BYTES, perMessageDeflate: false });
-    let opened = false;
-    const t = {
-      onmessage: undefined,
-      onclose: undefined,
-      send(text) {
-        onMessage("send", parseFrame(text));
-        ws.send(text);
-      },
-      close() {
-        ws.close();
-      },
-    };
-    ws.on("message", (data, isBinary) => {
-      if (isBinary) fatal("CDP frame is not text");
-      const text = data.toString("utf8");
-      onMessage("recv", parseFrame(text));
-      t.onmessage?.(text);
-    });
-    ws.on("close", () => t.onclose?.());
-    ws.on("open", () => {
-      opened = true;
-      resolve(t);
-    });
-    ws.on("error", (e) => {
-      if (opened) fatal(`WebSocket error: ${e.message}`);
-      reject(new Error("WebSocket connection failed"));
-    });
+async function startRelay(upstreamUrl) {
+  const { WebSocket, WebSocketServer } = wsLib;
+  const wsOpts = { maxPayload: MAX_PROTOCOL_LINE_BYTES, perMessageDeflate: false };
+  const upstream = new WebSocket(upstreamUrl, wsOpts);
+  await new Promise((resolve, reject) => {
+    upstream.once("open", resolve);
+    upstream.once("error", () => reject(new Error("WebSocket connection to the target failed")));
   });
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0, ...wsOpts });
+  await new Promise((resolve, reject) => {
+    server.once("listening", resolve);
+    server.once("error", reject);
+  });
+  const forward = (to, text) => {
+    if (to.readyState !== WebSocket.OPEN) return;
+    to.send(text);
+    if (to.bufferedAmount > MAX_BUFFERED_BYTES) fatal("relay send buffer exceeds limit");
+  };
+  let client = null;
+  upstream.on("message", (data, isBinary) => {
+    const { text, msg } = parseFrame(data, isBinary);
+    // 接続先は要求の前に送ってこない。クライアントが居ない間の受信は行き先が無いため失敗にする。
+    if (client === null) fatal("unexpected message from the target before the client connected");
+    onMessage("recv", msg);
+    forward(client, text);
+  });
+  upstream.on("error", (e) => {
+    if (capturing) fatal(`WebSocket error (target): ${e.message}`);
+  });
+  upstream.on("close", () => client?.close());
+  server.on("connection", (c) => {
+    if (client !== null) {
+      c.close(1008, "only one client");
+      return;
+    }
+    client = c;
+    c.on("message", (data, isBinary) => {
+      const { text, msg } = parseFrame(data, isBinary);
+      onMessage("send", msg);
+      forward(upstream, text);
+    });
+    c.on("error", (e) => {
+      if (capturing) fatal(`WebSocket error (client): ${e.message}`);
+    });
+    c.on("close", () => upstream.close());
+  });
+  closeRelay = () => {
+    for (const c of server.clients) c.terminate();
+    upstream.terminate();
+    server.close();
+  };
+  return `ws://127.0.0.1:${server.address().port}/devtools/browser/relay`;
 }
+let closeRelay = () => {};
 
 /** /json/version を読み、接続先の製品名（meta に残す）と検証済みの WebSocket URL を返す。 */
 async function discover() {
@@ -303,13 +301,19 @@ push({
   packages,
 });
 
+let relayUrl;
+try {
+  relayUrl = await startRelay(discovered.ws);
+} catch (e) {
+  fatal(`relay setup failed: ${e.message}`);
+}
+
 let close = async () => {};
 let page;
 let newPageOk = false;
 if (args.library === "playwright") {
-  hookPlaywrightProtocol();
   const { chromium } = req("playwright-core");
-  const c = await stage("connect", () => chromium.connectOverCDP(discovered.ws, { timeout: args.timeout, noDefaults: true }));
+  const c = await stage("connect", () => chromium.connectOverCDP(relayUrl, { timeout: args.timeout, noDefaults: true }));
   if (c.ok) {
     close = () => c.value.close();
     const ctx = await stage("newContext", () => c.value.newContext({ acceptDownloads: false }));
@@ -321,7 +325,7 @@ if (args.library === "playwright") {
   }
 } else {
   const puppeteer = req("puppeteer-core");
-  const c = await stage("connect", async () => puppeteer.connect({ transport: await recordingTransport(discovered.ws) }));
+  const c = await stage("connect", () => puppeteer.connect({ browserWSEndpoint: relayUrl }));
   if (c.ok) {
     close = () => c.value.disconnect();
     const p = await stage("newPage", () => c.value.newPage());
@@ -354,10 +358,10 @@ if ((newPageOk || newTargetId !== null) && (newTargetId === null || attached.get
   fatal("could not identify the newPage session (Target.createTarget / Target.attachedToTarget)");
 }
 await Promise.race([Promise.resolve().then(close).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
+closeRelay();
 if (timedOut) fatal(`stage timed out: ${timedOut}`);
 
 const records = finalize();
 if (!records.some((r) => r.kind === "cdp")) fatal("no tracked CDP messages were captured");
 writeFileSync(args.out, toJsonl(records), { flag: args.force ? "w" : "wx" });
-process.stderr.write = origWrite;
 process.exit(0);

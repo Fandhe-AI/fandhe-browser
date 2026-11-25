@@ -11,8 +11,9 @@
 #    - chromium（--chromium 指定時のみ）: 一時プロファイルの headless Chromium。fandhe-browser では未実装の応答で
 #      止まる段階の先（goto・selector）でも追加の送信が無いかを確かめるための参照
 # 3. 結果は results/<library>-<target>.jsonl（既存があれば --force が要る）
+# --self-test は 1 の導入の後に self-test.mjs を実行して終わる（中継に使う ws を導入済みの puppeteer-core から引くため）
 #
-# 使い方: run.sh [--chromium <実行ファイル>] [--force]（Linux・macOS のみ）
+# 使い方: run.sh [--chromium <実行ファイル>] [--force] | run.sh --self-test（Linux・macOS のみ）
 # SEC-2: UA・ヘッダ・フィンガープリントは変えない。Chromium は既定の UA のまま headless で起動する。
 set -euo pipefail
 
@@ -29,10 +30,12 @@ esac
 
 CHROMIUM=""
 FORCE=()
+SELF_TEST=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --chromium) [ $# -ge 2 ] || { echo "error: --chromium requires a value" >&2; exit 2; }; CHROMIUM="$2"; shift 2 ;;
     --force) FORCE=(--force); shift ;;
+    --self-test) SELF_TEST=1; shift ;;
     *) echo "error: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -74,6 +77,10 @@ install_lib() { # $1=package $2=version $3=integrity $4=verify の追加フラ�
 }
 install_lib playwright-core "$PLAYWRIGHT_VERSION" "$PLAYWRIGHT_INTEGRITY" ""
 install_lib puppeteer-core "$PUPPETEER_VERSION" "$PUPPETEER_INTEGRITY" --allow-transitive
+if [ "$SELF_TEST" = 1 ]; then
+  node "$SCRIPT_DIR/self-test.mjs" --ws-module-dir "$WORK/puppeteer-core"
+  exit 0
+fi
 
 (cd "$REPO_ROOT" && cargo build -p fandhe-browser-cdp --example trace_server)
 TARGET_DIR="$(cd "$REPO_ROOT" && cargo metadata --format-version 1 --no-deps \
@@ -124,7 +131,7 @@ for target in "${TARGETS[@]}"; do
     out="$SCRIPT_DIR/results/$lib-$target.jsonl"
     start_target "$target"
     node "$SCRIPT_DIR/trace.mjs" --library "$lib" --target "$target" --endpoint "$ENDPOINT" \
-      --module-dir "$WORK/$pkg" --version "$ver" --packages-file "$WORK/$pkg/packages.json" --out "$out" ${FORCE[@]+"${FORCE[@]}"}
+      --module-dir "$WORK/$pkg" --ws-module-dir "$WORK/puppeteer-core" --version "$ver" --packages-file "$WORK/$pkg/packages.json" --out "$out" ${FORCE[@]+"${FORCE[@]}"}
     stop_target
     echo "trace written: $out"
   done
