@@ -1,0 +1,9 @@
+{"seq":0,"kind":"meta","schema":1,"purpose":"Emulation.* / Browser window CDP traffic with the default viewport (RENDER-8, TASK-133)","library":"puppeteer","version":"25.12.0","target":"chromium","targetBrowser":"Chrome/158.0.8127.37","packages":["@puppeteer/browsers@3.2.3","ansi-regex@6.6.0","ansi-styles@6.2.3","chromium-bidi@17.0.2","cliui@9.0.1","devtools-protocol@0.0.1687809","emoji-regex@10.6.0","escalade@3.2.0","get-caller-file@2.0.5","get-east-asian-width@1.7.0","mitt@3.0.1","modern-tar@0.8.6","puppeteer-core@25.12.0","string-width@7.2.0","string-width@7.2.0","string-width@8.3.0","strip-ansi@7.2.0","typed-query-selector@2.12.4","webdriver-bidi-protocol@0.4.3","wrap-ansi@9.0.2","ws@8.23.0","y18n@5.0.8","yargs-parser@22.0.0","yargs@18.2.0","zod@3.25.76"]}
+{"seq":1,"kind":"stage","name":"connect","ok":true}
+{"seq":2,"kind":"cdp","dir":"send","session":"newPage","method":"Emulation.setDeviceMetricsOverride","params":{"mobile":false,"width":800,"height":600,"deviceScaleFactor":1,"screenOrientation":{"angle":0,"type":"portraitPrimary"}}}
+{"seq":3,"kind":"cdp","dir":"send","session":"newPage","method":"Emulation.setTouchEmulationEnabled","params":{"enabled":false}}
+{"seq":4,"kind":"cdp","dir":"recv","session":"newPage","method":"Emulation.setDeviceMetricsOverride","result":{}}
+{"seq":5,"kind":"cdp","dir":"recv","session":"newPage","method":"Emulation.setTouchEmulationEnabled","result":{}}
+{"seq":6,"kind":"stage","name":"newPage","ok":true}
+{"seq":7,"kind":"stage","name":"goto","ok":true}
+{"seq":8,"kind":"stage","name":"selector","ok":true}

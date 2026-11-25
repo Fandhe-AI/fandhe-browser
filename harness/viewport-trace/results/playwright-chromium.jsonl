@@ -1,0 +1,16 @@
+{"seq":0,"kind":"meta","schema":1,"purpose":"Emulation.* / Browser window CDP traffic with the default viewport (RENDER-8, TASK-133)","library":"playwright","version":"1.63.0","target":"chromium","targetBrowser":"Chrome/158.0.8127.37","packages":["playwright-core@1.63.0"]}
+{"seq":1,"kind":"stage","name":"connect","ok":true}
+{"seq":2,"kind":"stage","name":"newContext","ok":true}
+{"seq":3,"kind":"cdp","dir":"send","session":"newPage","method":"Browser.getWindowForTarget"}
+{"seq":4,"kind":"cdp","dir":"recv","session":"newPage","method":"Browser.getWindowForTarget","result":{"windowId":"<WINDOW_ID>","bounds":{"left":44,"top":44,"width":756,"height":556,"windowState":"normal"}}}
+{"seq":5,"kind":"cdp","dir":"send","session":"newPage","method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}}
+{"seq":6,"kind":"cdp","dir":"send","session":"newPage","method":"Browser.setWindowBounds","params":{"windowId":"<WINDOW_ID>","bounds":{"width":1280,"height":720}}}
+{"seq":7,"kind":"cdp","dir":"send","session":"newPage","method":"Emulation.setDeviceMetricsOverride","params":{"mobile":false,"width":1280,"height":720,"screenWidth":1280,"screenHeight":720,"deviceScaleFactor":1,"screenOrientation":{"angle":0,"type":"landscapePrimary"}}}
+{"seq":8,"kind":"cdp","dir":"send","session":"newPage","method":"Emulation.setEmulatedMedia","params":{"media":"","features":[{"name":"prefers-color-scheme","value":"light"},{"name":"prefers-reduced-motion","value":"no-preference"},{"name":"forced-colors","value":"none"},{"name":"prefers-contrast","value":"no-preference"}]}}
+{"seq":9,"kind":"cdp","dir":"recv","session":"newPage","method":"Browser.setWindowBounds","result":{}}
+{"seq":10,"kind":"cdp","dir":"recv","session":"newPage","method":"Emulation.setFocusEmulationEnabled","result":{}}
+{"seq":11,"kind":"cdp","dir":"recv","session":"newPage","method":"Emulation.setDeviceMetricsOverride","result":{}}
+{"seq":12,"kind":"cdp","dir":"recv","session":"newPage","method":"Emulation.setEmulatedMedia","result":{}}
+{"seq":13,"kind":"stage","name":"newPage","ok":true}
+{"seq":14,"kind":"stage","name":"goto","ok":true}
+{"seq":15,"kind":"stage","name":"selector","ok":true}
