@@ -76,7 +76,8 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
   - Puppeteer（800x600）: `{mobile: false, width: 800, height: 600, deviceScaleFactor: 1, screenOrientation: {angle: 0, type: "portraitPrimary"}}`
 - 効かせてよいのは `width`・`height` だけで、Servo ホストの描画と撮影の大きさにする。他の項目は受理して無視し、値は保持せず、どこにも反映しない
 - `setTouchEmulationEnabled` は `{enabled: false}` に限り受理して何もしない（値を保持しない）。`enabled: true` は `-32602`
-- 受理した値を API の応答・UA・ヘッダ・`navigator`・本体の JS に反映しない。ページから見える画面の値（`innerWidth`・`screen.*`）は実描画の値と一致させ、別の値を報告する経路を作らない。端末名のプリセットは設けない
+- 撮影画像の実寸が描画の大きさになるのは認める。受理した値を API の応答のフィールドへ写すこと、UA・ヘッダ・`navigator`・本体の JS へ反映することはしない。ページから見える画面の値（`innerWidth`・`screen.*`）は実描画の値と一致させ、別の値を報告する経路を作らない。端末名のプリセットは設けない
+- 2 つの引数それぞれで描画・撮影の実寸とページから見える画面の値が一致すること、2 つの引数以外（他の寸法・項目の欠けや追加・他の値）と `enabled: true` が拒否されることを回帰テストで固定する。テストの無い実装はこの例外に当たらない
 
 `setTouchEmulationEnabled` は何もしない受理のため、見た目・指紋を変えないという他の約束は変わらない。任意の寸法の指定（`RENDER-8` が目指す、上下限の内側の幅・高さ）はこの例外に含まない。入れるときは SEC-2 への影響の評価と合わせて別に決める。この例外は他の stealth 系メソッドの扱いを変えない（`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま）。受理する引数を広げる変更、`width`・`height` 以外の値を何かに効かせる変更は改めて SEC-2 の観点でレビューする。
 
