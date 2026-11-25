@@ -235,7 +235,8 @@ jobs:
             || { echo "::error::failed to fetch the PR title"; exit 1; }
           export PR_TITLE
           scripts/lint-docs.sh pr-title || {
-            echo "::error::PR title must follow Conventional Commits. Fix the title, then re-run the lint-docs job (editing the title alone does not trigger CI)."
+            echo "::error::PR title must follow Conventional Commits."
+            echo "::error::Fix the title, then re-run lint-docs (editing the title alone does not trigger CI)."
             exit 1
           }
 
