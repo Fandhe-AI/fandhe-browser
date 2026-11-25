@@ -26,7 +26,7 @@
 
 ### CI の担当ジョブと起動条件
 
-PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイルから `rust`・`harness`・`servo`・`native` を判定し、各ジョブはその値で起動する。main への push と `workflow_dispatch` では `rust`・`harness`・`servo` が `true` になり、`native` の値によらず全ジョブが走る。`git diff` の失敗・SHA の欠落・判定スクリプトの出力不正は 4 つとも `true` に倒す。
+PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイルから `rust`・`harness`・`servo`・`native` を判定し、各ジョブはその値で起動する。main への push と `workflow_dispatch` では `rust`・`harness`・`servo` が `true` になり、`native` の値によらず全ジョブが走る。`git diff` の失敗・SHA の欠落・判定スクリプトの異常終了・出力不正は 4 つとも `true` に倒す。
 
 | 検査 | 担当ジョブ（ステップ） | PR での起動条件 |
 | ---- | ---------------------- | --------------- |
@@ -43,10 +43,10 @@ PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイル�
 `scripts/ci-changes.sh` の判定（要点）:
 
 - `rust=false` になるのは、変更ファイルがすべて docs 扱いの allowlist（`*.md`・`docs/`・`.claude/`・`.agents/` 等）、Rust から読まれないと確認済みの `harness/` のディレクトリ、`servo-host/`（`servo-host/deny.toml` を除く）のいずれかに収まるときだけ。`docs/design/`（`*.md` を含む）と `crates/` 配下の `*.md` は `rust=true`
-- 表のジョブがすべて skipped になるのは `rust`・`harness`・`servo` がすべて `false` のとき（例: `docs/design/` を含まない文書だけの PR）。`docs/design/render-host-protocol*` の変更は `rust=true`・`servo=true` になる
+- 表のジョブがすべて skipped になるのは `rust`・`harness`・`servo` がすべて `false` のとき（例: ルートの `README.md` だけの変更）。`docs/design/render-host-protocol*` の変更は `rust=true`・`servo=true` になる
 - `harness/` 配下は `harness=true`。Rust から読まれないと確認済みのディレクトリ以外は `rust=true` も立てる
 - `servo-host/`・`crates/fandhe-browser-render/`・`docs/design/render-host-protocol*`・`scripts/`・`.github/`・`rust-toolchain.toml`・`.cargo/` は `servo=true`
-- `servo-host/` だけの変更は `rust=false`・`servo=true`（`servo-host/deny.toml` は例外で `rust=true`）。このとき `harness-ubuntu` は skipped になり、分離検証は `servo-host-ubuntu` の `[render-isolation]` が担う。逆に `servo=false`・`rust=true`（例: ルートの `Cargo.lock` だけの変更）では `harness-ubuntu` の `[render-isolation]` が A〜F を実行する
+- `servo-host/` だけの変更は `rust=false`・`servo=true`（`servo-host/deny.toml` は例外で `rust=true`）。`servo-host/deny.toml` を含まないこのとき `harness-ubuntu` は skipped になり、分離検証は `servo-host-ubuntu` の `[render-isolation]` が担う。逆に `servo=false`・`rust=true`（例: ルートの `Cargo.lock` だけの変更）では `harness-ubuntu` の `[render-isolation]` が A〜F を実行する
 - `native=true` は、変更ファイルに `crates/fandhe-browser-profile/` か `.cargo/` 配下がある、または `*.rs` の差分の追加・削除行に単語境界つきの `windows`・`unix` か `target_os`・`target_family` があるときに立つ。`*.rs` の差分の取得失敗・diff ファイルが読めない・入力が空も `native=true`
 
 ### ローカルゲート（コミット・PR 前に必ず通す。REPAIR-5・REPAIR-6）
@@ -90,7 +90,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 
 ### 3 OS 一級対応
 
-- PR の CI は ubuntu のネイティブ実行のみで、macOS・Windows のネイティブジョブは skipped になる。代わりに `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外（`.claude/rules/ci.md`「3 OS CI」）
+- PR の CI は ubuntu のネイティブ実行が基本で、macOS・Windows のネイティブジョブは skipped になる。例外は `rust-test-macos`・`rust-test-windows` で、`rust` かつ `native` のときは PR でも起動する（「CI の担当ジョブと起動条件」）。それ以外の macOS・Windows のジョブ（`rust-features-macos`・`rust-features-windows-*`・`harness-macos`・`harness-windows`・`servo-host-macos`・`servo-host-windows`・`windows-servo-prereqs`）は PR では起動しない。代わりに `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外（`.claude/rules/ci.md`「3 OS CI」）
 - main への push と release 前（`gh workflow run ci.yml --ref <ref>` の `workflow_dispatch`）には、Linux・macOS・Windows の 3 OS ネイティブランナーでビルド・テストする（オーナー判断 2026-10-10）。PR で見落とすのは macOS・Windows 固有の実行時の誤りと、上記の対象外 crate の OS 固有コンパイル・lint の誤りで、main への push 後に判明する（待ち時間と引き換えにオーナーが判断した残存リスク）。main で macOS・Windows だけが失敗した場合は修正 PR で直す
 - main への新しい push は実行中の古い main の 3 OS の CI を取り消す（concurrency）。取り消された commit の macOS・Windows の結果は残らず、後続 commit の 3 OS 実行で検出する
 
