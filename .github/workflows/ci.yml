@@ -175,6 +175,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      # PR 題名を API で取り直すため（#1655）
+      pull-requests: read
     defaults:
       run:
         shell: bash
@@ -196,11 +198,14 @@ jobs:
             || { echo "::error::failed to fetch the PR title"; exit 1; }
           delim="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
           printf 'title<<%s\n%s\n%s\n' "$delim" "$title" "$delim" >> "$GITHUB_OUTPUT"
+      # 題名の取得に失敗しても、ほかの lint を走らせるため checkout は止めない
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        if: ${{ !cancelled() }}
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: "Node.js 版の確認（markdownlint-cli・commitlint は 22.12 以上が必要）"
+        if: ${{ !cancelled() }}
         run: |
           node --version
           node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=12)?0:1)' \
