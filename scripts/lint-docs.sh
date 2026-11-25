@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ドキュメント／設定ファイル系 lint（CI の lint-docs ジョブと同等）。
-# 使い方: scripts/lint-docs.sh <md|yaml|editorconfig|commits>
+# 使い方: scripts/lint-docs.sh <md|yaml|editorconfig|commits|pr-title>
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib.sh
 source "${DIR}/lib.sh"
 
 usage() {
-  echo "usage: $(basename "$0") <md|yaml|editorconfig|commits>" >&2
+  echo "usage: $(basename "$0") <md|yaml|editorconfig|commits|pr-title>" >&2
   exit 2
 }
 
@@ -62,10 +62,23 @@ lint_commits() {
     commitlint --extends @commitlint/config-conventional --from "${base}" --to HEAD
 }
 
+# PR 題名（環境変数 PR_TITLE）を commits と同じ extends 構成・commitlint.config.mjs で検証する（#1655）。
+# squash マージで PR 題名が main のコミットになるため。CI では pr-title.yml から呼ぶ。
+# 空・未設定は検査対象が無いため失敗にする（fail-closed）。説明文が日本語かは検査しない（マージする人が見る）。
+lint_pr_title() {
+  if [ -z "${PR_TITLE:-}" ]; then
+    echo "error: PR_TITLE is empty" >&2
+    exit 1
+  fi
+  printf '%s\n' "${PR_TITLE}" | npx --yes -p "@commitlint/cli@${COMMITLINT_VERSION}" -p "@commitlint/config-conventional@${COMMITLINT_CONFIG_VERSION}" \
+    commitlint --extends @commitlint/config-conventional --verbose
+}
+
 case "$1" in
   md) lint_md ;;
   yaml) lint_yaml ;;
   editorconfig) lint_editorconfig ;;
   commits) lint_commits ;;
+  pr-title) lint_pr_title ;;
   *) usage ;;
 esac
