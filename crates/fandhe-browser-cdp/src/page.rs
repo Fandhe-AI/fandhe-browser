@@ -1180,6 +1180,9 @@ impl CommandHandler for PageNavigate {
                     out
                 }
             };
+            // 遷移の開始で操作モードのホストの停止が専用のスレッドへ移っていれば、その終わりを実行スレッドを止めずに
+            // 待ってから応答する（#1649・TASK-130 の指摘 S-1・`AISNAP-16`）。停止は取得と並んで進むため、通常は既に終わっている。
+            ctx.state.app_state().release_settled().await;
             let mut result = json!({
                 "frameId": main_frame_id(target_id.as_ref()),
                 "loaderId": out.loader_id,

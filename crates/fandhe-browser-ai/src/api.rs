@@ -148,14 +148,16 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
             // 応答前に行い、不正な Host には snapshot（直近ページの URL・内容）を渡さない。
             let host = Authority::from_host_header(head.header("host")).map(|_| ());
             let state = Arc::clone(&snapshot_state);
+            // 同期の失敗で操作モードを抜けたときの停止は専用のスレッドで行われうる。その終わりを待ってから応答する（#1649）。
+            let settled = state.app().release_settled();
             async move {
                 if let Err(e) = host {
                     return host_error_response(e);
                 }
                 // 操作モードの同期はブロッキングするため、スレッドへ移して待つ（`crate::blocking`）。
-                run_blocking(move || snapshot_response(&state))
-                    .await
-                    .unwrap_or_else(internal_error_response)
+                let r = run_blocking(move || snapshot_response(&state)).await;
+                settled.await;
+                r.unwrap_or_else(internal_error_response)
             }
         })
         .route_async("POST", "/ai/navigate", move |head, body| {
@@ -164,12 +166,16 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
             let pre = post_precheck(head);
             let body = body.to_vec();
             let state = Arc::clone(&navigate_state);
+            // 失敗時の停止（`release_failed_interactive`）の終わりを待ってから応答する（#1649。snapshot と同じ）。
+            let settled = state.app().release_settled();
             async move {
                 if let Err(r) = pre {
                     return r;
                 }
-                match run_blocking(move || navigate(state.app(), state.sync_tracker(), &body)).await
-                {
+                let r =
+                    run_blocking(move || navigate(state.app(), state.sync_tracker(), &body)).await;
+                settled.await;
+                match r {
                     Some(Ok(ok)) => {
                         let body = json!({
                             "ok": true,
@@ -191,11 +197,15 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
             let pre = post_precheck(head);
             let body = body.to_vec();
             let state = Arc::clone(&act_state);
+            // 同期の失敗で無効にしたときの停止の終わりを待ってから応答する（#1649。snapshot と同じ）。
+            let settled = state.app().release_settled();
             async move {
                 if let Err(r) = pre {
                     return r;
                 }
-                match run_blocking(move || act(&state, &body)).await {
+                let r = run_blocking(move || act(&state, &body)).await;
+                settled.await;
+                match r {
                     Some(Ok(ok)) => {
                         let body = json!({
                             "ok": true,

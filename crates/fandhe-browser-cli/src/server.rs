@@ -235,7 +235,10 @@ pub(crate) fn open_app_state_with(
         AppState::new(Arc::new(profile), renderer)
             .with_page_scripts(page_scripts)
             .with_script_contexts(script_contexts)
-            .with_interactive(interactive),
+            .with_interactive(interactive)
+            // CDP と AI API を同じ `current_thread` のランタイムで動かすため、操作モードのホストの停止で他の接続を
+            // 止めない（#1649）。
+            .with_release_off_thread(),
     ))
 }
 
