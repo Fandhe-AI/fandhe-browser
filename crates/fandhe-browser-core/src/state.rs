@@ -242,7 +242,7 @@ pub struct NavigationState {
     /// [`AppState::new`] が描画層のゲートへつなぎ、操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・
     /// `AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
     left_interactive: std::sync::OnceLock<LeftInteractiveHook>,
-    /// 停止の登録がロックを取りに行く直前を知らせる先（テストの同期点。#1650）。
+    /// 停止の登録がロックの競合を観測したことを知らせる先（テストの同期点。#1650）。
     #[cfg(test)]
     stop_lock_probe: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
 }
@@ -298,12 +298,20 @@ impl NavigationState {
         }
     }
 
-    /// 停止の登録がロックを取りに行く直前に呼ぶ（テストの同期点。#1650。テスト以外では何もしない）。
-    fn before_stop_lock(&self) {
+    /// 停止を登録するためのロックを取る。テストで同期点があれば、ロックが他で持たれていた（競合を観測した）ときに
+    /// 知らせてから待つ（#1650。テスト以外は [`Self::lock`] と同じ）。
+    fn lock_for_stop(&self) -> MutexGuard<'_, Option<Arc<NavigationResult>>> {
         #[cfg(test)]
         if let Some(tx) = self.stop_lock_probe.get() {
-            let _ = tx.send(());
+            match self.latest.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _ = tx.send(());
+                }
+            }
         }
+        self.lock()
     }
 
     /// 確定結果が操作モードでなくなったことを登録する（フックが無ければ何もしない）。世代を更新したロックの中で呼ぶ。
@@ -358,10 +366,11 @@ impl NavigationState {
     }
 
     fn begin_inner(&self, leave_interactive: bool) -> Result<NavigationGeneration, StateError> {
-        if leave_interactive {
-            self.before_stop_lock();
-        }
-        let mut guard = self.lock();
+        let mut guard = if leave_interactive {
+            self.lock_for_stop()
+        } else {
+            self.lock()
+        };
         let next = self
             .generation
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
@@ -664,8 +673,7 @@ impl NavigationState {
     /// 操作モードの navigate が開始の後に失敗したことを、停止として登録する（登録は [`Self::reserve`] と同じロックの
     /// 中で行い、停止はロックの外で描画ゲートが空いていれば行う）。呼び出し元は [`AppState::release_failed_interactive`]。
     fn leave_failed_interactive(&self, generation: NavigationGeneration) {
-        self.before_stop_lock();
-        let guard = self.lock();
+        let guard = self.lock_for_stop();
         self.register_left_interactive(generation);
         drop(guard);
         self.drain_left_interactive();
@@ -2085,8 +2093,8 @@ mod tests {
                 })
             });
             entered_rx.recv_timeout(limit).expect("reservation entered");
-            // 停止を登録する 2 スレッドがロックを取りに行ったことを同期点で受けてから、待つことを確かめる（実行の遅れで
-            // 下の待ちが登録の前に終わらないように。#1641 の Codex の指摘 xCXr・#1650）。
+            // 停止を登録する 2 スレッドが、予約の持つロックとの競合を観測したことを同期点で受けてから、待つことを確かめる
+            // （実行の遅れで、下の待ちが登録の前に終わらないように。#1641 の Codex の指摘 xCXr・#1650）。
             let (locking_tx, locking_rx) = std::sync::mpsc::channel();
             app.navigation()
                 .stop_lock_probe
@@ -2104,7 +2112,7 @@ mod tests {
             for _ in 0..2 {
                 locking_rx
                     .recv_timeout(limit)
-                    .expect("stop registration reached the lock");
+                    .expect("stop registration contended for the lock");
             }
             assert!(
                 done_rx
