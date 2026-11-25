@@ -488,7 +488,11 @@ mod tests {
             assert_eq!(p(&bad), Err(ActError::InvalidParams));
         }
         // 上限いっぱいの `select` を最大のエスケープで書いても本文の上限に収まる。
-        let escaped = select(MAX_SELECT_VALUES, MAX_SELECT_VALUE_BYTES).replace('v', "\\u0076");
+        let value = format!(r#""{}""#, "\\u0076".repeat(MAX_SELECT_VALUE_BYTES));
+        let values = vec![value; MAX_SELECT_VALUES].join(",");
+        let escaped = format!(
+            r#"{{"ref":"e1","generation":1,"action":{{"type":"select","values":[{values}]}}}}"#
+        );
         assert!(escaped.len() <= MAX_ACT_BODY_BYTES, "{}", escaped.len());
         assert!(p(&escaped).is_ok());
     }
