@@ -6,7 +6,7 @@ name: CI
 #
 # ジョブ構成（時間と過剰なチェックを減らすための統合版）:
 #   changes                      常時。変更ファイルから rust / harness の実行要否を決める
-#   lint-docs                    常時。markdownlint・yamllint・editorconfig-checker・commitlint
+#   lint-docs                    常時。markdownlint・yamllint・editorconfig-checker・commitlint（PR のコミット範囲・PR 題名）
 #   rust-lint                    rust または servo 時。fmt・cargo deny（本体・Servo ホスト）・deny-license-reject（ubuntu のみ）
 #   rust-test-{ubuntu,macos,windows}      rust 時。clippy + test（3 OS）
 #   rust-features-{ubuntu,macos}          rust 時。feature 構成別の clippy・test
@@ -175,15 +175,37 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      # PR 題名を API で取り直すため（#1655）
+      pull-requests: read
     defaults:
       run:
         shell: bash
     steps:
+      # PR 題名の検査（#1655）。squash マージで PR 題名が main のコミットになるため。
+      # 題名はイベントからでなく API で取り直す（題名を直して lint-docs を再実行したとき、
+      # イベントの中身は元の題名のままのため）。題名だけの編集では CI が走らないため、直したら再実行する。
+      # マージ時に題名を書き換える操作は CI で止められず、マージする人が見る（AGENTS.md「Conventional Commits」）。
+      # 取得は checkout より前に行う。PR 側のコード（lint-docs.sh・commitlint や markdownlint の設定）が走った後だと、
+      # GITHUB_PATH・GITHUB_ENV 経由で gh の実行を差し替えてトークンを読めるため。検査ステップには題名だけを渡す。
+      - name: "PR 題名の取得（pull_request のみ）"
+        id: pr-title
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          title="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .title)" \
+            || { echo "::error::failed to fetch the PR title"; exit 1; }
+          delim="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          printf 'title<<%s\n%s\n%s\n' "$delim" "$title" "$delim" >> "$GITHUB_OUTPUT"
+      # 題名の取得に失敗しても、ほかの lint を走らせるため checkout は止めない
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        if: ${{ !cancelled() }}
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: "Node.js 版の確認（markdownlint-cli・commitlint は 22.12 以上が必要）"
+        if: ${{ !cancelled() }}
         run: |
           node --version
           node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=12)?0:1)' \
@@ -221,6 +243,17 @@ jobs:
             --from "$BASE_SHA" \
             --to "$HEAD_SHA" \
             --verbose
+      # PR 題名の検査（#1655。題名は先頭の「PR 題名の取得」ステップで取得済み）
+      - name: "commitlint（pull_request のみ・PR 題名）"
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          PR_TITLE: ${{ steps.pr-title.outputs.title }}
+        run: |
+          scripts/lint-docs.sh pr-title || {
+            echo "::error::PR title must follow Conventional Commits."
+            echo "::error::Fix the title, then re-run lint-docs (editing the title alone does not trigger CI)."
+            exit 1
+          }
 
   # --------------------------------------------------
   # rust-lint（OS 非依存の静的検査。ubuntu のみ）
