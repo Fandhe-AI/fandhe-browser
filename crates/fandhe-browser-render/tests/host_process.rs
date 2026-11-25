@@ -1482,7 +1482,7 @@ fn t_renderer_interactive_act() {
         };
         assert_eq!(got, want, "{kind}");
     }
-    // #1663: 成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）なら、ホストを破棄して
+    // `AISNAP-17`（#1663）: 成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）なら、ホストを破棄して
     // `SessionLost`。以後も読み直さず `SessionLost`。
     for scenario in ["ip-sess", "ip-old"] {
         let Some((_root, r)) = interactive_renderer(&format!("ract-{scenario}"), scenario) else {
