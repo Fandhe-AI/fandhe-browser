@@ -35,10 +35,14 @@ import {
 
 const SCHEMA_VERSION = 1;
 const WINDOW_ID = "<WINDOW_ID>";
-const SETTLE_MS = 300;
-// pw:protocol の 1 行の上限。接続先が Chromium だと Playwright の注入スクリプト（Runtime.evaluate）が
-// playwright-trace の上限（128KiB）を超えるため、こちらは広く取る（無制限確保の防止は保つ）。
+// 段階の後、対象の要求の応答を待つ間隔。待ちの上限は段階の期限（--stage-timeout-ms）と同じ。
+const POLL_MS = 50;
+// CDP メッセージ 1 件（pw:protocol の 1 行・WebSocket の 1 フレーム）の上限。接続先が Chromium だと
+// Playwright の注入スクリプト（Runtime.evaluate）が playwright-trace の上限（128KiB）を超えるため、こちらは広く取る。
+// 解析の前に検証する（無制限確保の防止）。
 const MAX_PROTOCOL_LINE_BYTES = 4 * 1024 * 1024;
+// 覚えておくターゲットの件数の上限（newPage のターゲットを Target.attachedToTarget から引くため）。
+const MAX_TARGETS = 64;
 const PROTOCOL_LINE = /pw:protocol (SEND ►|◀ RECV) (\{.*\})\s*$/;
 
 /** 記録対象のメソッドか。画面サイズの指定に関わる送信だけに絞る。 */
@@ -106,17 +110,18 @@ function onMessage(dir, msg) {
   if (dir === "send") {
     if (msg.method === "Target.createTarget") createTargetId = key;
     if (isTracked(msg.method)) {
-      pending.set(key, msg.method);
+      pending.set(key, { method: msg.method, sessionId: msg.sessionId });
       push({ kind: "cdp", dir, sessionId: msg.sessionId, method: msg.method, params: msg.params });
     }
     return;
   }
   if (key === createTargetId && typeof msg.result?.targetId === "string") newTargetId = msg.result.targetId;
   if (msg.method === "Target.attachedToTarget" && typeof msg.params?.targetInfo?.targetId === "string") {
+    if (attached.size >= MAX_TARGETS) fatal("too many attached targets");
     attached.set(msg.params.targetInfo.targetId, msg.params.sessionId);
   }
   if (msg.id !== undefined && pending.has(key)) {
-    const method = pending.get(key);
+    const { method } = pending.get(key);
     pending.delete(key);
     const body = "error" in msg ? { error: msg.error } : { result: msg.result };
     push({ kind: "cdp", dir, sessionId: msg.sessionId, method, ...body });
@@ -189,6 +194,7 @@ function hookPlaywrightProtocol() {
       rest = parts.pop();
       if (Buffer.byteLength(rest) > MAX_PROTOCOL_LINE_BYTES) fatal("protocol log line exceeds buffer limit");
       for (const line of parts) {
+        if (Buffer.byteLength(line) > MAX_PROTOCOL_LINE_BYTES) fatal("protocol log line exceeds buffer limit");
         const m = PROTOCOL_LINE.exec(line);
         // pw:protocol 行なのに形式が合わないまま捨てると記録が欠けるため失敗させる。
         if (m === null && line.includes("pw:protocol")) fatal("unrecognized pw:protocol line format");
@@ -206,6 +212,16 @@ function hookPlaywrightProtocol() {
   };
 }
 
+/** WebSocket の 1 フレームを上限を検証してから解析する。文字列以外・上限超過は失敗させる。 */
+function parseFrame(data) {
+  if (typeof data !== "string" || Buffer.byteLength(data) > MAX_PROTOCOL_LINE_BYTES) fatal("CDP frame is not text or exceeds size limit");
+  try {
+    return JSON.parse(data);
+  } catch (e) {
+    fatal(`unparsable CDP frame: ${e.message}`);
+  }
+}
+
 /** Puppeteer: 送受信を記録する ConnectionTransport（send・close・onmessage・onclose）を作る。 */
 function recordingTransport(url) {
   return new Promise((resolve, reject) => {
@@ -214,7 +230,7 @@ function recordingTransport(url) {
       onmessage: undefined,
       onclose: undefined,
       send(text) {
-        onMessage("send", JSON.parse(text));
+        onMessage("send", parseFrame(text));
         ws.send(text);
       },
       close() {
@@ -222,7 +238,7 @@ function recordingTransport(url) {
       },
     };
     ws.onmessage = (e) => {
-      onMessage("recv", JSON.parse(e.data));
+      onMessage("recv", parseFrame(e.data));
       t.onmessage?.(e.data);
     };
     ws.onclose = () => t.onclose?.();
@@ -236,7 +252,9 @@ async function discover() {
   const res = await fetch(`${origin}/json/version`, { redirect: "manual", signal: AbortSignal.timeout(args.timeout) });
   if (res.status !== 200) throw new Error(`/json/version returned ${res.status}`);
   const body = JSON.parse(await readBodyLimited(res));
-  return { browser: String(body.Browser ?? ""), ws: validateDiscoveredWs(String(body.webSocketDebuggerUrl ?? ""), args.endpoint).href };
+  const ws = validateDiscoveredWs(String(body.webSocketDebuggerUrl ?? ""), args.endpoint);
+  if (ws.protocol !== "ws:") throw new Error("webSocketDebuggerUrl must be ws://");
+  return { browser: String(body.Browser ?? ""), ws: ws.href };
 }
 let discovered;
 try {
@@ -261,7 +279,7 @@ let page;
 if (args.library === "playwright") {
   hookPlaywrightProtocol();
   const { chromium } = req("playwright-core");
-  const c = await stage("connect", () => chromium.connectOverCDP(origin, { timeout: args.timeout, noDefaults: true }));
+  const c = await stage("connect", () => chromium.connectOverCDP(discovered.ws, { timeout: args.timeout, noDefaults: true }));
   if (c.ok) {
     close = () => c.value.close();
     const ctx = await stage("newContext", () => c.value.newContext({ acceptDownloads: false }));
@@ -281,9 +299,16 @@ if (args.library === "playwright") {
 }
 if (page && (await stage("goto", page.goto)).ok) await stage("selector", () => page.value.$("body"));
 
-// 失敗の後に届く応答（並行して送られた要求の応答）も拾う。
-await new Promise((r) => setTimeout(r, SETTLE_MS));
+// 失敗の後に届く応答（並行して送られた要求の応答）も待つ。期限までに届かなければ、応答の欠けた記録を残さず失敗させる。
+// 待つのは書き出す送信（ブラウザ宛てと newPage のページ宛て）だけ。finalize で捨てるターゲット宛ては問わない。
+const missing = () => {
+  const pageSession = newTargetId === null ? undefined : attached.get(newTargetId);
+  return [...pending.values()].filter((p) => p.sessionId === undefined || p.sessionId === pageSession).map((p) => p.method);
+};
+const deadline = Date.now() + args.timeout;
+while (missing().length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, POLL_MS));
 capturing = false;
+if (missing().length > 0) fatal(`no response for: ${missing().join(", ")}`);
 await Promise.race([Promise.resolve().then(close).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
 if (timedOut) fatal(`stage timed out: ${timedOut}`);
 

@@ -83,14 +83,16 @@ start_target() {
       sleep 0.1
     done
   else
-    local port profile
-    port="$(node -e 'const s=require("node:net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
+    # ポートは Chromium 自身に割り当てさせ、専用プロファイルの DevToolsActivePort（1 行目がポート）から読む
+    # （空きポートを先に調べてから渡すと、その間に別プロセスが同じポートを取り得るため）
+    local profile port
     profile="$(mktemp -d "$WORK/chromium.XXXXXX")"
-    "$CHROMIUM" --headless=new --remote-debugging-address=127.0.0.1 --remote-debugging-port="$port" --user-data-dir="$profile" \
+    "$CHROMIUM" --headless=new --remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --user-data-dir="$profile" \
       --no-first-run --no-default-browser-check about:blank >"$log" 2>&1 &
     PID=$!
     for _ in $(seq 1 100); do
-      if curl -fsS "http://127.0.0.1:$port/json/version" >/dev/null 2>&1; then
+      port="$(head -n 1 "$profile/DevToolsActivePort" 2>/dev/null || true)"
+      if [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]]; then
         ENDPOINT="http://127.0.0.1:$port"
         return 0
       fi

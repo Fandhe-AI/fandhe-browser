@@ -4,10 +4,11 @@
 // - 引数の誤りは exit 2
 // - newContext に viewport を渡さない（既定のビューポート）。connectOverCDP には noDefaults: true
 // - 記録は対象メソッドの送信と応答だけ。newPage のページ以外のターゲット宛ては捨てる。windowId は固定表現になる
+// - 書き出す送信の応答が欠けたら記録を残さず失敗する
 // 使い方: node self-test.mjs（self-test.sh から呼ぶ）
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -25,9 +26,9 @@ const endpoint = `http://127.0.0.1:${server.address().port}`;
 
 try {
   // 同じプロセスの HTTP サーバーが応答できるよう、子プロセスは非同期で待つ。
-  const run = (extra) =>
+  const run = (extra, env = {}) =>
     new Promise((resolve) => {
-      const c = spawn(process.execPath, [TRACE, ...extra], { env: { ...process.env, OPTS_LOG: path.join(dir, "opts.log") } });
+      const c = spawn(process.execPath, [TRACE, ...extra], { env: { ...process.env, OPTS_LOG: path.join(dir, "opts.log"), ...env } });
       let stderr = "";
       c.stderr.on("data", (d) => (stderr += d));
       c.on("close", (status) => resolve({ status, stderr }));
@@ -63,7 +64,7 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
       line("send", { id: 4, method: "Browser.setWindowBounds", params: { windowId: 7, bounds: { width: 1 } }, sessionId: "S1" });
       line("send", { id: 5, method: "Emulation.setDeviceMetricsOverride", params: { width: 1, height: 2 }, sessionId: "S1" });
       line("recv", { id: 5, error: { code: -32601, message: "m" }, sessionId: "S1" });
-      line("recv", { id: 4, result: {}, sessionId: "S1" });
+      if (!process.env.OMIT_RECV) line("recv", { id: 4, result: {}, sessionId: "S1" });
       line("recv", { id: 3, result: {}, sessionId: "S1" });
       return { goto: async () => ({}), $: async () => ({}) };
     } }; },
@@ -99,6 +100,14 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
 
   assert.equal((await run(["--library", "playwright", "--target", "fandhe-browser", "--endpoint", endpoint, "--module-dir", dir, "--version", "0.0.0", "--out", out])).status, 2);
   console.log("ok: an existing output is not overwritten without --force");
+
+  // 書き出す送信の応答が欠けたら、記録を残さず失敗する（他ターゲット宛ての S0 の応答は無くてよい）
+  const out2 = path.join(dir, "out2.jsonl");
+  const m = await run(["--library", "playwright", "--target", "fandhe-browser", "--endpoint", endpoint, "--module-dir", dir, "--version", "0.0.0", "--out", out2, "--stage-timeout-ms", "300"], { OMIT_RECV: "1" });
+  assert.equal(m.status, 1, m.stderr);
+  assert.match(m.stderr, /no response for: Browser\.setWindowBounds;/);
+  assert.equal(existsSync(out2), false);
+  console.log("ok: a missing response of a recorded send fails without writing the trace");
   console.log("viewport-trace self-test: all passed");
 } finally {
   server.close();
