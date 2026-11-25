@@ -63,9 +63,18 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
 - 受理する値は Playwright が既定で送る値だけにする（`setFocusEmulationEnabled` は `enabled` の真偽、`setEmulatedMedia` は `media:""` と既定の media feature 値）。それ以外は `-32602`
 - 保持値をどの API の応答にも反映しない。UA・ヘッダ・`navigator`・画面・TLS・locale・タイムゾーンに触れない
 - 保持だけで実際のエミュレーションを行わないことを `///` と `docs/design/playwright-compat.md` に明記する（`REPAIR-3`）
-- `Emulation.setDeviceMetricsOverride`・`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま（Playwright 側は `newContext({ viewport: null })` で `setDeviceMetricsOverride` を送らない）
+- `Emulation.setDeviceMetricsOverride`・`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま（Playwright 側は `newContext({ viewport: null })` で `setDeviceMetricsOverride` を送らない。`setDeviceMetricsOverride` は次の補足の範囲だけを除く）
 
 この例外は 2 メソッドの既定値に限る。保持値を実処理（CSSOM の media 評価・フォーカス管理など）に接続する際は、改めて SEC-2 の観点でレビューする。
+
+補足（2026-11-25 開発者判断。[決定記録](../decisions/2026-11-25-device-metrics-exception.md)・TASK-133・`RENDER-8`）: 既定のビューポートの Playwright・Puppeteer の `newPage()` のため、次に限って受理してよい。範囲と 2 つの引数の正本は決定記録とする。
+
+- `Emulation.setDeviceMetricsOverride` は、Playwright（1280x720）・Puppeteer（800x600）が既定のビューポートで送る 2 つの引数と完全に一致する場合だけ受理する。効かせるのは `width`・`height` だけで、Servo ホストの描画と撮影の大きさにする。他の項目は保持せず無視する。それ以外の引数は `-32602`、Servo ホスト未設定は `-32601`
+- `Emulation.setTouchEmulationEnabled` は `{enabled: false}` だけを何もせず受理し（値を保持しない）、`enabled: true` は `-32602`
+- 受理した値を API の応答・UA・ヘッダ・`navigator`・本体の JS へ反映しない。ページから見える画面の値（`innerWidth`・`screen.*`）は実描画の値と一致させる
+- 2 つの引数それぞれで描画・撮影の実寸とページから見える画面の値が一致すること、2 つの引数以外と `enabled: true` が拒否されることを回帰テストで固定した実装に限る
+
+任意の寸法（`RENDER-8` の上下限の内側）や他の引数へ広げる変更は、この補足に含まれない。広げるときは SEC-2 への影響を評価して別に決める。
 
 補足（#1325・2026-10-30 オーナー判断）: `Page.addScriptToEvaluateOnNewDocument` は空 `source` に加え、`//# sourceURL=<ASCII 印字可能 1 文字以上>` の 1 行（256 バイト以下）だけの `source`（Puppeteer の `newPage()` が送る `//# sourceURL=pptr:internal`）も no-op で受理してよい。実行経路は無く値も保持しない。実行内容を 1 文字でも含む `source`（改行・LS/PS・空白・非 ASCII・旧形式 `//@`・長さ超過を含む）は `-32602` のまま。受理する形を広げる変更は改めて SEC-2 の観点でレビューする。
 
@@ -81,7 +90,7 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
   - Worker の `navigator.webdriver` は未定義のまま
 - **`head` の無い XML の文書**: Servo 0.7.0 は定義を `head` 要素が文書に入った時点で走らせるため、`head` の無い XML の文書（`application/xhtml+xml` 等）では主フレームでも未定義になる。操作モードでは SEC-5 の既知の制約に足さず、`load` の後と `dom_snapshot` のたびにホストが主フレームの `navigator.webdriver === true` を確かめ、満たさなければ `unsupported` で断る（2026-11-19 のオーナー判断。#1609 の案 2。設計 `servo-host-design.md` §14.3）。撮影では断らず、該当文書は未定義のまま撮る（撮影の既知の制約。SEC-5 に記載）
 - **後付けであることが見える**: getter の `toString()` が `function(){return true}` と見え、後から登録した定義だとページから見分けられる。自動操作であることを隠す方向の性質ではないため受け入れる
-- **画面サイズ**: 実描画に効く幅・高さの指定に限って受け付け（`RENDER-8`）、UA・言語・タイムゾーンの変更は引き続き断る（2026-11-14 の判断。#1041・#249。SEC-2 の追記 (1)。実装は TASK-133）
+- **画面サイズ**: 実描画に効く幅・高さの指定に限って受け付け（`RENDER-8`）、UA・言語・タイムゾーンの変更は引き続き断る（2026-11-14 の判断。#1041・#249。SEC-2 の追記 (1)。実装は TASK-133）。CDP から受け付ける範囲は、現時点では「CDP-6 の継続監視」の補足（既定のビューポートの 2 つの引数）に限る
 
 ## 確認記録
 
