@@ -67,7 +67,7 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
 
 この例外は 2 メソッドの既定値に限る。保持値を実処理（CSSOM の media 評価・フォーカス管理など）に接続する際は、改めて SEC-2 の観点でレビューする。
 
-補足（2026-11-25 開発者判断。[決定記録](../decisions/2026-11-25-device-metrics-exception.md)・TASK-133・`RENDER-8`）: 既定のビューポートの Playwright・Puppeteer の `newPage()` のため、次に限って受理してよい。範囲と 2 つの引数の正本は決定記録とする。
+補足（2026-11-25 開発者判断。[決定記録](../decisions/2026-11-25-device-metrics-exception.md)・`RENDER-8`・TASK-133・MS-12）: 既定のビューポートの Playwright・Puppeteer の `newPage()` のため、次に限って受理してよい。範囲と 2 つの引数の正本は決定記録とする。
 
 - `Emulation.setDeviceMetricsOverride` は、Playwright（1280x720）・Puppeteer（800x600）が既定のビューポートで送る 2 つの引数と完全に一致する場合だけ受理する。効かせるのは `width`・`height` だけで、Servo ホストの描画と撮影の大きさにする。他の項目は保持せず無視する。それ以外の引数は `-32602`、Servo ホスト未設定は `-32601`
 - `Emulation.setTouchEmulationEnabled` は `{enabled: false}` だけを何もせず受理し（値を保持しない）、`enabled: true` は `-32602`
