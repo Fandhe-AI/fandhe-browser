@@ -19,7 +19,7 @@ cargo test --workspace
 | ジョブ | OS | 実行条件 | 内容 |
 | ------ | -- | -------- | ---- |
 | `changes` | ubuntu | 常時 | 変更ファイルから `rust`・`harness`・`servo`・`native` を判定（`scripts/ci-changes.sh`。`native` は `rust-test-{macos,windows}` を PR で走らせるかの軸。`servo` は `servo-host-{ubuntu,macos,windows}` と `rust-lint` のホスト deny ステップが消費する） |
-| `lint-docs` | ubuntu | 常時 | markdownlint・yamllint・editorconfig-checker・commitlint（PR のみ） |
+| `lint-docs` | ubuntu | 常時 | markdownlint・yamllint・editorconfig-checker・commitlint（PR のみ。PR のコミット範囲と PR 題名。題名は API で取り直し `scripts/lint-docs.sh pr-title`〔`defaultIgnores` を無効にした `commitlint.pr-title.config.mjs`〕で検査する。#1655。題名だけの編集では走らないため、題名を直したら `lint-docs` を再実行する。マージ時の題名はマージする人が見る） |
 | `rust-lint` | ubuntu | rust または servo | `cargo fmt --all --check`・`cargo deny check`・`make check-deny-license-reject`。servo 時はさらにホストの `cargo deny`（`scripts/deny.sh servo-host`。ホスト用 `servo-host/deny.toml`） |
 | `rust-test-{ubuntu,macos,windows}` | 3 OS（macOS・Windows は PR では、OS 依存の変更〔`native=true`〕を含むときだけ実行し、それ以外は skipped） | rust（macOS・Windows の PR 実行は rust かつ native） | clippy（`--all-features -D warnings`）・`cargo test --workspace --all-features`。ubuntu はさらに `real_host`（`test = false` で `--all-targets` から外れる）の明示 clippy（コンパイル確認のみ・ホスト不要。#998） |
 | `rust-features-{ubuntu,macos}` | ubuntu・macOS（macOS は PR では skipped） | rust | 既定 feature・エンジンなし・両エンジン同梱・`js-boa` 軽量ビルド・`js-v8` 単独の clippy / test。さらに `[plugin-registry]` ステップで ai の登録機構 off（`--no-default-features`）の clippy / test（#822） |

@@ -194,7 +194,7 @@ spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と
 | 観点 | 確認内容 | 優先度 |
 | ---- | -------- | ------ |
 | 日本語規約 | コード内コメント・ドキュメントが日本語で書かれているか。エラーメッセージ・ログ・CLI 出力・API レスポンス等プログラムの出力文字列が英語になっているか（`.claude/rules/japanese-style.md`） | P2 |
-| Conventional Commits | コミットメッセージと PR タイトルの type（`commitlint.config.mjs` の 9 種）と形式は CI が commitlint で検査する（コミットは `ci.yml` の `lint-docs`〔PR のコミット範囲〕、PR タイトルは `pr-title.yml` の `pr-title`〔`pull_request_target` で base 側の workflow・スクリプト・設定を使い、タイトルの編集でも走る〕。squash マージで PR タイトルが main のコミットになるため）。説明文が日本語かは CI が検査せず、マージする人が見る（#1655）。PR タイトルは本レビューに渡らないため、レビューでは確認しない。`commitlint.config.mjs`・`commitlint.pr-title.config.mjs`・`scripts/lint-docs.sh`・両 workflow の変更で、検査の対象（コミット範囲・PR タイトル）・type の範囲・起動条件（`edited` を含む）を狭めていないか、PR タイトルの検査が PR 側のコードを checkout していないかは「CI・ワークフロー」と同じく確認する | 指摘しない（CI が検査）。検査を狭める変更は P1 |
+| Conventional Commits | コミットメッセージと PR タイトルの type（`commitlint.config.mjs` の 9 種）と形式は、CI（`ci.yml` の `lint-docs`）が commitlint で検査する（コミットは PR のコミット範囲、PR タイトルは API で取り直した今の題名。squash マージで PR タイトルが main のコミットになるため）。PR タイトルだけの編集では CI が走らないため、題名を直したら `lint-docs` を再実行する。マージ時の題名（マージ画面での書き換えを含む）と、説明文が日本語かは CI が検査せず、マージする人が見る（#1655）。PR タイトルは本レビューに渡らないため、レビューでは確認しない。`commitlint.config.mjs`・`commitlint.pr-title.config.mjs`・`scripts/lint-docs.sh`・`lint-docs` ジョブの変更で、検査の対象（コミット範囲・PR タイトル）と type の範囲を狭めていないかは「CI・ワークフロー」と同じく確認する | 指摘しない（CI が検査）。検査を狭める変更は P1 |
 
 ### CI・ワークフロー
 

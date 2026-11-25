@@ -23,7 +23,6 @@ lefthook との重複回避は [git-hooks](./git-hooks.md) を参照する。本
 ## 必須チェックとジョブ名
 
 - ruleset `main-protection` の required status checks（2026-10-11 時点）: `changes`・`lint-docs`・`rust-lint`・`rust-test-{ubuntu,macos,windows}`・`rust-features-{ubuntu,macos}`・`rust-features-windows-{default,engines,boa}`・`harness-{ubuntu,macos,windows}`・`windows-servo-prereqs`・`servo-host-{ubuntu,macos,windows}`・`cross-target-check`・`codex / preflight`・`codex / review`・`codex / post_feedback`・`Cursor Bugbot`。計 23 件（`{...}` は展開して数える。うち `ci.yml` が 19 件）。`servo-host-ubuntu`（#995）と `servo-host-macos`・`servo-host-windows`（#999。main・`workflow_dispatch` のみで PR は skipped）の ruleset への登録は各ジョブのマージ時にオーナーが行う（登録まで自動マージが止まるのは想定内）。`rust-features-windows` の 3 分割（2026-10-12）で 1 件 → 3 件に差し替える。branch protection（旧方式）は未設定
-- `pr-title.yml` の `pr-title`（PR 題名の commitlint。#1655）も required にする（ruleset への登録はオーナーが行う）。題名の編集（`edited`）でも走らせるため `ci.yml` と別 workflow にしている（`ci.yml` に `edited` を足すと本文の編集だけで全ジョブが走り直し、実行中の検査が取り消される）。`pull_request_target` で base 側の workflow・スクリプト・設定を使い、PR のコードは checkout しない（PR 側の変更で判定を変えさせないため）
 - 集約ジョブ（`ci-complete` 等）は無い。出る check-run をすべて required にする構成のため、**ジョブ名・`name:` を変える／ジョブを足す／消すときは ruleset の required checks を同時に更新する**（ユーザー判断事項。Claude は ruleset を変更しない）
 - required にするジョブでは matrix・reusable workflow 呼び出し（`caller / callee` 形式の名前）を使わない（skipped の matrix は展開されず check 名が変わる）
 - 非 required の補助ジョブを `ci.yml` に足さない
