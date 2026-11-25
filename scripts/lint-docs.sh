@@ -62,7 +62,8 @@ lint_commits() {
     commitlint --extends @commitlint/config-conventional --from "${base}" --to HEAD
 }
 
-# PR 題名（環境変数 PR_TITLE）を commits と同じ extends 構成・commitlint.config.mjs で検証する（#1655）。
+# PR 題名（環境変数 PR_TITLE）を commits と同じ extends 構成で検証する（#1655）。設定は
+# commitlint.pr-title.config.mjs（ルールは commitlint.config.mjs と同じで、defaultIgnores を無効にしたもの）。
 # squash マージで PR 題名が main のコミットになるため。CI では pr-title.yml から呼ぶ。
 # 空・未設定は検査対象が無いため失敗にする（fail-closed）。説明文が日本語かは検査しない（マージする人が見る）。
 lint_pr_title() {
@@ -71,7 +72,7 @@ lint_pr_title() {
     exit 1
   fi
   printf '%s\n' "${PR_TITLE}" | npx --yes -p "@commitlint/cli@${COMMITLINT_VERSION}" -p "@commitlint/config-conventional@${COMMITLINT_CONFIG_VERSION}" \
-    commitlint --extends @commitlint/config-conventional --verbose
+    commitlint --config commitlint.pr-title.config.mjs --extends @commitlint/config-conventional --verbose
 }
 
 case "$1" in

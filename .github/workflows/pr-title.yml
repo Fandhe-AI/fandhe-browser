@@ -4,13 +4,18 @@ name: PR Title
 # squash マージで PR 題名が main のコミットになるため、type と形式を CI で検査する。
 # 説明文が日本語かは検査しない（マージする人が見る。AGENTS.md「Conventional Commits」）。
 #
-# ci.yml と別 workflow にする理由: 題名の変更（pull_request の edited）でも走らせる必要があるが、
+# ci.yml と別 workflow にする理由: 題名の変更（edited）でも走らせる必要があるが、
 # ci.yml に edited を足すと本文の編集だけで全ジョブが走り直し、concurrency で実行中の検査が取り消される。
 # 別 workflow なら edited で走るのはこのジョブだけで、ci.yml の check-run に影響しない。
+#
+# pull_request_target にする理由: 必須チェックの定義（本 workflow）・実行コード（scripts/lint-docs.sh）・
+# 設定（commitlint*.config.mjs）を PR 側の変更で書き換えて判定を変えられないよう、すべて base 側から読む。
+# PR のコードは checkout しない（actions/checkout の既定の ref は pull_request_target では base）。
+# PR から受け取るのは題名だけで、env 経由でデータとして渡す。secrets は使わず、権限は contents: read のみ。
 # ジョブ `pr-title` は required にする（ruleset への登録はオーナーが行う。.claude/rules/github-actions.md）。
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, edited, synchronize, reopened]
 
 permissions:
