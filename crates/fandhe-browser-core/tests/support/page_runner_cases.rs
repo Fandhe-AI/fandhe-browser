@@ -326,6 +326,14 @@ fn timer_cases(engine: &str) {
     assert_eq!(out.event_loop().fired(), 0);
 
     eprintln!("case: JS-6 direct timerClear loop keeps registration and sweeps shim retention");
+    // 1000 回の登録・取り消しは CI の実測で 0.45〜1.0 秒、遅いランナーでは 3.3 秒かかり、既定の
+    // script wall time（2 秒）に先に当たった（#1677）。判定を件数だけで決めるため、このケースだけ
+    // script / page wall time を十分大きくする（ミューテーション記録・microtask の件数上限の
+    // ケースと同じ形）。
+    let few_slow = PageRunOptions::default()
+        .with_event_loop_limits(EventLoopLimits::default().with_max_registered_timers(5))
+        .with_script_wall_time(Duration::from_secs(60))
+        .with_page_wall_time(Duration::from_secs(120));
     let out = run_page(
         engine,
         &page(
@@ -333,7 +341,7 @@ fn timer_cases(engine: &str) {
              __dom.op('timerClear',id)}\
              setTimeout(function(){a('ok')},1);",
         ),
-        &few,
+        &few_slow,
     );
     assert_eq!(out.abort().map(|a| a.kind().clone()), None);
     assert_eq!(out.event_loop().fired(), 1);
