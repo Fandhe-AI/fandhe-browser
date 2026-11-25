@@ -1,4 +1,4 @@
-<!-- 決定記録。AGENTS.md へは別の PR（#1696 または後続）で写す。ai-review は base の AGENTS.md を読むため、両者が食い違えば AGENTS.md を正とする -->
+<!-- 決定記録。AGENTS.md「規約（表記・コミット）」表の「Conventional Commits」の行へ写し済み。ai-review は base の AGENTS.md を読むため、両者が食い違えば AGENTS.md を正とする -->
 
 # PR 題名だけを後から編集したとき題名の検査が走らない穴を受け入れる
 
