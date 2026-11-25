@@ -122,12 +122,18 @@ pub struct HostRenderer {
 }
 
 impl HostRenderer {
-    /// 操作モードのホストの PID と作業ディレクトリ（動いていなければ `None`）。結合テストが、止めた後に子が終わり
-    /// 作業ディレクトリが消えることを確かめるための入口（TASK-130 の指摘 S-1・#1638）。
+    /// 操作モードのホストの子の PID・ホスト本体の PID（RSS 監視が未解決なら `None`）・作業ディレクトリ（動いて
+    /// いなければ `None`）。結合テストが、止めた後に子とホスト本体が終わり作業ディレクトリが消えることを確かめる
+    /// ための入口（TASK-130 の指摘 S-1・#1638・#1648）。Linux の egress 隔離下では子は `bwrap` で、ホスト本体は
+    /// 名前空間の中にいるため 2 つの PID は異なる。
     #[doc(hidden)]
-    pub fn interactive_host_for_tests(&self) -> Option<(u32, std::path::PathBuf)> {
+    pub fn interactive_host_for_tests(&self) -> Option<(u32, Option<u32>, std::path::PathBuf)> {
         let inner = self.inner.lock().ok()?;
-        Some((inner.interactive.pid()?, inner.interactive.workdir_path()?))
+        Some((
+            inner.interactive.pid()?,
+            inner.interactive.monitored_pid(),
+            inner.interactive.workdir_path()?,
+        ))
     }
 
     /// 設定から作る。ホストは最初の `load` で起動する。

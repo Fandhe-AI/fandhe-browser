@@ -219,6 +219,11 @@ pub fn fake_host() -> ! {
     let mut requests = 0u32;
     loop {
         let Ok(bytes) = read_frame(&mut stdin, MAX_REQUEST_FRAME_BYTES) else {
+            // `int-linger` は標準入力が閉じても自発的には終わらない（停止がホスト本体へ伝わったことを、
+            // EOF での自発終了と区別して確かめる。#1648）。
+            if scenario == "int-linger" {
+                std::thread::sleep(Duration::from_secs(60));
+            }
             std::process::exit(0);
         };
         let v = parse_json(&bytes).expect("request json");

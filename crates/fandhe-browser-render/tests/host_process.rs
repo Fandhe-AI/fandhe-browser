@@ -1232,7 +1232,8 @@ fn interactive_renderer(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_interactive_roundtrip() {
     use fandhe_browser_core::render::{PageRef, RenderError, Renderer, ScreenshotOptions};
-    let Some((_root, r)) = interactive_renderer("rint-ok", "ok") else {
+    // `int-linger`: 標準入力が閉じても自発的に終わらないホスト（停止の伝播を EOF での終了と区別する。#1648）。
+    let Some((_root, r)) = interactive_renderer("rint-ok", "int-linger") else {
         return;
     };
     assert!(matches!(r.dom_snapshot(), Err(RenderError::NotInteractive)));
@@ -1261,17 +1262,37 @@ fn t_renderer_interactive_roundtrip() {
     r.load_interactive(&PageRef::new("https://example.com/c"))
         .expect("load_interactive again");
     r.dom_snapshot().expect("dom_snapshot before release");
-    let (pid, workdir) = r
-        .interactive_host_for_tests()
-        .expect("interactive host is running");
+    // ホスト本体の PID は RSS 監視が解決してから得られる（上限つきで待つ）。Linux の隔離下では子は `bwrap` で、
+    // ラッパーの回収だけでは名前空間の中のホスト本体に停止が伝わらない回帰を見逃すため、本体も確かめる（#1648）。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (pid, host_pid, workdir) = loop {
+        let (pid, host_pid, workdir) = r
+            .interactive_host_for_tests()
+            .expect("interactive host is running");
+        if let Some(host_pid) = host_pid {
+            break (pid, host_pid, workdir);
+        }
+        assert!(Instant::now() < deadline, "monitored host pid unresolved");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    #[cfg(target_os = "linux")]
+    assert_ne!(
+        host_pid, pid,
+        "isolated host differs from the bwrap wrapper"
+    );
+    #[cfg(target_os = "macos")]
+    assert_eq!(host_pid, pid, "monitored pid is the direct child");
     assert!(workdir.exists());
     r.release_interactive();
-    // 次の要求を送らなくても、止めた子は回収され（ゾンビも残らない）、作業ディレクトリは消える（上限つきで待つ）。
+    // 次の要求を送らなくても、止めた子とホスト本体は回収され（ゾンビも残らない）、作業ディレクトリは消える
+    // （上限つきで待つ）。
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !(reaped(pid) && !workdir.exists()) {
+    while !(reaped(pid) && reaped(host_pid) && !workdir.exists()) {
         assert!(
             Instant::now() < deadline,
-            "released host {pid} is still alive"
+            "released host is still alive: wrapper {pid} reaped={}, host {host_pid} reaped={}",
+            reaped(pid),
+            reaped(host_pid)
         );
         std::thread::sleep(Duration::from_millis(20));
     }
