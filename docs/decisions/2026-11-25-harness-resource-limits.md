@@ -10,8 +10,9 @@
 
 - 次の 3 つをすべて満たすファイルは、「リソース上限」の指摘を P2 として扱う
   - `harness/` 配下にある
-  - CI から実行されない。`.github/workflows/`・`Makefile`・`scripts/` を起点に、スクリプトの呼び出しとモジュールの読み込み（`import`・`require`・`source` 等）を推移的にたどって到達しない。
+  - CI から実行されない。`.github/workflows/` の各ワークフローのステップを起点に、そこから起動される `make` ターゲット（`make ci` を含む）・`scripts/`・スクリプトの呼び出しとモジュールの読み込み（`import`・`require`・`source` 等）を推移的にたどって到達しない。
     例: `ci.yml` が起動する `harness/puppeteer-connect/self-test.sh` から `self-test.mjs`、その `import` する `stages.mjs` まで到達するため、どれも対象外
+    手動専用の `make` ターゲット（CI から起動されないもの。例: `trace-playwright`）からの参照は、CI からの到達に数えない
   - 本体 workspace の member（`Cargo.toml` の `members`。例: `harness/wpt_subset_runner`）でなく、Rust のビルド・テストが読む入力（`include_str!` 等）でもない
 - 3 つのどれかを満たさないファイルは、現行の基準（P0）のまま。迷う場合は満たさない側として扱う
 - P2 なので CI を fail させない。直さない場合は Issue に切り出す（AGENTS.md「優先度定義」）
