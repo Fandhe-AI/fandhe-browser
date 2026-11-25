@@ -55,7 +55,7 @@ TASK-133 / MS-12 / `RENDER-8`・`CDP-2`・`CDP-3`。Issue #1623 の下調べの�
 ## 受ける値の一覧（TASK-133 の入力）
 
 上の事実から、既定のビューポートの Playwright・Puppeteer を通すのに要る範囲だけを挙げる。
-「扱い」欄は決定済みである（オーナー判断 2026-11-25）。`Emulation.setDeviceMetricsOverride` と `Emulation.setTouchEmulationEnabled` の受理は、#PRNUM で AGENTS.md「CDP の stealth 系メソッド登録」と [anti-bot-review.md](./anti-bot-review.md)「CDP-6 の継続監視」に足した例外の範囲に限る。
+「扱い」欄は決定済みである（オーナー判断 2026-11-25）。`Emulation.setDeviceMetricsOverride` と `Emulation.setTouchEmulationEnabled` の受理は、#1691 で AGENTS.md「CDP の stealth 系メソッド登録」と [anti-bot-review.md](./anti-bot-review.md)「CDP-6 の継続監視」に足した例外の範囲に限る。
 
 | メソッド・項目 | クライアントが送る値 | 扱い |
 | -------------- | -------------------- | ---- |
