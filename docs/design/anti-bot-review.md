@@ -69,9 +69,9 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
 
 補足（#1325・2026-10-30 オーナー判断）: `Page.addScriptToEvaluateOnNewDocument` は空 `source` に加え、`//# sourceURL=<ASCII 印字可能 1 文字以上>` の 1 行（256 バイト以下）だけの `source`（Puppeteer の `newPage()` が送る `//# sourceURL=pptr:internal`）も no-op で受理してよい。実行経路は無く値も保持しない。実行内容を 1 文字でも含む `source`（改行・LS/PS・空白・非 ASCII・旧形式 `//@`・長さ超過を含む）は `-32602` のまま。受理する形を広げる変更は改めて SEC-2 の観点でレビューする。
 
-例外（2026-11-25 オーナー判断。#1691。TASK-133・`RENDER-8`）: `Emulation.setDeviceMetricsOverride` は、Playwright・Puppeteer が既定のビューポートで送る値（[viewport-default-trace.md](./viewport-default-trace.md)）に限り受理してよい。同じ判断で、Puppeteer の `newPage` が並べて送る `Emulation.setTouchEmulationEnabled` も受理してよい。実際のクライアントが送り、受け付けないと `newPage` が失敗するため。対象はこの 2 メソッドで、次の条件をすべて満たす場合に限る。
+例外（2026-11-25 オーナー判断。#1691。TASK-133・MS-12・`RENDER-8`）: `Emulation.setDeviceMetricsOverride` と、Puppeteer の `newPage` がそれと並べて送る `Emulation.setTouchEmulationEnabled` は、次の条件をすべて満たす場合に限り受理してよい。Playwright・Puppeteer が既定のビューポートで送り、受け付けないと `newPage` が失敗するため。実測した値（[viewport-default-trace.md](./viewport-default-trace.md)）は互換性の根拠で、受理するかは次の条件で判定する。
 
-- 効かせてよいのは `width`・`height` だけで、Servo ホストの描画と撮影の大きさにする。上下限を持ち、上限は既存の寸法上限 16,384 に揃える。Servo ホストが未設定なら `-32601`
+- `width`・`height` は 1 以上 16,384 以下の整数（既存の寸法上限と同じ）の任意の組を受理する。効かせてよいのはこの 2 つだけで、Servo ホストの描画と撮影の大きさにする。Servo ホストが未設定なら `-32601`
 - `mobile: false`・`deviceScaleFactor` が 0 または 1・`screenWidth`・`screenHeight` が無い・0・`width`・`height` と同じ・`screenOrientation`（値によらない）は受理して無視する。値は保持せず、どこにも反映しない
 - それ以外の値（`mobile: true`・0 と 1 以外の倍率・`width`・`height` と違う画面サイズ・範囲外の `width`・`height`）は `-32602`
 - `Emulation.setTouchEmulationEnabled` は `enabled: false` に限り受理して何もしない（値を保持しない）。`enabled: true` は `-32602`

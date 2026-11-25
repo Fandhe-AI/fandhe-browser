@@ -59,7 +59,7 @@ TASK-133 / MS-12 / `RENDER-8`・`CDP-2`・`CDP-3`。Issue #1623 の下調べの�
 
 | メソッド・項目 | クライアントが送る値 | 扱い |
 | -------------- | -------------------- | ---- |
-| `setDeviceMetricsOverride` の `width`・`height` | `1280`・`720`（Playwright）・`800`・`600`（Puppeteer） | 受理して描画と撮影に効かせる。上下限を持ち、上限は既存の寸法上限 16,384 に揃える（`RENDER-8`） |
+| `setDeviceMetricsOverride` の `width`・`height` | `1280`・`720`（Playwright）・`800`・`600`（Puppeteer） | 受理して描画と撮影に効かせる。1 以上 16,384 以下の整数（既存の寸法上限と同じ。`RENDER-8`） |
 | `mobile` | `false` | 受理して無視 |
 | `deviceScaleFactor` | `1`（両者とも 1 を送る） | 受理して無視 |
 | `screenWidth`・`screenHeight` | 無い（Puppeteer）・`width`・`height` と同じ（Playwright） | 受理して無視 |
