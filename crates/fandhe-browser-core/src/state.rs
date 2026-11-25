@@ -2084,11 +2084,13 @@ mod tests {
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
+            // 送り手を scope の中へ移す（途中の assert が失敗すると巻き戻しで落ち、予約が解ける）。
+            let go_tx = go_tx;
             let holder = s.spawn(move || {
                 app.navigation().reserve(|current, latest| {
                     let _ = entered_tx.send(());
-                    // 期限付き（回帰で途中の assert が失敗しても戻り、scope が終わる）。
-                    let _ = go_rx.recv_timeout(limit);
+                    // 検証が終わるまで期限なしで予約を持つ（期限で先に解けると、遅れた登録が競合を観測できない。#1650）。
+                    let _ = go_rx.recv();
                     current == g && latest.is_some_and(|l| l.mode() == PageMode::Interactive)
                 })
             });
