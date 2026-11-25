@@ -442,10 +442,16 @@ impl Renderer for HostRenderer {
         if !inner.interactive_loaded {
             return Err(RenderError::NotInteractive);
         }
+        // 送る前に断った要求（符号化した後の要求フレームの上限〔64 KiB〕超え等）は呼び出し側の入力の問題で、
+        // ホストの状態は変わらない。`select` の値に制御文字が多いと件数・長さの上限の内でも超えうるため、
+        // `invalid_params` で返す（設計 §14.6・`AISNAP-17`・TASK-128・MS-11・#1632）。
         let result = inner
             .interactive
             .call_interactive(Request::Act(params))
-            .map_err(map_host_error);
+            .map_err(|e| match e {
+                HostProcessError::InvalidRequest => RenderError::InvalidParams,
+                e => map_host_error(e),
+            });
         let MethodResult::Act(a) = result? else {
             return Err(RenderError::ProtocolMismatch);
         };
@@ -495,6 +501,11 @@ fn act_params(request: &ActRequest) -> Result<ActParams, RenderError> {
     let action = match request.action() {
         ActAction::Click => Action::Click,
         ActAction::Fill { text, sensitive } => Action::fill(text, *sensitive).map_err(invalid)?,
+        ActAction::Select { values } => {
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            Action::select(&values).map_err(invalid)?
+        }
+        ActAction::Press { key } => Action::press(key).map_err(invalid)?,
         _ => return Err(RenderError::InvalidParams),
     };
     ActParams::new(page, request.snapshot(), request.node(), expect, action).map_err(invalid)
@@ -521,6 +532,54 @@ mod tests {
         assert_eq!(
             fandhe_browser_core::render::MAX_ACT_TAG_BYTES,
             crate::protocol::MAX_EXPECT_TAG_BYTES
+        );
+    }
+
+    /// `AISNAP-17`・TASK-128・MS-11・#1632: core が検査する `fill`・`select`・`press` の上限は protocol の上限と同じ。
+    #[test]
+    fn aisnap17_act_action_limits_match_protocol() {
+        use crate::protocol as p;
+        use fandhe_browser_core::render as core;
+        assert_eq!(
+            (
+                core::MAX_FILL_TEXT_BYTES,
+                core::MAX_SELECT_VALUES,
+                core::MAX_SELECT_VALUE_BYTES,
+                core::MAX_PRESS_KEY_BYTES
+            ),
+            (
+                p::MAX_FILL_TEXT_BYTES,
+                p::MAX_SELECT_VALUES,
+                p::MAX_SELECT_VALUE_BYTES,
+                p::MAX_KEY_BYTES
+            )
+        );
+    }
+
+    /// `AISNAP-17`・TASK-128・MS-11・#1632: `select`・`press` はプロトコルの同じ操作へ写す。
+    #[test]
+    fn aisnap17_act_params_maps_select_and_press() {
+        let params = |action: ActAction| {
+            let req = ActRequest::new(
+                InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
+                "s1",
+                3,
+                "select",
+                [None; 3],
+                action,
+            )
+            .unwrap();
+            act_params(&req).unwrap().action().clone()
+        };
+        assert!(
+            params(ActAction::Select {
+                values: vec!["a".into(), "b".into()]
+            }) == Action::select(&["a", "b"]).unwrap()
+        );
+        assert!(
+            params(ActAction::Press {
+                key: "Enter".into()
+            }) == Action::press("Enter").unwrap()
         );
     }
 

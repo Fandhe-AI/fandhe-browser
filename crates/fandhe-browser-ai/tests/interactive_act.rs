@@ -1,9 +1,9 @@
-//! `POST /ai/act`（操作モードの click・fill）を、偽の描画ホストで HTTP の層から確かめる結合テスト
+//! `POST /ai/act`（操作モードの click・fill・select・press）を、偽の描画ホストで HTTP の層から確かめる結合テスト
 //! （TASK-128・`AISNAP-17`・`AISNAP-20`・`AISNAP-21`）。
 //!
 //! 偽ホストは `dom_snapshot` で用意した HTML を順に返し、`act` の要求を記録する。操作モードの許可は core の
-//! `test-support`（dev-dependencies で有効にする）の入口だけで立てる。2026-11-19 のオーナー判断: `click`・`fill`
-//! だけ、`sensitive` の操作があった世代はすべての入力値を伏せる、操作の実行中は `busy`。
+//! `test-support`（dev-dependencies で有効にする）の入口だけで立てる。2026-11-19 のオーナー判断: `sensitive` の
+//! 操作があった世代はすべての入力値を伏せる、操作の実行中は `busy`。`select`・`press` は #1632 で足した。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -125,7 +125,7 @@ impl Renderer for FakeHost {
             InteractivePageId::new("s1", 1).unwrap(),
             "https://a.example/form",
             html(&body),
-            8,
+            16,
             "snap",
         )
         .unwrap())
@@ -281,6 +281,70 @@ async fn aisnap17_click_and_fill_are_reflected_in_snapshot() {
     assert_eq!(host.acts().last().unwrap().node, 5);
 }
 
+/// `AISNAP-17`・TASK-128・MS-11・#1632: `select`・`press` も直前に取り直して解決し、番号と照合値でホストへ送る。ホストの
+/// `invalid_params`（単一選択に 2 件・一覧に無いキー）は 400 で返す。
+#[tokio::test]
+async fn aisnap17_select_and_press_are_sent_to_host() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    host.push(&format!(
+        r#"{PAGE}<select id="s" name="s" data-fandhe-n="8"><option value="a" data-fandhe-n="9">A</option><option value="b" data-fandhe-n="10">B</option></select>"#
+    ));
+    let g = navigate(&s).await;
+    for (target, action, want) in [
+        (
+            r##""selector":"#s""##,
+            r#"{"type":"select","values":["b"]}"#,
+            Seen {
+                node: 8,
+                tag: "select".into(),
+                id: Some("s".into()),
+                action: ActAction::Select {
+                    values: vec!["b".into()],
+                },
+            },
+        ),
+        (
+            r##""selector":"#q""##,
+            r#"{"type":"press","key":"Enter"}"#,
+            Seen {
+                node: 3,
+                tag: "input".into(),
+                id: Some("q".into()),
+                action: ActAction::Press {
+                    key: "Enter".into(),
+                },
+            },
+        ),
+    ] {
+        let before = host.snapshots();
+        let res = post(&s, "/ai/act", &act_body(g, target, action)).await;
+        assert_eq!(res.status, 200, "{}", String::from_utf8_lossy(&res.body));
+        assert_eq!(
+            host.snapshots(),
+            before + 1,
+            "re-synced right before the act"
+        );
+        assert_eq!(host.acts().last(), Some(&want));
+        // 押したキー・選んだ値は応答に出さない。
+        let body = String::from_utf8_lossy(&res.body).into_owned();
+        assert!(!body.contains("Enter") && !body.contains("\"b\""), "{body}");
+    }
+    *host.act_error.lock().unwrap() = Some(RenderError::InvalidParams);
+    let res = post(
+        &s,
+        "/ai/act",
+        &act_body(
+            g,
+            r##""selector":"#s""##,
+            r#"{"type":"select","values":["a","b"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(code(&res), (400, "invalid_params".into()));
+}
+
 fn saved_html(s: &Arc<AiState>) -> String {
     s.app()
         .navigation()
@@ -319,6 +383,12 @@ async fn aisnap17_sensitive_redacts_all_values_for_the_generation() {
             r##""selector":"#q""##,
             r#"{"type":"fill","text":"s3cret","sensitive":true}"#,
             true,
+        ),
+        // `press` でも、伏せる対象への操作なら同じ（#1632）。
+        (
+            r##""selector":"#pw""##,
+            r#"{"type":"press","key":"a"}"#,
+            false,
         ),
     ] {
         let dir = TempDir::new();
@@ -382,12 +452,8 @@ async fn aisnap21_act_error_mapping() {
             (400, "invalid_params"),
         ),
         (
-            act_body(
-                g,
-                r##""selector":"#go""##,
-                r#"{"type":"press","key":"Enter"}"#,
-            ),
-            (501, "not_implemented"),
+            act_body(g, r##""selector":"#go""##, r#"{"type":"press","key":""}"#),
+            (400, "invalid_params"),
         ),
     ] {
         let res = post(&s, "/ai/act", &body).await;

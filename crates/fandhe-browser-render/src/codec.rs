@@ -119,16 +119,52 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value, ProtocolError> {
 }
 
 /// 要求を JSON バイト列にする。64 KiB を超える場合はエラー。
+///
+/// 上限は直列化しながら当てる（上限を超えて書き足さない）。`select` の値は件数・長さの上限の内でも、
+/// 制御文字のエスケープで符号化後に上限を超えうる（`AISNAP-17`・TASK-128・MS-11・#1632）。超えたときの
+/// `len` は上限 + 1（全体の長さは数えない）。
 pub fn encode_request(id: RequestId, request: &Request) -> Result<Vec<u8>, ProtocolError> {
-    let bytes = serde_json::to_vec(&request.to_json(id))
-        .map_err(|_| ProtocolError::InvalidParams("request is not serializable"))?;
-    if bytes.len() > MAX_REQUEST_FRAME_BYTES {
-        return Err(ProtocolError::FrameTooLarge {
-            len: bytes.len() as u64,
-            max: MAX_REQUEST_FRAME_BYTES,
-        });
+    let mut out = Capped::default();
+    if serde_json::to_writer(&mut out, &request.to_json(id)).is_err() {
+        if out.over {
+            return Err(ProtocolError::FrameTooLarge {
+                len: MAX_REQUEST_FRAME_BYTES as u64 + 1,
+                max: MAX_REQUEST_FRAME_BYTES,
+            });
+        }
+        return Err(ProtocolError::InvalidParams("request is not serializable"));
     }
-    Ok(bytes)
+    Ok(out.buf)
+}
+
+/// 上限（[`MAX_REQUEST_FRAME_BYTES`]）を超える書き込みを断る書き出し先（[`encode_request`] が使う）。
+/// 容量は自分で倍に広げ、上限で頭打ちにする（`Vec` の自動の拡張に任せると上限を超えて確保しうる）。
+#[derive(Default)]
+struct Capped {
+    buf: Vec<u8>,
+    over: bool,
+}
+
+impl Write for Capped {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let need = self.buf.len().saturating_add(data.len());
+        if need > MAX_REQUEST_FRAME_BYTES {
+            self.over = true;
+            return Err(std::io::Error::other("request frame too large"));
+        }
+        if need > self.buf.capacity() {
+            let cap = need
+                .max(self.buf.capacity().saturating_mul(2))
+                .min(MAX_REQUEST_FRAME_BYTES);
+            self.buf.reserve_exact(cap - self.buf.len());
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// 要求をフレームとして書く。
@@ -266,6 +302,19 @@ mod tests {
         assert_eq!(v["id"], 7);
         assert_eq!(v["method"], "load");
         assert_eq!(v["params"]["url"], "https://example.com/");
+    }
+
+    /// `AISNAP-17`・TASK-128・MS-11・#1632: 書き出し先の容量は上限を超えず、上限を超える書き込みは断る。
+    #[test]
+    fn aisnap17_capped_writer_stays_within_limit() {
+        let mut out = Capped::default();
+        for _ in 0..MAX_REQUEST_FRAME_BYTES / 3 {
+            out.write_all(b"abc").unwrap();
+        }
+        assert!(out.buf.capacity() <= MAX_REQUEST_FRAME_BYTES);
+        assert!(out.write_all(b"abc").is_err());
+        assert!(out.over);
+        assert_eq!(out.buf.len(), MAX_REQUEST_FRAME_BYTES / 3 * 3);
     }
 
     #[test]
