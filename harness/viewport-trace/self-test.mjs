@@ -5,6 +5,7 @@
 // - newContext に viewport を渡さない（既定のビューポート）。connectOverCDP には noDefaults: true
 // - 記録は対象メソッドの送信と応答だけ。newPage のページ以外のターゲット宛ては捨てる。windowId は固定表現になる
 // - 書き出す送信の応答が欠けたら記録を残さず失敗する
+// - newPage のセッションを特定できなければ記録を残さず失敗する。body が無ければ selector 段階を失敗にする
 // 使い方: node self-test.mjs（self-test.sh から呼ぶ）
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -57,7 +58,7 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
   return {
     newContext: async (c) => { rec("context", c); return { newPage: async () => {
       line("send", { id: 1, method: "Target.createTarget", params: { url: "about:blank" } });
-      line("recv", { method: "Target.attachedToTarget", params: { sessionId: "S1", targetInfo: { targetId: "T1" } } });
+      if (!process.env.OMIT_ATTACH) line("recv", { method: "Target.attachedToTarget", params: { sessionId: "S1", targetInfo: { targetId: "T1" } } });
       line("recv", { id: 1, result: { targetId: "T1" } });
       line("send", { id: 2, method: "Emulation.setUserAgentOverride", params: { userAgent: "" }, sessionId: "S0" });
       line("send", { id: 3, method: "Page.enable", sessionId: "S1" });
@@ -66,7 +67,7 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
       line("recv", { id: 5, error: { code: -32601, message: "m" }, sessionId: "S1" });
       if (!process.env.OMIT_RECV) line("recv", { id: 4, result: {}, sessionId: "S1" });
       line("recv", { id: 3, result: {}, sessionId: "S1" });
-      return { goto: async () => ({}), $: async () => ({}) };
+      return { goto: async () => ({}), $: async () => (process.env.NO_BODY ? null : {}) };
     } }; },
     close: async () => {},
   };
@@ -108,6 +109,19 @@ exports.chromium = { connectOverCDP: async (_u, o) => {
   assert.match(m.stderr, /no response for: Browser\.setWindowBounds;/);
   assert.equal(existsSync(out2), false);
   console.log("ok: a missing response of a recorded send fails without writing the trace");
+
+  const out3 = path.join(dir, "out3.jsonl");
+  const a = await run(["--library", "playwright", "--target", "fandhe-browser", "--endpoint", endpoint, "--module-dir", dir, "--version", "0.0.0", "--out", out3], { OMIT_ATTACH: "1" });
+  assert.equal(a.status, 1, a.stderr);
+  assert.match(a.stderr, /could not identify the newPage session/);
+  assert.equal(existsSync(out3), false);
+  console.log("ok: an unidentified newPage session fails without writing the trace");
+
+  const out4 = path.join(dir, "out4.jsonl");
+  const b = await run(["--library", "playwright", "--target", "fandhe-browser", "--endpoint", endpoint, "--module-dir", dir, "--version", "0.0.0", "--out", out4], { NO_BODY: "1" });
+  assert.equal(b.status, 0, b.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(out4, "utf8").trim().split("\n").at(-1)), { seq: 9, kind: "stage", name: "selector", ok: false, error: "selector did not match: body" });
+  console.log("ok: a null body fails the selector stage");
   console.log("viewport-trace self-test: all passed");
 } finally {
   server.close();

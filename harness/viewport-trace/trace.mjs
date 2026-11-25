@@ -43,6 +43,9 @@ const POLL_MS = 50;
 const MAX_PROTOCOL_LINE_BYTES = 4 * 1024 * 1024;
 // 覚えておくターゲットの件数の上限（newPage のターゲットを Target.attachedToTarget から引くため）。
 const MAX_TARGETS = 64;
+// 保持する記録の合計バイト数（JSON 化した長さ）の上限。1 件の上限の数倍に留め、件数上限（MAX_RECORDS）との
+// 掛け算で数 GiB を抱え込めないようにする。正規化・JSONL 化のコピーもこの量に比例する。
+const MAX_TOTAL_RECORD_BYTES = 16 * 1024 * 1024;
 const PROTOCOL_LINE = /pw:protocol (SEND ►|◀ RECV) (\{.*\})\s*$/;
 
 /** 記録対象のメソッドか。画面サイズの指定に関わる送信だけに絞る。 */
@@ -94,8 +97,13 @@ const fatal = (msg) => {
 // 生の記録（sessionId 付き）。セッションの種別は newPage の targetId が確定してから書き出し時に決める
 // （fandhe-browser は Target.attachedToTarget を Target.createTarget の応答より先に送るため）。
 const raw = [];
+let rawBytes = 0;
 const push = (r) => {
   if (raw.length >= MAX_RECORDS) fatal("record limit exceeded");
+  // 追加する前に合計を検査する（1 件の大きさは受信時に MAX_PROTOCOL_LINE_BYTES 以下と確かめ済み）。
+  const bytes = Buffer.byteLength(JSON.stringify(r) ?? "");
+  if (rawBytes + bytes > MAX_TOTAL_RECORD_BYTES) fatal("total record size limit exceeded");
+  rawBytes += bytes;
   raw.push(r);
 };
 const pending = new Map();
@@ -190,6 +198,10 @@ function hookPlaywrightProtocol() {
   let rest = "";
   process.stderr.write = (chunk, ...more) => {
     if (capturing) {
+      // harness/playwright-trace の drainLines と同じく、連結・分割で確保する前にチャンク単体と連結後の大きさを検査する。
+      const chunkBytes = Buffer.byteLength(chunk);
+      if (chunkBytes > MAX_PROTOCOL_LINE_BYTES) fatal("protocol log chunk exceeds buffer limit");
+      if (Buffer.byteLength(rest) + chunkBytes > MAX_PROTOCOL_LINE_BYTES * 2) fatal("protocol log buffer exceeds limit");
       const parts = (rest + chunk.toString()).split("\n");
       rest = parts.pop();
       if (Buffer.byteLength(rest) > MAX_PROTOCOL_LINE_BYTES) fatal("protocol log line exceeds buffer limit");
@@ -212,7 +224,7 @@ function hookPlaywrightProtocol() {
   };
 }
 
-/** WebSocket の 1 フレームを上限を検証してから解析する。文字列以外・上限超過は失敗させる。 */
+/** WebSocket の 1 メッセージを解析する。受信側の上限は ws の maxPayload が組み立て前に効かせ、ここでは送信側も含めて再確認する。 */
 function parseFrame(data) {
   if (typeof data !== "string" || Buffer.byteLength(data) > MAX_PROTOCOL_LINE_BYTES) fatal("CDP frame is not text or exceeds size limit");
   try {
@@ -222,10 +234,17 @@ function parseFrame(data) {
   }
 }
 
-/** Puppeteer: 送受信を記録する ConnectionTransport（send・close・onmessage・onclose）を作る。 */
+/**
+ * Puppeteer: 送受信を記録する ConnectionTransport（send・close・onmessage・onclose）を作る。
+ * WebSocket は puppeteer-core の推移的依存の `ws`（導入済みの版。新しい依存は足さない）を使い、`maxPayload` で
+ * 受信メッセージの上限をフレームの組み立て前に効かせる（組み込みの WebSocket は上限を設定できない）。
+ * 圧縮は切る（展開後の大きさで確保させないため）。上限超過は ws が error を出して閉じるので、収集を失敗させる。
+ */
 function recordingTransport(url) {
+  const WebSocket = createRequire(req.resolve("puppeteer-core"))("ws");
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, { maxPayload: MAX_PROTOCOL_LINE_BYTES, perMessageDeflate: false });
+    let opened = false;
     const t = {
       onmessage: undefined,
       onclose: undefined,
@@ -237,13 +256,21 @@ function recordingTransport(url) {
         ws.close();
       },
     };
-    ws.onmessage = (e) => {
-      onMessage("recv", parseFrame(e.data));
-      t.onmessage?.(e.data);
-    };
-    ws.onclose = () => t.onclose?.();
-    ws.onopen = () => resolve(t);
-    ws.onerror = () => reject(new Error("WebSocket connection failed"));
+    ws.on("message", (data, isBinary) => {
+      if (isBinary) fatal("CDP frame is not text");
+      const text = data.toString("utf8");
+      onMessage("recv", parseFrame(text));
+      t.onmessage?.(text);
+    });
+    ws.on("close", () => t.onclose?.());
+    ws.on("open", () => {
+      opened = true;
+      resolve(t);
+    });
+    ws.on("error", (e) => {
+      if (opened) fatal(`WebSocket error: ${e.message}`);
+      reject(new Error("WebSocket connection failed"));
+    });
   });
 }
 
@@ -276,6 +303,7 @@ push({
 
 let close = async () => {};
 let page;
+let newPageOk = false;
 if (args.library === "playwright") {
   hookPlaywrightProtocol();
   const { chromium } = req("playwright-core");
@@ -285,6 +313,7 @@ if (args.library === "playwright") {
     const ctx = await stage("newContext", () => c.value.newContext({ acceptDownloads: false }));
     if (ctx.ok) {
       const p = await stage("newPage", () => ctx.value.newPage());
+      newPageOk = p.ok;
       if (p.ok) page = { value: p.value, goto: () => p.value.goto("about:blank", { waitUntil: "domcontentloaded" }) };
     }
   }
@@ -294,10 +323,18 @@ if (args.library === "playwright") {
   if (c.ok) {
     close = () => c.value.disconnect();
     const p = await stage("newPage", () => c.value.newPage());
+    newPageOk = p.ok;
     if (p.ok) page = { value: p.value, goto: () => p.value.goto("about:blank") };
   }
 }
-if (page && (await stage("goto", page.goto)).ok) await stage("selector", () => page.value.$("body"));
+// `$` は一致が無ければ null で解決するため、null を段階の失敗にする。
+if (page && (await stage("goto", page.goto)).ok) {
+  await stage("selector", async () => {
+    const body = await page.value.$("body");
+    if (body === null) throw new Error("selector did not match: body");
+    return body;
+  });
+}
 
 // 失敗の後に届く応答（並行して送られた要求の応答）も待つ。期限までに届かなければ、応答の欠けた記録を残さず失敗させる。
 // 待つのは書き出す送信（ブラウザ宛てと newPage のページ宛て）だけ。finalize で捨てるターゲット宛ては問わない。
@@ -309,6 +346,11 @@ const deadline = Date.now() + args.timeout;
 while (missing().length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, POLL_MS));
 capturing = false;
 if (missing().length > 0) fatal(`no response for: ${missing().join(", ")}`);
+// newPage が成功した・作成先の targetId を得たのにセッションを特定できなければ、ページ宛ての記録が
+// finalize で全部落ちる。欠けた記録を成功として出さないよう失敗させる。
+if ((newPageOk || newTargetId !== null) && (newTargetId === null || attached.get(newTargetId) === undefined)) {
+  fatal("could not identify the newPage session (Target.createTarget / Target.attachedToTarget)");
+}
 await Promise.race([Promise.resolve().then(close).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
 if (timedOut) fatal(`stage timed out: ${timedOut}`);
 

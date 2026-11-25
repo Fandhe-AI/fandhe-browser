@@ -12,7 +12,7 @@
 #      止まる段階の先（goto・selector）でも追加の送信が無いかを確かめるための参照
 # 3. 結果は results/<library>-<target>.jsonl（既存があれば --force が要る）
 #
-# 使い方: run.sh [--chromium <実行ファイル>] [--force]
+# 使い方: run.sh [--chromium <実行ファイル>] [--force]（Linux・macOS のみ）
 # SEC-2: UA・ヘッダ・フィンガープリントは変えない。Chromium は既定の UA のまま headless で起動する。
 set -euo pipefail
 
@@ -20,6 +20,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck source=../../scripts/versions.sh
 . "$REPO_ROOT/scripts/versions.sh"
+
+# Unix 専用。trace_server の非 Unix 向けの実装は起動直後に終了する（Windows の Profile::open が未対応。XOS-7・#295）ため、
+# 導入・ビルドの前に止める。
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) echo "error: run.sh is Unix-only (trace_server does not run on Windows)" >&2; exit 2 ;;
+esac
 
 CHROMIUM=""
 FORCE=()

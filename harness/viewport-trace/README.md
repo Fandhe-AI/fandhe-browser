@@ -23,6 +23,9 @@ node harness/viewport-trace/self-test.mjs                               # 自己
 ```
 
 - 手動専用（npm レジストリへ出る。CI 対象外）。要 node 22 以降・npm・cargo
+- `run.sh` は Unix（Linux・macOS）専用。`--chromium` を指定しても `trace_server` を起動し、その Windows 向けの実装は
+  `fandhe-browser-profile` の `Profile::open` が未対応（`XOS-7`・#295）のため即座に終了する。Windows（Git Bash 等）では
+  導入・ビルドの前に exit 2 で止める（`harness/playwright-trace` と同じ制約）
 - 版は `scripts/versions.sh` の `PLAYWRIGHT_VERSION`・`PUPPETEER_VERSION`（exact 固定）。別々の `mktemp -d` へ
   `npm install --no-save --ignore-scripts` で一時導入し、最上位の版と integrity を `harness/endpoint-swap/verify_install.mjs` で検証する。
   導入された全パッケージは結果の `meta.packages` に残す
@@ -34,7 +37,11 @@ node harness/viewport-trace/self-test.mjs                               # 自己
 - 既定のビューポートにするため、Playwright は `newContext` に `viewport` を渡さず、Puppeteer は `connect` に `defaultViewport` を渡さない。
   ダウンロードの条件（`noDefaults: true`・`acceptDownloads: false`）は `CDP-2` のまま
 - 取得方法: Playwright は `DEBUG=pw:protocol` の stderr を解析する（`harness/playwright-trace` と同じ）。
-  Puppeteer は `connect` の `transport` に送受信を記録する WebSocket を渡す
+  Puppeteer は `connect` の `transport` に送受信を記録する WebSocket を渡す。WebSocket は puppeteer-core の推移的依存の
+  `ws`（導入済みの版）で、`maxPayload` により受信を組み立て前に 4 MiB で打ち切る
+- 上限: CDP メッセージ 1 件 4 MiB（stderr はチャンク単体と連結後も確保前に検査）・記録 1024 件・記録の合計 16 MiB。
+  超えたら記録を残さず失敗する。`newPage` が成功したのに新規ページのセッションを特定できない場合と、`selector` で
+  `body` が見つからない場合も失敗として扱う
 
 ## JSONL スキーマ（schema 1）
 
