@@ -242,6 +242,9 @@ pub struct NavigationState {
     /// [`AppState::new`] が描画層のゲートへつなぎ、操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・
     /// `AISNAP-16`・`AISNAP-20`・MS-11・#1638）。
     left_interactive: std::sync::OnceLock<LeftInteractiveHook>,
+    /// 停止の登録がロックを取りに行く直前を知らせる先（テストの同期点。#1650）。
+    #[cfg(test)]
+    stop_lock_probe: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 /// [`NavigationState`] の `left_interactive` の型。`register` は世代の更新と同じロックの中で呼ぶ（ロックを取らない
@@ -290,6 +293,16 @@ impl NavigationState {
             // wrap は実用上起こらない（u64）。起きても scope が重なるだけで安全側（打ち切り過多）。
             scope: NavigationScope(NEXT_NAVIGATION_SCOPE.fetch_add(1, Ordering::Relaxed)),
             left_interactive: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            stop_lock_probe: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// 停止の登録がロックを取りに行く直前に呼ぶ（テストの同期点。#1650。テスト以外では何もしない）。
+    fn before_stop_lock(&self) {
+        #[cfg(test)]
+        if let Some(tx) = self.stop_lock_probe.get() {
+            let _ = tx.send(());
         }
     }
 
@@ -345,6 +358,9 @@ impl NavigationState {
     }
 
     fn begin_inner(&self, leave_interactive: bool) -> Result<NavigationGeneration, StateError> {
+        if leave_interactive {
+            self.before_stop_lock();
+        }
         let mut guard = self.lock();
         let next = self
             .generation
@@ -648,6 +664,7 @@ impl NavigationState {
     /// 操作モードの navigate が開始の後に失敗したことを、停止として登録する（登録は [`Self::reserve`] と同じロックの
     /// 中で行い、停止はロックの外で描画ゲートが空いていれば行う）。呼び出し元は [`AppState::release_failed_interactive`]。
     fn leave_failed_interactive(&self, generation: NavigationGeneration) {
+        self.before_stop_lock();
         let guard = self.lock();
         self.register_left_interactive(generation);
         drop(guard);
@@ -2068,6 +2085,13 @@ mod tests {
                 })
             });
             entered_rx.recv_timeout(limit).expect("reservation entered");
+            // 停止を登録する 2 スレッドがロックを取りに行ったことを同期点で受けてから、待つことを確かめる（実行の遅れで
+            // 下の待ちが登録の前に終わらないように。#1641 の Codex の指摘 xCXr・#1650）。
+            let (locking_tx, locking_rx) = std::sync::mpsc::channel();
+            app.navigation()
+                .stop_lock_probe
+                .set(locking_tx)
+                .expect("probe set once");
             let navigated = done_tx.clone();
             s.spawn(move || {
                 app.navigation().begin_navigation().unwrap();
@@ -2077,6 +2101,11 @@ mod tests {
                 app.release_failed_interactive(g);
                 let _ = done_tx.send("failed");
             });
+            for _ in 0..2 {
+                locking_rx
+                    .recv_timeout(limit)
+                    .expect("stop registration reached the lock");
+            }
             assert!(
                 done_rx
                     .recv_timeout(std::time::Duration::from_millis(200))

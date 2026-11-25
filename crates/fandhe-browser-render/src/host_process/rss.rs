@@ -462,6 +462,9 @@ pub struct RssMonitor {
     thread: Option<std::thread::JoinHandle<()>>,
     /// 解決済みの監視対象 pid（未解決は 0。診断・テスト用）。
     resolved: Arc<AtomicU32>,
+    /// Drop が停止を通知した時点を知らせる先（テストの同期点。#1650）。
+    #[cfg(test)]
+    stop_notified: Option<Sender<()>>,
 }
 
 impl RssMonitor {
@@ -524,7 +527,15 @@ impl RssMonitor {
             stop: Some(tx),
             thread: Some(thread),
             resolved,
+            #[cfg(test)]
+            stop_notified: None,
         })
+    }
+
+    /// Drop が停止を通知した直後（監視スレッドの終了を待つ前）に `tx` へ知らせる（テストの同期点。#1650）。
+    #[cfg(test)]
+    pub(super) fn notify_stop_to(&mut self, tx: Sender<()>) {
+        self.stop_notified = Some(tx);
     }
 
     /// 監視対象として解決できた pid。未解決は `None`。
@@ -540,6 +551,10 @@ impl Drop for RssMonitor {
     fn drop(&mut self) {
         // 送り手を落とすと待機中の監視は即座に戻る。測定の途中なら、その結果（印と kill）を出してから終わる。
         drop(self.stop.take());
+        #[cfg(test)]
+        if let Some(tx) = self.stop_notified.take() {
+            let _ = tx.send(());
+        }
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
