@@ -26,14 +26,15 @@
 
 ### CI の担当ジョブと起動条件
 
-PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイルから `rust`・`harness`・`servo` を判定し、各ジョブはその値で起動する。main への push と `workflow_dispatch` では 3 つとも `true` になる。`git diff` の失敗・SHA の欠落・判定スクリプトの出力不正も 3 つとも `true` に倒す。
+PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイルから `rust`・`harness`・`servo`・`native` を判定し、各ジョブはその値で起動する。main への push と `workflow_dispatch` では `rust`・`harness`・`servo` が `true` になり、`native` の値によらず全ジョブが走る。`git diff` の失敗・SHA の欠落・判定スクリプトの出力不正は 4 つとも `true` に倒す。
 
 | 検査 | 担当ジョブ（ステップ） | PR での起動条件 |
 | ---- | ---------------------- | --------------- |
 | `cargo fmt --all --check` | `rust-lint` | `rust` または `servo` |
 | clippy・`cargo test` | `rust-test-ubuntu` | `rust` |
-| feature 分離の検証（本体の既定ビルド） | `harness-ubuntu`（`[render-isolation]`） | `rust` または `harness` |
-| feature 分離の検証（Servo ホスト側を含む分離検証 A〜E） | `servo-host-ubuntu`（`[render-isolation]`） | `servo` |
+| clippy・`cargo test`（macOS・Windows ネイティブ） | `rust-test-macos`・`rust-test-windows` | `rust` かつ `native` |
+| feature 分離の検証（`scripts/check-render-isolation.sh` の A〜F。ホスト側の C〜E を含む） | `harness-ubuntu`（`[render-isolation]`） | `rust` または `harness` |
+| 同上（同じスクリプトを引数なしで実行） | `servo-host-ubuntu`（`[render-isolation]`） | `servo` |
 | Servo ホストの fmt・clippy・test | `servo-host-ubuntu`（`[servo-host]`） | `servo` |
 | `cargo deny check`・`make check-deny-license-reject` | `rust-lint` | `rust` または `servo` |
 | Servo ホストの `cargo deny`（`scripts/deny.sh servo-host`） | `rust-lint` のステップ | `servo` |
@@ -41,10 +42,12 @@ PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイル�
 
 `scripts/ci-changes.sh` の判定（要点）:
 
-- `rust=false` になるのは、変更ファイルがすべて docs 扱いの allowlist（`*.md`・`docs/`・`.claude/`・`.agents/` 等）に収まるときだけ。`docs/design/` と `crates/` 配下の `*.md` は `rust=true`。文書だけの PR では `rust-lint`・`rust-test-ubuntu`・`harness-ubuntu`・`servo-host-ubuntu` は skipped になる
+- `rust=false` になるのは、変更ファイルがすべて docs 扱いの allowlist（`*.md`・`docs/`・`.claude/`・`.agents/` 等）、Rust から読まれないと確認済みの `harness/` のディレクトリ、`servo-host/`（`servo-host/deny.toml` を除く）のいずれかに収まるときだけ。`docs/design/`（`*.md` を含む）と `crates/` 配下の `*.md` は `rust=true`
+- 表のジョブがすべて skipped になるのは `rust`・`harness`・`servo` がすべて `false` のとき（例: `docs/design/` を含まない文書だけの PR）。`docs/design/render-host-protocol*` の変更は `rust=true`・`servo=true` になる
 - `harness/` 配下は `harness=true`。Rust から読まれないと確認済みのディレクトリ以外は `rust=true` も立てる
 - `servo-host/`・`crates/fandhe-browser-render/`・`docs/design/render-host-protocol*`・`scripts/`・`.github/`・`rust-toolchain.toml`・`.cargo/` は `servo=true`
-- `servo-host/` だけの変更は `rust=false`・`servo=true`（`servo-host/deny.toml` は例外で `rust=true`）。このとき `harness-ubuntu` は skipped になり、分離検証は `servo-host-ubuntu` の `[render-isolation]` が担う
+- `servo-host/` だけの変更は `rust=false`・`servo=true`（`servo-host/deny.toml` は例外で `rust=true`）。このとき `harness-ubuntu` は skipped になり、分離検証は `servo-host-ubuntu` の `[render-isolation]` が担う。逆に `servo=false`・`rust=true`（例: ルートの `Cargo.lock` だけの変更）では `harness-ubuntu` の `[render-isolation]` が A〜F を実行する
+- `native=true` は、変更ファイルに `crates/fandhe-browser-profile/` か `.cargo/` 配下がある、または `*.rs` の差分の追加・削除行に単語境界つきの `windows`・`unix` か `target_os`・`target_family` があるときに立つ。`*.rs` の差分の取得失敗・diff ファイルが読めない・入力が空も `native=true`
 
 ### ローカルゲート（コミット・PR 前に必ず通す。REPAIR-5・REPAIR-6）
 
