@@ -63,7 +63,7 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
 - 受理する値は Playwright が既定で送る値だけにする（`setFocusEmulationEnabled` は `enabled` の真偽、`setEmulatedMedia` は `media:""` と既定の media feature 値）。それ以外は `-32602`
 - 保持値をどの API の応答にも反映しない。UA・ヘッダ・`navigator`・画面・TLS・locale・タイムゾーンに触れない
 - 保持だけで実際のエミュレーションを行わないことを `///` と `docs/design/playwright-compat.md` に明記する（`REPAIR-3`）
-- `Emulation.setDeviceMetricsOverride`・`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま（Playwright 側は `newContext({ viewport: null })` で `setDeviceMetricsOverride` を送らない）。`setDeviceMetricsOverride` は後の例外（2026-11-25）の範囲に限り受理してよい
+- `Emulation.setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま。`Emulation.setDeviceMetricsOverride` の受理と拒否（`-32601`・`-32602`）は後の例外（2026-11-25）の規定に従う
 
 この例外は 2 メソッドの既定値に限る。保持値を実処理（CSSOM の media 評価・フォーカス管理など）に接続する際は、改めて SEC-2 の観点でレビューする。
 
