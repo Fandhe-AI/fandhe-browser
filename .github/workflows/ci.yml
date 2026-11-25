@@ -6,7 +6,7 @@ name: CI
 #
 # ジョブ構成（時間と過剰なチェックを減らすための統合版）:
 #   changes                      常時。変更ファイルから rust / harness の実行要否を決める
-#   lint-docs                    常時。markdownlint・yamllint・editorconfig-checker・commitlint
+#   lint-docs                    常時。markdownlint・yamllint・editorconfig-checker・commitlint（PR のコミット範囲・PR 題名）
 #   rust-lint                    rust または servo 時。fmt・cargo deny（本体・Servo ホスト）・deny-license-reject（ubuntu のみ）
 #   rust-test-{ubuntu,macos,windows}      rust 時。clippy + test（3 OS）
 #   rust-features-{ubuntu,macos}          rust 時。feature 構成別の clippy・test
@@ -221,6 +221,23 @@ jobs:
             --from "$BASE_SHA" \
             --to "$HEAD_SHA" \
             --verbose
+      # PR 題名の検査（#1655）。squash マージで PR 題名が main のコミットになるため。
+      # 題名はイベントからでなく API で取り直す（題名を直して lint-docs を再実行したとき、
+      # イベントの中身は元の題名のままのため）。題名だけの編集では CI が走らないため、直したら再実行する。
+      # マージ時に題名を書き換える操作は CI で止められず、マージする人が見る（AGENTS.md「Conventional Commits」）。
+      - name: "commitlint（pull_request のみ・PR 題名）"
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          PR_TITLE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .title)" \
+            || { echo "::error::failed to fetch the PR title"; exit 1; }
+          export PR_TITLE
+          scripts/lint-docs.sh pr-title || {
+            echo "::error::PR title must follow Conventional Commits. Fix the title, then re-run the lint-docs job (editing the title alone does not trigger CI)."
+            exit 1
+          }
 
   # --------------------------------------------------
   # rust-lint（OS 非依存の静的検査。ubuntu のみ）

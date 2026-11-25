@@ -64,7 +64,7 @@ lint_commits() {
 
 # PR 題名（環境変数 PR_TITLE）を commits と同じ extends 構成で検証する（#1655）。設定は
 # commitlint.pr-title.config.mjs（ルールは commitlint.config.mjs と同じで、defaultIgnores を無効にしたもの）。
-# squash マージで PR 題名が main のコミットになるため。CI では pr-title.yml から呼ぶ。
+# squash マージで PR 題名が main のコミットになるため。CI では ci.yml の lint-docs から呼ぶ（題名は API で取得）。
 # 空・未設定は検査対象が無いため失敗にする（fail-closed）。説明文が日本語かは検査しない（マージする人が見る）。
 lint_pr_title() {
   if [ -z "${PR_TITLE:-}" ]; then
