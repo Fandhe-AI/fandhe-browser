@@ -55,11 +55,11 @@ TASK-133 / MS-12 / `RENDER-8`・`CDP-2`・`CDP-3`。Issue #1623 の下調べの�
 ## 受ける値の一覧（TASK-133 の入力）
 
 上の事実から、既定のビューポートの Playwright・Puppeteer を通すのに要る範囲だけを挙げる。
-「扱い」欄は未確定の提案である。main の AGENTS.md「CDP の stealth 系メソッド登録」は `Emulation.setDeviceMetricsOverride` の受理を P0 で禁じて例外を持たないため、受理するには規約への例外の追加が要る。
+「扱い」欄は決定済みである（オーナー判断 2026-11-25）。`Emulation.setDeviceMetricsOverride` と `Emulation.setTouchEmulationEnabled` の受理は、#PRNUM で AGENTS.md「CDP の stealth 系メソッド登録」と [anti-bot-review.md](./anti-bot-review.md)「CDP-6 の継続監視」に足した例外の範囲に限る。
 
 | メソッド・項目 | クライアントが送る値 | 扱い |
 | -------------- | -------------------- | ---- |
-| `setDeviceMetricsOverride` の `width`・`height` | `1280`・`720`（Playwright）・`800`・`600`（Puppeteer） | 受理して描画と撮影に効かせる案（未確定）。上下限を持ち、上限は既存の寸法上限 16,384 に揃える（`RENDER-8`） |
+| `setDeviceMetricsOverride` の `width`・`height` | `1280`・`720`（Playwright）・`800`・`600`（Puppeteer） | 受理して描画と撮影に効かせる。上下限を持ち、上限は既存の寸法上限 16,384 に揃える（`RENDER-8`） |
 | `mobile` | `false` | 受理して無視 |
 | `deviceScaleFactor` | `1`（両者とも 1 を送る） | 受理して無視 |
 | `screenWidth`・`screenHeight` | 無い（Puppeteer）・`width`・`height` と同じ（Playwright） | 受理して無視 |
@@ -82,5 +82,5 @@ TASK-133 / MS-12 / `RENDER-8`・`CDP-2`・`CDP-3`。Issue #1623 の下調べの�
    どちらのクライアントも送らないが、本文は狭めていない。**本文どおりに残す**（狭めるならオーナーの判断と spec 側の更新が要る）
 
 TASK-133 の受け入れ条件は、`CDP-2`・`CDP-3` の適合条件から `viewport: null`・`defaultViewport: null` を外した状態で、
-Playwright・Puppeteer の接続試験が通ることである。上の一覧は、その条件を満たすのに要る範囲である。`width`・`height` は描画と撮影に反映する案である（未確定）。
+Playwright・Puppeteer の接続試験が通ることである。上の一覧は、その条件を満たすのに要る範囲である。`width`・`height` は描画と撮影に反映する。
 表で「受理して無視」「受理して何もしない」とした項目は、受理した値をどこにも反映しない（`SEC-2`）。

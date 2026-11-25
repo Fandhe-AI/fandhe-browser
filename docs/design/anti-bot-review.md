@@ -63,11 +63,21 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
 - 受理する値は Playwright が既定で送る値だけにする（`setFocusEmulationEnabled` は `enabled` の真偽、`setEmulatedMedia` は `media:""` と既定の media feature 値）。それ以外は `-32602`
 - 保持値をどの API の応答にも反映しない。UA・ヘッダ・`navigator`・画面・TLS・locale・タイムゾーンに触れない
 - 保持だけで実際のエミュレーションを行わないことを `///` と `docs/design/playwright-compat.md` に明記する（`REPAIR-3`）
-- `Emulation.setDeviceMetricsOverride`・`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま（Playwright 側は `newContext({ viewport: null })` で `setDeviceMetricsOverride` を送らない）
+- `Emulation.setDeviceMetricsOverride`・`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま（Playwright 側は `newContext({ viewport: null })` で `setDeviceMetricsOverride` を送らない）。`setDeviceMetricsOverride` は後の例外（2026-11-25）の範囲に限り受理してよい
 
 この例外は 2 メソッドの既定値に限る。保持値を実処理（CSSOM の media 評価・フォーカス管理など）に接続する際は、改めて SEC-2 の観点でレビューする。
 
 補足（#1325・2026-10-30 オーナー判断）: `Page.addScriptToEvaluateOnNewDocument` は空 `source` に加え、`//# sourceURL=<ASCII 印字可能 1 文字以上>` の 1 行（256 バイト以下）だけの `source`（Puppeteer の `newPage()` が送る `//# sourceURL=pptr:internal`）も no-op で受理してよい。実行経路は無く値も保持しない。実行内容を 1 文字でも含む `source`（改行・LS/PS・空白・非 ASCII・旧形式 `//@`・長さ超過を含む）は `-32602` のまま。受理する形を広げる変更は改めて SEC-2 の観点でレビューする。
+
+例外（2026-11-25 オーナー判断。#PRNUM。TASK-133・`RENDER-8`）: `Emulation.setDeviceMetricsOverride` は、Playwright・Puppeteer が既定のビューポートで送る値（[viewport-default-trace.md](./viewport-default-trace.md)）に限り受理してよい。同じ判断で、Puppeteer の `newPage` が並べて送る `Emulation.setTouchEmulationEnabled` も受理してよい。実際のクライアントが送り、受け付けないと `newPage` が失敗するため。対象はこの 2 メソッドで、次の条件をすべて満たす場合に限る。
+
+- 効かせてよいのは `width`・`height` だけで、Servo ホストの描画と撮影の大きさにする。上下限を持ち、上限は既存の寸法上限 16,384 に揃える。Servo ホストが未設定なら `-32601`
+- `mobile: false`・`deviceScaleFactor` が 0 または 1・`screenWidth`・`screenHeight` が無い・0・`width`・`height` と同じ・`screenOrientation`（値によらない）は受理して無視する。値は保持せず、どこにも反映しない
+- それ以外の値（`mobile: true`・0 と 1 以外の倍率・`width`・`height` と違う画面サイズ・範囲外の `width`・`height`）は `-32602`
+- `Emulation.setTouchEmulationEnabled` は `enabled: false` に限り受理して何もしない（値を保持しない）。`enabled: true` は `-32602`
+- 受理した値を API の応答・UA・ヘッダ・`navigator`・本体の JS に反映しない。ページから見える画面の値（`innerWidth`・`screen.*`）は実描画の値と一致させ、別の値を報告する経路を作らない。端末名のプリセットは設けない
+
+`setTouchEmulationEnabled` は何もしない受理のため、見た目・指紋を変えないという他の約束は変わらない。この例外は他の stealth 系メソッドの扱いを変えない（`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` と `Network.setUserAgentOverride` は `-32601` のまま）。受理する項目・値を広げる変更、`width`・`height` 以外の値を何かに効かせる変更は改めて SEC-2 の観点でレビューする。
 
 ## Servo ホストのページの操作（TASK-118・SEC-2・SEC-5）
 
