@@ -1232,7 +1232,8 @@ fn interactive_renderer(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_interactive_roundtrip() {
     use fandhe_browser_core::render::{PageRef, RenderError, Renderer, ScreenshotOptions};
-    let Some((_root, r)) = interactive_renderer("rint-ok", "ok") else {
+    // `int-linger`: 標準入力が閉じても自発的に終わらないホスト（停止の伝播を EOF での終了と区別する。#1648）。
+    let Some((_root, r)) = interactive_renderer("rint-ok", "int-linger") else {
         return;
     };
     assert!(matches!(r.dom_snapshot(), Err(RenderError::NotInteractive)));
@@ -1280,7 +1281,7 @@ fn t_renderer_interactive_roundtrip() {
         "isolated host differs from the bwrap wrapper"
     );
     #[cfg(target_os = "macos")]
-    assert_eq!(host_pid, pid, "unisolated host is the child itself");
+    assert_eq!(host_pid, pid, "monitored pid is the direct child");
     assert!(workdir.exists());
     r.release_interactive();
     // 次の要求を送らなくても、止めた子とホスト本体は回収され（ゾンビも残らない）、作業ディレクトリは消える
