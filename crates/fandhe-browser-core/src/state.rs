@@ -1809,6 +1809,29 @@ mod tests {
         assert_eq!(r.releases(), 4);
     }
 
+    /// #1652 の前提の記録（`AISNAP-18`・TASK-129・MS-11。#1703 で書く設計 `servo-host-design.md` §14.5.3「期限と取得の関係」）:
+    /// 描画ゲートの待ちには期限が届かない。ゲートは期限を付けて取れない `std::sync::Mutex` で、`dom_snapshot_at` は
+    /// 期限を受け取らないため、先行する描画処理がゲートを持つ間は、どれだけ長くても待ち続ける。いまの挙動の記録で、
+    /// ゲートの待ちに期限を付けたらこの試験を書き換える。
+    #[test]
+    fn premise_1652_gate_wait_has_no_deadline() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "gate-no-deadline");
+        let g = commit_interactive_page(&app);
+        let before = r.renders();
+        let busy = app.render.loaded.lock().unwrap();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| app.dom_snapshot_at(g));
+            // 呼び出し側が期限を渡す口が無いため、ゲートを持つ間は戻らない（1.5 秒は待機の期限の例として十分に長い）。
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            assert!(!waiter.is_finished(), "the gate wait returned early");
+            assert_eq!(r.renders(), before, "sent while the gate was held");
+            drop(busy);
+            assert!(waiter.join().unwrap().is_ok());
+        });
+        assert_eq!(r.renders(), before + 1);
+    }
+
     /// TASK-127・`AISNAP-16`: 追い越された世代ではホストへ要求を送らない。読み込んだら静的な読み込みの
     /// 記録を捨て、次の静的なページの描画で読み直す。
     #[test]

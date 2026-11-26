@@ -4,7 +4,7 @@
 //! フレーム（u32 LE 長さ接頭辞 + UTF-8 JSON）を対話的に読み書きし、hello・`load`（ループバック
 //! HTTP サーバー相手。外部ネットワークへ出ない）・`screenshot`（PNG の復号と上下の色。#232）・
 //! 未実装メソッドの `unsupported`・`shutdown`・プロトコル違反時の終了コード・stdout の純粋性・
-//! ログの秘匿・IntersectionObserver の公開とコールバック（#1294・#1297）・ページから始まる遷移の scheme 制限（`RENDER-10`・#1581）・`navigator.webdriver` の定義（`SEC-5`・TASK-119）を確かめる。このテストバイナリ自体は Servo をリンクしない（`image` は PNG の復号のみ）。
+//! ログの秘匿・IntersectionObserver の公開とコールバック（#1294・#1297）・ページから始まる遷移の scheme 制限（`RENDER-10`・#1581）・`navigator.webdriver` の定義（`SEC-5`・TASK-119）を確かめ、#1652 の前提（遷移の途中の取得・要求を待つ間の進み。`AISNAP-18`）をいまの挙動のまま記録する。このテストバイナリ自体は Servo をリンクしない（`image` は PNG の復号のみ）。
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -3087,4 +3087,291 @@ fn page_alert_does_not_block_load_or_pollute_stdout() {
     assert_eq!(rest, 0, "stdout must contain frames only");
     assert!(!stderr.contains("ALERT_MARKER_1597"), "{stderr}");
     assert!(!stderr.contains("SECOND_ALERT_1597"), "{stderr}");
+}
+
+// ---- #1652 の前提の記録（`AISNAP-18`・TASK-129・MS-11。設計 `servo-host-design.md` §14.5.3） ----
+//
+// 待機（`/ai/wait` のセレクタ・テキストの条件）は、本体が `dom_snapshot` を取り直して判定する設計（#1703。§14.5.3 は #1703 の節）。その前提の
+// うちホストの層で決まる 2 件を、いまのホストの挙動のまま記録する（直しは入れない）。期待値は 2026-11-26 に手元の
+// macOS で観測した挙動で、ホストを直したら（#1652 の前に行う別の issue）この期待値を書き換える。
+
+/// 経路と接続を受け取って自前で応答を書くループバックサーバー（接続ごとにスレッド）。
+fn serve_with(
+    listener: TcpListener,
+    handle: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static,
+) -> mpsc::Sender<()> {
+    listener.set_nonblocking(true).expect("nonblocking");
+    let handle = std::sync::Arc::new(handle);
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while stop_rx.try_recv().is_err() {
+            let Ok((mut conn, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let _ = conn.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                handle(req.split(' ').nth(1).unwrap_or("/"), &mut conn);
+            });
+        }
+    });
+    stop_tx
+}
+
+fn html_head(len: usize) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn write_html(conn: &mut std::net::TcpStream, body: &str) {
+    let _ = conn.write_all(html_head(body.len()).as_bytes());
+    let _ = conn.write_all(body.as_bytes());
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// 写しの `id` の要素の最初のテキスト。
+fn text_of(html: &str, id: &str) -> Option<String> {
+    let needle = format!(" id=\"{id}\">");
+    let start = html.find(&needle)? + needle.len();
+    Some(html[start..].split('<').next()?.to_owned())
+}
+
+/// `dom_snapshot` の結果を 1 語にまとめる（成功は URL の末尾と文書番号、失敗は kind）。
+fn snapshot_outcome(r: &serde_json::Value) -> String {
+    match r["result"]["url"].as_str() {
+        Some(u) => format!(
+            "ok:{}:{}",
+            &u[u.rfind('/').unwrap_or(0)..],
+            r["result"]["page"]["doc_seq"]
+        ),
+        None => format!("err:{}", r["error"]["kind"].as_str().unwrap_or("?")),
+    }
+}
+
+/// `AISNAP-18`・TASK-129・#1652 の前提 2（#1703 の §14.5.3「取得と取得の間に遷移が進むか」）: ホストが次の要求を
+/// 待つ間（受信で止まる。`server.rs` の受信ループ）に、ページのタイマーと、ページから始まる遷移が進むかを記録する。
+///
+/// 観測（2026-11-26・macOS）: ページのタイマーは要求を待つ間も進む（ページのスクリプトはホストの受信ループと別に動く）。
+/// ページから始まる遷移は進まず、遷移先への要求は次の `dom_snapshot` を送ってから出る。遷移の許可
+/// （`page.rs` の `request_navigation`）はホストがイベントループを回すときにしか処理されないため。ページの HTTP 取得
+/// （fetch・XHR を含む）も埋め込み側の `load_web_resource` を通るため、同じく止まると見られる（コードの読解のみ。
+/// この試験では確かめていない）。
+#[test]
+fn premise_1652_host_progress_while_waiting_for_requests() {
+    let (l, port) = bind_loopback();
+    let dest_at = std::sync::Arc::new(std::sync::Mutex::new(None::<u64>));
+    let seen = dest_at.clone();
+    let _stop = serve_with(l, move |path, conn| match path {
+        "/tick" => write_html(
+            conn,
+            "<!doctype html><p id=out>-</p>\
+<button id=later style=\"display:block;width:200px;height:30px\" \
+onclick=\"setTimeout(function(){location='/dest'},1000)\">later</button>\
+<script>var t=[];setInterval(function(){t.push(Date.now());if(t.length>40)t.shift();\
+document.getElementById('out').textContent=t.join(',')},100)</script>",
+        ),
+        "/dest" => {
+            seen.lock().unwrap().get_or_insert_with(epoch_ms);
+            write_html(
+                conn,
+                "<!doctype html><p id=arrived>-</p>\
+<script>document.getElementById('arrived').textContent=Date.now()</script>",
+            );
+        }
+        _ => write_html(conn, "nf"),
+    });
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, mut id, _) = interactive_page(&format!("http://127.0.0.1:{port}/tick"), proxy);
+
+    // タイマー: 要求を送らずに 2 秒待ち、その間の時刻に打たれた刻みを数える（100 ms ごと。進めば 10 件以上）。
+    let idle_from = epoch_ms();
+    std::thread::sleep(Duration::from_secs(2));
+    let idle_to = epoch_ms();
+    let r = request(&mut h, id, "dom_snapshot");
+    id += 1;
+    let ticks = text_of(r["result"]["html"].as_str().unwrap(), "out").unwrap();
+    let in_idle = ticks
+        .split(',')
+        .filter_map(|t| t.parse::<u64>().ok())
+        .filter(|t| *t > idle_from + 200 && *t < idle_to - 200)
+        .count();
+    eprintln!("premise-1652 timers: {in_idle} ticks while the host waited for a request");
+    assert!(in_idle >= 10, "timers did not run while idle: {ticks}");
+
+    // 遷移: クリックで 1 秒後に遷移させ（`act` の中で遷移の許可が処理されないよう余裕を取る）、要求を送らずに 3 秒待つ。遷移先への要求が待つ間に出たかを記録する。
+    let snap = r["result"].clone();
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "later"),
+        r#"{"tag":"button","id":"later"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    id += 1;
+    assert_eq!(r["result"]["navigated"], false, "{r}");
+    std::thread::sleep(Duration::from_secs(3));
+    let idle_to = epoch_ms();
+    let during_idle = *dest_at.lock().unwrap();
+    let mut outcomes = Vec::new();
+    let start = Instant::now();
+    // 遷移先の文書が読めるか、ページが捨てられる（`not_loaded`。前提 1 の試験を参照）まで取り直す。
+    let arrived = loop {
+        let r = request(&mut h, id, "dom_snapshot");
+        id += 1;
+        outcomes.push(snapshot_outcome(&r));
+        let text = r["result"]["html"]
+            .as_str()
+            .and_then(|s| text_of(s, "arrived"));
+        if text.as_deref().is_some_and(|t| t != "-") {
+            break text;
+        }
+        if r["error"]["kind"] == "not_loaded" {
+            break None;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "navigation not observed: {outcomes:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let dest = dest_at.lock().unwrap().map(|t| t as i64 - idle_to as i64);
+    eprintln!(
+        "premise-1652 navigation: requested {dest:?} ms after the idle wait ended \
+         (during idle: {during_idle:?}), script ran at {arrived:?} (idle end {idle_to}); snapshots {outcomes:?}"
+    );
+    assert_eq!(
+        during_idle, None,
+        "the page-initiated navigation progressed while the host waited for a request"
+    );
+    assert!(dest.is_some(), "navigation never requested: {outcomes:?}");
+    finish_host(h, id);
+}
+
+/// `AISNAP-18`・TASK-129・#1652 の前提 1（#1703 の §14.5.3「遷移の途中の取得」）: 遷移の途中に `dom_snapshot` を
+/// 取ると、ページを捨てるか、文書番号の変化として返るかを記録する。遷移先の応答を 3 段で出す（応答なし → ヘッダだけ →
+/// 本文）。文書はヘッダの時点で入れ替わるため、ヘッダを出した後は元の文書が返らなくなるまで取り直す。
+///
+/// 観測（2026-11-26・macOS）: 遷移の途中の取得でページを捨てる（下の期待値）。`act` は遷移先のヘッダを待つ 2 秒で
+/// 打ち切って `navigated` を偽で返す（`ACT_NAVIGATION_WAIT`）。
+#[test]
+fn premise_1652_snapshot_during_navigation() {
+    use std::sync::atomic::AtomicU8;
+    let (l, port) = bind_loopback();
+    // 0: 応答しない、1: ヘッダだけ書いて本文を止める、2: 本文を書く。
+    let stage = std::sync::Arc::new(AtomicU8::new(0));
+    let headers_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (st, hs) = (stage.clone(), headers_sent.clone());
+    const TO: &str = "<!doctype html><p id=arrived>ok</p>";
+    let _stop = serve_with(l, move |path, conn| match path {
+        "/from" => write_html(
+            conn,
+            "<!doctype html><a id=go href=\"/to\" style=\"display:block;width:200px;height:30px\">go</a>",
+        ),
+        "/to" => {
+            let until = Instant::now() + Duration::from_secs(30);
+            let wait_for = |n: u8| {
+                while st.load(Ordering::SeqCst) < n && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            wait_for(1);
+            let _ = conn.write_all(html_head(TO.len()).as_bytes());
+            let _ = conn.flush();
+            hs.store(true, Ordering::SeqCst);
+            wait_for(2);
+            let _ = conn.write_all(TO.as_bytes());
+        }
+        _ => write_html(conn, "nf"),
+    });
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/from"), proxy);
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "go"),
+        r#"{"tag":"a","id":"go"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    id += 1;
+    let act = format!(
+        "navigated={} doc_seq={}",
+        r["result"]["navigated"], r["result"]["page"]["doc_seq"]
+    );
+
+    let mut take = |h: &mut Host, n: usize, gap: Duration| {
+        (0..n)
+            .map(|_| {
+                let r = request(h, id, "dom_snapshot");
+                id += 1;
+                std::thread::sleep(gap);
+                snapshot_outcome(&r)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before_headers = take(&mut h, 3, Duration::from_millis(100));
+    stage.store(1, Ordering::SeqCst);
+    let start = Instant::now();
+    while !headers_sent.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(headers_sent.load(Ordering::SeqCst), "headers not sent");
+    // ヘッダの送出と Servo の文書の入れ替わりは同期しないため、元の文書が返らなくなるまで取り直す。
+    let mut after_headers = Vec::new();
+    let start = Instant::now();
+    loop {
+        let o = take(&mut h, 1, Duration::ZERO).remove(0);
+        let done = !o.starts_with("ok:/from:");
+        after_headers.push(o);
+        if done || start.elapsed() > Duration::from_secs(10) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    after_headers.extend(take(&mut h, 2, Duration::from_millis(100)));
+    stage.store(2, Ordering::SeqCst);
+    let after_body = take(&mut h, 3, Duration::from_millis(100));
+    eprintln!(
+        "premise-1652 snapshot during navigation: act {act}; before headers {before_headers:?}; \
+         headers only {after_headers:?}; body {after_body:?}"
+    );
+    // 記録（2026-11-26 の観測）: 応答を待つ間は元の文書を返す。ヘッダが届いて文書が入れ替わった後（本文はまだ）の
+    // 最初の取得でページを捨てる（新しい文書は `head` を持たず `navigator.webdriver` の確認を通らない: `unsupported`。
+    // 評価の途中で文書が消えた場合は `not_loaded`）。文書番号の変化（取り直し・`stale`）としては返らない。捨てた後は
+    // Servo に触れずに `not_loaded` を返すため、本文の段の結果は構造で決まる（ホストを直した後に意味を持つ）。
+    assert!(
+        before_headers.iter().all(|o| o.starts_with("ok:/from:")),
+        "{before_headers:?}"
+    );
+    let lost = after_headers
+        .iter()
+        .position(|o| !o.starts_with("ok:/from:"))
+        .unwrap_or_else(|| panic!("the document was not replaced: {after_headers:?}"));
+    let first = &after_headers[lost];
+    assert!(
+        first == "err:unsupported" || first == "err:not_loaded",
+        "{after_headers:?}"
+    );
+    assert!(
+        after_headers[lost + 1..]
+            .iter()
+            .chain(&after_body)
+            .all(|o| o == "err:not_loaded"),
+        "{after_headers:?} {after_body:?}"
+    );
+    finish_host(h, id);
 }
