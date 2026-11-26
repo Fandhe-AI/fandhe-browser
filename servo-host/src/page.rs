@@ -95,32 +95,127 @@ impl PageError {
             Self::WebdriverUnset => ErrorKind::Unsupported,
         }
     }
+}
 
-    /// この失敗で `dom_snapshot` がページを捨てるか（以後は `not_loaded`）。時間切れはページを保持する（設計 §14.3）。
-    fn drops_page(self) -> bool {
-        matches!(
-            self,
-            Self::Crashed | Self::DocumentGone | Self::WebdriverUnset
-        )
+/// 操作モードの条件の確認の式（SEC-5）。`load` の後（[`CurrentPage::check_webdriver`]）と `dom_snapshot` の周回で使う。
+const WEBDRIVER_CHECK_SCRIPT: &str = "navigator.webdriver===true";
+
+/// `dom_snapshot` で確認を通らなかったときの問い直しの式（遷移の途中か。#1707）。
+///
+/// いまの文書が確認を通る（確認の後に入れ替わった）か、解析の途中（`readyState` が `loading`、または根の要素が
+/// まだ無い）なら真。ヘッダが届いて本文がまだのとき、Servo は根の要素の無い文書（`readyState` は `complete`）を見せる。
+/// クリックの遷移では読み込みの開始（`LoadStatus::Started`）が通知されず `WebView::load_status` は前の文書の
+/// `Complete` のままのため（2026-11-26・macOS で観測）、文書に問う。値はページの自己申告で、偽っても取り直しが期限
+/// （`timeout`）まで続くだけで、確認を通らない文書は返らない。
+const MID_NAVIGATION_SCRIPT: &str =
+    "navigator.webdriver===true||document.readyState==='loading'||document.documentElement===null";
+
+/// `dom_snapshot` の 1 周で出す評価（[`snapshot_loop`] が呼び分ける）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotProbe {
+    /// 確認（[`WEBDRIVER_CHECK_SCRIPT`]）。
+    Check,
+    /// 確認を通らなかった後の問い直し（[`MID_NAVIGATION_SCRIPT`]）。
+    Recheck,
+    /// 番号つきの直列化（`dom::serialize_script`）。
+    Serialize,
+}
+
+/// `dom_snapshot` を打ち切るときの kind と、ページを捨てるか（捨てると以後は `not_loaded`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotStop {
+    kind: ErrorKind,
+    drop_page: bool,
+}
+
+impl SnapshotStop {
+    const fn keep(kind: ErrorKind) -> Self {
+        Self {
+            kind,
+            drop_page: false,
+        }
     }
 }
 
-/// `dom_snapshot` の確認が `e` で失敗した後の扱いを決める（#1707）。`Ok(())` は取り直し、`Err` はその失敗で返す。
+/// `dom_snapshot` の評価の失敗の表（#1707・設計 §14.3）。確認・問い直し・直列化のどの評価も同じ表で扱う。
+/// `None` は取り直す。
 ///
-/// `recheck` は遷移の途中かを問う再確認（[`CurrentPage::mid_navigation`]）。真なら取り直す。再確認が時間切れなら、
-/// 元の失敗（ページを捨てる）ではなく `Timeout` を返してページを保持する（期限切れの契約。設計 §14.3）。
-/// Servo に依存しない形にして単体テストできる。
-fn retry_after_check_failure(
-    e: PageError,
-    recheck: impl FnOnce() -> Result<JSValue, PageError>,
-) -> Result<(), PageError> {
-    if !matches!(e, PageError::WebdriverUnset | PageError::DocumentGone) {
-        return Err(e);
+/// - 文書が消えた → 取り直す（遷移で文書が入れ替わった。消えたままなら期限で `timeout`）
+/// - エンジンが落ちた → ページを捨てて `load_failed`
+/// - 時間切れ → `timeout`（ページは持つ。本体はホストを破棄して `session_lost`。§14.6）
+/// - スクリプトの失敗 → `internal`（ページは持つ）
+///
+/// 確認を通らない・問い直し・文書番号の変化は値の扱いで、[`snapshot_loop`] に置く。
+fn snapshot_eval_error(e: PageError) -> Option<SnapshotStop> {
+    match e {
+        PageError::DocumentGone => None,
+        PageError::Crashed => Some(SnapshotStop {
+            kind: ErrorKind::LoadFailed,
+            drop_page: true,
+        }),
+        e => Some(SnapshotStop::keep(e.kind())),
     }
-    match recheck() {
-        Ok(JSValue::Boolean(true)) => Ok(()),
-        Err(PageError::Timeout) => Err(PageError::Timeout),
-        _ => Err(e),
+}
+
+/// `dom_snapshot` の周回（#1707・設計 §14.2・§14.3）。確認を通った文書の直列化の値・URL・文書番号を返す。
+///
+/// 1 周は 確認 →（通らなければ問い直し）→ 直列化。評価の失敗は [`snapshot_eval_error`] の表で扱い、値は次のとおり。
+///
+/// - 確認を通らず、問い直すと遷移の途中 → 取り直す
+/// - 確認を通らず、読み込みの済んだ文書（`head` の無い XML 等） → ページを捨てて `unsupported`（SEC-5）
+/// - 直列化の前後で文書番号が変わった → 取り直す（古い文書の HTML に新しい URL・番号を付けない）
+/// - 現在の URL が http / https でない → `invalid_state`（ページは持つ）
+///
+/// 期限は評価を出す直前（周回の先頭・問い直しと直列化の前）と結果を採る直前に見て、過ぎていれば `timeout`
+/// （ページは持つ）。評価そのものも期限で打ち切られるが、その待ちは結果が届けば期限を見ずに返すため、ここで見直す。
+/// Servo に依存しない形にして単体テストできる（`eval` が評価、`idle` がイベントループを回して少し待つ）。
+fn snapshot_loop(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    url: impl Fn() -> Option<String>,
+    doc_seq: impl Fn() -> u64,
+    mut eval: impl FnMut(SnapshotProbe) -> Result<JSValue, PageError>,
+    mut idle: impl FnMut(),
+) -> Result<(JSValue, String, u64), SnapshotStop> {
+    let timeout = SnapshotStop::keep(ErrorKind::Timeout);
+    let invalid_state = SnapshotStop::keep(ErrorKind::InvalidState);
+    // 期限の内なら評価を出す。`Ok(None)` は取り直す。
+    let mut run = |probe| {
+        if now() >= deadline {
+            return Err(timeout);
+        }
+        let r = eval(probe);
+        if now() >= deadline {
+            return Err(timeout);
+        }
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(e) => snapshot_eval_error(e).map_or(Ok(None), Err),
+        }
+    };
+    loop {
+        url().ok_or(invalid_state)?;
+        let before = doc_seq();
+        let checked = match run(SnapshotProbe::Check)? {
+            Some(JSValue::Boolean(true)) => true,
+            None => false,
+            Some(_) => match run(SnapshotProbe::Recheck)? {
+                None | Some(JSValue::Boolean(true)) => false,
+                Some(_) => {
+                    return Err(SnapshotStop {
+                        kind: ErrorKind::Unsupported,
+                        drop_page: true,
+                    });
+                }
+            },
+        };
+        if checked && let Some(v) = run(SnapshotProbe::Serialize)? {
+            let current = url().ok_or(invalid_state)?;
+            if doc_seq() == before {
+                return Ok((v, current, before));
+            }
+        }
+        idle();
     }
 }
 
@@ -280,27 +375,10 @@ impl CurrentPage {
     /// 入った時点で走るため、`head` の無い XML の文書には入らない。そうした文書では操作モードを使わせない。
     /// ページが `navigator` の個体を上書きした場合も同じく断る（偽る方向には働かない）。
     fn check_webdriver(&self, engine: &Engine, deadline: Instant) -> Result<(), PageError> {
-        match self.evaluate(engine, "navigator.webdriver===true".to_owned(), deadline)? {
+        match self.evaluate(engine, WEBDRIVER_CHECK_SCRIPT.to_owned(), deadline)? {
             JSValue::Boolean(true) => Ok(()),
             _ => Err(PageError::WebdriverUnset),
         }
-    }
-
-    /// `dom_snapshot` の確認の失敗（`webdriver` の不成立・文書の消失）の後、取り直せば通りうるか（遷移の途中か。#1707）。
-    /// いまの文書が確認を通る（失敗の後に入れ替わった）か、解析の途中（`readyState` が `loading`、または根の要素が
-    /// まだ無い）なら真。ヘッダが届いて本文がまだのとき、Servo は根の要素の無い文書（`readyState` は `complete`）を見せる。
-    /// クリックの遷移では読み込みの開始（`LoadStatus::Started`）が通知されず `WebView::load_status` は前の文書の
-    /// `Complete` のままのため（2026-11-26・macOS で観測）、文書に問う。
-    ///
-    /// 値はページの自己申告で、偽れても取り直しが期限（`timeout`）まで続くだけで、確認（SEC-5）を通らない文書は返らない。
-    /// 読み込みの済んだ文書で確認を通らない（`head` の無い XML 等）なら偽で、従来どおりページを捨てる。
-    fn mid_navigation(&self, engine: &Engine, deadline: Instant) -> Result<JSValue, PageError> {
-        self.evaluate(
-            engine,
-            "navigator.webdriver===true||document.readyState==='loading'||document.documentElement===null"
-                .to_owned(),
-            deadline,
-        )
     }
 
     /// 読み取り専用スクリプトを `deadline` まで待って評価する（`evaluate_javascript`。TASK-38.4）。
@@ -579,49 +657,39 @@ impl Handler for ServoHandler {
                 .filter(|u| matches!(u.scheme(), "http" | "https"))
                 .map(|u| u.to_string())
         };
-        // 評価の待ちの間もイベントループが回り、遷移や `pushState` の通知が処理されうる。評価の前後で
-        // 文書番号が変わったら、古い文書の HTML・要素 ID に新しい URL・番号を付けないよう結果を捨て、
-        // 期限内で取り直す（設計 §14.2・§14.3）。期限を過ぎたら timeout。
+        // 評価の待ちの間もイベントループが回り、遷移や `pushState` の通知が処理されうる。遷移の途中の文書・文書番号の
+        // 変化は期限の内で取り直す（表は `snapshot_loop`。設計 §14.2・§14.3・#1707）。期限を過ぎたら timeout。
+        // 遷移した先の文書も操作の対象になる前に確かめる（`act` は、取得した文書の番号が現在と同じ最新の取得の要素だけを
+        // 操作する。`Snapshot::doc_seq`）。確認を通った文書だけを返すため、確認は緩めない（SEC-5）。
         let deadline = Instant::now() + Duration::from_millis(DOM_SNAPSHOT_TIMEOUT_MS);
-        let (s, url, doc_seq) = loop {
-            let before = self.doc_seq.get();
-            current_url().ok_or(HandlerError(ErrorKind::InvalidState))?;
-            // 遷移した先の文書も操作の対象になる前に確かめる（`act` は、取得した文書の番号が現在と同じ
-            // 最新の取得の要素だけを操作する。`Snapshot::doc_seq`）。
-            let value = match page
-                .check_webdriver(engine, deadline)
-                .and_then(|()| page.evaluate(engine, dom::serialize_script(), deadline))
-            {
-                Ok(v) => v,
-                // 遷移の途中（ヘッダが届いて文書が入れ替わり、本文の `head` がまだ無い・評価の途中で文書が入れ替わった）なら
-                // ページを捨てず、期限内で取り直す（#1707）。確認を通った文書だけを返すため、確認は緩めない（SEC-5）。
-                Err(e) => {
-                    match retry_after_check_failure(e, || page.mid_navigation(engine, deadline)) {
-                        Ok(()) => {
-                            if Instant::now() >= deadline {
-                                return Err(HandlerError(ErrorKind::Timeout));
-                            }
-                            engine.servo().spin_event_loop();
-                            std::thread::sleep(POLL_INTERVAL);
-                            continue;
-                        }
-                        Err(e) => {
-                            if e.drops_page() {
-                                self.page = None;
-                            }
-                            return Err(HandlerError(e.kind()));
-                        }
-                    }
+        let result = snapshot_loop(
+            deadline,
+            Instant::now,
+            current_url,
+            || self.doc_seq.get(),
+            |probe| {
+                let script = match probe {
+                    SnapshotProbe::Check => WEBDRIVER_CHECK_SCRIPT.to_owned(),
+                    SnapshotProbe::Recheck => MID_NAVIGATION_SCRIPT.to_owned(),
+                    SnapshotProbe::Serialize => dom::serialize_script(),
+                };
+                page.evaluate(engine, script, deadline)
+            },
+            || {
+                engine.servo().spin_event_loop();
+                std::thread::sleep(POLL_INTERVAL);
+            },
+        );
+        let (value, url, doc_seq) = match result {
+            Ok(r) => r,
+            Err(stop) => {
+                if stop.drop_page {
+                    self.page = None;
                 }
-            };
-            let url = current_url().ok_or(HandlerError(ErrorKind::InvalidState))?;
-            if self.doc_seq.get() == before {
-                break (dom::parse_serialized(value), url, before);
-            }
-            if Instant::now() >= deadline {
-                return Err(HandlerError(ErrorKind::Timeout));
+                return Err(HandlerError(stop.kind));
             }
         };
+        let s = dom::parse_serialized(value);
         let s = s.map_err(|e| HandlerError(e.kind()))?;
         if url.len() > MAX_URL_BYTES {
             return Err(HandlerError(ErrorKind::TooLarge));
@@ -1067,39 +1135,216 @@ mod tests {
         assert_eq!(snapshot_element(None, "s1", 3, 0), None);
     }
 
-    /// SEC-5・RENDER-11・#1707: `dom_snapshot` の確認の失敗の後、遷移の途中なら取り直し、再確認が時間切れなら
-    /// ページを捨てずに `timeout` を返す（設計 §14.3）。読み込みの済んだ文書で確認を通らなければ従来どおり捨てる。
+    /// [`snapshot_loop`] の試験の 1 手: 来るはずの評価・その結果・評価にかかる時間（ミリ秒）・評価の間に文書番号が進むか。
+    type Step = (SnapshotProbe, Result<JSValue, PageError>, u64, bool);
+
+    /// 期限 30 秒・現在の URL `url`・文書番号 1 から [`snapshot_loop`] を回し、結果（URL と文書番号）と出した評価の列を返す。
+    /// `steps` を使い切った後に評価を出したら失敗する（期限切れで評価を出さないことを確かめる）。
+    fn drive(
+        url: Option<&str>,
+        steps: Vec<Step>,
+    ) -> (Result<(String, u64), SnapshotStop>, Vec<SnapshotProbe>) {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(DOM_SNAPSHOT_TIMEOUT_MS);
+        let clock = Cell::new(start);
+        let seq = Cell::new(1u64);
+        let steps = RefCell::new(std::collections::VecDeque::from(steps));
+        let issued = RefCell::new(Vec::new());
+        let r = snapshot_loop(
+            deadline,
+            || clock.get(),
+            || url.map(str::to_owned),
+            || seq.get(),
+            |probe| {
+                issued.borrow_mut().push(probe);
+                let (want, result, ms, bump) = steps
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| panic!("unexpected evaluation {probe:?}"));
+                assert_eq!(probe, want);
+                clock.set(clock.get() + Duration::from_millis(ms));
+                if bump {
+                    seq.set(seq.get() + 1);
+                }
+                result
+            },
+            || clock.set(clock.get() + POLL_INTERVAL),
+        );
+        (r.map(|(_, u, s)| (u, s)), issued.into_inner())
+    }
+
+    fn yes() -> Result<JSValue, PageError> {
+        Ok(JSValue::Boolean(true))
+    }
+    fn no() -> Result<JSValue, PageError> {
+        Ok(JSValue::Boolean(false))
+    }
+    fn html() -> Result<JSValue, PageError> {
+        Ok(JSValue::String("{}".to_owned()))
+    }
+
+    const fn stop(kind: ErrorKind, drop_page: bool) -> SnapshotStop {
+        SnapshotStop { kind, drop_page }
+    }
+
+    /// SEC-5・RENDER-11・#1707: `dom_snapshot` の評価の結果の表（設計 §14.3）。取り直す行は、次の周で確認を通った
+    /// 文書を返す。
     #[test]
-    fn sec5_dom_snapshot_check_failure_retries_or_keeps_page_on_timeout() {
-        for e in [PageError::WebdriverUnset, PageError::DocumentGone] {
-            assert_eq!(
-                retry_after_check_failure(e, || Ok(JSValue::Boolean(true))),
-                Ok(())
-            );
-            let timed_out = retry_after_check_failure(e, || Err(PageError::Timeout));
-            assert_eq!(timed_out, Err(PageError::Timeout));
-            assert!(!PageError::Timeout.drops_page());
-            assert_eq!(timed_out.unwrap_err().kind(), ErrorKind::Timeout);
-            assert_eq!(
-                retry_after_check_failure(e, || Ok(JSValue::Boolean(false))),
-                Err(e)
-            );
-            assert_eq!(
-                retry_after_check_failure(e, || Err(PageError::DocumentGone)),
-                Err(e)
-            );
-            assert!(e.drops_page());
+    fn sec5_dom_snapshot_table_retry_rows() {
+        use SnapshotProbe::{Check, Recheck, Serialize};
+        let ok = Ok(("http://a/".to_owned(), 1));
+        let ok2 = Ok(("http://a/".to_owned(), 2));
+        // 確認を通れば直列化して返す。
+        assert_eq!(
+            drive(
+                Some("http://a/"),
+                vec![(Check, yes(), 1, false), (Serialize, html(), 1, false)]
+            )
+            .0,
+            ok
+        );
+        // 文書が消えた（どの評価でも）→ 取り直す。
+        for gone_at in [Check, Recheck, Serialize] {
+            let mut steps = match gone_at {
+                Check => vec![(Check, Err(PageError::DocumentGone), 1, false)],
+                Recheck => vec![
+                    (Check, no(), 1, false),
+                    (Recheck, Err(PageError::DocumentGone), 1, false),
+                ],
+                Serialize => vec![
+                    (Check, yes(), 1, false),
+                    (Serialize, Err(PageError::DocumentGone), 1, false),
+                ],
+            };
+            steps.extend([(Check, yes(), 1, false), (Serialize, html(), 1, false)]);
+            assert_eq!(drive(Some("http://a/"), steps).0, ok, "{gone_at:?}");
         }
-        // 確認の失敗でないものは再確認しない。
+        // 確認を通らず、問い直すと遷移の途中 → 取り直す。
+        let (r, issued) = drive(
+            Some("http://a/"),
+            vec![
+                (Check, no(), 1, false),
+                (Recheck, yes(), 1, false),
+                (Check, yes(), 1, false),
+                (Serialize, html(), 1, false),
+            ],
+        );
+        assert_eq!(r, ok);
+        assert_eq!(issued, [Check, Recheck, Check, Serialize]);
+        // 直列化の間に文書番号が変わった → 取り直し、新しい番号で返す。
         assert_eq!(
-            retry_after_check_failure(PageError::Timeout, || unreachable!()),
-            Err(PageError::Timeout)
+            drive(
+                Some("http://a/"),
+                vec![
+                    (Check, yes(), 1, false),
+                    (Serialize, html(), 1, true),
+                    (Check, yes(), 1, false),
+                    (Serialize, html(), 1, false),
+                ],
+            )
+            .0,
+            ok2
+        );
+    }
+
+    /// SEC-5・RENDER-11・#1707: `dom_snapshot` の評価の結果の表のうち打ち切る行（設計 §14.3）。
+    #[test]
+    fn sec5_dom_snapshot_table_stop_rows() {
+        use SnapshotProbe::{Check, Recheck, Serialize};
+        let u = Some("http://a/");
+        // 確認を通らず、読み込みの済んだ文書 → 捨てて unsupported。
+        assert_eq!(
+            drive(u, vec![(Check, no(), 1, false), (Recheck, no(), 1, false)]).0,
+            Err(stop(ErrorKind::Unsupported, true))
+        );
+        // エンジンが落ちた・時間切れ・スクリプトの失敗は、どの評価で起きても同じ扱い。
+        for (e, want) in [
+            (PageError::Crashed, stop(ErrorKind::LoadFailed, true)),
+            (PageError::Timeout, stop(ErrorKind::Timeout, false)),
+            (PageError::Script, stop(ErrorKind::Internal, false)),
+        ] {
+            assert_eq!(
+                drive(u, vec![(Check, Err(e), 1, false)]).0,
+                Err(want),
+                "{e:?} at check"
+            );
+            assert_eq!(
+                drive(
+                    u,
+                    vec![(Check, no(), 1, false), (Recheck, Err(e), 1, false)]
+                )
+                .0,
+                Err(want),
+                "{e:?} at recheck"
+            );
+            assert_eq!(
+                drive(
+                    u,
+                    vec![(Check, yes(), 1, false), (Serialize, Err(e), 1, false)]
+                )
+                .0,
+                Err(want),
+                "{e:?} at serialize"
+            );
+        }
+        // 現在の URL が http / https でない → invalid_state（評価を出さない）。
+        assert_eq!(
+            drive(None, vec![]).0,
+            Err(stop(ErrorKind::InvalidState, false))
+        );
+    }
+
+    /// RENDER-11・#1707: 期限は評価を出す直前と結果を採る直前に見る。過ぎていれば評価を出さず、結果が出ても採らずに
+    /// `timeout`（ページは持つ）。文書が消えたままなら期限で `timeout` になる。
+    #[test]
+    fn dom_snapshot_deadline_is_checked_around_every_evaluation() {
+        use SnapshotProbe::{Check, Recheck, Serialize};
+        let u = Some("http://a/");
+        let late = DOM_SNAPSHOT_TIMEOUT_MS;
+        let timeout = Err(stop(ErrorKind::Timeout, false));
+        // 結果が出ても期限を過ぎていれば採らず、次の評価も出さない（`drive` は余分な評価で失敗する）。
+        assert_eq!(drive(u, vec![(Check, yes(), late, false)]).0, timeout);
+        assert_eq!(drive(u, vec![(Check, no(), late, false)]).0, timeout);
+        assert_eq!(
+            drive(
+                u,
+                vec![(Check, no(), 1, false), (Recheck, yes(), late, false)]
+            )
+            .0,
+            timeout
         );
         assert_eq!(
-            retry_after_check_failure(PageError::Crashed, || unreachable!()),
-            Err(PageError::Crashed)
+            drive(
+                u,
+                vec![(Check, no(), 1, false), (Recheck, no(), late, false)]
+            )
+            .0,
+            timeout
         );
-        assert!(PageError::Crashed.drops_page());
+        assert_eq!(
+            drive(
+                u,
+                vec![(Check, yes(), 1, false), (Serialize, html(), late, false)]
+            )
+            .0,
+            timeout
+        );
+        // 取り直しの周の先頭で期限を過ぎていれば、確認を出さない。
+        assert_eq!(
+            drive(
+                u,
+                vec![(Check, Err(PageError::DocumentGone), late - 1, false)]
+            )
+            .0,
+            timeout
+        );
+        // 文書が消えたまま → 期限まで取り直して timeout（即 not_loaded にしない）。
+        let steps = (0..DOM_SNAPSHOT_TIMEOUT_MS / 100)
+            .map(|_| (Check, Err(PageError::DocumentGone), 100, false))
+            .collect();
+        let (r, issued) = drive(u, steps);
+        assert_eq!(r, timeout);
+        assert!(issued.len() < 300, "{}", issued.len());
     }
 
     /// RENDER-4: ページ層のエラーはプロトコルの kind へ固定で対応する。

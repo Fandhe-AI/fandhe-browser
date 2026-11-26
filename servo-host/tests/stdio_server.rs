@@ -999,11 +999,14 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                         };
                         let _ = conn.write_all(head.as_bytes());
                         if ct == HEAD_FIRST_HTML {
-                            // ヘッダだけを先に届け、本文は間を空けて書く（遷移の途中の取得の試験用）。
+                            // ヘッダだけを先に届け、本文はテストが解放するまで書かない（上限つき。解放し忘れでスレッドを
+                            // 残さない）。遷移の途中の取得の試験用。
                             let _ = conn.flush();
-                            std::thread::sleep(HEAD_FIRST_GAP);
-                            if let Ok(mut at) = HEAD_FIRST_BODY_AT.lock() {
-                                at.get_or_insert_with(std::time::Instant::now);
+                            let until = std::time::Instant::now() + Duration::from_secs(30);
+                            while !HEAD_FIRST_RELEASE.load(std::sync::atomic::Ordering::SeqCst)
+                                && std::time::Instant::now() < until
+                            {
+                                std::thread::sleep(Duration::from_millis(20));
                             }
                         }
                         let _ = conn.write_all(&body);
@@ -1027,14 +1030,12 @@ const SLOW_HTML: &str = "slow-html";
 static SLOW_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// [`SLOW_HTML`] の要求が最初に届いた時刻（遷移が始まった時刻の近似。クリックの処理の時間を測定から外す）。
 static SLOW_ARRIVED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-/// [`serve_routes`] の擬似種別: ヘッダを書いてから [`HEAD_FIRST_GAP`] だけ空けて本文を `text/html` で書く（ヘッダと
-/// 本文の間の `dom_snapshot` の試験用。#1707）。[`SLOW_HTML`] とは合図を分ける（別の試験と干渉させない）。
+/// [`serve_routes`] の擬似種別: ヘッダを書き、[`HEAD_FIRST_RELEASE`] が立つまで本文を書かない（本文は `text/html`。
+/// ヘッダと本文の間の `dom_snapshot` の試験用。#1707）。[`SLOW_HTML`] とは合図を分ける（別の試験と干渉させない）。
 const HEAD_FIRST_HTML: &str = "head-first-html";
-/// [`HEAD_FIRST_HTML`] のヘッダから本文までの間。
-const HEAD_FIRST_GAP: Duration = Duration::from_secs(2);
-/// [`HEAD_FIRST_HTML`] の本文を書き始めた時刻（最初の 1 件）。使うのは `interactive_snapshot_between_headers_and_body` だけ。
-static HEAD_FIRST_BODY_AT: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
+/// [`HEAD_FIRST_HTML`] の本文を解放する。使うのは `interactive_snapshot_between_headers_and_body` だけ。
+static HEAD_FIRST_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 const RED_HTML: &str = "<body style=\"margin:0;background:#f00\">";
 const RED_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><rect width='200' height='200' fill='red'/></svg>";
 const RED_CSS: &str = "#t{background:#f00}";
@@ -3079,6 +3080,12 @@ fn interactive_act_edge_paths() {
 /// `RENDER-11`・`SEC-5`・TASK-122・#1707（#1652 の前提）: 遷移の途中、ヘッダが届いて文書が入れ替わり本文がまだのときに
 /// `dom_snapshot` を取っても、ページを捨てない（`unsupported`・`not_loaded` にしない）。その取得は本文が届いて
 /// `navigator.webdriver` の確認を通るまで期限内で取り直し、遷移先の文書を返す。
+///
+/// 観測していること: サーバーは本文を合図まで書かない。`act` の応答で遷移が始まり文書番号が進んだ（ホストの文書は
+/// 本文の無い遷移先の文書に入れ替わった）ことを確かめてから `dom_snapshot` を送り、応答を読まずに本文を解放する。
+/// 本文は解放の後にしか届かないため、その要求の応答が遷移先の本文（`#arrived`）を含めば、本文の無い文書を前にした
+/// 要求をページを捨てずに取り直して答えたことになる（直す前は、その要求が `unsupported` で返りページを捨てる）。
+/// 解放より先にホストが要求を読むことは、要求を送ってから解放するという順でだけ担保する。固定の待ちは使わない。
 #[test]
 fn interactive_snapshot_between_headers_and_body() {
     let (l, port) = bind_loopback();
@@ -3109,47 +3116,38 @@ fn interactive_snapshot_between_headers_and_body() {
         r#"{"tag":"a","id":"go"}"#,
         r#"{"kind":"click"}"#,
     );
-    assert!(r["result"]["page"].is_object(), "{r}");
     id += 1;
+    // 本文はまだ解放していない。遷移が始まり文書が入れ替わったことを、操作の応答で確かめる。
+    assert_eq!(r["result"]["navigated"], true, "{r}");
+    let before = snap["page"]["doc_seq"].as_u64().unwrap();
+    let after = r["result"]["page"]["doc_seq"].as_u64().unwrap();
+    assert!(after > before, "{r} (before {before})");
 
-    // 遷移先の文書が現れるまで取り直す。どの取得も成功し、送った時刻と結果を残す。
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut seen = Vec::new();
-    loop {
-        let sent = Instant::now();
-        let r = request(&mut h, id, "dom_snapshot");
-        id += 1;
-        let url = r["result"]["url"].as_str().map(str::to_owned);
-        assert!(
-            url.is_some(),
-            "the page was dropped during navigation: {r} after {seen:?}"
-        );
-        let url = url.unwrap();
-        let arrived = r["result"]["html"]
-            .as_str()
-            .is_some_and(|s| s.contains(r#"id="arrived""#));
-        seen.push((sent, url.clone()));
-        if url.ends_with("/to") && arrived {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "destination never loaded: {seen:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // 本文を書く前に送った取得が遷移先の文書を返した（ヘッダと本文の間に重なった取得が、ページを捨てずに取り直した）。
-    let body_at = HEAD_FIRST_BODY_AT
-        .lock()
-        .unwrap()
-        .expect("the /to body was written");
+    // 本文の無い文書を前に要求を送り、読まずに本文を解放する。
+    h.send(&format!(r#"{{"v":1,"id":{id},"method":"dom_snapshot"}}"#));
+    HEAD_FIRST_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(r["id"], id, "{r}");
+    id += 1;
+    let url = r["result"]["url"].as_str();
     assert!(
-        seen.iter()
-            .any(|(sent, url)| *sent < body_at && url.ends_with("/to")),
-        "no snapshot overlapped the gap between headers and body: {:?}",
-        seen.iter()
-            .map(|(s, u)| (s < &body_at, u.as_str()))
-            .collect::<Vec<_>>()
+        url.is_some_and(|u| u.ends_with("/to")),
+        "the page was dropped during navigation: {r}"
+    );
+    assert!(
+        r["result"]["html"]
+            .as_str()
+            .is_some_and(|s| s.contains(r#"id="arrived""#)),
+        "{r}"
+    );
+    // ページは保たれ、次の取得も遷移先を返す。
+    let r = request(&mut h, id, "dom_snapshot");
+    id += 1;
+    assert!(
+        r["result"]["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/to")),
+        "{r}"
     );
     finish_host(h, id);
 }
