@@ -59,6 +59,7 @@ cargo test --workspace
 
 - clippy 警告は 0 件を維持する。理由コメントなしで `#[allow(...)]` により警告を握りつぶす差分は P1。crate・モジュール全体に及ぶ広範な `#[allow(...)]`（`#![allow(...)]` 等）や、`unsafe` 関連 lint（`unsafe_code`・`clippy::undocumented_unsafe_blocks` 等）・外部入力の検証を隠す lint（`clippy::unwrap_used`・`clippy::expect_used`・`clippy::indexing_slicing` 等。「外部入力の検証」観点）の外部入力経路での抑止は、理由コメントの有無を問わず P0
 - テストの skip・ignore・アサーション弱体化で CI を通す差分は P0（回帰検出の後退を招くため）
+- Servo ホストの中の評価の順番（どの時点の文書を評価したか）は、ホストに試験用の合図を足さない限り stdio の試験から観測できない。この観測は試験に求めず、観測していないことを指摘しない。代わりに、その順番で分かれる判断（取り直すか等）はホストの外で試せる関数に切り出し、判断の表の全行を単体試験で固めているかを確認する。他の試験の要件（固定の sleep で「起きない」を確かめない等）は緩めない（オーナー判断 2026-11-26・#1718）
 - `servo-host/`（Servo ホストの別 workspace。本体の workspace には含まれない）を変更した PR では、CI ジョブ `servo-host-ubuntu`（#995）が PR の CI でも同じゲート（`--manifest-path servo-host/Cargo.toml` を付けた fmt・clippy・test）を実行する
 
 ### feature 分離の検証（RENDER-1）
