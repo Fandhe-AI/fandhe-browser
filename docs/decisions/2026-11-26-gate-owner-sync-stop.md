@@ -8,16 +8,15 @@
 
 ## 決定
 
-- 受け入れる経路: main に今ある同期の停止の道（`with_page`・`with_interactive`・`load_interactive`）と、#1711 で足す期限つきの道
-  （`AppState::dom_snapshot_at_until` → `RenderGate::with_interactive_until` が、期限の後にゲートを取れて `Busy` を返すときに、
-  保留中の停止を引き継ぐ場合だけ）が、ゲートを離した後の `drain_released`、またはゲートを持つ間の `take_release_locked` から `HostRenderer::release_interactive` を同期に呼ぶこと
+- 受け入れる経路: main に今ある同期の停止の道（`with_page`・`with_interactive`・`load_interactive`）が、
+  ゲートを離した後の `drain_released`、またはゲートを持つ間の `take_release_locked` から `HostRenderer::release_interactive` を同期に呼ぶこと
 - 時間: 停止全体に期限は無い。中身は #1649 の行（[2026-11-24](2026-11-24-interactive-host-stop-accepted-risks.md)）に書いた
   期限のある処理・期限の無い処理の現行の形に限る。実測は停止を含む静的な `Page.navigate` で 54 ms（#1641。macOS・debug）
 - 影響を受ける呼び出し元（main の時点）: ai の `GET /ai/snapshot`（`dom_snapshot_at`）・`POST /ai/navigate`（`load_interactive`）・
   `POST /ai/act`（`act_at`）だけ。どれも ai の `run_blocking` が要求ごとに作るスレッドで動き、CDP と AI API の `current_thread` の
   ランタイムは止めない。CDP は `with_page` を呼ばない（CDP が停止に入るのは `Page.navigate` の #1649 の経路だけ）。
-  `with_page` を通る `AppState` の静的な描画系と `AppState::wait`、#1711 の `dom_snapshot_at_until` は、本体のコードに呼び出し元が無い
-- 影響: その呼び出しの戻り（期限つきの `Busy` を含む）が停止の時間だけ遅れる。停止の間はゲートを持つため、ほかのゲートの利用者も同じだけ待つ
+  `with_page` を通る `AppState` の静的な描画系と `AppState::wait` は、本体のコードに呼び出し元が無い
+- 影響: その呼び出しの戻りが停止の時間だけ遅れる。停止の間はゲートを持つため、ほかのゲートの利用者も同じだけ待つ
 - #1649 の行（CDP の `Page.navigate` の例外）は広げない
 
 ## 受け入れの外に残すもの
@@ -27,5 +26,4 @@
 
 ## 理由と採らない案
 
-- **停止を引き継がず保留に残す**（期限つきの `Busy` では止めない）: 旧ホストが次のゲートの利用まで残る。#1711 の 4 巡目で重い指摘を受けて戻した
 - **停止を別スレッドで行う**: 2026-11-23 の同期の判断（#1641）に反する。旧ホストの回収前に次のホストが起動しうる（同時に動くホストは 1 つの制約）
