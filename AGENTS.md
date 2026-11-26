@@ -137,6 +137,7 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 | ---- | -------------- | -------- |
 | 操作モードのホストの停止が同期で、止まるまで同じ実行スレッドの他の接続も止まる（#1649。#1647 をまとめる。`AISNAP-16`・TASK-130・MS-11） | CDP の `Page.navigate` → `NavigationState::begin_navigation` → `HostRenderer::release_interactive` の、描画ゲートが空いている場合に限るその場での同期の停止。期限のある処理（macOS の RSS 測定のポーリング 500 ms・stderr の回収 500 ms）と、期限の無い処理（RSS の監視スレッドの `join`・kill の後の子の `wait`・egress プロキシの破棄〔起動時に egress プロキシを作った場合。`HostProcess::teardown` の `drop(r)` が accept スレッドの終了を期限なしで `join` する〕・作業ディレクトリの削除）の現行の形に限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
 | 止める直前の自然な終了をサーキットブレーカーに数え漏らす（#1646。`RENDER-4`） | `HostProcess::stop` の `try_wait` から `kill` までの隙間に子が自然に終わった場合の、停止 1 回につき最大 1 件の取りこぼしに限る | [2026-11-24](docs/decisions/2026-11-24-interactive-host-stop-accepted-risks.md) |
+| 描画ゲートの期限つき取得で、期限を過ぎてからゲートを取り、ホストへの問い合わせが期限を少し過ぎる（#1711・#1709。`AISNAP-18`・TASK-129・MS-11） | core の `RenderGate::lock_until`（`AppState::dom_snapshot_at_until` から `with_interactive_until` を経て呼ぶ）の期限は、待ちを打ち切る時刻とする。期限の後に取れたゲートは離さずに使ってよい。期限の後に取るのは、初回の即時取得（期限を見ない）・期限の確認と `try_lock` の間でスレッドが止まった場合・最後の待ちの後の 1 回の取り直し（期限を見ない）に限る。取った後のホストへの問い合わせ 1 回が期限を過ぎること（応答待ちには render の固定の上限が効き、この期限は効かない）を受け入れる | [2026-11-26](docs/decisions/2026-11-26-render-gate-deadline.md) |
 
 次は受け入れに含めず、従来どおりの基準で指摘する。
 
