@@ -3081,11 +3081,10 @@ fn interactive_act_edge_paths() {
 /// `dom_snapshot` を取っても、ページを捨てない（`unsupported`・`not_loaded` にしない）。その取得は本文が届いて
 /// `navigator.webdriver` の確認を通るまで期限内で取り直し、遷移先の文書を返す。
 ///
-/// 観測していること: サーバーは本文を合図まで書かない。`act` の応答で遷移が始まり文書番号が進んだ（ホストの文書は
-/// 本文の無い遷移先の文書に入れ替わった）ことを確かめてから `dom_snapshot` を送り、応答を読まずに本文を解放する。
-/// 本文は解放の後にしか届かないため、その要求の応答が遷移先の本文（`#arrived`）を含めば、本文の無い文書を前にした
-/// 要求をページを捨てずに取り直して答えたことになる（直す前は、その要求が `unsupported` で返りページを捨てる）。
-/// 解放より先にホストが要求を読むことは、要求を送ってから解放するという順でだけ担保する。固定の待ちは使わない。
+/// 観測していること: サーバーは本文を合図まで書かない。本文を保留した状態で `act` の応答の遷移の通知を受け、
+/// `dom_snapshot` を送ってから本文を解放し、その応答が遷移先の DOM（`#arrived`）を含むことと、その後もページを
+/// 使い続けられることを確かめる。ホストの中の評価の順（本文の解放より先に評価を始めたか）は観測しない（AGENTS.md）。
+/// 固定の待ちは使わない。
 #[test]
 fn interactive_snapshot_between_headers_and_body() {
     let (l, port) = bind_loopback();
@@ -3117,13 +3116,13 @@ fn interactive_snapshot_between_headers_and_body() {
         r#"{"kind":"click"}"#,
     );
     id += 1;
-    // 本文はまだ解放していない。遷移が始まり文書が入れ替わったことを、操作の応答で確かめる。
+    // 本文はまだ解放していない。遷移の通知（`navigated` と文書番号の進み）を操作の応答で受ける。
     assert_eq!(r["result"]["navigated"], true, "{r}");
     let before = snap["page"]["doc_seq"].as_u64().unwrap();
     let after = r["result"]["page"]["doc_seq"].as_u64().unwrap();
     assert!(after > before, "{r} (before {before})");
 
-    // 本文の無い文書を前に要求を送り、読まずに本文を解放する。
+    // 本文を保留したまま要求を送り、応答を読む前に本文を解放する。
     h.send(&format!(r#"{{"v":1,"id":{id},"method":"dom_snapshot"}}"#));
     HEAD_FIRST_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
