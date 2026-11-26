@@ -259,6 +259,26 @@ impl CurrentPage {
         }
     }
 
+    /// `dom_snapshot` の確認の失敗（`webdriver` の不成立・文書の消失）の後、取り直せば通りうるか（遷移の途中か。#1707）。
+    /// いまの文書が確認を通る（失敗の後に入れ替わった）か、解析の途中（`readyState` が `loading`、または根の要素が
+    /// まだ無い）なら真。ヘッダが届いて本文がまだのとき、Servo は根の要素の無い文書（`readyState` は `complete`）を見せる。
+    /// クリックの遷移では読み込みの開始（`LoadStatus::Started`）が通知されず `WebView::load_status` は前の文書の
+    /// `Complete` のままのため（2026-11-26・macOS で観測）、文書に問う。
+    ///
+    /// 値はページの自己申告で、偽れても取り直しが期限（`timeout`）まで続くだけで、確認（SEC-5）を通らない文書は返らない。
+    /// 読み込みの済んだ文書で確認を通らない（`head` の無い XML 等）なら偽で、従来どおりページを捨てる。
+    fn mid_navigation(&self, engine: &Engine, deadline: Instant) -> bool {
+        matches!(
+            self.evaluate(
+                engine,
+                "navigator.webdriver===true||document.readyState==='loading'||document.documentElement===null"
+                    .to_owned(),
+                deadline,
+            ),
+            Ok(JSValue::Boolean(true))
+        )
+    }
+
     /// 読み取り専用スクリプトを `deadline` まで待って評価する（`evaluate_javascript`。TASK-38.4）。
     ///
     /// エラー詳細（メッセージ・スタック）はセレクタ等を含みうるため捨てる。呼び出しごとに新しい
@@ -523,7 +543,8 @@ impl Handler for ServoHandler {
     /// 主フレームの DOM を番号つきの HTML で返す（`RENDER-11`・TASK-122。設計 §14.3）。
     ///
     /// `page` は照合しない（いまの文書を返す。§14.2）。現在の URL が http / https でなければ
-    /// `invalid_state`（`about:blank` へ移った後など。#1581 の引き継ぎ）。
+    /// `invalid_state`（`about:blank` へ移った後など。#1581 の引き継ぎ）。遷移の途中（本文の `head` がまだ無い文書）では
+    /// ページを捨てずに期限内で取り直す（`stale` は返さない。#1707）。
     fn dom_snapshot(&mut self) -> Result<DomSnapshotResult, HandlerError> {
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
@@ -548,6 +569,18 @@ impl Handler for ServoHandler {
                 .and_then(|()| page.evaluate(engine, dom::serialize_script(), deadline))
             {
                 Ok(v) => v,
+                // 遷移の途中（ヘッダが届いて文書が入れ替わり、本文の `head` がまだ無い・評価の途中で文書が入れ替わった）。
+                // ページを捨てず、期限内で取り直す（#1707）。確認を通った文書だけを返すため、確認は緩めない（SEC-5）。
+                Err(PageError::WebdriverUnset | PageError::DocumentGone)
+                    if page.mid_navigation(engine, deadline) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(HandlerError(ErrorKind::Timeout));
+                    }
+                    engine.servo().spin_event_loop();
+                    std::thread::sleep(POLL_INTERVAL);
+                    continue;
+                }
                 Err(e) => {
                     if matches!(
                         e,
