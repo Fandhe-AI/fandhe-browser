@@ -78,7 +78,7 @@ pub(crate) enum PageError {
     Capture,
     /// スクリプト評価が失敗した（コンパイル・実行・シリアライズ・WebView 未準備）。
     Script,
-    /// 評価対象の文書が既に無い（ページを破棄する）。
+    /// 評価対象の文書が既に無い（要素の問い合わせではページを破棄する。`dom_snapshot` では取り直す。#1707）。
     DocumentGone,
     /// 操作モードで、主フレームの `navigator.webdriver` が `true` でない（SEC-5。ページを破棄する。#1609）。
     WebdriverUnset,

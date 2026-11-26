@@ -2240,9 +2240,9 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
-    // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は成功し、
-    // 入れ替わりの最中の取得はページを捨てうるため、ページを捨てない撮影（JS を評価しない）で遷移先の赤い背景が
-    // 描画されるまで待ってから取得する。
+    // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は遷移元を返しうるため、
+    // 撮影（JS を評価しない）で遷移先の赤い背景が描画されるまで待ってから取得する（入れ替わりの最中の取得は期限内で
+    // 取り直す。#1707）。
     let mut sid = 30;
     let (img, _) = poll_shot(&mut h, &mut sid, |i| {
         i.get_pixel(5, i.height() - 5).0 == [255, 0, 0, 255]
