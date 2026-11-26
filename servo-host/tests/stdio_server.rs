@@ -3095,31 +3095,63 @@ fn page_alert_does_not_block_load_or_pollute_stdout() {
 // うちホストの層で決まる 2 件を、いまのホストの挙動のまま記録する（直しは入れない）。期待値は 2026-11-26 に手元の
 // macOS で観測した挙動で、ホストを直したら（#1652 の前に行う別の issue）この期待値を書き換える。
 
-/// 経路と接続を受け取って自前で応答を書くループバックサーバー（接続ごとにスレッド）。
+/// 経路と接続を受け取って自前で応答を書くループバックサーバー（接続ごとにスレッド）。同時接続は
+/// `SERVE_WITH_MAX_CONNS` 件まで（超えた接続は閉じる）、ソケットの読み書きは `SERVE_WITH_IO_TIMEOUT` で打ち切る。
+/// 返す sender への送信か、sender の破棄（チャネルの切断）でリスナーを終える。
 fn serve_with(
     listener: TcpListener,
     handle: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static,
 ) -> mpsc::Sender<()> {
+    const SERVE_WITH_MAX_CONNS: usize = 16;
+    const SERVE_WITH_IO_TIMEOUT: Duration = Duration::from_secs(10);
     listener.set_nonblocking(true).expect("nonblocking");
     let handle = std::sync::Arc::new(handle);
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        while stop_rx.try_recv().is_err() {
+        while let Err(mpsc::TryRecvError::Empty) = stop_rx.try_recv() {
             let Ok((mut conn, _)) = listener.accept() else {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
-            let handle = handle.clone();
+            if active.fetch_add(1, Ordering::SeqCst) >= SERVE_WITH_MAX_CONNS {
+                active.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+            let (handle, active) = (handle.clone(), active.clone());
             std::thread::spawn(move || {
-                let _ = conn.set_nonblocking(false);
-                let mut buf = [0u8; 4096];
-                let n = conn.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                handle(req.split(' ').nth(1).unwrap_or("/"), &mut conn);
+                let ok = conn.set_nonblocking(false).is_ok()
+                    && conn.set_read_timeout(Some(SERVE_WITH_IO_TIMEOUT)).is_ok()
+                    && conn.set_write_timeout(Some(SERVE_WITH_IO_TIMEOUT)).is_ok();
+                if let Some(path) = ok.then(|| read_request_path(&mut conn)).flatten() {
+                    handle(&path, &mut conn);
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
     stop_tx
+}
+
+/// リクエスト行を終端（`\r\n`）まで読み、経路を返す。8 KiB を超える・期限切れ・接続の終わりは `None`。
+fn read_request_path(conn: &mut std::net::TcpStream) -> Option<String> {
+    const MAX_REQUEST_LINE: usize = 8 * 1024;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let end = loop {
+        if let Some(i) = buf.windows(2).position(|w| w == b"\r\n") {
+            break i;
+        }
+        if buf.len() > MAX_REQUEST_LINE {
+            return None;
+        }
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let line = String::from_utf8_lossy(&buf[..end]).into_owned();
+    line.split(' ').nth(1).map(str::to_owned)
 }
 
 fn html_head(len: usize) -> String {
@@ -3273,7 +3305,9 @@ fn premise_1652_snapshot_during_navigation() {
     // 0: 応答しない、1: ヘッダだけ書いて本文を止める、2: 本文を書く。
     let stage = std::sync::Arc::new(AtomicU8::new(0));
     let headers_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (st, hs) = (stage.clone(), headers_sent.clone());
+    // 段階待ちの期限切れか書き込みの失敗（この場合は以降を書かない）。
+    let serve_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (st, hs, sf) = (stage.clone(), headers_sent.clone(), serve_failed.clone());
     const TO: &str = "<!doctype html><p id=arrived>ok</p>";
     let _stop = serve_with(l, move |path, conn| match path {
         "/from" => write_html(
@@ -3282,16 +3316,31 @@ fn premise_1652_snapshot_during_navigation() {
         ),
         "/to" => {
             let until = Instant::now() + Duration::from_secs(30);
+            // 段階に届いたら真、期限切れは偽。
             let wait_for = |n: u8| {
-                while st.load(Ordering::SeqCst) < n && Instant::now() < until {
+                while st.load(Ordering::SeqCst) < n {
+                    if Instant::now() >= until {
+                        return false;
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                true
             };
-            wait_for(1);
-            let _ = conn.write_all(html_head(TO.len()).as_bytes());
-            let _ = conn.flush();
+            let sent = wait_for(1)
+                && conn
+                    .write_all(html_head(TO.len()).as_bytes())
+                    .and_then(|()| conn.flush())
+                    .is_ok();
+            if !sent {
+                sf.store(true, Ordering::SeqCst);
+                return;
+            }
             hs.store(true, Ordering::SeqCst);
-            wait_for(2);
+            if !wait_for(2) {
+                sf.store(true, Ordering::SeqCst);
+                return;
+            }
+            // 本文の書き込みの失敗は問わない（ホストがページを捨てて接続を閉じた後なら失敗するのが今の挙動）。
             let _ = conn.write_all(TO.as_bytes());
         }
         _ => write_html(conn, "nf"),
@@ -3329,7 +3378,11 @@ fn premise_1652_snapshot_during_navigation() {
     while !headers_sent.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(headers_sent.load(Ordering::SeqCst), "headers not sent");
+    assert!(
+        headers_sent.load(Ordering::SeqCst),
+        "headers not sent (serve failed: {})",
+        serve_failed.load(Ordering::SeqCst)
+    );
     // ヘッダの送出と Servo の文書の入れ替わりは同期しないため、元の文書が返らなくなるまで取り直す。
     let mut after_headers = Vec::new();
     let start = Instant::now();
@@ -3345,6 +3398,10 @@ fn premise_1652_snapshot_during_navigation() {
     after_headers.extend(take(&mut h, 2, Duration::from_millis(100)));
     stage.store(2, Ordering::SeqCst);
     let after_body = take(&mut h, 3, Duration::from_millis(100));
+    assert!(
+        !serve_failed.load(Ordering::SeqCst),
+        "the /to response timed out or failed to send the headers"
+    );
     eprintln!(
         "premise-1652 snapshot during navigation: act {act}; before headers {before_headers:?}; \
          headers only {after_headers:?}; body {after_body:?}"

@@ -1824,10 +1824,15 @@ mod tests {
             let waiter = s.spawn(|| app.dom_snapshot_at(g));
             // 呼び出し側が期限を渡す口が無いため、ゲートを持つ間は戻らない（1.5 秒は待機の期限の例として十分に長い）。
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            assert!(!waiter.is_finished(), "the gate wait returned early");
-            assert_eq!(r.renders(), before, "sent while the gate was held");
+            // 観測値を持ってからゲートを放しワーカーを回収し、その後で検査する（検査の失敗でゲートを持ったまま
+            // scope の join に入り、試験が止まるのを防ぐ）。
+            let finished_while_held = waiter.is_finished();
+            let renders_while_held = r.renders();
             drop(busy);
-            assert!(waiter.join().unwrap().is_ok());
+            let joined = waiter.join();
+            assert!(!finished_while_held, "the gate wait returned early");
+            assert_eq!(renders_while_held, before, "sent while the gate was held");
+            assert!(joined.unwrap().is_ok());
         });
         assert_eq!(r.renders(), before + 1);
     }
