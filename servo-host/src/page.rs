@@ -95,6 +95,33 @@ impl PageError {
             Self::WebdriverUnset => ErrorKind::Unsupported,
         }
     }
+
+    /// この失敗で `dom_snapshot` がページを捨てるか（以後は `not_loaded`）。時間切れはページを保持する（設計 §14.3）。
+    fn drops_page(self) -> bool {
+        matches!(
+            self,
+            Self::Crashed | Self::DocumentGone | Self::WebdriverUnset
+        )
+    }
+}
+
+/// `dom_snapshot` の確認が `e` で失敗した後の扱いを決める（#1707）。`Ok(())` は取り直し、`Err` はその失敗で返す。
+///
+/// `recheck` は遷移の途中かを問う再確認（[`CurrentPage::mid_navigation`]）。真なら取り直す。再確認が時間切れなら、
+/// 元の失敗（ページを捨てる）ではなく `Timeout` を返してページを保持する（期限切れの契約。設計 §14.3）。
+/// Servo に依存しない形にして単体テストできる。
+fn retry_after_check_failure(
+    e: PageError,
+    recheck: impl FnOnce() -> Result<JSValue, PageError>,
+) -> Result<(), PageError> {
+    if !matches!(e, PageError::WebdriverUnset | PageError::DocumentGone) {
+        return Err(e);
+    }
+    match recheck() {
+        Ok(JSValue::Boolean(true)) => Ok(()),
+        Err(PageError::Timeout) => Err(PageError::Timeout),
+        _ => Err(e),
+    }
 }
 
 /// `poll` が値を返すまでイベントループを回して待つ。`deadline` 超過は `Timeout`、
@@ -267,15 +294,12 @@ impl CurrentPage {
     ///
     /// 値はページの自己申告で、偽れても取り直しが期限（`timeout`）まで続くだけで、確認（SEC-5）を通らない文書は返らない。
     /// 読み込みの済んだ文書で確認を通らない（`head` の無い XML 等）なら偽で、従来どおりページを捨てる。
-    fn mid_navigation(&self, engine: &Engine, deadline: Instant) -> bool {
-        matches!(
-            self.evaluate(
-                engine,
-                "navigator.webdriver===true||document.readyState==='loading'||document.documentElement===null"
-                    .to_owned(),
-                deadline,
-            ),
-            Ok(JSValue::Boolean(true))
+    fn mid_navigation(&self, engine: &Engine, deadline: Instant) -> Result<JSValue, PageError> {
+        self.evaluate(
+            engine,
+            "navigator.webdriver===true||document.readyState==='loading'||document.documentElement===null"
+                .to_owned(),
+            deadline,
         )
     }
 
@@ -569,26 +593,25 @@ impl Handler for ServoHandler {
                 .and_then(|()| page.evaluate(engine, dom::serialize_script(), deadline))
             {
                 Ok(v) => v,
-                // 遷移の途中（ヘッダが届いて文書が入れ替わり、本文の `head` がまだ無い・評価の途中で文書が入れ替わった）。
+                // 遷移の途中（ヘッダが届いて文書が入れ替わり、本文の `head` がまだ無い・評価の途中で文書が入れ替わった）なら
                 // ページを捨てず、期限内で取り直す（#1707）。確認を通った文書だけを返すため、確認は緩めない（SEC-5）。
-                Err(PageError::WebdriverUnset | PageError::DocumentGone)
-                    if page.mid_navigation(engine, deadline) =>
-                {
-                    if Instant::now() >= deadline {
-                        return Err(HandlerError(ErrorKind::Timeout));
-                    }
-                    engine.servo().spin_event_loop();
-                    std::thread::sleep(POLL_INTERVAL);
-                    continue;
-                }
                 Err(e) => {
-                    if matches!(
-                        e,
-                        PageError::Crashed | PageError::DocumentGone | PageError::WebdriverUnset
-                    ) {
-                        self.page = None;
+                    match retry_after_check_failure(e, || page.mid_navigation(engine, deadline)) {
+                        Ok(()) => {
+                            if Instant::now() >= deadline {
+                                return Err(HandlerError(ErrorKind::Timeout));
+                            }
+                            engine.servo().spin_event_loop();
+                            std::thread::sleep(POLL_INTERVAL);
+                            continue;
+                        }
+                        Err(e) => {
+                            if e.drops_page() {
+                                self.page = None;
+                            }
+                            return Err(HandlerError(e.kind()));
+                        }
                     }
-                    return Err(HandlerError(e.kind()));
                 }
             };
             let url = current_url().ok_or(HandlerError(ErrorKind::InvalidState))?;
@@ -1042,6 +1065,41 @@ mod tests {
         assert_eq!(snapshot_element(Some(&snap), "s0", 3, 1), None);
         assert_eq!(snapshot_element(Some(&snap), "s1", 3, 2), None);
         assert_eq!(snapshot_element(None, "s1", 3, 0), None);
+    }
+
+    /// SEC-5・RENDER-11・#1707: `dom_snapshot` の確認の失敗の後、遷移の途中なら取り直し、再確認が時間切れなら
+    /// ページを捨てずに `timeout` を返す（設計 §14.3）。読み込みの済んだ文書で確認を通らなければ従来どおり捨てる。
+    #[test]
+    fn sec5_dom_snapshot_check_failure_retries_or_keeps_page_on_timeout() {
+        for e in [PageError::WebdriverUnset, PageError::DocumentGone] {
+            assert_eq!(
+                retry_after_check_failure(e, || Ok(JSValue::Boolean(true))),
+                Ok(())
+            );
+            let timed_out = retry_after_check_failure(e, || Err(PageError::Timeout));
+            assert_eq!(timed_out, Err(PageError::Timeout));
+            assert!(!PageError::Timeout.drops_page());
+            assert_eq!(timed_out.unwrap_err().kind(), ErrorKind::Timeout);
+            assert_eq!(
+                retry_after_check_failure(e, || Ok(JSValue::Boolean(false))),
+                Err(e)
+            );
+            assert_eq!(
+                retry_after_check_failure(e, || Err(PageError::DocumentGone)),
+                Err(e)
+            );
+            assert!(e.drops_page());
+        }
+        // 確認の失敗でないものは再確認しない。
+        assert_eq!(
+            retry_after_check_failure(PageError::Timeout, || unreachable!()),
+            Err(PageError::Timeout)
+        );
+        assert_eq!(
+            retry_after_check_failure(PageError::Crashed, || unreachable!()),
+            Err(PageError::Crashed)
+        );
+        assert!(PageError::Crashed.drops_page());
     }
 
     /// RENDER-4: ページ層のエラーはプロトコルの kind へ固定で対応する。
