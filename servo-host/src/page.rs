@@ -162,12 +162,14 @@ fn snapshot_eval_error(e: PageError) -> Option<SnapshotStop> {
 /// 1 周は 確認 →（通らなければ問い直し）→ 直列化。評価の失敗は [`snapshot_eval_error`] の表で扱い、値は次のとおり。
 ///
 /// - 確認を通らず、問い直すと遷移の途中 → 取り直す
+/// - 確認・問い直しを通らないが、その間に文書番号が変わった → 取り直す（遷移元の文書の答えでページを捨てない）
 /// - 確認を通らず、読み込みの済んだ文書（`head` の無い XML 等） → ページを捨てて `unsupported`（SEC-5）
 /// - 直列化の前後で文書番号が変わった → 取り直す（古い文書の HTML に新しい URL・番号を付けない）
 /// - 現在の URL が http / https でない → `invalid_state`（ページは持つ）
 ///
 /// 期限は評価を出す直前（周回の先頭・問い直しと直列化の前）と結果を採る直前に見て、過ぎていれば `timeout`
 /// （ページは持つ）。評価そのものも期限で打ち切られるが、その待ちは結果が届けば期限を見ずに返すため、ここで見直す。
+/// ただし評価がエンジンの停止を返したら、期限を過ぎていても捨てて `load_failed`（停止したページを持たない）。
 /// Servo に依存しない形にして単体テストできる（`eval` が評価、`idle` がイベントループを回して少し待つ）。
 fn snapshot_loop(
     deadline: Instant,
@@ -184,13 +186,19 @@ fn snapshot_loop(
         if now() >= deadline {
             return Err(timeout);
         }
-        let r = eval(probe);
+        let r = eval(probe).map_err(snapshot_eval_error);
+        // 検出済みのエンジンの停止は、期限と重なっても捨てる（期限より先に見る）。
+        if let Err(Some(stop)) = r
+            && stop.drop_page
+        {
+            return Err(stop);
+        }
         if now() >= deadline {
             return Err(timeout);
         }
         match r {
             Ok(v) => Ok(Some(v)),
-            Err(e) => snapshot_eval_error(e).map_or(Ok(None), Err),
+            Err(stop) => stop.map_or(Ok(None), Err),
         }
     };
     loop {
@@ -201,6 +209,8 @@ fn snapshot_loop(
             None => false,
             Some(_) => match run(SnapshotProbe::Recheck)? {
                 None | Some(JSValue::Boolean(true)) => false,
+                // 確認・問い直しの待ちの間に文書が入れ替わった（遷移元の文書の答え）→ 今の文書で確認をやり直す。
+                Some(_) if doc_seq() != before => false,
                 Some(_) => {
                     return Err(SnapshotStop {
                         kind: ErrorKind::Unsupported,
@@ -1231,6 +1241,20 @@ mod tests {
         );
         assert_eq!(r, ok);
         assert_eq!(issued, [Check, Recheck, Check, Serialize]);
+        // 確認を通らず問い直しも通らないが、その間に文書番号が進んだ → 今の文書で確認をやり直す。
+        for bump_at in [Check, Recheck] {
+            let (r, issued) = drive(
+                Some("http://a/"),
+                vec![
+                    (Check, no(), 1, bump_at == Check),
+                    (Recheck, no(), 1, bump_at == Recheck),
+                    (Check, yes(), 1, false),
+                    (Serialize, html(), 1, false),
+                ],
+            );
+            assert_eq!(r, ok2, "{bump_at:?}");
+            assert_eq!(issued, [Check, Recheck, Check, Serialize], "{bump_at:?}");
+        }
         // 直列化の間に文書番号が変わった → 取り直し、新しい番号で返す。
         assert_eq!(
             drive(
@@ -1287,6 +1311,35 @@ mod tests {
                 "{e:?} at serialize"
             );
         }
+        // エンジンの停止は、期限と重なっても（結果を採る時に期限を過ぎていても）捨てて load_failed。
+        let late = DOM_SNAPSHOT_TIMEOUT_MS;
+        let crashed = Err(stop(ErrorKind::LoadFailed, true));
+        assert_eq!(
+            drive(u, vec![(Check, Err(PageError::Crashed), late, false)]).0,
+            crashed
+        );
+        assert_eq!(
+            drive(
+                u,
+                vec![
+                    (Check, no(), 1, false),
+                    (Recheck, Err(PageError::Crashed), late, false)
+                ]
+            )
+            .0,
+            crashed
+        );
+        assert_eq!(
+            drive(
+                u,
+                vec![
+                    (Check, yes(), 1, false),
+                    (Serialize, Err(PageError::Crashed), late, false)
+                ]
+            )
+            .0,
+            crashed
+        );
         // 現在の URL が http / https でない → invalid_state（評価を出さない）。
         assert_eq!(
             drive(None, vec![]).0,
@@ -1295,7 +1348,7 @@ mod tests {
     }
 
     /// RENDER-11・#1707: 期限は評価を出す直前と結果を採る直前に見る。過ぎていれば評価を出さず、結果が出ても採らずに
-    /// `timeout`（ページは持つ）。文書が消えたままなら期限で `timeout` になる。
+    /// `timeout`（ページは持つ。評価がエンジンの停止を返したときを除く）。文書が消えたままなら期限で `timeout` になる。
     #[test]
     fn dom_snapshot_deadline_is_checked_around_every_evaluation() {
         use SnapshotProbe::{Check, Recheck, Serialize};
@@ -1341,6 +1394,13 @@ mod tests {
         // 文書が消えたまま → 期限まで取り直して timeout（即 not_loaded にしない）。
         let steps = (0..DOM_SNAPSHOT_TIMEOUT_MS / 100)
             .map(|_| (Check, Err(PageError::DocumentGone), 100, false))
+            .collect();
+        let (r, issued) = drive(u, steps);
+        assert_eq!(r, timeout);
+        assert!(issued.len() < 300, "{}", issued.len());
+        // 確認・問い直しを通らないまま文書番号が進み続ける → 期限まで取り直して timeout（捨てない）。
+        let steps = (0..DOM_SNAPSHOT_TIMEOUT_MS / 200)
+            .flat_map(|_| [(Check, no(), 100, true), (Recheck, no(), 100, true)])
             .collect();
         let (r, issued) = drive(u, steps);
         assert_eq!(r, timeout);
