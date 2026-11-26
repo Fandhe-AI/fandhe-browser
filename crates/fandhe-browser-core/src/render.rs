@@ -699,6 +699,9 @@ pub enum RenderError {
     NotActionable,
     /// 要求の引数が不正（`AISNAP-17` の `invalid_params`）。
     InvalidParams,
+    /// 描画ゲート（[`crate::state::AppState`] の描画系の直列化）が使用中で、待たずに断った（#1709・`AISNAP-18`・TASK-129・
+    /// MS-11）。ゲートを一度も持っておらず、ホストへ要求を送っていない。期限は呼び出し側が持ち、取り直すかを決める。
+    Busy,
     /// 上記に分類できない内部エラー。
     ///
     /// `message` はファイルパス等の内部実装詳細を含みうるため、`Display` と `Debug`
@@ -729,6 +732,7 @@ impl std::fmt::Debug for RenderError {
             Self::Stale => f.write_str("Stale"),
             Self::NotActionable => f.write_str("NotActionable"),
             Self::InvalidParams => f.write_str("InvalidParams"),
+            Self::Busy => f.write_str("Busy"),
             // 内部詳細（ファイルパス等）を含みうるため、variant 名のみを出力し
             // メッセージ本体は伏せる。詳細取得は `internal_detail()` を使うこと。
             Self::Internal(_) => f.write_str("Internal(..)"),
@@ -771,6 +775,7 @@ impl std::fmt::Display for RenderError {
             Self::Stale => write!(f, "target changed after the snapshot"),
             Self::NotActionable => write!(f, "target is not actionable"),
             Self::InvalidParams => write!(f, "invalid render request parameters"),
+            Self::Busy => write!(f, "render gate is busy"),
             Self::Internal(_) => write!(f, "internal render error"),
         }
     }

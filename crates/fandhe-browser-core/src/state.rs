@@ -31,7 +31,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use fandhe_browser_profile::Profile;
 
@@ -853,8 +853,41 @@ impl RenderGate {
         page: Option<&InteractivePageId>,
         f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
+        let loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        self.with_interactive_locked(loaded, nav, generation, page, f)
+    }
+
+    /// [`Self::with_interactive`] の待たない入口（#1709・`AISNAP-18`・TASK-129・MS-11）。ゲートを `try_lock` で 1 回だけ
+    /// 取りにいき、使用中なら予約もホストへの要求もせずに [`RenderError::Busy`]（ゲートを一度も持たないため、停止の保留は
+    /// 持ち主が使い終わった時点で行う）。取れたら [`Self::with_interactive`] と同じ本体を通す。期限は呼び出し側が持つ。
+    fn try_with_interactive<T>(
+        &self,
+        nav: &NavigationState,
+        generation: NavigationGeneration,
+        page: Option<&InteractivePageId>,
+        f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
+        let loaded = match self.loaded.try_lock() {
+            Ok(g) => g,
+            // 書き込みは値全体の置き換えのみで途中状態が無いため、poison は回復して使う。
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(RenderError::Busy),
+        };
+        self.with_interactive_locked(loaded, nav, generation, page, f)
+    }
+
+    /// [`Self::with_interactive`]・[`Self::try_with_interactive`] の、ゲートを取った後の本体。ゲートを離してから
+    /// [`Self::drain_released`] を通す。
+    fn with_interactive_locked<T>(
+        &self,
+        loaded: MutexGuard<'_, Option<NavigationGeneration>>,
+        nav: &NavigationState,
+        generation: NavigationGeneration,
+        page: Option<&InteractivePageId>,
+        f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
         let r = {
-            let _loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+            let _loaded = loaded;
             self.send_reserved(
                 nav,
                 |g, latest| {
@@ -1178,6 +1211,18 @@ impl AppState {
     ) -> Result<HostDomSnapshot, RenderError> {
         self.render
             .with_interactive(&self.navigation, generation, None, |r| r.dom_snapshot())
+    }
+
+    /// [`Self::dom_snapshot_at`] の待たない入口（#1709・`AISNAP-18`・TASK-129・MS-11）。先行する描画処理がゲートを持って
+    /// いれば、待たずにホストへ送らずに [`RenderError::Busy`]。取れたら [`Self::dom_snapshot_at`] と同じ道を通る。期限は
+    /// 呼び出し側が持ち、`Busy` の後に取り直すかを決める（ai の `operation_lock().try_write()` と同じ型）。
+    /// スタブ: 本番の呼び出し元はまだ無い（ai の `/ai/wait` が使う予定。#1652）。
+    pub fn try_dom_snapshot_at(
+        &self,
+        generation: NavigationGeneration,
+    ) -> Result<HostDomSnapshot, RenderError> {
+        self.render
+            .try_with_interactive(&self.navigation, generation, None, |r| r.dom_snapshot())
     }
 
     /// 操作モードでページを読み込み、DOM を取得する（TASK-127・`AISNAP-16`）。
@@ -1659,6 +1704,80 @@ mod tests {
         let sync = crate::interactive::build_interactive_document(snap).unwrap();
         app.commit_interactive(g, sync).unwrap();
         g
+    }
+
+    /// #1709・`AISNAP-18`・TASK-129・MS-11: 先行する処理が描画ゲートを持つ間に `try_dom_snapshot_at` を呼ぶと、待たずに
+    /// [`RenderError::Busy`] が返り、ホストへ要求を送らない（同じスレッドでゲートを持ったまま呼ぶ。待つ取り方なら
+    /// 戻らない）。確定結果は残る。
+    #[test]
+    fn try_dom_snapshot_at_is_busy_while_the_gate_is_held() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "try-busy");
+        let g = commit_interactive_page(&app);
+        let renders = r.renders();
+        let held = app.render.loaded.lock().unwrap();
+        assert!(matches!(app.try_dom_snapshot_at(g), Err(RenderError::Busy)));
+        drop(held);
+        assert_eq!(r.renders(), renders, "no request while the gate is held");
+        assert!(app.navigation().latest().is_some(), "the result is kept");
+    }
+
+    /// #1709・`AISNAP-18`・TASK-129・MS-11: ゲートが空いていれば、`try_dom_snapshot_at` は `dom_snapshot_at` と同じ結果を
+    /// 返す（いまの世代なら同じ DOM、古い世代なら [`RenderError::Stale`]）。
+    #[test]
+    fn try_dom_snapshot_at_matches_dom_snapshot_at_when_free() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "try-free");
+        let old = commit_interactive_page(&app);
+        let g = commit_interactive_page(&app);
+        let renders = r.renders();
+        assert_eq!(
+            app.try_dom_snapshot_at(g).unwrap(),
+            app.dom_snapshot_at(g).unwrap()
+        );
+        assert_eq!(r.renders(), renders + 2);
+        assert!(matches!(app.dom_snapshot_at(old), Err(RenderError::Stale)));
+        assert!(matches!(
+            app.try_dom_snapshot_at(old),
+            Err(RenderError::Stale)
+        ));
+        assert_eq!(
+            r.renders(),
+            renders + 2,
+            "no request for a stale generation"
+        );
+    }
+
+    /// #1709・`AISNAP-18`・TASK-129・MS-11・#1638: 持ち主がゲートを持つ間に登録された停止（静的な navigate の開始）は、
+    /// `Busy` を返した側が取り残さず、持ち主が使い終わった時点で行う（持ち主の要求の中で同期して止め、固定の待ちを使わない）。
+    #[test]
+    fn try_dom_snapshot_at_busy_leaves_the_stop_to_the_holder() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(r.clone(), "try-stop");
+        let g = commit_interactive_page(&app);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            // 送り手を scope の中へ移す（途中の assert が落ちても、送り手が捨てられて持ち主の `recv` が戻る）。
+            let go_tx = go_tx;
+            let holder = s.spawn(|| {
+                app.render
+                    .with_interactive(app.navigation(), g, None, move |_| {
+                        entered_tx.send(()).unwrap();
+                        let _ = go_rx.recv();
+                        Ok(())
+                    })
+            });
+            entered_rx.recv().unwrap();
+            app.navigation().begin_navigation().unwrap();
+            assert!(matches!(app.try_dom_snapshot_at(g), Err(RenderError::Busy)));
+            assert_eq!(r.releases(), 0, "deferred while the gate is busy");
+            assert_ne!(app.render.release_pending.load(Ordering::SeqCst), 0);
+            go_tx.send(()).unwrap();
+            assert!(holder.join().unwrap().is_ok());
+        });
+        assert_eq!(app.render.release_pending.load(Ordering::SeqCst), 0);
+        assert_eq!(r.releases(), 1, "stopped after the holder is done");
     }
 
     /// TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638: 確定結果が操作モードでなくなったら（静的な

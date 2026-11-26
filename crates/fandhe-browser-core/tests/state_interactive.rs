@@ -1,13 +1,19 @@
 //! 操作モードの確定結果を、外部の crate と同じ公開 API（`interactive`・`AppState`）で検証する結合テスト
-//! （TASK-124・`AISNAP-16`・`AISNAP-20`・`AISNAP-21`）。
+//! （TASK-124・`AISNAP-16`・`AISNAP-18`・`AISNAP-20`・`AISNAP-21`）。
 //!
 //! 許可の入口 `AppState::allow_interactive_for_tests` を使うため feature `test-support` のときだけ動く
 //! （`Cargo.toml` の `required-features`。CI の `rust-test-*` は `--all-features` で実行する）。
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use fandhe_browser_core::interactive::{
     HostDomSnapshot, InteractivePageId, InteractiveSync, SyncError, build_interactive_document,
+};
+use fandhe_browser_core::render::{
+    BoundingBox, ElementRef, ElementVisibility, RenderError, Renderer, Screenshot,
+    ScreenshotOptions,
 };
 use fandhe_browser_core::state::PageMode;
 use fandhe_browser_core::{AppState, NavigationResult, StateError, query_selector_str};
@@ -112,6 +118,78 @@ fn aisnap20_aisnap21_public_api_replace_checks_session_and_generation() {
         state.replace_interactive(g2, sync("s", 5, "<p></p>")),
         Err(StateError::NotInteractive)
     );
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `dom_snapshot` の 1 回目で、入ったことを知らせてから合図まで止まるテスト用レンダラー（描画ゲートを持たせ続ける）。
+struct HoldingRenderer {
+    snapshots: AtomicUsize,
+    entered: Mutex<Option<Sender<()>>>,
+    go: Mutex<Option<Receiver<()>>>,
+}
+
+impl Renderer for HoldingRenderer {
+    fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+        Err(RenderError::RenderingDisabled)
+    }
+    fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
+        Err(RenderError::RenderingDisabled)
+    }
+    fn bounding_box(&self, _: &ElementRef) -> Result<BoundingBox, RenderError> {
+        Err(RenderError::RenderingDisabled)
+    }
+    fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            tx.send(()).unwrap();
+        }
+        if let Some(rx) = self.go.lock().unwrap().take() {
+            let _ = rx.recv();
+        }
+        Ok(snapshot("s", 1, r#"<p data-fandhe-n="0">a</p>"#, 16))
+    }
+}
+
+/// #1709・`AISNAP-18`・TASK-129・MS-11: 公開 API の描画要求（`dom_snapshot_at`）がゲートを持つ間、`try_dom_snapshot_at`
+/// は待たずに `RenderError::Busy` を返し、ホストへ要求を足さない。持ち主が使い終わった後は取れる。
+#[test]
+fn aisnap18_public_api_try_dom_snapshot_at_is_busy_while_the_gate_is_held() {
+    let (entered_tx, entered_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let r = Arc::new(HoldingRenderer {
+        snapshots: AtomicUsize::new(0),
+        entered: Mutex::new(Some(entered_tx)),
+        go: Mutex::new(Some(go_rx)),
+    });
+    let dir = fandhe_browser_profile::test_base_dir().join(format!(
+        "fandhe-core-it-interactive-busy-{}",
+        std::process::id()
+    ));
+    let state = AppState::new(Arc::new(Profile::open(&dir).expect("profile")), r.clone())
+        .allow_interactive_for_tests();
+    let g = state.navigation().begin_navigation().unwrap();
+    state
+        .commit_interactive(g, sync("s", 1, r#"<p data-fandhe-n="0">a</p>"#))
+        .unwrap();
+    std::thread::scope(|s| {
+        // 送り手を scope の中へ移す（途中の assert が落ちても、送り手が捨てられて持ち主が戻る）。
+        let go_tx = go_tx;
+        let holder = s.spawn(|| state.dom_snapshot_at(g));
+        entered_rx.recv().unwrap();
+        assert!(matches!(
+            state.try_dom_snapshot_at(g),
+            Err(RenderError::Busy)
+        ));
+        assert_eq!(r.snapshots.load(Ordering::SeqCst), 1, "no extra request");
+        go_tx.send(()).unwrap();
+        assert!(holder.join().unwrap().is_ok());
+    });
+    assert!(
+        state.try_dom_snapshot_at(g).is_ok(),
+        "taken after the holder"
+    );
+    assert_eq!(r.snapshots.load(Ordering::SeqCst), 2);
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }
