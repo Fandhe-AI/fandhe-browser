@@ -4,20 +4,34 @@
 //! 待機の前提（操作の排他・確定結果と世代の照合）の確認を行う。ブロッキングしうるため、呼び出し元はスレッドへ移して
 //! 呼ぶ（[`crate::blocking`]）。
 //!
-//! # スタブ（入口だけ）
+//! # セレクタの条件（#1652 の 1 本目）
 //!
-//! 条件はまだどれも受け付けない。本文と前提の検査を通った要求も `invalid_params`（400）で断り、ホストへ `wait` を
-//! 送らない（ホストも `wait` を capabilities に載せない）。最初に足す実条件はセレクタ・テキストの条件で、ページの JS
-//! の外で伏せた写しに対して判定する（ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や条件の文字列に
-//! 触れうるため。TASK-130（MS-11）の指摘 S-8・#1652）。`load_complete` は、クリックの遷移で前の文書の完了と取り違えうるため
-//! （Servo は URL の変更を読み込みの開始より先に届ける）、遷移の応答を egress の中継で観測する形で戻す（#1653）。
+//! `selector_present`・`selector_absent` は、ページの JS の外で判定する（ページの JS で評価すると、ページが判定を差し替えて
+//! 伏せる対象の値や条件の文字列に触れうるため。TASK-130（MS-11）の指摘 S-8）。[`WAIT_POLL_INTERVAL`] ごとに
+//! [`try_sync_interactive_now_at`] で `dom_snapshot`（params なし）を取り直し、伏せた写し（`/ai/snapshot`・`/ai/act` と同じ）に
+//! core の `query_selector_all` を当て、ホストの番号を持つ要素だけを数える。条件の文字列はホストにもページにも渡さない。
+//!
+//! - `stale` は世代（新しい navigate）だけで決める。同じ世代の中の文書の入れ替わり（クリックの遷移・`pushState` 等）では
+//!   判定を続ける。`selector_absent` は「その時点の写しに一致する要素が無い」だけを意味し、遷移で消えた場合も成功にする
+//! - 期限は取得の結果を見た直後の時刻で判定する（成立していれば期限を過ぎていても成功）。取得はホスト側の 30 秒の期限で
+//!   打ち切られるため、待機は最長で `timeout_ms` に取得 1 回分を足した時間になる
+//! - 描画ゲートが使用中なら待たずに次の周回へ回す（排他を持ったまま期限なしで待たない。#1709）
+//!
+//! # スタブ（残り）
+//!
+//! - `load_complete` は本文と前提の検査を通っても `invalid_params`（400）で断り、ホストへ `wait` を送らない（ホストも
+//!   `wait` を capabilities に載せない）。クリックの遷移で前の文書の完了と取り違えうるため（Servo は URL の変更を読み込みの
+//!   開始より先に届ける）、遷移の応答を egress の中継で観測する形で戻す（#1653）
+//! - `text_present`（本文テキストの部分一致）は 2 本目（#1652）。いまは未知の条件と同じく `invalid_params`
+//! - 照合は一致をすべて集めてから数える。番号付きの一致が見つかった時点で打ち切るのは #1710
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
 //!
-//! - 本文は `{"generation": <整数>, "condition": {"type": "load_complete"}, "timeout_ms": <整数>}`（条件は
-//!   `/ai/act` の `action` と同じく `type` で選ぶ。後続の条件を足せる形）
+//! - 本文は `{"generation": <整数>, "condition": <条件>, "timeout_ms": <整数>}`。条件は `/ai/act` の `action` と同じく
+//!   `type` で選び、`{"type": "selector_present" | "selector_absent", "selector": <1〜1,024 バイト>}` か
+//!   `{"type": "load_complete"}`（いまは断る）。セレクタの構文の誤りは排他を取る前に `invalid_params`
 //! - 成功応答は `{"ok": true, "generation"}`。上限時間までに成立しなければ `timeout`（409。ホストは保つ）、ホストへの
-//!   待機の失敗は `wait_failed`（502）。いずれも条件を受け付けてから使う
+//!   待機の失敗は `wait_failed`（502）。セレクタの条件では照合・取り直しの失敗も `wait_failed`
 //!
 //! # `busy`
 //!
@@ -26,16 +40,23 @@
 
 use std::fmt;
 use std::sync::TryLockError;
+use std::time::{Duration, Instant};
 
-use fandhe_browser_core::NavigationGeneration;
+use fandhe_browser_core::interactive::InteractiveDocument;
 use fandhe_browser_core::render::{MAX_WAIT_TIMEOUT_MS, RenderError, WaitCondition, WaitRequest};
+use fandhe_browser_core::selector::{SelectorList, parse_selector_list};
+use fandhe_browser_core::{NavigationGeneration, query_selector_all};
 use serde_json::{Map, Value};
 
 use crate::act::{ActError, check_current};
+use crate::interactive::{MAX_TARGET_BYTES, SyncFailure, try_sync_interactive_now_at};
 use crate::plugin_api::AiState;
 
-/// 本文の上限（バイト）。
-pub const MAX_WAIT_BODY_BYTES: usize = 1024;
+/// 本文の上限（バイト）。1,024 バイトの条件を最も長く符号化（1 バイトごとに `\uXXXX`）しても収まる（#1652）。
+pub const MAX_WAIT_BODY_BYTES: usize = 8 * 1024;
+
+/// セレクタの条件の取り直しの間隔（前の取得の終わりから次の取得まで。#1652。実測は設計 `servo-host-design.md` §14.6）。
+pub const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 待機の成功結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +85,9 @@ pub enum WaitError {
     NoNavigation,
     /// 確定結果が静的モード。
     NotInteractive,
-    /// 世代が最新と違う・待機中に文書が変わった（`load_complete` を除く）。
+    /// 取り直しでページが操作モードの条件を満たさなくなった（SEC-5・#1609。`/ai/act` と同じ）。
+    Unavailable,
+    /// 世代が最新と違う・待機中に世代が変わった（同じ世代の中の文書の入れ替わりは除く。#1707）。
     Stale,
     /// 上限時間までに条件が成立しなかった（ホストは保つ）。
     Timeout,
@@ -84,6 +107,7 @@ impl WaitError {
             Self::Busy => (409, "busy"),
             Self::NoNavigation => (409, "no_navigation"),
             Self::NotInteractive => (409, "not_interactive"),
+            Self::Unavailable => (409, "interactive_unavailable"),
             Self::Stale => (409, "stale"),
             Self::Timeout => (409, "timeout"),
             Self::RenderingDisabled => (409, "rendering_disabled"),
@@ -100,6 +124,16 @@ impl WaitError {
             RenderError::SessionLost => Self::SessionLost,
             RenderError::RenderingDisabled => Self::RenderingDisabled,
             RenderError::NotInteractive => Self::NotInteractive,
+            _ => Self::Failed,
+        }
+    }
+
+    fn from_sync(e: SyncFailure) -> Self {
+        match e {
+            SyncFailure::SessionLost => Self::SessionLost,
+            SyncFailure::RenderingDisabled => Self::RenderingDisabled,
+            SyncFailure::Stale => Self::Stale,
+            SyncFailure::Unavailable => Self::Unavailable,
             _ => Self::Failed,
         }
     }
@@ -126,6 +160,7 @@ impl fmt::Display for WaitError {
             Self::Busy => "another operation is in progress",
             Self::NoNavigation => "no navigation has been performed yet",
             Self::NotInteractive => "page is not in interactive mode",
+            Self::Unavailable => "page does not meet interactive mode requirements",
             Self::Stale => "page changed since the snapshot",
             Self::Timeout => "condition was not met within the timeout",
             Self::RenderingDisabled => "rendering is disabled",
@@ -141,8 +176,34 @@ impl std::error::Error for WaitError {}
 #[derive(Debug, PartialEq, Eq)]
 struct Request {
     generation: u64,
-    condition: WaitCondition,
+    condition: Condition,
     timeout_ms: u32,
+}
+
+/// 待機の条件（ai の中だけの型。core・protocol の [`WaitCondition`] には足さない。#1652）。
+#[derive(PartialEq, Eq)]
+enum Condition {
+    LoadComplete,
+    /// `present` が真なら `selector_present`、偽なら `selector_absent`。`len` は元の文字列の長さ（`Debug` 用）。
+    Selector {
+        present: bool,
+        selectors: SelectorList,
+        len: usize,
+    },
+}
+
+/// 条件の文字列を出さない（長さだけ。ログ・エラーへ漏らさない。#1652）。
+impl fmt::Debug for Condition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LoadComplete => f.write_str("LoadComplete"),
+            Self::Selector { present, len, .. } => f
+                .debug_struct("Selector")
+                .field("present", present)
+                .field("len", len)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// 本文を検査する（副作用なし）。
@@ -170,7 +231,20 @@ fn parse(body: &[u8]) -> Result<Request, WaitError> {
     let condition = match c.get("type").and_then(Value::as_str) {
         Some("load_complete") => {
             only_keys(c, &["type"])?;
-            WaitCondition::LoadComplete
+            Condition::LoadComplete
+        }
+        Some(t @ ("selector_present" | "selector_absent")) => {
+            only_keys(c, &["type", "selector"])?;
+            let s = c
+                .get("selector")
+                .and_then(Value::as_str)
+                .filter(|s| (1..=MAX_TARGET_BYTES).contains(&s.len()))
+                .ok_or(WaitError::InvalidParams)?;
+            Condition::Selector {
+                present: t == "selector_present",
+                selectors: parse_selector_list(s).map_err(|_| WaitError::InvalidParams)?,
+                len: s.len(),
+            }
         }
         _ => return Err(WaitError::InvalidParams),
     };
@@ -201,24 +275,70 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
     let app = state.app();
     let nav = app.navigation();
     let generation = check_current(state, request.generation)?;
-    let (g, latest) = nav.latest_with_generation().ok_or(WaitError::Stale)?;
-    if g != generation {
-        return Err(WaitError::Stale);
-    }
-    let doc = latest.interactive().ok_or(WaitError::Stale)?;
-    // 要求の組み立て（上限時間の検査）までは行う。
-    let _req = WaitRequest::new(doc.page().clone(), request.condition, request.timeout_ms)
+    let Condition::Selector {
+        present, selectors, ..
+    } = &request.condition
+    else {
+        let (g, latest) = nav.latest_with_generation().ok_or(WaitError::Stale)?;
+        if g != generation {
+            return Err(WaitError::Stale);
+        }
+        let doc = latest.interactive().ok_or(WaitError::Stale)?;
+        // 要求の組み立て（上限時間の検査）までは行う。
+        let _req = WaitRequest::new(
+            doc.page().clone(),
+            WaitCondition::LoadComplete,
+            request.timeout_ms,
+        )
         .map_err(|e| WaitError::from_render(&e))?;
-    // スタブ: 条件はまだどれも受け付けない（`load_complete` を含む。#1652・#1653）。ホストへは送らないため、
-    // 確定結果と描画の取り直しの印（`crate::interactive`）はそのまま。
-    Err(WaitError::InvalidParams)
+        // スタブ: `load_complete` はまだ受け付けない（#1653）。ホストへは送らないため、確定結果と描画の取り直しの印
+        // （`crate::interactive`）はそのまま。
+        return Err(WaitError::InvalidParams);
+    };
+    let deadline = Instant::now() + Duration::from_millis(u64::from(request.timeout_ms));
+    loop {
+        let synced = try_sync_interactive_now_at(app, state.sync_tracker(), generation);
+        // 新しい navigate が始まっていれば、取り直しの成否・判定によらず `stale`（世代だけで決める。`/ai/act` と同じ）。
+        if nav.current_generation() != generation {
+            return Err(WaitError::Stale);
+        }
+        match synced {
+            Ok(()) => {
+                let (g, latest) = nav.latest_with_generation().ok_or(WaitError::Stale)?;
+                if g != generation {
+                    return Err(WaitError::Stale);
+                }
+                let doc = latest.interactive().ok_or(WaitError::Stale)?;
+                if selector_found(doc, selectors)? == *present {
+                    return Ok(WaitOk { generation });
+                }
+            }
+            Err(SyncFailure::Busy) => {}
+            Err(e) => return Err(WaitError::from_sync(e)),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(WaitError::Timeout);
+        }
+        std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+/// 伏せた写しに、ホストの番号を持つ要素で `selectors` に一致するものがあるか（番号の無い要素は再パースで補われたもので
+/// 数えない。`/ai/act` の解決と同じ）。照合の上限（`MatchCacheLimitExceeded`）は `wait_failed`。
+fn selector_found(doc: &InteractiveDocument, selectors: &SelectorList) -> Result<bool, WaitError> {
+    let document = doc.document();
+    Ok(query_selector_all(document, document.root(), selectors)
+        .map_err(|_| WaitError::Failed)?
+        .into_iter()
+        .any(|n| doc.host_number(n).is_some()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `AISNAP-18`・TASK-129・MS-11: 本文の検査。条件は `type` で選び（いまは `load_complete` だけ）、上限時間は 1〜60,000 ms で必須。
+    /// `AISNAP-18`・TASK-129・MS-11: 本文の検査。条件は `type` で選び、上限時間は 1〜60,000 ms で必須。
     #[test]
     fn aisnap18_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
@@ -226,7 +346,7 @@ mod tests {
             p(r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":60000}"#),
             Ok(Request {
                 generation: 1,
-                condition: WaitCondition::LoadComplete,
+                condition: Condition::LoadComplete,
                 timeout_ms: 60_000
             })
         );
@@ -242,9 +362,14 @@ mod tests {
             r#"{"condition":{"type":"load_complete"},"timeout_ms":1}"#,
             r#"{"generation":-1,"condition":{"type":"load_complete"},"timeout_ms":1}"#,
             r#"{"generation":1,"condition":{"type":"load_complete","selector":"a"},"timeout_ms":1}"#,
-            // セレクタ・テキストの条件は後続（いまは未知の条件と同じく断る）。
-            r##"{"generation":1,"condition":{"type":"selector_present","selector":"#a"},"timeout_ms":1}"##,
+            // テキストの条件は 2 本目（いまは未知の条件と同じく断る）。
             r#"{"generation":1,"condition":{"type":"text_present","text":"a"},"timeout_ms":1}"#,
+            // セレクタは 1〜1,024 バイトの文字列で、構文の誤り・未対応の構文は受け付け時に断る。
+            r#"{"generation":1,"condition":{"type":"selector_present","selector":""},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"selector_absent","selector":1},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"selector_present"},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"selector_present","selector":"a >"},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"selector_present","selector":"a","text":"b"},"timeout_ms":1}"#,
             r#"{"generation":1,"condition":{"type":"ref_present","ref":"e1"},"timeout_ms":1}"#,
             r#"{"generation":1,"condition":{"type":"load_complete"},"timeout_ms":1,"x":1}"#,
             "[]",
@@ -255,6 +380,44 @@ mod tests {
             p(&"x".repeat(MAX_WAIT_BODY_BYTES + 1)),
             Err(WaitError::InvalidParams)
         );
+        let sel = |s: &str| {
+            p(&format!(
+                r#"{{"generation":1,"condition":{{"type":"selector_absent","selector":{}}},"timeout_ms":1}}"#,
+                serde_json::to_string(s).unwrap()
+            ))
+        };
+        let max = "a".repeat(MAX_TARGET_BYTES);
+        let Ok(Request {
+            condition: Condition::Selector { present, len, .. },
+            ..
+        }) = sel(&max)
+        else {
+            panic!("max-length selector rejected");
+        };
+        assert_eq!((present, len), (false, MAX_TARGET_BYTES));
+        assert_eq!(
+            sel(&"a".repeat(MAX_TARGET_BYTES + 1)),
+            Err(WaitError::InvalidParams)
+        );
+        // 1,024 バイトの条件を最も長く符号化しても本文の上限に収まる。
+        let escaped = format!(
+            r#"{{"generation":1,"condition":{{"type":"selector_present","selector":"{}"}},"timeout_ms":60000}}"#,
+            "\\u0061".repeat(MAX_TARGET_BYTES)
+        );
+        assert!(escaped.len() <= MAX_WAIT_BODY_BYTES);
+        assert!(p(&escaped).is_ok());
+    }
+
+    /// #1652: 条件を持つ型の `Debug` は条件の文字列を出さない（長さだけ）。
+    #[test]
+    fn aisnap18_condition_debug_hides_selector() {
+        let r = parse(
+            br#"{"generation":1,"condition":{"type":"selector_present","selector":"input.secret-token"},"timeout_ms":1}"#,
+        )
+        .unwrap();
+        let shown = format!("{r:?}");
+        assert!(!shown.contains("secret-token"), "{shown}");
+        assert!(shown.contains("len: 18"), "{shown}");
     }
 
     /// `AISNAP-18`・`AISNAP-21`・TASK-129・MS-11: 写像の表（`timeout`・状態は 409、`invalid_params` 400、失敗は 502）。
@@ -264,6 +427,10 @@ mod tests {
         assert_eq!(InvalidParams.status_and_code(), (400, "invalid_params"));
         assert_eq!(Timeout.status_and_code(), (409, "timeout"));
         assert_eq!(Failed.status_and_code(), (502, "wait_failed"));
+        assert_eq!(
+            Unavailable.status_and_code(),
+            (409, "interactive_unavailable")
+        );
         for e in [
             Busy,
             NoNavigation,

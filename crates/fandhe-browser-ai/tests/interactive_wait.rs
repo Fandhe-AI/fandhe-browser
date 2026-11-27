@@ -1,9 +1,9 @@
 //! `POST /ai/wait`（操作モードの待機）を、偽の描画ホストで HTTP の層から確かめる結合テスト（TASK-129・`AISNAP-18`・MS-11・
 //! `AISNAP-21`・TASK-129・MS-11）。
 //!
-//! 偽ホストは `dom_snapshot` で固定の HTML と設定した文書番号を返し、`wait` の要求を記録する。条件はまだどれも
-//! 受け付けない入口だけの段階（#1652・#1653）のため、ホストへ `wait` が届かないことを確かめる。操作モードの許可は core の
-//! `test-support`（dev-dependencies で有効にする）の入口だけで立てる。
+//! 偽ホストは `dom_snapshot` で設定した順に文書番号と HTML を返し、`wait` の要求を記録する。セレクタの条件（#1652）は
+//! `dom_snapshot` の取り直しだけで判定し、`load_complete`（#1653）は断るため、どちらもホストへ `wait` が届かないことを
+//! 確かめる。操作モードの許可は core の `test-support`（dev-dependencies で有効にする）の入口だけで立てる。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,6 +51,10 @@ struct FakeHost {
     waits: Mutex<Vec<WaitRequest>>,
     /// 置くと、次の `act` は入ったことを知らせ、解放されるまで止まる（sleep に頼らず操作の実行中を作る）。
     act_gate: Mutex<Gate>,
+    /// `act_gate` と同じ形で、次の `dom_snapshot` を止める。
+    snap_gate: Mutex<Gate>,
+    /// n 回目の `dom_snapshot` が返す文書番号と HTML（尽きたら最後のもの。空なら `(1, HTML)`）。
+    docs: Mutex<Vec<(u64, &'static str)>>,
 }
 
 impl Default for FakeHost {
@@ -59,6 +63,8 @@ impl Default for FakeHost {
             snapshots: AtomicUsize::new(0),
             waits: Mutex::new(Vec::new()),
             act_gate: Mutex::new(None),
+            snap_gate: Mutex::new(None),
+            docs: Mutex::new(Vec::new()),
         }
     }
 }
@@ -102,12 +108,15 @@ impl Renderer for FakeHost {
         ))
     }
     fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
-        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
+        pass_gate(&self.snap_gate);
+        let docs = self.docs.lock().unwrap();
+        let (seq, html) = docs.get(n).or(docs.last()).copied().unwrap_or((1, HTML));
         Ok(HostDomSnapshot::new(
-            self.page(),
+            InteractivePageId::new("s1", seq).unwrap(),
             "https://a.example/",
-            HTML.to_owned(),
-            4,
+            html.to_owned(),
+            8,
             "snap",
         )
         .unwrap())
@@ -302,4 +311,121 @@ async fn aisnap18_wait_gate_rejects_static_page_committed_after_check() {
     // 新しい世代でも静的モードなら送らない。
     assert!(matches!(s.app().wait(g2, &req), Err(RenderError::Stale)));
     assert!(host.waits().is_empty());
+}
+
+fn selector(kind: &str, sel: &str) -> String {
+    format!(
+        r#"{{"type":"{kind}","selector":{}}}"#,
+        serde_json::to_string(sel).unwrap()
+    )
+}
+
+/// 遷移の後の文書（`#go` が無く、`#done` と値を伏せる入力欄と、パーサーが補う番号の無い `tbody` がある）。
+const NEXT: &str = r#"<html data-fandhe-n="0"><head data-fandhe-n="1"></head><body data-fandhe-n="2"><p id="done" data-fandhe-n="3">ok</p><input type="password" value="hunter2" data-fandhe-n="4"><table data-fandhe-n="5"><tr data-fandhe-n="6"><td data-fandhe-n="7">c</td></tr></table></body></html>"#;
+
+/// `AISNAP-18`・TASK-129・MS-11・#1652: セレクタの条件は取り直した伏せた写しで判定する。同じ世代の中の文書の入れ替わり
+/// （文書番号 1 → 2）では判定を続けて成立し、遷移で消えた要素は `selector_absent` で成立する。伏せた値に当たるセレクタは
+/// 成立しない（期限で `timeout`）。番号の無い要素（`tbody`）は数えない。条件の文字列はホストへ渡らない（ホストへ送るのは params なしの `dom_snapshot` だけ）。
+#[tokio::test]
+async fn aisnap18_selector_conditions_on_redacted_copy() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    *host.docs.lock().unwrap() = vec![(1, HTML), (1, HTML), (2, NEXT)];
+    let s = state(&dir, Arc::clone(&host));
+    let g = navigate(&s).await;
+    let sel = |kind, sel, ms| wait_body(g, &selector(kind, sel), ms);
+    let res = post(&s, "/ai/wait", &sel("selector_present", "#done", 30_000)).await;
+    assert_eq!(res.status, 200, "{:?}", json(&res));
+    assert_eq!(json(&res), serde_json::json!({"ok": true, "generation": g}));
+    // 1 回目の取り直しは前の文書（不成立）、2 回目で入れ替わった文書に成立。
+    assert_eq!(host.snapshots(), 3);
+    for (kind, target, want) in [
+        ("selector_absent", "#go", (200, String::new())),
+        ("selector_present", "body > #done", (200, String::new())),
+        // 番号の無い要素は数えない（ホストの文書に無い）。
+        ("selector_present", "td", (200, String::new())),
+        ("selector_present", "tbody", (409, "timeout".into())),
+        ("selector_absent", "tbody", (200, String::new())),
+        // 伏せた値は写しに無い。
+        (
+            "selector_absent",
+            r#"input[value="hunter2"]"#,
+            (200, String::new()),
+        ),
+        (
+            "selector_present",
+            r#"input[value="hunter2"]"#,
+            (409, "timeout".into()),
+        ),
+    ] {
+        let res = post(&s, "/ai/wait", &sel(kind, target, 1)).await;
+        assert_eq!(code(&res), want, "{kind} {target}");
+    }
+    assert!(host.waits().is_empty());
+    // 期限切れの後もページは保たれる。
+    assert_eq!(
+        s.app()
+            .navigation()
+            .latest_with_generation()
+            .unwrap()
+            .0
+            .get(),
+        g
+    );
+}
+
+/// `AISNAP-18`・TASK-129・MS-11・#1652: 取り直しの間に新しい navigate が始まったら、条件が成立する写しでも `stale`
+/// （世代だけで決める）。
+#[tokio::test]
+async fn aisnap18_selector_wait_is_stale_when_navigate_starts() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    let g = navigate(&s).await;
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *host.snap_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let waiting = {
+        let s = Arc::clone(&s);
+        let body = wait_body(g, &selector("selector_absent", "#missing"), 30_000);
+        std::thread::spawn(move || {
+            fandhe_browser_ai::wait::wait(&s, body.as_bytes()).map_err(|e| e.status_and_code())
+        })
+    };
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the wait did not take a DOM snapshot");
+    s.app().navigation().begin_navigation().unwrap();
+    release_tx.send(()).unwrap();
+    assert_eq!(waiting.join().unwrap(), Err((409, "stale")));
+}
+
+/// `AISNAP-18`・TASK-129・MS-11・#1652・#1709: 描画ゲートが使用中なら待たずにホストへ送らず、期限で `timeout`。
+/// 確定結果は無効にせず、ゲートが空いた後の待機は成立する。
+#[tokio::test]
+async fn aisnap18_selector_wait_skips_busy_gate_without_losing_page() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    let g = navigate(&s).await;
+    let generation = s.app().navigation().latest_with_generation().unwrap().0;
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *host.snap_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let holder = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.app().dom_snapshot_at(generation).map(|_| ()))
+    };
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the holder did not take the gate");
+    let body = wait_body(g, &selector("selector_absent", "#missing"), 1);
+    let got = fandhe_browser_ai::wait::wait(&s, body.as_bytes()).map_err(|e| e.status_and_code());
+    release_tx.send(()).unwrap();
+    assert!(holder.join().unwrap().is_ok());
+    assert_eq!(got.map(|_| ()), Err((409, "timeout")));
+    assert_eq!(host.snapshots(), 2, "no snapshot while the gate was busy");
+    assert!(!s.app().navigation().interactive_lost());
+    let res = post(&s, "/ai/wait", &body).await;
+    assert_eq!(res.status, 200);
 }
