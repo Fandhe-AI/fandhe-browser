@@ -130,7 +130,7 @@ use crate::egress_proxy::{
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, LoadParams, LoadResult, MAX_LOAD_TIMEOUT_MS,
     MAX_SELECTOR_BYTES, MAX_URL_BYTES, Method, MethodResult, PROTOCOL_VERSION, ProtocolError,
-    Request, RequestId, SCREENSHOT_FULL_PAGE, ViewportParams,
+    Request, RequestId, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -944,9 +944,13 @@ impl HostProcess {
             .is_some_and(|h| h.capabilities.iter().any(|c| c == name))
     }
 
-    /// 要求の使う拡張（全ページの撮影は [`SCREENSHOT_FULL_PAGE`]）をホストが `hello` に載せているか（RENDER-9・TASK-134）。
+    /// 要求の使う拡張（全ページの撮影は [`SCREENSHOT_FULL_PAGE`]、要素の撮影は [`SCREENSHOT_ELEMENT`]）をホストが `hello` に
+    /// 載せているか（RENDER-9・TASK-134）。
     fn advertises_features(&self, request: &Request) -> bool {
         match request {
+            Request::Screenshot(p) if p.selector().is_some() => {
+                self.advertises_name(SCREENSHOT_ELEMENT)
+            }
             Request::Screenshot(p) if p.full_page() => self.advertises_name(SCREENSHOT_FULL_PAGE),
             _ => true,
         }

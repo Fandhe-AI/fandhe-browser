@@ -1,0 +1,22 @@
+{
+  "case": "screenshot-element-empty",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 98,
+    "method": "screenshot",
+    "params": {
+      "selector": ""
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 98,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  }
+}

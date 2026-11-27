@@ -277,23 +277,45 @@ fn validate_url(url: &str) -> Result<(), ProtocolError> {
 /// `hello.capabilities` に載る、全ページ撮影（`screenshot` の `full_page: true`）の拡張名（`RENDER-9`・TASK-134・MS-12）。
 /// メソッド名の後に `<method>.<feature>` の形で載る。載せないホスト（旧ホスト）へは全ページの撮影を送らない。
 pub const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
+/// `hello.capabilities` に載る、要素の撮影（`screenshot` の `selector`）の拡張名（`RENDER-9`・TASK-134・MS-12）。
+/// 載せないホスト（旧ホスト）へは要素の撮影を送らない。
+pub const SCREENSHOT_ELEMENT: &str = "screenshot.element";
 
 /// `screenshot` のパラメータ。大きさは持たない（[`ViewportParams`] で決めた描画の大きさで撮る。RENDER-8・TASK-133・MS-12）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 範囲は表示範囲・ページ全体・要素のどれか 1 つ（RENDER-9・TASK-134）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ScreenshotParams {
     full_page: bool,
+    selector: Option<String>,
 }
 
 impl ScreenshotParams {
     /// 全ページ撮影かどうかを指定して生成する。
     pub fn new(full_page: bool) -> Self {
-        Self { full_page }
+        Self {
+            full_page,
+            selector: None,
+        }
+    }
+
+    /// 最初の一致要素を撮る（セレクタは 1..=1024 バイトを検証する。JS 評価文字列へ連結しない）。
+    pub fn element(selector: &str) -> Result<Self, ProtocolError> {
+        validate_selector(selector)?;
+        Ok(Self {
+            full_page: false,
+            selector: Some(selector.to_owned()),
+        })
     }
 
     /// 全ページ撮影か。
     pub fn full_page(&self) -> bool {
         self.full_page
+    }
+
+    /// 要素の撮影のセレクタ（表示範囲・全ページなら `None`）。
+    pub fn selector(&self) -> Option<&str> {
+        self.selector.as_deref()
     }
 }
 
@@ -446,7 +468,11 @@ impl Request {
                 obj.insert("params".into(), Value::Object(params));
             }
             Self::Screenshot(p) => {
-                obj.insert("params".into(), json!({ "full_page": p.full_page }));
+                let params = match &p.selector {
+                    Some(selector) => json!({ "selector": selector }),
+                    None => json!({ "full_page": p.full_page }),
+                };
+                obj.insert("params".into(), params);
             }
             Self::Visibility(p) => {
                 obj.insert("params".into(), json!({ "selector": p.selector }));

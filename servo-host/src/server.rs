@@ -159,6 +159,8 @@ pub(crate) enum ErrorKind {
     ViewportInUse,
     /// 上限を超えた（切り詰めない。操作モード）。
     TooLarge,
+    /// 撮る要素の大きさが 0、または描画先に写る部分が無い（kind は `not_actionable`。文言だけ分ける。`RENDER-9`・TASK-134）。
+    EmptyElement,
     /// `page`・`snapshot`・番号・照合値が現在と違う、要素が消えた、待機中に文書が変わった（設計 §14.7）。
     Stale,
     /// 不可視・`disabled`・他の要素に隠れている・画面に入らない・フォーカスが外れた（設計 §14.4）。
@@ -179,7 +181,7 @@ impl ErrorKind {
             Self::InvalidState | Self::ViewportInUse => "invalid_state",
             Self::TooLarge => "too_large",
             Self::Stale => "stale",
-            Self::NotActionable => "not_actionable",
+            Self::NotActionable | Self::EmptyElement => "not_actionable",
         }
     }
 
@@ -199,6 +201,7 @@ impl ErrorKind {
             Self::TooLarge => "Result exceeds the size limit.",
             Self::Stale => "The page or element is stale.",
             Self::NotActionable => "The element is not actionable.",
+            Self::EmptyElement => "The element has no area to capture.",
         }
     }
 }
@@ -278,6 +281,8 @@ pub(crate) struct BoundingBoxResult {
 /// 撮影の拡張: ページ全体（`screenshot` の `full_page: true`。`RENDER-9`・TASK-134・MS-12）。`hello.capabilities` の
 /// メソッド名の後に載せる（`<method>.<feature>` の形で、メソッド名とは重ならない）。載せないホストへ本体は送らない。
 pub(crate) const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
+/// 撮影の拡張: 要素（`screenshot` の `selector`。`RENDER-9`・TASK-134・MS-12）。載せ方は [`SCREENSHOT_FULL_PAGE`] と同じ。
+pub(crate) const SCREENSHOT_ELEMENT: &str = "screenshot.element";
 
 /// 実処理の差し替え点。サーバーは検証済みの params だけを渡す。
 pub(crate) trait Handler {

@@ -17,7 +17,8 @@ use fandhe_browser_render::codec::{
 };
 use fandhe_browser_render::protocol::{
     BoundingBoxParams, HostErrorKind, ImageFormat, LoadParams, Method, MethodResult, ProtocolError,
-    Request, RequestId, SCREENSHOT_FULL_PAGE, ScreenshotParams, ViewportParams, VisibilityParams,
+    Request, RequestId, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE, ScreenshotParams, ViewportParams,
+    VisibilityParams,
 };
 use serde_json::Value;
 
@@ -67,8 +68,9 @@ fn render3_hello_fixtures() {
     assert_eq!(hello.limits.request_frame_bytes, 65536);
     assert_eq!(hello.limits.screenshot_frame_bytes, 25_165_824);
     assert_eq!(hello.limits.max_in_flight, 1);
-    assert_eq!(hello.capabilities.len(), 7);
+    assert_eq!(hello.capabilities.len(), 8);
     assert!(hello.capabilities.iter().any(|c| c == SCREENSHOT_FULL_PAGE));
+    assert!(hello.capabilities.iter().any(|c| c == SCREENSHOT_ELEMENT));
 
     let (_, unknown, _) = fixture("hello-unknown-field");
     assert!(decode_hello(&unknown).is_ok());
@@ -281,6 +283,14 @@ fn render3_request_fixtures_encode_and_reject() {
         &Request::Screenshot(ScreenshotParams::new(false)),
     );
     assert_encodes_to(
+        "request-screenshot-element",
+        &Request::Screenshot(ScreenshotParams::element("#main").expect("p")),
+    );
+    // セレクタの長さは送る前に検証する（ホストでも再検証。RENDER-9・TASK-134）。
+    assert!(ScreenshotParams::element("").is_err());
+    assert!(ScreenshotParams::element(&"a".repeat(1025)).is_err());
+    assert!(ScreenshotParams::element(&"a".repeat(1024)).is_ok());
+    assert_encodes_to(
         "request-visibility-ok",
         &Request::Visibility(VisibilityParams::new("#main").expect("p")),
     );
@@ -359,6 +369,8 @@ const HOST_SIDE_ONLY: &[&str] = &[
     "request-load-user-agent",
     "request-screenshot-full-page-string",
     "request-screenshot-viewport-param",
+    // 型は全ページと要素を同時に持てない（RENDER-9・TASK-134）。
+    "request-screenshot-element-full-page",
     // set_viewport の型は幅・高さしか持たず、倍率を送れない（RENDER-8・TASK-133・MS-12・SEC-2）。
     "request-set-viewport-device-scale-factor",
     "request-visibility-no-params",
@@ -390,6 +402,8 @@ fn render3_every_fixture_is_classified() {
         "request-load-timeout-over",
         "request-load-timeout-zero",
         "request-visibility-selector-too-long",
+        "request-screenshot-element",
+        "request-screenshot-element-empty",
         "hello-ok",
         "hello-unknown-field",
         "hello-missing-limit",
@@ -450,13 +464,17 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .collect()
     };
     let id = RequestId::new(1).expect("id");
-    let cases: [(Request, &str); 5] = [
+    let cases: [(Request, &str); 6] = [
         (
             Request::Load(LoadParams::new("https://example.com/", Some(1000)).expect("p")),
             "LoadParams",
         ),
         (
             Request::Screenshot(ScreenshotParams::new(true)),
+            "ScreenshotParams",
+        ),
+        (
+            Request::Screenshot(ScreenshotParams::element("#a").expect("p")),
             "ScreenshotParams",
         ),
         (
@@ -485,6 +503,8 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         "height",
         "tls",
     ];
+    // 定義ごとに、出したキーの和がスキーマのキーと一致する（screenshot は範囲ごとに片方のキーだけを出す）。
+    let mut emitted: std::collections::BTreeMap<&str, BTreeSet<String>> = Default::default();
     for (req, def) in cases {
         let v = req.to_json(id);
         let keys: BTreeSet<String> = v["params"]
@@ -493,13 +513,17 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .keys()
             .cloned()
             .collect();
-        assert_eq!(keys, props(def), "{def}");
+        assert!(keys.is_subset(&props(def)), "{def}");
+        emitted.entry(def).or_default().extend(keys.iter().cloned());
         if def == "SetViewportParams" {
             // 例外は幅・高さだけ（RENDER-8・TASK-133・MS-12）。倍率・mobile・画面サイズ・向き・タッチのキーは出さない。
             assert_eq!(keys, BTreeSet::from(["width".into(), "height".into()]));
             continue;
         }
         assert!(forbidden.iter().all(|f| !keys.contains(*f)), "{def}");
+    }
+    for (def, keys) in emitted {
+        assert_eq!(keys, props(def), "{def}");
     }
     assert!(Request::Shutdown.to_json(id).get("params").is_none());
 }
