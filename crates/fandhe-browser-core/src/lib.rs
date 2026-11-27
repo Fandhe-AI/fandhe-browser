@@ -121,6 +121,7 @@ pub mod render;
 pub mod script_context;
 pub mod selector;
 pub mod state;
+pub mod static_navigation;
 
 pub use config::{
     Config, ConfigError, EgressIsolationMode, EngineKind, IsolationStrength, JsConfig,

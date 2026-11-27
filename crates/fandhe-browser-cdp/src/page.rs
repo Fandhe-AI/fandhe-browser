@@ -1,11 +1,10 @@
 //! CDP `Page` ドメインのハンドラ（TASK-42（42.2）・#240、ビヘイビア `CDP-1`・`SEC-2`・MS-4）。
 //!
 //! `crate::protocol::builtin_handlers` が [`PageNavigate`] を `Page.navigate` として登録し、
-//! ws.rs 経由のディスパッチャから呼ばれる。本モジュールは core の
-//! [`Fetcher`]（HTTP 取得・SSRF 防御・サイズ／時間上限）で URL を取得し、
-//! core の共有状態 [`NavigationState`]（`AppState::navigation()`）の直近結果
-//! （最終 URL と HTML）を世代付きで更新する。後続の `DOM.getDocument`（42.4）などが
-//! 同じ状態を読む。
+//! ws.rs 経由のディスパッチャから呼ばれる。取得（core の [`Fetcher`]。SSRF 防御・サイズ／時間上限）・ページ JS の
+//! 処理・[`NavigationState`]（`AppState::navigation()`）の直近結果（最終 URL と HTML）の世代付きの更新は core の
+//! [`navigate_static`] が行い（#1630）、本モジュールはその結果を CDP の応答・イベントへ写す。後続の
+//! `DOM.getDocument`（42.4）などが同じ状態を読む。
 //!
 //! # スタブ・範囲外（`REPAIR-3`）
 //!
@@ -18,8 +17,7 @@
 //!   `Runtime.executionContextsCleared` を `frameNavigated` の前、`Runtime.executionContextCreated`
 //!   （main と `worldName` の isolated world）を後ろに挟む（TASK-44.6・#1217。順序は [`navigation_events`]）。
 //!   無効な構成・`Runtime` 無効のセッションでは従来どおり `frameNavigated` → `loadEventFired` のみ。
-//! - HTML は `FetchResponse::body_text_lossy`（UTF-8 lossy）で文字列化する簡易実装。
-//!   文字コード判定は `CORE-5`・TASK-25 で置き換える。
+//! - HTML の文字列化の簡易実装は core の [`navigate_static`] を参照。
 //! - メインフレームの frame ID は、ターゲットあり（`sessionId` 付き）なら targetId と同じ値
 //!   （Chrome と同じ約束事。Playwright の `CRPage._sessionForFrame` が前提とする。TASK-43.3o・#1050・
 //!   `CDP-2`）。ターゲットを持たないブラウザレベルの遷移は [`MAIN_FRAME_ID`] を使う。子フレームは持たない。
@@ -27,8 +25,8 @@
 //!
 //! # ページ JS 実行の接続（TASK-112・`JS-4`・`JS-6`）
 //!
-//! `AppState::page_scripts()`（`[js] execute_page_scripts`）が有効なとき、[`navigate_gated`] は
-//! HTML 取得後・確定（commit）前に core のページスクリプト実行アクターを呼び、実行後の HTML を
+//! `AppState::page_scripts()`（`[js] execute_page_scripts`）が有効なとき、[`navigate_gated`]（core の
+//! [`navigate_static`]）は HTML 取得後・確定（commit）前に core のページスクリプト実行アクターを呼び、実行後の HTML を
 //! `NavigationResult` として確定する。`DOM.getDocument` などは確定済みの HTML を読むだけなので、
 //! 有効時は実行後の DOM を返す。無効（既定）時は従来のコードパスだけを通り、応答・イベント順・
 //! DOM は変わらない。
@@ -61,14 +59,17 @@
 //! 世代を払い出した後の取得失敗は直近結果を無効化するため、ターゲット表の URL も試行した URL
 //! へ更新し、文書を持たない共有状態と食い違わせない（`CDP-1`）。
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
 
+// `CommitGate`・`lock_gate` は server・runtime もここ経由で使う。
+pub(crate) use fandhe_browser_core::static_navigation::{CommitGate, lock_gate};
+use fandhe_browser_core::static_navigation::{
+    CommittedNavigation, DocumentResponse, DomContentLoaded, ScriptFailure, ScriptStage,
+    StaticNavFailure, monotonic_seconds, navigate_static,
+};
 use fandhe_browser_core::{
-    ActorFailureKind, Error, FetchOptions, Fetcher, LifecycleEvent, LifecycleOutcome,
-    NavigationGeneration, NavigationResult, NavigationState, PageRunRequest, PageScriptError,
-    PageScriptHandle, PageScriptOutcome, PageScriptSkipReason, ScriptContextError,
-    ScriptContextHandle, StateError,
+    Error, FetchOptions, Fetcher, NavigationGeneration, NavigationResult, NavigationState,
+    PageScriptHandle, ScriptContextHandle, StateError,
 };
 use serde_json::{Value, json};
 
@@ -115,175 +116,6 @@ pub(crate) struct NavigateOutcome {
     pub document: Option<DocumentResponse>,
 }
 
-/// `Content-Type` 生値の長さ上限（バイト）。超過・制御文字を含む値は切り詰めずに捨てる（`SEC-2`）。
-const MAX_CONTENT_TYPE_LEN: usize = 1024;
-
-/// commit した文書について core が実際に観測した取得結果（#1364・`CDP-4`・`CDP-6`・`SEC-2`）。
-///
-/// `navigate_gated` が `Fetcher::get` の結果から作り、`PageNavigate::handle` が
-/// `Network.requestWillBeSent`・`Network.responseReceived`・`Network.loadingFinished` の
-/// 組み立てに使う。Playwright・Puppeteer は `page.goto()` の `Response`（ステータス）を
-/// これらのイベントから作る。観測していない値（他の応答ヘッダ・reason phrase・タイミング内訳）は持たない。
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DocumentResponse {
-    /// 最後のホップの HTTP ステータス。
-    pub status: u16,
-    /// 応答の `Content-Type` 生値。長さ上限超過・制御文字を含む場合は `None`。
-    pub content_type: Option<String>,
-    /// `Content-Type` の `;` より前を trim して ASCII 小文字にした値（無ければ空文字）。
-    pub mime_type: String,
-    /// 受信した本文のバイト数（reqwest は展開しないためワイヤ上の本文長と同じ。ヘッダ長は含まない）。
-    pub encoded_body_len: u64,
-    /// 取得開始直前の単調時計（秒）。
-    pub request_time: f64,
-    /// 取得開始直前の壁時計（UNIX 秒）。
-    pub wall_time: f64,
-    /// 取得完了直後の単調時計（秒）。
-    pub response_time: f64,
-}
-
-impl DocumentResponse {
-    /// `Content-Type` 生値を検査し、本文長などと合わせて組み立てる。`times` は
-    /// （取得開始の単調時計、取得開始の壁時計、取得完了の単調時計）。
-    fn new(
-        status: u16,
-        content_type: Option<&str>,
-        encoded_body_len: usize,
-        times: (f64, f64, f64),
-    ) -> Self {
-        let content_type = content_type
-            .filter(|c| c.len() <= MAX_CONTENT_TYPE_LEN && !c.chars().any(char::is_control))
-            .map(str::to_owned);
-        let mime_type = content_type
-            .as_deref()
-            .and_then(|c| c.split(';').next())
-            .map(|m| m.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        Self {
-            status,
-            content_type,
-            mime_type,
-            encoded_body_len: u64::try_from(encoded_body_len).unwrap_or(u64::MAX),
-            request_time: times.0,
-            wall_time: times.1,
-            response_time: times.2,
-        }
-    }
-}
-
-/// 壁時計の UNIX 秒（CDP `TimeSinceEpoch`）。時計が epoch 前なら 0。
-fn wall_clock_seconds() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
-}
-
-/// ページ JS 実行段の結果。テストと診断が通った経路を具体値で確認できるようにする（`REPAIR-4`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScriptStage {
-    /// 設定無効・`about:blank`・取得失敗・検証で弾いた遷移（アクターを呼んでいない）。
-    NotAttempted,
-    /// 最終 URL が `validate_url` を通らないため実行しなかった。
-    BaseUrlRejected,
-    /// アクターが実行しなかった。
-    Skipped(PageScriptSkipReason),
-    /// 実行した。`abort` は打ち切り理由の安定表記（打ち切りなしなら `None`）。
-    /// `dom_content_loaded` は core が記録した `DOMContentLoaded` の発火結果（#1322）。
-    Executed {
-        abort: Option<&'static str>,
-        dom_content_loaded: DomContentLoaded,
-    },
-    /// 実行できなかった。取得した HTML のまま確定する。
-    Failed(ScriptFailure),
-}
-
-/// 確定した文書で `DOMContentLoaded` が発火したか（`CDP-2`・`CDP-4`・Issue #1322）。
-///
-/// bool ではなく列挙にして将来の拡張（発火時刻の保持など）に備える（`REPAIR-4`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DomContentLoaded {
-    /// 発火した、または JS を実行しておらず文書が解析済みのため発火済みとみなせる。
-    Fired,
-    /// 打ち切り・記録なし・未知の結果のため、発火したと言えない（送らない。fail-closed）。
-    NotFired,
-}
-
-/// core の `DOMContentLoaded` 記録から [`DomContentLoaded`] を判定する純粋関数。
-/// `Dispatched` だけを `Fired` とし、`Aborted`・`NotFired`・記録なし・未知の腕は `NotFired`
-/// （`LifecycleOutcome` は `#[non_exhaustive]`。偽の値で埋めない。`SEC-2`）。
-fn dom_content_loaded_from(outcome: Option<&LifecycleOutcome>) -> DomContentLoaded {
-    match outcome {
-        Some(LifecycleOutcome::Dispatched) => DomContentLoaded::Fired,
-        _ => DomContentLoaded::NotFired,
-    }
-}
-
-impl ScriptStage {
-    /// この段の結果から見た `DOMContentLoaded` の扱い。`Executed` 以外はページスクリプトを
-    /// 実行していない（または結果を採用していない）ため、取得した HTML は解析済みで `Fired`。
-    pub(crate) fn dom_content_loaded(&self) -> DomContentLoaded {
-        match self {
-            ScriptStage::Executed {
-                dom_content_loaded, ..
-            } => *dom_content_loaded,
-            _ => DomContentLoaded::Fired,
-        }
-    }
-}
-
-/// [`ScriptStage::Failed`] の理由（入力由来の文字列を持たない）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScriptFailure {
-    Busy,
-    Cancelled,
-    ActorUnavailable(ActorFailureKind),
-    Run,
-    Unknown,
-}
-
-/// アクターの結果を「確定する HTML」と [`ScriptStage`] へ畳み込む。`Executed` 以外はすべて
-/// 取得したままの `original` で確定する（fail-closed。`#[non_exhaustive]` の未知の腕も同様）。
-fn settle(
-    original: &str,
-    result: Result<PageScriptOutcome, PageScriptError>,
-) -> (String, ScriptStage) {
-    let fallback = |stage| (original.to_owned(), stage);
-    match result {
-        Ok(PageScriptOutcome::Executed(out)) => {
-            let abort = out.abort().map(|a| a.kind().as_str());
-            // `into_html()` が out を消費するため、先に発火記録を読む。
-            let dom_content_loaded = dom_content_loaded_from(
-                out.lifecycle()
-                    .iter()
-                    .find(|r| r.event() == LifecycleEvent::DomContentLoaded)
-                    .map(|r| r.outcome()),
-            );
-            (
-                out.into_html(),
-                ScriptStage::Executed {
-                    abort,
-                    dom_content_loaded,
-                },
-            )
-        }
-        Ok(PageScriptOutcome::Skipped(reason)) => fallback(ScriptStage::Skipped(reason)),
-        Err(PageScriptError::Busy { .. }) => fallback(ScriptStage::Failed(ScriptFailure::Busy)),
-        Err(PageScriptError::Cancelled) => fallback(ScriptStage::Failed(ScriptFailure::Cancelled)),
-        Err(PageScriptError::ActorUnavailable { kind }) => {
-            fallback(ScriptStage::Failed(ScriptFailure::ActorUnavailable(kind)))
-        }
-        Err(PageScriptError::Run(_)) => fallback(ScriptStage::Failed(ScriptFailure::Run)),
-        Err(_) => fallback(ScriptStage::Failed(ScriptFailure::Unknown)),
-        #[allow(unreachable_patterns)]
-        Ok(_) => fallback(ScriptStage::Failed(ScriptFailure::Unknown)),
-    }
-}
-
-/// 最終 URL に対してページスクリプトを実行してよいか（アクターへ渡す前の再検証。`SEC-2`）。
-fn can_run_scripts(fetcher: &Fetcher, final_url: &str) -> bool {
-    fetcher.validate_url(final_url).is_ok()
-}
-
 /// 通常でない結果だけ stderr へ出す固定 1 行を作る。URL・HTML・例外メッセージは含めない。
 fn script_log_line(stage: &ScriptStage, generation: u64) -> Option<String> {
     let (status, abort) = match stage {
@@ -304,26 +136,6 @@ fn script_log_line(stage: &ScriptStage, generation: u64) -> Option<String> {
     })
 }
 
-/// commit に成功した遷移の確定 URL と、commit 直後の世代。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CommittedNavigation {
-    pub url: String,
-    pub generation: NavigationGeneration,
-    /// 確定の完了順を表す通し番号（[`CommitGate`] のロック内で採番）。共有状態へのミラーを
-    /// 遷移の完了順に一致させるために使う（`CDP-1`）。
-    pub seq: u64,
-    /// 今回確定した結果そのもの（`nav.latest()` の再読込で別遷移の結果を拾わないため）。
-    /// 確定直後に別の遷移が始まって無効化された場合は `None`。
-    pub result: Option<Arc<NavigationResult>>,
-}
-
-/// 結果確定の直列化と完了順の採番を行うゲート。確定は同期処理のため `await` を跨がない。
-pub(crate) type CommitGate = Mutex<u64>;
-
-pub(crate) fn lock_gate(gate: &CommitGate) -> std::sync::MutexGuard<'_, u64> {
-    gate.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// 取得エラーを CDP の `errorText`（固定文言）へ写像する閉じた表。
 ///
 /// `Error` は `#[non_exhaustive]` のためワイルドカード腕を持つ。入力由来の文字列は返さない。
@@ -338,13 +150,6 @@ pub(crate) fn fetch_error_text(err: &Error) -> &'static str {
         Error::InvalidInput { .. } => "net::ERR_INVALID_URL",
         _ => "net::ERR_FAILED",
     }
-}
-
-/// プロセス内の単調時計（秒）。`Page.loadEventFired` の `timestamp`（CDP `MonotonicTime`）に使う。
-/// 基点は初回呼び出し時で、システム時刻の変更に影響されない。
-fn monotonic_seconds() -> f64 {
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    BASE.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 /// 送る `Page.lifecycleEvent` の名前（`init`）。commit の時点でサーバーが確定できる。
@@ -625,13 +430,18 @@ fn state_error(_: StateError) -> CdpError {
     CdpError::SERVER_ERROR
 }
 
-/// 評価コンテキストへの世代通知の結果を、遷移の失敗文言へ畳む（`CDP-7`・TASK-44.6・#1217）。
+/// core の [`StaticNavFailure`] を、遷移の失敗の `errorText`（固定文言）へ写す閉じた表。入力を反映しない。
 ///
-/// 失敗は core の追跡 scope 数の上限（`TrackedScopes`）だけで、無視すると古い世代のコンテキストが
-/// 残る（`CDP-2`）ため fail-closed で遷移を失敗として扱う。文言は `fetch_error_text` と同じく固定表の
-/// 値で、入力を反映しない。`None` なら通知に成功。
-fn script_contexts_failure(result: Result<(), ScriptContextError>) -> Option<&'static str> {
-    result.err().map(|_| "net::ERR_INSUFFICIENT_RESOURCES")
+/// 評価コンテキストへの世代通知の失敗（`CDP-7`・TASK-44.6・#1217）は core の追跡 scope 数の上限（`TrackedScopes`）
+/// だけで、無視すると古い世代のコンテキストが残る（`CDP-2`）ため fail-closed で遷移を失敗として扱う。
+fn failure_text(failure: &StaticNavFailure) -> &'static str {
+    match failure {
+        StaticNavFailure::Fetch(e) => fetch_error_text(e),
+        StaticNavFailure::FinalUrlTooLong => "net::ERR_INVALID_URL",
+        StaticNavFailure::Superseded => "net::ERR_ABORTED",
+        StaticNavFailure::ScriptContexts(_) => "net::ERR_INSUFFICIENT_RESOURCES",
+        _ => "net::ERR_FAILED",
+    }
 }
 
 /// `url` へ遷移し、`nav` の直近結果を更新する。ハンドラ本体（`Page.navigate`）の中核で、
@@ -656,7 +466,8 @@ pub(crate) async fn navigate(
     .await
 }
 
-/// [`navigate`] の本体。結果の確定を `gate` のロック内で行い、完了順の通し番号を付ける。
+/// [`navigate`] の本体。取得・ページ JS の処理・確定は core の [`navigate_static`]（#1630）が行い、ここは結果を CDP の
+/// `loaderId`・`errorText`（[`failure_text`]）へ写し、ページ JS の診断行を stderr へ出す。
 pub(crate) async fn navigate_gated(
     fetcher: &Fetcher,
     nav: &NavigationState,
@@ -665,142 +476,30 @@ pub(crate) async fn navigate_gated(
     page_scripts: &PageScriptHandle,
     script_contexts: &ScriptContextHandle,
 ) -> Result<NavigateOutcome, CdpError> {
-    // 共有状態を変更する前に URL の形式・scheme を検証する。不正 URL や `file:` で
-    // 保存済みの URL / HTML を失わせない（`about:blank` は下で個別に扱う）。
-    if url != "about:blank"
-        && let Err(e) = fetcher.validate_url(url)
-    {
-        return Ok(NavigateOutcome {
-            loader_id: format!("{:x}", nav.current_generation().get()),
-            error_text: Some(fetch_error_text(&e)),
-            committed: None,
-            began: None,
-            script: ScriptStage::NotAttempted,
-            document: None,
-        });
-    }
-    // 世代の払い出しは `gate` のロック内で行う。呼び出し側（`PageNavigate::handle`）は世代確認から
-    // ターゲット表の更新・公開までを同じ `gate` のロック内で行うため、同一ターゲットの後続遷移の
-    // 開始と排他になり、確認後に追い越されて URL と HTML が食い違うことがない（`CDP-1`）。
-    let generation = {
-        let _guard = lock_gate(gate);
-        nav.begin_navigation()
-    }
+    let out = navigate_static(
+        fetcher,
+        nav,
+        url,
+        gate,
+        page_scripts,
+        script_contexts,
+        MAX_URL_LEN,
+    )
+    .await
     .map_err(state_error)?;
-    // 新しい遷移の開始と同時に、同じターゲットの古い世代の JS 実行・ページ内 fetch を打ち切る。
-    // `about:blank`・取得失敗・取得の遅延のどの経路でも古いページの JS を走らせ続けない（`JS-4`・`JS-6`）。
-    page_scripts.begin_generation(nav.scope(), generation);
-    let mut outcome = NavigateOutcome {
-        loader_id: format!("{:x}", generation.get()),
-        error_text: None,
-        committed: None,
-        began: Some(generation),
-        script: ScriptStage::NotAttempted,
-        document: None,
-    };
-    // 評価コンテキスト（`Runtime.evaluate` の世代別コンテキスト）も同じ世代で失効させる。失敗は取得の
-    // 失敗と同じ後処理（直近結果の無効化・URL を試行 URL へ）に乗せる。
-    if let Some(text) =
-        script_contexts_failure(script_contexts.begin_generation(nav.scope(), generation))
+    if let Some(g) = out.began
+        && let Some(line) = script_log_line(&out.script, g.get())
     {
-        outcome.error_text = Some(text);
-        return Ok(outcome);
+        eprintln!("{line}");
     }
-
-    if url == "about:blank" {
-        // clear_navigation は成功時に自身で世代を 1 つ進める。返す `loaderId` は進めた後の
-        // 世代（`current_generation`）に合わせ、次の遷移で番号が飛ばないようにする。
-        let mut seq = lock_gate(gate);
-        return match nav.clear_navigation(generation) {
-            Ok(()) => {
-                let advanced = nav.current_generation();
-                outcome.loader_id = format!("{:x}", generation.get().saturating_add(1));
-                *seq = seq.saturating_add(1);
-                outcome.committed = Some(CommittedNavigation {
-                    url: "about:blank".to_owned(),
-                    generation: advanced,
-                    seq: *seq,
-                    result: nav.latest(),
-                });
-                Ok(outcome)
-            }
-            Err(StateError::Superseded { .. }) => {
-                outcome.error_text = Some("net::ERR_ABORTED");
-                Ok(outcome)
-            }
-            Err(e) => Err(state_error(e)),
-        };
-    }
-
-    let request_time = monotonic_seconds();
-    let wall_time = wall_clock_seconds();
-    match fetcher.get(url).await {
-        Ok(resp) => {
-            let response_time = monotonic_seconds();
-            // 共有状態・ターゲット表を更新する前に確定 URL の長さを検証する。超過分を commit
-            // したうえでターゲット表だけ古いまま成功を返す不整合を作らない（`CDP-1`・`SEC-2`）。
-            if resp.final_url().len() > MAX_URL_LEN {
-                outcome.error_text = Some("net::ERR_INVALID_URL");
-                return Ok(outcome);
-            }
-            let final_url = resp.final_url().to_owned();
-            // 取得中に後続の遷移が始まっていれば、無効なページの JS を起動せず中断する。
-            if nav.current_generation() != generation {
-                outcome.error_text = Some("net::ERR_ABORTED");
-                return Ok(outcome);
-            }
-            let document = DocumentResponse::new(
-                resp.status(),
-                resp.content_type(),
-                resp.body().len(),
-                (request_time, wall_time, response_time),
-            );
-            let fetched = resp.body_text_lossy();
-            // ページ JS 実行段。アクターの待機中は `gate` を保持しない（他ターゲットを塞がない）。
-            // 確定の審判は従来どおり `commit_navigation`（追い越された場合は `Superseded`）。
-            let html = if !page_scripts.is_enabled() {
-                fetched
-            } else if !can_run_scripts(fetcher, &final_url) {
-                outcome.script = ScriptStage::BaseUrlRejected;
-                fetched
-            } else {
-                let original: Arc<str> = Arc::from(fetched);
-                let request = PageRunRequest::new(
-                    Arc::clone(&original),
-                    final_url.clone(),
-                    nav.scope(),
-                    generation,
-                );
-                let run = page_scripts.run_page_scripts(request).await;
-                let (html, stage) = settle(&original, run);
-                outcome.script = stage;
-                html
-            };
-            if let Some(line) = script_log_line(&outcome.script, generation.get()) {
-                eprintln!("{line}");
-            }
-            let result = NavigationResult::new(&final_url, html);
-            let mut seq = lock_gate(gate);
-            match nav.commit_navigation(generation, result) {
-                Ok(()) => {
-                    *seq = seq.saturating_add(1);
-                    outcome.committed = Some(CommittedNavigation {
-                        url: final_url,
-                        generation,
-                        seq: *seq,
-                        result: nav.latest(),
-                    });
-                    outcome.document = Some(document);
-                }
-                Err(StateError::Superseded { .. }) => {
-                    outcome.error_text = Some("net::ERR_ABORTED");
-                }
-                Err(e) => return Err(state_error(e)),
-            }
-        }
-        Err(e) => outcome.error_text = Some(fetch_error_text(&e)),
-    }
-    Ok(outcome)
+    Ok(NavigateOutcome {
+        loader_id: format!("{:x}", out.id_generation),
+        error_text: out.failure.as_ref().map(failure_text),
+        committed: out.committed,
+        began: out.began,
+        script: out.script,
+        document: out.document,
+    })
 }
 
 /// `Page.navigate` ハンドラ。`Fetcher`（接続プール）を所有し、起動時に 1 回だけ構築する。
@@ -1296,6 +995,10 @@ impl CommandHandler for PageNavigate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fandhe_browser_core::static_navigation::MAX_CONTENT_TYPE_LEN;
+    use fandhe_browser_core::{ActorFailureKind, PageScriptSkipReason, ScriptContextError};
+    use std::sync::OnceLock;
+    use std::time::Instant;
 
     /// 無効な評価コンテキストハンドル（future が借用を持ち越すテストのため `'static` で返す）。
     fn no_script_contexts() -> &'static ScriptContextHandle {
@@ -1782,16 +1485,21 @@ mod tests {
         );
     }
 
-    /// `TrackedScopes` 上限の通知失敗は固定文言の遷移失敗になり、成功は `None`（`CDP-7`・TASK-44.6）。
+    /// core の失敗の理由は固定文言へ写る。`TrackedScopes` 上限の通知失敗は遷移失敗になる（`CDP-7`・TASK-44.6）。
     #[test]
     fn cdp7_script_contexts_failure_maps_to_fixed_navigation_error() {
         use fandhe_browser_core::ScriptContextLimit;
-        assert_eq!(script_contexts_failure(Ok(())), None);
+        let contexts = StaticNavFailure::ScriptContexts(ScriptContextError::LimitExceeded {
+            limit: ScriptContextLimit::TrackedScopes { limit: 1024 },
+        });
+        assert_eq!(failure_text(&contexts), "net::ERR_INSUFFICIENT_RESOURCES");
         assert_eq!(
-            script_contexts_failure(Err(ScriptContextError::LimitExceeded {
-                limit: ScriptContextLimit::TrackedScopes { limit: 1024 },
-            })),
-            Some("net::ERR_INSUFFICIENT_RESOURCES")
+            failure_text(&StaticNavFailure::FinalUrlTooLong),
+            "net::ERR_INVALID_URL"
+        );
+        assert_eq!(
+            failure_text(&StaticNavFailure::Superseded),
+            "net::ERR_ABORTED"
         );
     }
 
@@ -1893,29 +1601,6 @@ mod tests {
             .filter_map(|e| e.params["name"].as_str())
             .collect();
         assert_eq!(names, ["init", "load"]);
-    }
-
-    /// core の発火記録から `DomContentLoaded` を判定する（`Dispatched` だけが `Fired`。#1322 AC3）。
-    #[test]
-    fn cdp2_dom_content_loaded_from_outcome() {
-        use fandhe_browser_core::AbortKind;
-        assert_eq!(
-            dom_content_loaded_from(Some(&LifecycleOutcome::Dispatched)),
-            DomContentLoaded::Fired
-        );
-        assert_eq!(
-            dom_content_loaded_from(Some(&LifecycleOutcome::Aborted {
-                kind: AbortKind::ResourceLimit
-            })),
-            DomContentLoaded::NotFired
-        );
-        assert_eq!(
-            dom_content_loaded_from(Some(&LifecycleOutcome::NotFired {
-                kind: AbortKind::ResourceLimit
-            })),
-            DomContentLoaded::NotFired
-        );
-        assert_eq!(dom_content_loaded_from(None), DomContentLoaded::NotFired);
     }
 
     /// `Executed` 以外の段は解析済みとして `Fired`、`Executed` は記録の値をそのまま返す（#1322）。
@@ -2044,55 +1729,6 @@ mod tests {
         assert_eq!(out.error_text, None);
         assert_eq!(nav.latest().unwrap().html(), SCRIPT_PAGE);
         assert_eq!(handle.stats().worker_spawns(), 0);
-    }
-
-    /// `JS-4`: `Executed` 以外の結果はすべて取得した HTML で確定する。
-    #[test]
-    fn js4_settle_falls_back_to_original_html() {
-        let cases = [
-            (
-                Ok(PageScriptOutcome::Skipped(
-                    PageScriptSkipReason::NoScriptElement,
-                )),
-                ScriptStage::Skipped(PageScriptSkipReason::NoScriptElement),
-            ),
-            (
-                Err(PageScriptError::Busy { capacity: 1 }),
-                ScriptStage::Failed(ScriptFailure::Busy),
-            ),
-            (
-                Err(PageScriptError::Cancelled),
-                ScriptStage::Failed(ScriptFailure::Cancelled),
-            ),
-            (
-                Err(PageScriptError::ActorUnavailable {
-                    kind: ActorFailureKind::Terminated,
-                }),
-                ScriptStage::Failed(ScriptFailure::ActorUnavailable(
-                    ActorFailureKind::Terminated,
-                )),
-            ),
-            (
-                Err(PageScriptError::Run(Error::InvalidInput {
-                    message: "x".to_owned(),
-                })),
-                ScriptStage::Failed(ScriptFailure::Run),
-            ),
-        ];
-        for (result, expected) in cases {
-            let (html, stage) = settle("orig", result);
-            assert_eq!(html, "orig");
-            assert_eq!(stage, expected);
-        }
-    }
-
-    /// `SEC-2`: 実行可否は `validate_url`。`file:` と内部アドレスは不可、公開ホストの https は可。
-    #[test]
-    fn sec2_can_run_scripts_follows_url_validation() {
-        let f = Fetcher::new(FetchOptions::default()).unwrap();
-        assert!(!can_run_scripts(&f, "file:///etc/passwd"));
-        assert!(!can_run_scripts(&f, "http://127.0.0.1/"));
-        assert!(can_run_scripts(&f, "https://example.com/"));
     }
 
     /// `JS-6`: ログ行は固定文言とラベル・数値のみ。通常の結果では出さない。
