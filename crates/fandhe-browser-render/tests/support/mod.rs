@@ -199,6 +199,12 @@ pub fn fake_host() -> ! {
     {
         caps.retain(|c| c != "set_viewport");
     }
+    // `no-full-page` は全ページ撮影を載せない旧ホストを装う（RENDER-9・TASK-134）。
+    if scenario == "no-full-page"
+        && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
+    {
+        caps.retain(|c| c != "screenshot.full_page");
+    }
     // 操作モード（`--stdio --interactive`。TASK-123）。`int-no-caps` は版の古いホストを装い、載せない。
     let interactive = std::env::args().any(|a| a == "--interactive");
     if interactive && scenario != "int-no-caps" {

@@ -160,6 +160,20 @@ fn finite_number(map: &HashMap<String, JSValue>, key: &str) -> Result<f64, Layou
     }
 }
 
+/// 全ページ撮影で描画先を伸ばす高さ（CSS px）を返す読み取り専用の式（`RENDER-9`・TASK-134・MS-12）。
+/// 文書の高さは `documentElement` と `body` の `scrollHeight` の大きい方。ページが getter を上書きすると偽れるが、
+/// 値は [`parse_page_height`] と `screenshot::full_page_size` が上限で検査する（偽っても上限を越えて確保させない）。
+pub(crate) const PAGE_HEIGHT_SCRIPT: &str = "(function(){var d=document.documentElement,b=document.body;\
+return Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0);})()";
+
+/// [`PAGE_HEIGHT_SCRIPT`] の結果を解釈する。有限で 0 以上の数だけを通す。
+pub(crate) fn parse_page_height(value: JSValue) -> Result<f64, LayoutError> {
+    match value {
+        JSValue::Number(n) if n.is_finite() && n >= 0.0 => Ok(n),
+        _ => Err(LayoutError::MalformedResult),
+    }
+}
+
 /// 境界ボックスの結果を厳密に解釈する。width・height は 0 以上、`-0.0` は `0.0` に正規化する。
 pub(crate) fn parse_bounding_box(value: JSValue) -> Result<BoundingBoxResult, LayoutError> {
     let JSValue::Object(map) = value else {
@@ -402,6 +416,27 @@ mod tests {
             parse_bounding_box(obj(&[("error", s("invalid_selector"))])).err(),
             Some(LayoutError::InvalidSelector)
         );
+    }
+
+    /// RENDER-9・TASK-134: 文書の高さは有限で 0 以上の数だけを通す。
+    #[test]
+    fn render9_parse_page_height_accepts_only_finite_non_negative_numbers() {
+        assert_eq!(parse_page_height(n(3000.0)), Ok(3000.0));
+        assert_eq!(parse_page_height(n(0.0)), Ok(0.0));
+        for v in [
+            n(-1.0),
+            n(f64::NAN),
+            n(f64::INFINITY),
+            s("3000"),
+            JSValue::Null,
+            obj(&[]),
+        ] {
+            assert_eq!(
+                parse_page_height(v.clone()),
+                Err(LayoutError::MalformedResult),
+                "{v:?}"
+            );
+        }
     }
 
     /// RENDER-3（TASK-38.5・#234）: 不正な結果は MalformedResult で拒否する。

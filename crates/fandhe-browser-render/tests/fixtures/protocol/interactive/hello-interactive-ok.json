@@ -21,7 +21,8 @@
         "shutdown",
         "dom_snapshot",
         "act",
-        "wait"
+        "wait",
+        "screenshot.full_page"
       ],
       "limits": {
         "request_frame_bytes": 65536,

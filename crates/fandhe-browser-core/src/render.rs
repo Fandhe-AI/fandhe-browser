@@ -702,7 +702,7 @@ pub enum RenderError {
     InteractiveUnavailable,
     /// 現在の URL が http / https でない（`RENDER-10`・`RENDER-11` の `invalid_state`）。
     InvalidState,
-    /// 上限を超えた（切り詰めない。`RENDER-11` の `too_large`）。
+    /// 上限を超えた（切り詰めない。`RENDER-11` の `too_large`、全ページの撮影の大きさ。`RENDER-9`）。
     TooLarge,
     /// 操作モードのページが、求められた大きさと違う大きさで描かれている。ページを読み込み直すと新しい大きさになる
     /// （`RENDER-8`・TASK-133。[`Renderer::set_viewport`]）。

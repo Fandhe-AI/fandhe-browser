@@ -152,7 +152,8 @@ fn hello_then_unsupported_then_shutdown() {
             "visibility",
             "bounding_box",
             "set_viewport",
-            "shutdown"
+            "shutdown",
+            "screenshot.full_page"
         ])
     );
 
@@ -407,10 +408,13 @@ fn screenshot_returns_decodable_png_after_load() {
         "bottom {bottom:?}"
     );
 
+    // 文書の高さ（800px）がビューポートと同じページの全ページは、同じ大きさ（RENDER-9）。
     h.send(r#"{"v":1,"id":3,"method":"screenshot","params":{"full_page":true}}"#);
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     assert_eq!(
-        h.recv(),
-        r#"{"v":1,"id":3,"error":{"kind":"unsupported","message":"Method is not supported."}}"#
+        (&r["result"]["width"], &r["result"]["height"]),
+        (&serde_json::json!(1280), &serde_json::json!(800)),
+        "{r}"
     );
 
     h.send(&load_req(
@@ -514,6 +518,74 @@ fn render8_set_viewport_resizes_rendering_and_layout() {
 
     assert_eq!(rpc.call("shutdown", json!({}))["result"], json!({}));
     let (code, _, stderr) = rpc.0.finish();
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+/// 高さをクエリ（`?3000`）で決める縦長のページ（赤・下端 10px は青）と、`100vh` の箱 `#vh`。
+const TALL_BODY: &str = "<html><head><title>tall</title></head><body style=\"margin:0\">\
+<div id=\"tall\" style=\"background:#f00;border-bottom:10px solid #00f\"></div>\
+<div id=\"vh\" style=\"position:absolute;top:0;width:10px;height:100vh\"></div>\
+<script>document.getElementById(\"tall\").style.height = (Number(location.search.slice(1)) - 10) + \"px\";</script>\
+</body></html>";
+
+/// RENDER-9・TASK-134・MS-12: 全ページは幅をビューポートのまま、高さを文書の高さまで伸ばして撮り、後の要求は元の
+/// 大きさを見る（`100vh` の箱・ビューポートの撮影）。上限（高さ 16384）ちょうどは撮れ、超える文書は切り詰めず `too_large` で、
+/// 描画先を伸ばさない（続くビューポートの撮影がそのまま撮れる）。
+#[test]
+fn render9_full_page_extends_height_and_restores() {
+    use serde_json::{Value, json};
+    let (port, srv, stop) = serve_http_with(TALL_BODY, false);
+    let mut host = spawn(&["--stdio"]);
+    let _hello = host.recv();
+    let mut id = 0;
+    let mut call = |method: &str, params: Value| -> Value {
+        id += 1;
+        host.send(&json!({"v": 1, "id": id, "method": method, "params": params}).to_string());
+        serde_json::from_str(&host.recv()).unwrap()
+    };
+    let load =
+        |h: u32| json!({"url": format!("http://127.0.0.1:{port}/tall?{h}"), "timeout_ms": 20_000});
+    let size = |r: &Value| (r["result"]["width"].clone(), r["result"]["height"].clone());
+
+    assert!(call("load", load(3000))["result"].is_object());
+    let r = call("screenshot", json!({"full_page": true}));
+    assert_eq!(size(&r), (json!(1280), json!(3000)), "{r}");
+    let png = decode_b64(r["result"]["data_base64"].as_str().expect("data_base64"));
+    let img = image::load_from_memory(&png).expect("png").to_rgba8();
+    let top = img.get_pixel(640, 100).0;
+    let bottom = img.get_pixel(640, 2995).0;
+    assert!(top[0] > 200 && top[1] < 60 && top[2] < 60, "top {top:?}");
+    assert!(
+        bottom[2] > 200 && bottom[0] < 60 && bottom[1] < 60,
+        "bottom {bottom:?}"
+    );
+    let r = call("bounding_box", json!({"selector": "#vh"}));
+    assert_eq!(r["result"]["height"], json!(800.0), "{r}");
+    let r = call("screenshot", json!({}));
+    assert_eq!(size(&r), (json!(1280), json!(800)), "{r}");
+
+    // 上限ちょうど（高さ 16384）も描画先を伸ばして撮れる（寸法だけでなく最下行の画素まで見る）。
+    assert!(call("load", load(16_384))["result"].is_object());
+    let r = call("screenshot", json!({"full_page": true}));
+    assert_eq!(size(&r), (json!(1280), json!(16_384)), "{r}");
+    let png = decode_b64(r["result"]["data_base64"].as_str().expect("data_base64"));
+    let img = image::load_from_memory(&png).expect("png").to_rgba8();
+    let bottom = img.get_pixel(640, 16_383).0;
+    assert!(
+        bottom[2] > 200 && bottom[0] < 60 && bottom[1] < 60,
+        "bottom {bottom:?}"
+    );
+
+    assert!(call("load", load(20_000))["result"].is_object());
+    let r = call("screenshot", json!({"full_page": true}));
+    assert_eq!(r["error"]["kind"], "too_large", "{r}");
+    let r = call("screenshot", json!({}));
+    assert_eq!(size(&r), (json!(1280), json!(800)), "{r}");
+
+    assert_eq!(call("shutdown", json!({}))["result"], json!({}));
+    let (code, _, stderr) = host.finish();
     assert_eq!(code, Some(0), "stderr: {stderr}");
     let _ = stop.send(());
     let _ = srv.join();
@@ -2612,7 +2684,8 @@ fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
             "set_viewport",
             "shutdown",
             "dom_snapshot",
-            "act"
+            "act",
+            "screenshot.full_page"
         ]
         .into_iter()
         .collect(),

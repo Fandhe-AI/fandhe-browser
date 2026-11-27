@@ -275,10 +275,18 @@ pub(crate) struct BoundingBoxResult {
     pub height: f64,
 }
 
+/// 撮影の拡張: ページ全体（`screenshot` の `full_page: true`。`RENDER-9`・TASK-134・MS-12）。`hello.capabilities` の
+/// メソッド名の後に載せる（`<method>.<feature>` の形で、メソッド名とは重ならない）。載せないホストへ本体は送らない。
+pub(crate) const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
+
 /// 実処理の差し替え点。サーバーは検証済みの params だけを渡す。
 pub(crate) trait Handler {
     /// 実装済みのメソッド（`hello.capabilities` の元。`shutdown` はサーバーが常に足す）。
     fn capabilities(&self) -> &'static [Method];
+    /// 実装済みのメソッドの拡張（[`SCREENSHOT_FULL_PAGE`] など。`hello.capabilities` のメソッド名の後に載る）。既定はなし。
+    fn features(&self) -> &'static [&'static str] {
+        &[]
+    }
     fn load(&mut self, p: &LoadParams) -> Result<LoadResult, HandlerError>;
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError>;
     fn visibility(&mut self, p: &SelectorParams) -> Result<VisibilityResult, HandlerError>;
@@ -442,8 +450,8 @@ fn io_outcome(e: FrameError) -> ServeOutcome {
     }
 }
 
-fn hello_message(caps: &[Method]) -> Value {
-    let mut msg = hello_base(caps);
+fn hello_message(caps: &[Method], features: &[&str]) -> Value {
+    let mut msg = hello_base(caps, features);
     // 操作モードの上限は、そのメソッドを載せるホストだけが申告する（設計 §14.1・§14.6）。
     if caps.contains(&Method::DomSnapshot)
         && let Some(limits) = msg
@@ -481,13 +489,14 @@ fn hello_message(caps: &[Method]) -> Value {
     msg
 }
 
-fn hello_base(caps: &[Method]) -> Value {
+fn hello_base(caps: &[Method], features: &[&str]) -> Value {
     let mut capabilities: Vec<&str> = caps
         .iter()
         .filter(|m| **m != Method::Shutdown)
         .map(|m| m.as_str())
         .collect();
     capabilities.push(Method::Shutdown.as_str());
+    capabilities.extend_from_slice(features);
     json!({
         "v": 1,
         "event": "hello",
@@ -612,7 +621,7 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
     log: &mut impl Write,
 ) -> ServeOutcome {
     log_line(log, format_args!("host started"));
-    let hello = match serde_json::to_vec(&hello_message(h.capabilities())) {
+    let hello = match serde_json::to_vec(&hello_message(h.capabilities(), h.features())) {
         Ok(b) => b,
         Err(_) => return ServeOutcome::ProtocolViolation("hello encoding failed"),
     };

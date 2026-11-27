@@ -130,7 +130,7 @@ use crate::egress_proxy::{
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, LoadParams, LoadResult, MAX_LOAD_TIMEOUT_MS,
     MAX_SELECTOR_BYTES, MAX_URL_BYTES, Method, MethodResult, PROTOCOL_VERSION, ProtocolError,
-    Request, RequestId, ViewportParams,
+    Request, RequestId, SCREENSHOT_FULL_PAGE, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -247,7 +247,8 @@ pub enum HostProcessError {
     /// 自動で読み直さない（`AISNAP-21`・TASK-121 の確定条件 3）。新しい `load` まで続く。
     SessionLost,
     /// ホストが `hello` の `capabilities` に載せないメソッド、または `wait` を、操作モードのページへ送ろうとした（送らない。
-    /// ホストは保つ。TASK-129・MS-11・#1653）。
+    /// ホストは保つ。TASK-129・MS-11・#1653）。静的・操作モードとも、`screenshot.full_page` を載せないホストへの
+    /// 全ページの撮影も同じ（RENDER-9・TASK-134）。
     MethodUnsupported,
     /// 操作モードのページがある間に、違う描画の大きさで要求した（送らない。ホストもページも保つ。RENDER-8・TASK-133）。
     ViewportMismatch,
@@ -341,13 +342,13 @@ pub struct HostTimeouts {
     pub load_default: Duration,
     /// `load` の上限（60 s。[`MAX_LOAD_TIMEOUT_MS`] を超えない）。
     pub load_max: Duration,
-    /// `screenshot`（20 s）。
+    /// `screenshot`（20 s。ホストの期限と同じで、符号化の分 `load_grace` を上乗せして待つ）。
     pub screenshot: Duration,
     /// `visibility`・`bounding_box`（5 s）。
     pub element_query: Duration,
     /// `shutdown` の猶予（3 s。超えたら kill）。
     pub shutdown_grace: Duration,
-    /// `load` でホスト自身の `timeout` 応答が先に届くための上乗せ（暫定 2 s）。
+    /// `load`・`screenshot` でホスト自身の応答が先に届くための上乗せ（暫定 2 s）。
     pub load_grace: Duration,
     /// `dom_snapshot`（30 s。設計 §14.6）。
     pub dom_snapshot: Duration,
@@ -895,7 +896,7 @@ impl HostProcess {
                 return Err(HostProcessError::SessionLost);
             }
             // `hello` に載せない描画要求は送らない（`call_interactive` と同じ検査。TASK-129・MS-11）。
-            if !self.advertises(request.method()) {
+            if !self.advertises(request.method()) || !self.advertises_features(&request) {
                 return Err(HostProcessError::MethodUnsupported);
             }
             let (wait, phase) = self.wait_for(&request);
@@ -911,6 +912,10 @@ impl HostProcess {
             self.stop();
         }
         self.ensure_running()?;
+        // 拡張を載せない旧ホストへは送らない（読み直す前に断る。RENDER-9・TASK-134）。
+        if !self.advertises_features(&request) {
+            return Err(HostProcessError::MethodUnsupported);
+        }
         if needs_reload(
             self.loaded.as_ref(),
             page.url(),
@@ -931,8 +936,20 @@ impl HostProcess {
     /// ホストが `hello` の `capabilities` に `method` を載せているか（操作モードで送る前の検査。`call_interactive`・
     /// `call_on_page` が共有する。TASK-129・MS-11）。
     fn advertises(&self, method: Method) -> bool {
+        self.advertises_name(method.as_str())
+    }
+
+    fn advertises_name(&self, name: &str) -> bool {
         self.hello()
-            .is_some_and(|h| h.capabilities.iter().any(|c| c == method.as_str()))
+            .is_some_and(|h| h.capabilities.iter().any(|c| c == name))
+    }
+
+    /// 要求の使う拡張（全ページの撮影は [`SCREENSHOT_FULL_PAGE`]）をホストが `hello` に載せているか（RENDER-9・TASK-134）。
+    fn advertises_features(&self, request: &Request) -> bool {
+        match request {
+            Request::Screenshot(p) if p.full_page() => self.advertises_name(SCREENSHOT_FULL_PAGE),
+            _ => true,
+        }
     }
 
     /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・MS-10・設計 §14）。`wait` は送らずに
@@ -969,7 +986,8 @@ impl HostProcess {
         }
         // `wait` と `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、
         // 未対応と引数の誤りを分ける（TASK-129・MS-11・#1653）。
-        if method == Method::Wait || !self.advertises(method) {
+        if method == Method::Wait || !self.advertises(method) || !self.advertises_features(&request)
+        {
             return Err(HostProcessError::MethodUnsupported);
         }
         let (wait, phase) = self.wait_for(&request);
@@ -1073,7 +1091,11 @@ impl HostProcess {
     fn wait_for(&self, request: &Request) -> (Duration, TimeoutPhase) {
         let t = &self.config.timeouts;
         match request {
-            Request::Screenshot(_) => (t.screenshot, TimeoutPhase::Screenshot),
+            // ホストの撮影の期限（20 s）の後の PNG の符号化を待つ（全ページは大きくなる。RENDER-9）。
+            Request::Screenshot(_) => (
+                t.screenshot.saturating_add(t.load_grace),
+                TimeoutPhase::Screenshot,
+            ),
             Request::Load(p) => (
                 Duration::from_millis(u64::from(t.load_timeout_ms(p.timeout_ms())))
                     .saturating_add(t.load_grace),
@@ -1740,7 +1762,7 @@ fn response_page_matches(request: &Request, result: &MethodResult) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::VisibilityParams;
+    use crate::protocol::{ScreenshotParams, VisibilityParams};
 
     /// 止めるまで動き続ける子（このテストバイナリの、待ち続けるテストを起こす。3 OS で動く）。
     fn running_child() -> Arc<Mutex<Child>> {
@@ -2145,6 +2167,18 @@ mod tests {
         assert_eq!(
             h.wait_for(&Request::SetViewport(v)),
             (Duration::from_secs(7), TimeoutPhase::ElementQuery)
+        );
+    }
+
+    /// RENDER-9・TASK-134: 撮影はホストの期限（20 s）の後の符号化の分だけ長く待つ。
+    #[test]
+    fn render9_screenshot_deadline_exceeds_host() {
+        let exe = std::env::current_exe().unwrap();
+        let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
+        let h = HostProcess::new(HostProcessConfig::new(bin));
+        assert_eq!(
+            h.wait_for(&Request::Screenshot(ScreenshotParams::new(true))),
+            (Duration::from_secs(22), TimeoutPhase::Screenshot)
         );
     }
 

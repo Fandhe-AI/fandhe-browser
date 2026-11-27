@@ -17,7 +17,7 @@ use fandhe_browser_render::codec::{
 };
 use fandhe_browser_render::protocol::{
     BoundingBoxParams, HostErrorKind, ImageFormat, LoadParams, Method, MethodResult, ProtocolError,
-    Request, RequestId, ScreenshotParams, ViewportParams, VisibilityParams,
+    Request, RequestId, SCREENSHOT_FULL_PAGE, ScreenshotParams, ViewportParams, VisibilityParams,
 };
 use serde_json::Value;
 
@@ -67,7 +67,8 @@ fn render3_hello_fixtures() {
     assert_eq!(hello.limits.request_frame_bytes, 65536);
     assert_eq!(hello.limits.screenshot_frame_bytes, 25_165_824);
     assert_eq!(hello.limits.max_in_flight, 1);
-    assert_eq!(hello.capabilities.len(), 6);
+    assert_eq!(hello.capabilities.len(), 7);
+    assert!(hello.capabilities.iter().any(|c| c == SCREENSHOT_FULL_PAGE));
 
     let (_, unknown, _) = fixture("hello-unknown-field");
     assert!(decode_hello(&unknown).is_ok());

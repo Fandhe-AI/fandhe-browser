@@ -607,11 +607,12 @@ fn render3_real_host_roundtrip() {
         "bottom {bottom:?}"
     );
 
-    // 未対応の full_page は成功を装わない（ホストの `unsupported` は `Unsupported`。TASK-127）。
-    let e = r
+    // 全ページ（RENDER-9・TASK-134）: 文書の高さ（800px）がビューポートと同じなので同じ大きさで撮れる。
+    // 伸ばして撮る経路はホスト側の `render9_full_page_extends_height_and_restores` が見る。
+    let full = r
         .capture_screenshot(&ScreenshotOptions::new().with_full_page(true))
-        .expect_err("full_page");
-    assert_eq!(variant(&e), "Unsupported");
+        .expect("full_page");
+    assert_eq!((full.width, full.height), (1280, 800));
 
     r.load(&PageRef::new(srv.url("/vis"))).expect("load vis");
     for (s, expected) in [
@@ -735,6 +736,7 @@ fn render3_real_host_process_layer() {
             "bounding_box",
             "load",
             "screenshot",
+            "screenshot.full_page",
             "set_viewport",
             "shutdown",
             "visibility"

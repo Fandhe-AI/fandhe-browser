@@ -20,7 +20,8 @@
         "set_viewport",
         "shutdown",
         "dom_snapshot",
-        "act"
+        "act",
+        "screenshot.full_page"
       ],
       "limits": {
         "request_frame_bytes": 65536,
