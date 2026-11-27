@@ -167,7 +167,7 @@ Puppeteer が接続段階で送る `Target.setAutoAttach` の `filter` の扱い
   - 案 (c)「非対応のまま」: Puppeteer で `CDP-4` を満たせない
 - **着手順**: #1321 配下の Playwright 側の不足（例: DOMContentLoaded の lifecycleEvent〔#1322。`Page.navigate` が確定時に送出するようになった。`playwright-compat.md` の該当節〕）を先に直し、その後に案 (a) に着手する。Playwright で `CDP-4` の成功率を上げる方が効果が大きく、手間も小さいため
 - **案 (a) の実装時の確認事項**: tab ターゲットを `Target.getTargets`・`Target.targetCreated` 等に出すことで、Playwright の接続・`newPage` が後退しないことを `harness/playwright-connect`・`harness/endpoint-swap` で確かめる
-- **測定条件の前提**: Puppeteer は `defaultViewport: null` 以外では `Emulation.setDeviceMetricsOverride` で止まる。これは画面の識別面にあたり `SEC-2` で実装しないため、Puppeteer の測定は `defaultViewport: null` を前提とする
+- **測定条件の前提**: Puppeteer は `defaultViewport: null` 以外では `Emulation.setDeviceMetricsOverride` で止まる。これは画面の識別面にあたり `SEC-2` で実装しないため、Puppeteer の測定は `defaultViewport: null` を前提とする（当時。#1623 で既定の 2 組に限って受理し、前提を外した。「測定条件」）
 - **実装状況**: 実装済み（#1334）。tab 擬似ターゲット・root と tab のセッションの `Target.setAutoAttach` の `filter`・`Target.setDiscoverTargets` の `filter:[{}]` への tab 通知を実装した。#1334 の時点では、`puppeteer-core@25.12.0` を一時導入して 1 回だけ手動実測し、`connect` は ok、`newPage` は `Page.addScriptToEvaluateOnNewDocument` で失敗した（履歴。その後 #1340 ほかで解消）。`userGesture` は #1357 で受理済み。最新の実測は Issue #1358 の再実測（2026-10-31・`633e0100`。5 段階すべて ok。3 回実行）で、「到達段階のまとめ」を参照（Issue #1349 の実測では `selector` が `userGesture` で停止していた）。Playwright 側は Rust の結合テスト（`playwright_flow` 等）が後退していないことを確認した範囲で、実 Playwright での再測定は未実施。詳細は次節
 
 ## tab 擬似ターゲットと `filter`
@@ -220,8 +220,9 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
 
 ### 測定条件
 
-`harness/puppeteer-connect/stages.mjs` は `puppeteer.connect` に `defaultViewport: null` を渡す（既定だと `newPage` が `Emulation.setDeviceMetricsOverride` を送るが、
-画面の識別面を変える実装はしない。`SEC-2`）。実機の測定は `puppeteer-core` の一時導入（`mktemp -d`・`--no-save --ignore-scripts`・版は `scripts/versions.sh`）による手動で、
+`harness/puppeteer-connect/stages.mjs` は `puppeteer.connect` に `defaultViewport` を渡さない（既定の 800x600）。
+`newPage` が送る `Emulation.setDeviceMetricsOverride`・`setTouchEmulationEnabled` は既定の値だけを受理する
+（#1623・TASK-133・`RENDER-8`・`SEC-2`。[決定記録](../decisions/2026-11-25-device-metrics-exception.md)。#1334 から #1623 までは `defaultViewport: null` で測った）。実機の測定は `puppeteer-core` の一時導入（`mktemp -d`・`--no-save --ignore-scripts`・版は `scripts/versions.sh`）による手動で、
 リポジトリには `package.json`・lockfile・`node_modules` を残さない。
 
 ## main world 評価と段階 2（#1350）の判断材料

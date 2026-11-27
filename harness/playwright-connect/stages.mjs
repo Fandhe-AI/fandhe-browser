@@ -6,8 +6,9 @@
 // goto・セレクタ取得は TASK-44.3（#478）。セレクタ段階は FIXTURE_EXPECT（テキスト・属性の具体値）と
 // 比較し、不一致は SelectorMismatch の段階失敗で表す（結果行のスキーマは変えない）。UA・フィンガープリントを変える
 // オプションは渡さない（SEC-2）。Playwright 既定オプションは Browser.setDownloadBehavior 等で
-// 失敗するため noDefaults / acceptDownloads:false / viewport:null を指定する
-// （harness/playwright-trace/README.md）。
+// 失敗するため noDefaults / acceptDownloads:false を指定する（harness/playwright-trace/README.md）。
+// ビューポートは既定（1280x720）のまま。newPage が送る Emulation.setDeviceMetricsOverride は既定の値だけ受理される
+// （#1623・TASK-133・RENDER-8。docs/decisions/2026-11-25-device-metrics-exception.md）。
 // goto 段階は waitUntil: "domcontentloaded" で遷移し、続けて waitForLoadState("load") を待つ。
 // DOMContentLoaded の lifecycleEvent を cdp が送ること（#1322・CDP-2・CDP-4）の実クライアントでの確認。
 
@@ -71,7 +72,7 @@ export async function runStages({
       browser = await chromium.connectOverCDP(endpoint, { noDefaults: true, timeout: stageTimeoutMs });
     },
     async () => {
-      context = await browser.newContext({ acceptDownloads: false, viewport: null });
+      context = await browser.newContext({ acceptDownloads: false });
     },
     async () => {
       page = await context.newPage();

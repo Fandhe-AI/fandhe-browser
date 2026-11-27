@@ -486,8 +486,9 @@ id 7・11・13・15・16・17・18。
 | `Emulation.setFocusEmulationEnabled` | 生存セッションの `sessionId` 付き・`params` が `{"enabled": true}`（Playwright 既定値）のみ。`{}` を返し、受理した印を保持する（冪等）。止めたターゲットでも受理する | `sessionId` なし・`enabled` 以外のキー・`enabled:false` は `-32602 unsupported params`、`enabled` が無い・bool でない・未知／閉じたセッションは `-32602 invalid params` |
 | `Emulation.setEmulatedMedia` | 生存セッションの `sessionId` 付き。`media` は `""` のみ、`features` は Playwright 既定の 4 件（`prefers-color-scheme:light`・`prefers-reduced-motion:no-preference`・`forced-colors:none`・`prefers-contrast:no-preference`）をちょうど 1 回ずつ（順不同）。`{}` を返し、既定値を受理した印を保持する | 既定値以外の値・未知の feature 名・重複・欠落・5 件以上・要素の余分なキー・`media` か `features` の欠落・未知のキーは `-32602 unsupported params`、型の不正・未知／閉じたセッションは `-32602 invalid params`（いずれも状態は変えない） |
 
-- `Emulation.setDeviceMetricsOverride` は `viewport: null` で送られなくなったため**実装しない**（`-32601` のまま。`cdp6_builtin_other_methods_remain_unimplemented`
-  と `cdp6_identity_and_screen_emulation_remain_method_not_implemented` で固定する）。`Emulation.setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride`
+- `Emulation.setDeviceMetricsOverride` は `viewport: null` で送られなくなったため**実装しない**（`-32601` のまま）とした（当時）。
+  #1623（TASK-133・`RENDER-8`）で、既定のビューポートで送られる 2 組に限って受理し、描画層が無ければ `-32601` のままにした
+  （[決定記録](../decisions/2026-11-25-device-metrics-exception.md)・`render8_device_metrics_accepts_client_defaults_only`）。`Emulation.setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride`
   も `-32601` のまま（`SEC-2`・`CDP-6`）。
 - 保持値は `target.rs` の `Tables.emulation`（セッションごとの小さな構造体）に置く（Issue 記載の `conn_state.rs` から外れる。理由は段階 3a と同じ。
   セッション削除と同じロックで消え、件数は `MAX_SESSIONS` 以下）。消える経路は `detach`・`close_target`・`dispose_browser_context` の 3 つ。

@@ -31,9 +31,12 @@
 //! `Target.setDiscoverTargets` の `filter:[{}]`（tab も通知）に対応する。受理しない `filter` の形は `-32602` のまま（`CDP-6`）。
 //! 43.3m（#1041）で `Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia` を足す。Playwright 既定値（`enabled:true`、
 //! `media:""` と既定 4 feature）だけを受理して検証済みの値をセッション状態に保持し、どの API からも読まない（観測できる
-//! 効果は無い。`REPAIR-3`）。`setDeviceMetricsOverride`・`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` は
-//! `-32601` のまま（`SEC-2`・`CDP-6`）。接続スコープの状態と寿命は [`crate::conn_state`]。方針は `docs/design/playwright-compat.md`。
+//! 効果は無い。`REPAIR-3`）。`setUserAgentOverride`・`setLocaleOverride`・`setTimezoneOverride` は
+//! `-32601` のまま（`SEC-2`・`CDP-6`）。#1623（TASK-133・`RENDER-8`）で `Emulation.setDeviceMetricsOverride`（Playwright・Puppeteer の既定の 2 組だけ）・
+//! `clearDeviceMetricsOverride`（1280x800 へ戻す）・`setTouchEmulationEnabled`（`enabled:false` だけ。何もしない）を足す。
+//! 大きさは描画層（Servo ホスト）へ渡し、ホストが無ければ `-32601`（決定記録 `docs/decisions/2026-11-25-device-metrics-exception.md`）。接続スコープの状態と寿命は [`crate::conn_state`]。方針は `docs/design/playwright-compat.md`。
 
+use fandhe_browser_core::render::RenderError;
 use serde_json::{Value, json};
 
 use crate::conn_state::{
@@ -1165,6 +1168,114 @@ impl CommandHandler for EmulationSetEmulatedMedia {
         })
     }
 }
+
+/// `Emulation.setDeviceMetricsOverride` で受ける引数（決定記録 `docs/decisions/2026-11-25-device-metrics-exception.md`。
+/// Playwright 1.63.0 と Puppeteer 25.12.0 が既定のビューポートの `newPage` で送る 2 つ。`RENDER-8`・`SEC-2`・TASK-133・MS-12）。
+fn client_default_metrics() -> [(Value, (u32, u32)); 2] {
+    [
+        (
+            json!({"mobile": false, "width": 1280, "height": 720, "screenWidth": 1280, "screenHeight": 720,
+                "deviceScaleFactor": 1, "screenOrientation": {"angle": 0, "type": "landscapePrimary"}}),
+            (1280, 720),
+        ),
+        (
+            json!({"mobile": false, "width": 800, "height": 600, "deviceScaleFactor": 1,
+                "screenOrientation": {"angle": 0, "type": "portraitPrimary"}}),
+            (800, 600),
+        ),
+    ]
+}
+
+/// `Emulation.clearDeviceMetricsOverride` で戻す大きさ（ホストの既定。`RENDER-8`）。
+const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
+
+/// Emulation の大きさの指定の共通本体（`RENDER-8`・`SEC-2`・`CDP-2`・`CDP-3`・TASK-133）。
+///
+/// 描画層が無効（Servo ホスト未設定）なら引数を見ずに `-32601`（未実装と同じ）。`sessionId` なしは `UNSUPPORTED_PARAMS`、
+/// 未知のセッションは `INVALID_PARAMS`。`size` が `None`（引数が受ける形でない）なら `UNSUPPORTED_PARAMS`。効かせるのは
+/// 幅・高さだけで、プロファイルの描画全体（全ターゲット共通）の大きさになる。他の項目は保持しない。
+fn apply_viewport(
+    ctx: CommandContext<'_>,
+    size: Option<(u32, u32)>,
+) -> Result<HandlerOutput, CdpError> {
+    let renderer = ctx.state.app_state().renderer();
+    if !renderer.supports_viewport() {
+        return Err(CdpError::METHOD_NOT_FOUND);
+    }
+    let sid = ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+    ctx.state
+        .registry()
+        .session_target(sid)
+        .ok_or(CdpError::INVALID_PARAMS)?;
+    let (w, h) = size.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+    match renderer.set_viewport(w, h) {
+        Ok(()) => Ok(HandlerOutput::result(json!({}))),
+        Err(RenderError::RenderingDisabled) => Err(CdpError::METHOD_NOT_FOUND),
+        Err(_) => Err(CdpError::SERVER_ERROR),
+    }
+}
+
+/// `Emulation.setDeviceMetricsOverride`: [`client_default_metrics`] の 2 つと完全に一致する引数だけ受ける（`RENDER-8`・`SEC-2`）。
+pub(crate) struct EmulationSetDeviceMetricsOverride;
+
+impl CommandHandler for EmulationSetDeviceMetricsOverride {
+    fn handle<'a>(
+        &'a self,
+        ctx: CommandContext<'a>,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
+        Box::pin(async move {
+            let size = client_default_metrics()
+                .into_iter()
+                .find_map(|(p, size)| (p == *params).then_some(size));
+            apply_viewport(ctx, size)
+        })
+    }
+}
+
+/// `Emulation.clearDeviceMetricsOverride`: 引数なし（`{}`）だけ受け、既定の大きさ（1280x800）へ戻す（`RENDER-8`）。
+pub(crate) struct EmulationClearDeviceMetricsOverride;
+
+impl CommandHandler for EmulationClearDeviceMetricsOverride {
+    fn handle<'a>(
+        &'a self,
+        ctx: CommandContext<'a>,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
+        Box::pin(async move {
+            let empty = params.as_object().is_some_and(serde_json::Map::is_empty);
+            apply_viewport(ctx, empty.then_some(DEFAULT_VIEWPORT))
+        })
+    }
+}
+
+/// `Emulation.setTouchEmulationEnabled`: `{enabled: false}` だけを、何もせず値を保持せずに受ける（Puppeteer が
+/// `setDeviceMetricsOverride` と並べて送る。決定記録 2026-11-25-device-metrics-exception・`SEC-2`）。`enabled: true` は
+/// `UNSUPPORTED_PARAMS`。描画層が無効なら `-32601`（大きさの指定と揃える）。
+pub(crate) struct EmulationSetTouchEmulationEnabled;
+
+impl CommandHandler for EmulationSetTouchEmulationEnabled {
+    fn handle<'a>(
+        &'a self,
+        ctx: CommandContext<'a>,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
+        Box::pin(async move {
+            if !ctx.state.app_state().renderer().supports_viewport() {
+                return Err(CdpError::METHOD_NOT_FOUND);
+            }
+            let sid = ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+            ctx.state
+                .registry()
+                .session_target(sid)
+                .ok_or(CdpError::INVALID_PARAMS)?;
+            if *params != json!({"enabled": false}) {
+                return Err(CdpError::UNSUPPORTED_PARAMS);
+            }
+            Ok(HandlerOutput::result(json!({})))
+        })
+    }
+}
 /// `Log.enable`・`Runtime.enable`・`Network.enable`（TASK-43.3j・#1038）・`Performance.enable`・`Audits.enable`（#1326）の共通本体（`CDP-2`・`CDP-3`）。
 ///
 /// 検証順は [`PageEnable`] と同じ。`sessionId` なしは `UNSUPPORTED_PARAMS`、未知・閉じたセッションは
@@ -1513,6 +1624,9 @@ mod tests {
     use super::*;
     use crate::discovery::{Authority, version_body};
     use crate::target::BrowserId;
+    use fandhe_browser_core::render::{
+        BoundingBox, ElementRef, ElementVisibility, Renderer, Screenshot, ScreenshotOptions,
+    };
 
     #[test]
     fn sec2_browser_get_version_product_derives_from_core_user_agent() {
@@ -4744,7 +4858,135 @@ mod tests {
             assert_eq!(methods, ["Page.frameNavigated", "Page.loadEventFired"]);
         }
 
-        /// `CDP-6`・`SEC-2`: 識別面・画面系のエミュレーションは受理しない。
+        // ---- Emulation の大きさの指定（TASK-133・#1623・決定記録 2026-11-25-device-metrics-exception） ----
+
+        /// 受けた大きさを記録する描画層（`set_viewport` を受ける。他は使わない）。
+        #[derive(Default)]
+        struct ViewportRenderer(std::sync::Mutex<Vec<(u32, u32)>>);
+
+        impl Renderer for ViewportRenderer {
+            fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn bounding_box(&self, _: &ElementRef) -> Result<BoundingBox, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
+                self.0.lock().unwrap().push((width, height));
+                Ok(())
+            }
+            fn supports_viewport(&self) -> bool {
+                true
+            }
+        }
+
+        fn viewport_state(dir: &TempDir) -> (Arc<CdpState>, Arc<ViewportRenderer>) {
+            let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
+            let r = Arc::new(ViewportRenderer::default());
+            let st = Arc::new(CdpState::new(Arc::new(AppState::new(profile, r.clone()))));
+            (st, r)
+        }
+
+        const PW_METRICS: &str = r#"{"mobile":false,"width":1280,"height":720,"screenWidth":1280,"screenHeight":720,"deviceScaleFactor":1,"screenOrientation":{"angle":0,"type":"landscapePrimary"}}"#;
+        const PPTR_METRICS: &str = r#"{"mobile":false,"width":800,"height":600,"deviceScaleFactor":1,"screenOrientation":{"angle":0,"type":"portraitPrimary"}}"#;
+
+        /// `RENDER-8`・`SEC-2`・`CDP-2`・`CDP-3`: 2 つの引数だけを受けて幅・高さを描画層へ渡し、応答は `{}`。
+        /// `clearDeviceMetricsOverride` は既定の 1280x800 へ戻す。`setTouchEmulationEnabled` は `{enabled:false}` を
+        /// 何もせず受ける。
+        #[tokio::test]
+        async fn render8_device_metrics_accepts_client_defaults_only() {
+            let dir = TempDir::new();
+            let (st, r) = viewport_state(&dir);
+            let c = open_conn(&st, 1);
+            let sid = attached_session(&st, c).await;
+            let ok = |id: i64| json!({"id": id, "sessionId": sid, "result": {}});
+            let m = "Emulation.setDeviceMetricsOverride";
+            assert_eq!(
+                call(&st, Some(c), &sreq(2, m, &sid, PW_METRICS)).await,
+                [ok(2)]
+            );
+            assert_eq!(
+                call(&st, Some(c), &sreq(3, m, &sid, PPTR_METRICS)).await,
+                [ok(3)]
+            );
+            let clear = "Emulation.clearDeviceMetricsOverride";
+            assert_eq!(
+                call(&st, Some(c), &sreq(4, clear, &sid, "{}")).await,
+                [ok(4)]
+            );
+            let touch = "Emulation.setTouchEmulationEnabled";
+            assert_eq!(
+                call(&st, Some(c), &sreq(5, touch, &sid, r#"{"enabled":false}"#)).await,
+                [ok(5)]
+            );
+            assert_eq!(*r.0.lock().unwrap(), [(1280, 720), (800, 600), (1280, 800)]);
+
+            // 2 つの引数以外（寸法・項目の欠けや追加・他の値）・`enabled:true`・セッションなしは断り、描画層へ渡さない。
+            let bad = [
+                (m, PW_METRICS.replace("1280,\"height\"", "1024,\"height\"")),
+                (m, PW_METRICS.replace("\"mobile\":false", "\"mobile\":true")),
+                (
+                    m,
+                    PW_METRICS.replace("\"deviceScaleFactor\":1", "\"deviceScaleFactor\":2"),
+                ),
+                (m, PW_METRICS.replace("landscapePrimary", "portraitPrimary")),
+                (m, PPTR_METRICS.replace(",\"deviceScaleFactor\":1", "")),
+                (
+                    m,
+                    PPTR_METRICS.replace("{\"mobile\"", "{\"scale\":1,\"mobile\""),
+                ),
+                (m, "{}".to_owned()),
+                (clear, r#"{"x":1}"#.to_owned()),
+                (touch, r#"{"enabled":true}"#.to_owned()),
+                (touch, r#"{"enabled":false,"maxTouchPoints":1}"#.to_owned()),
+                (touch, "{}".to_owned()),
+            ];
+            for (i, (method, params)) in bad.iter().enumerate() {
+                let id = 10 + i64::try_from(i).unwrap();
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, method, &sid, params)).await,
+                    [serr(-32602, "unsupported params", id, &sid)],
+                    "{method} {params}"
+                );
+            }
+            let no_session = format!(r#"{{"id":30,"method":"{m}","params":{PW_METRICS}}}"#);
+            assert_eq!(
+                call(&st, Some(c), &no_session).await,
+                [json!({"id": 30, "error": {"code": -32602, "message": "unsupported params"}})]
+            );
+            assert_eq!(r.0.lock().unwrap().len(), 3);
+        }
+
+        /// `RENDER-8`・`CDP-6`: Servo ホストが無い（描画層が無効）なら、正しい引数でも `-32601`（未実装と同じ）。
+        #[tokio::test]
+        async fn render8_device_metrics_without_host_is_method_not_implemented() {
+            let dir = TempDir::new();
+            let st = state(&dir);
+            let c = open_conn(&st, 1);
+            let sid = attached_session(&st, c).await;
+            for (id, m, p) in [
+                (2, "Emulation.setDeviceMetricsOverride", PW_METRICS),
+                (3, "Emulation.setDeviceMetricsOverride", PPTR_METRICS),
+                (4, "Emulation.clearDeviceMetricsOverride", "{}"),
+                (
+                    5,
+                    "Emulation.setTouchEmulationEnabled",
+                    r#"{"enabled":false}"#,
+                ),
+            ] {
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, p)).await,
+                    vec![serr(-32601, "method not implemented", id, &sid)],
+                    "{m}"
+                );
+            }
+        }
+
+        /// `CDP-6`・`SEC-2`: 識別面・画面系のエミュレーションは受理しない（描画層が無い構成。描画層がある構成の
+        /// `setDeviceMetricsOverride` は `render8_device_metrics_accepts_client_defaults_only`）。
         #[tokio::test]
         async fn cdp6_identity_and_screen_emulation_remain_method_not_implemented() {
             let dir = TempDir::new();
