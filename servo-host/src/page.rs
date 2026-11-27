@@ -79,9 +79,10 @@ pub(crate) enum PageError {
     Engine,
     /// 描画結果の取得に失敗した（コンテキストからの読み出し失敗）。
     Capture,
-    /// スクリプト評価が失敗した（コンパイル・実行・シリアライズ・WebView 未準備）。
+    /// スクリプト評価が失敗した（コンパイル・実行・シリアライズ）。
     Script,
-    /// 評価対象の文書が既に無い（ページを破棄する）。
+    /// 評価の時点で主フレームの文書が無い（遷移で文書が入れ替わる途中。ページは持つ。[`eval_error`]）。
+    /// `dom_snapshot`・`visibility`・`bounding_box` は期限内で取り直し、取り直さない呼び出し元は `internal`（#1720）。
     DocumentGone,
     /// 操作モードで、主フレームの `navigator.webdriver` が `true` でない（SEC-5。ページを破棄する。#1609）。
     WebdriverUnset,
@@ -97,8 +98,7 @@ impl PageError {
             Self::InvalidUrl => ErrorKind::InvalidParams,
             Self::Timeout => ErrorKind::Timeout,
             Self::LoadFailed | Self::Crashed => ErrorKind::LoadFailed,
-            Self::Engine | Self::Capture | Self::Script => ErrorKind::Internal,
-            Self::DocumentGone => ErrorKind::NotLoaded,
+            Self::Engine | Self::Capture | Self::Script | Self::DocumentGone => ErrorKind::Internal,
             Self::WebdriverUnset => ErrorKind::Unsupported,
             Self::InvalidState => ErrorKind::InvalidState,
             Self::TooLarge => ErrorKind::TooLarge,
@@ -337,10 +337,18 @@ impl CurrentPage {
                 std::thread::sleep(POLL_INTERVAL);
             },
         )?;
-        result.map_err(|e| match e {
-            JavaScriptEvaluationError::DocumentNotFound => PageError::DocumentGone,
-            _ => PageError::Script,
-        })
+        result.map_err(eval_error)
+    }
+}
+
+/// 評価の失敗の写像。文書が無い評価は [`PageError::DocumentGone`]: Servo 0.8.0 は主フレームの window が無いとき
+/// `WebViewNotReady` を返す（`script_thread.rs` の `handle_evaluate_javascript`）。`DocumentNotFound` はいまは WebDriver の
+/// 経路だけが返すが、同じ意味のため同じ扱いにする（#1720・#1722）。
+fn eval_error(e: JavaScriptEvaluationError) -> PageError {
+    match e {
+        JavaScriptEvaluationError::WebViewNotReady
+        | JavaScriptEvaluationError::DocumentNotFound => PageError::DocumentGone,
+        _ => PageError::Script,
     }
 }
 
@@ -471,6 +479,8 @@ fn snapshot_element<'a>(
 
 /// `dom_snapshot` で評価する式。操作モードの条件の確認（[`WEBDRIVER_CHECK_SCRIPT`]）と直列化を同じ 1 回の評価で
 /// 行う（オーナー判断 2026-11-27・#1724）。答えは、通れば直列化の結果、通らなければ遷移の途中か（真偽値）。
+/// 根の要素が無いことも途中に数える（Servo 0.8.0 は本文の最初の塊が届くまで、新しい文書を `readyState` が `complete`・
+/// 根の要素なしで置く。#1720）。
 fn snapshot_script() -> String {
     format!(
         "{WEBDRIVER_CHECK_SCRIPT}?{}:(document.readyState==='loading'||document.documentElement===null)",
@@ -525,6 +535,23 @@ fn snapshot_rounds(
             Ok(v) if same => return Ok((v, before)),
             Ok(_) => {}
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `visibility`・`bounding_box` の周回: 関所（停止 > 期限）→ 評価 1 回 を、文書が無い評価（遷移の入れ替わりの途中）の
+/// 間だけ繰り返す（#1720）。他の答えはそのまま返す。読み取りだけで確認（SEC-5）をせず、通す条件を持たない（§14.3）。
+/// `stopped` は (停止したか, 期限を過ぎたか)。Servo に依存しない形にして単体で試す。
+fn query_rounds(
+    stopped: impl Fn() -> (bool, bool),
+    mut eval: impl FnMut() -> Result<JSValue, PageError>,
+) -> Result<JSValue, PageError> {
+    loop {
+        let (crashed, expired) = stopped();
+        checkpoint(crashed, expired, || true)?;
+        match eval() {
+            Err(PageError::DocumentGone) => {}
+            r => return r,
         }
     }
 }
@@ -783,19 +810,7 @@ impl Handler for ServoHandler {
             self.page = None;
             return Err(HandlerError(ErrorKind::LoadFailed));
         }
-        match result {
-            Ok(()) => {}
-            // 評価の途中で文書が消えた。遷移と重なったなら stale、そうでなければページを捨てて not_loaded
-            // （`run_query` と同じ扱い）。
-            Err(ErrorKind::NotLoaded) if self.doc_seq.get() != start => {
-                return Err(HandlerError(ErrorKind::Stale));
-            }
-            Err(ErrorKind::NotLoaded) => {
-                self.page = None;
-                return Err(HandlerError(ErrorKind::NotLoaded));
-            }
-            Err(e) => return Err(HandlerError(e)),
-        }
+        result.map_err(HandlerError)?;
         Ok(ActResult {
             page: self.page_info(),
             navigated: self.doc_seq.get() != start,
@@ -817,8 +832,8 @@ impl Handler for ServoHandler {
         let image = match captured {
             Ok(img) => img,
             Err(e) => {
-                // クラッシュ・文書消失したページは保持しない（以後は not_loaded になる。`run_query` と同じ）。
-                if matches!(e, PageError::Crashed | PageError::DocumentGone) {
+                // クラッシュしたページは保持しない（以後は not_loaded になる。`run_query` と同じ）。
+                if e == PageError::Crashed {
                     self.page = None;
                 }
                 return Err(HandlerError(e.kind()));
@@ -1123,22 +1138,23 @@ impl CurrentPage {
 }
 
 impl ServoHandler {
-    /// 要素クエリ用スクリプトを現在ページで 5 秒の期限付きで評価する（visibility・bounding_box 共通）。
+    /// 要素クエリ用スクリプトを現在ページで 5 秒の期限付きで評価する（visibility・bounding_box 共通。[`query_rounds`]）。
     fn run_query(&mut self, script: String) -> Result<servo::JSValue, HandlerError> {
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
         let deadline = Instant::now() + layout::QUERY_TIMEOUT;
-        match page.evaluate(engine, script, deadline) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                // クラッシュ・文書消失したページは保持しない（以後は not_loaded になる）。
-                if matches!(e, PageError::Crashed | PageError::DocumentGone) {
-                    self.page = None;
-                }
-                Err(HandlerError(e.kind()))
+        let result = query_rounds(
+            || (page.delegate.crashed.get(), Instant::now() >= deadline),
+            || page.evaluate(engine, script.clone(), deadline),
+        );
+        result.map_err(|e| {
+            // クラッシュしたページは保持しない（以後は not_loaded になる）。
+            if e == PageError::Crashed {
+                self.page = None;
             }
-        }
+            HandlerError(e.kind())
+        })
     }
 }
 
@@ -1176,7 +1192,7 @@ mod tests {
         assert_eq!(PageError::Engine.kind(), ErrorKind::Internal);
         assert_eq!(PageError::Capture.kind(), ErrorKind::Internal);
         assert_eq!(PageError::Script.kind(), ErrorKind::Internal);
-        assert_eq!(PageError::DocumentGone.kind(), ErrorKind::NotLoaded);
+        assert_eq!(PageError::DocumentGone.kind(), ErrorKind::Internal);
         assert_eq!(PageError::WebdriverUnset.kind(), ErrorKind::Unsupported);
         assert_eq!(PageError::InvalidState.kind(), ErrorKind::InvalidState);
     }
@@ -1192,6 +1208,48 @@ mod tests {
                 dom::serialize_script()
             )
         );
+    }
+
+    /// RENDER-4・#1720: 文書が無い評価（Servo 0.8.0 は `WebViewNotReady`）は `DocumentGone`（取り直す側）。他は `Script`。
+    #[test]
+    fn eval_error_maps_missing_document_to_document_gone() {
+        use JavaScriptEvaluationError as E;
+        assert_eq!(eval_error(E::WebViewNotReady), PageError::DocumentGone);
+        assert_eq!(eval_error(E::DocumentNotFound), PageError::DocumentGone);
+        assert_eq!(eval_error(E::InternalError), PageError::Script);
+        assert_eq!(eval_error(E::CompilationFailure), PageError::Script);
+        assert_eq!(eval_error(E::EvaluationFailure(None)), PageError::Script);
+    }
+
+    /// RENDER-3・RENDER-4・#1720: `visibility`・`bounding_box` は文書が無い評価だけを取り直し、消えたままなら期限で
+    /// `Timeout`、停止は `Crashed`（どちらも次の評価を出さない）。他の答えは 1 回で返す。
+    #[test]
+    fn query_rounds_retries_only_missing_document() {
+        // 答えが尽きたら期限切れ。`crash` なら 1 回目の評価の後に停止する。戻り値は (結果, 評価の回数)。
+        let run = |answers: &[Result<JSValue, PageError>], crash: bool| {
+            let n = Cell::new(0);
+            let r = query_rounds(
+                || (crash && n.get() > 0, n.get() >= answers.len()),
+                || {
+                    n.set(n.get() + 1);
+                    answers[n.get() - 1].clone()
+                },
+            );
+            (r, n.get())
+        };
+        let (gone, ok) = (Err(PageError::DocumentGone), Ok(JSValue::Boolean(true)));
+        assert_eq!(
+            run(&[gone.clone(), gone.clone(), ok.clone()], false),
+            (ok.clone(), 3)
+        );
+        for e in [PageError::Script, PageError::Timeout, PageError::Crashed] {
+            assert_eq!(run(&[Err(e), ok.clone()], false), (Err(e), 1), "{e:?}");
+        }
+        assert_eq!(
+            run(&[gone.clone(), ok.clone()], true),
+            (Err(PageError::Crashed), 1)
+        );
+        assert_eq!(run(&[gone], false), (Err(PageError::Timeout), 1));
     }
 
     /// RENDER-11: 関所は 停止 > 期限 > URL が対象外 の順。
