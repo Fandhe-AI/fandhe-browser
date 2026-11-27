@@ -121,14 +121,13 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value, ProtocolError> {
 /// 要求を JSON バイト列にする。64 KiB を超える場合はエラー。
 ///
 /// 上限は直列化しながら当てる（上限を超えて書き足さない）。`select` の値は件数・長さの上限の内でも、
-/// 制御文字のエスケープで符号化後に上限を超えうる（`AISNAP-17`・TASK-128・MS-11・#1632）。超えたときの
-/// `len` は上限 + 1（全体の長さは数えない）。
+/// 制御文字のエスケープで符号化後に上限を超えうる（`AISNAP-17`・TASK-128・MS-11・#1632）。超えたときは
+/// 全体の長さを数えないため、長さを持たない `RequestTooLarge` を返す（#1676）。
 pub fn encode_request(id: RequestId, request: &Request) -> Result<Vec<u8>, ProtocolError> {
     let mut out = Capped::default();
     if serde_json::to_writer(&mut out, &request.to_json(id)).is_err() {
         if out.over {
-            return Err(ProtocolError::FrameTooLarge {
-                len: MAX_REQUEST_FRAME_BYTES as u64 + 1,
+            return Err(ProtocolError::RequestTooLarge {
                 max: MAX_REQUEST_FRAME_BYTES,
             });
         }
@@ -290,6 +289,35 @@ mod tests {
             Err(ProtocolError::InvalidLength)
         );
         assert!(out.is_empty());
+    }
+
+    /// `AISNAP-17`・TASK-128・#1676: 上限を超える要求は長さを装わず `RequestTooLarge`（表示にも長さを出さない）。
+    #[test]
+    fn aisnap17_encode_request_over_limit_does_not_claim_length() {
+        use crate::protocol::{ActExpect, ActParams, Action, PageInfo};
+        let values = vec!["\u{1}".repeat(512); 32];
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let req = Request::Act(
+            ActParams::new(
+                PageInfo::new("0123456789abcdef0123456789abcdef", 1).unwrap(),
+                "s1",
+                0,
+                ActExpect::new("select").unwrap(),
+                Action::select(&values).unwrap(),
+            )
+            .unwrap(),
+        );
+        let err = encode_request(RequestId::new(1).unwrap(), &req).unwrap_err();
+        assert_eq!(
+            err,
+            ProtocolError::RequestTooLarge {
+                max: MAX_REQUEST_FRAME_BYTES
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "request frame too large: exceeds 65536 bytes"
+        );
     }
 
     #[test]
