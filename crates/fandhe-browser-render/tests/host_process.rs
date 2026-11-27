@@ -1673,7 +1673,11 @@ fn t_renderer_interactive_act() {
         key: "Enter".into(),
     };
     r.act(&with("input", press)).expect("press");
-    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    // Linux の bwrap 下では偽ホストは WorkDir に書く（親の Root は隠れる。#1492）。macOS は Root に書く。
+    let (_, _, workdir) = r.interactive_host_for_tests().expect("interactive host");
+    let log = std::fs::read_to_string(workdir.join("requests"))
+        .or_else(|_| std::fs::read_to_string(root.0.join("requests")))
+        .expect("requests");
     let acts: Vec<&str> = log.lines().filter(|l| l.starts_with("act ")).collect();
     assert_eq!(
         acts,
