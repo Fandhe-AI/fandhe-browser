@@ -9,8 +9,9 @@
 //!   `serde_json::Value` にする。JSON を文字列連結で組まない（インジェクション対策）
 //! - 応答（[`Response`]・[`Hello`]）はホスト由来の untrusted 入力として、スキーマ相当の検証を
 //!   fail-closed で行う。未知フィールドは無視する（REPAIR-4）
-//! - UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・ビューポート等の識別面を
-//!   変えるパラメータの型は置かない（SEC-2。`docs/design/anti-bot-review.md`）
+//! - UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy 等の識別面を変えるパラメータの型は置かない
+//!   （SEC-2。`docs/design/anti-bot-review.md`）。例外は [`ViewportParams`] の幅・高さだけで、描画と撮影の
+//!   大きさにだけ効く（倍率・mobile・画面サイズ・向き・タッチは持たない。RENDER-8・TASK-133）
 //!
 //! serde（derive）はルート Cargo.toml の配置方針で core 限定のため使わず、`Value` から
 //! 手作業で解釈する。フレームの読み書きは [`crate::codec`] が担当する。
@@ -46,6 +47,8 @@ const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_BYTES: usize = 64;
 const MAX_REASON_BYTES: usize = 64;
 const MAX_IMAGE_DIM: u64 = 16384;
+/// `set_viewport` の総画素数の上限（2^25。ホストの `MAX_VIEWPORT_PIXELS` と同じ値。RENDER-8・RENDER-9）。
+pub const MAX_VIEWPORT_PIXELS: u64 = 33_554_432;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 25_165_824;
 
 /// プロトコル層のエラー。`Display` は固定の英語文言で、フレーム内容・URL・ホストの
@@ -139,6 +142,8 @@ pub enum Method {
     Visibility,
     /// 要素の bounding box。
     BoundingBox,
+    /// 描画と撮影の大きさ（RENDER-8・TASK-133）。
+    SetViewport,
     /// 主フレームの DOM の取得（操作モード。RENDER-11・TASK-123）。
     DomSnapshot,
     /// 要素への操作（操作モード。RENDER-10）。
@@ -157,6 +162,7 @@ impl Method {
             Self::Screenshot => "screenshot",
             Self::Visibility => "visibility",
             Self::BoundingBox => "bounding_box",
+            Self::SetViewport => "set_viewport",
             Self::DomSnapshot => "dom_snapshot",
             Self::Act => "act",
             Self::Wait => "wait",
@@ -260,7 +266,7 @@ fn validate_url(url: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// `screenshot` のパラメータ。ビューポートは固定で指定できない（SEC-2）。
+/// `screenshot` のパラメータ。大きさは持たない（[`ViewportParams`] で決めた描画の大きさで撮る。RENDER-8）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ScreenshotParams {
@@ -276,6 +282,31 @@ impl ScreenshotParams {
     /// 全ページ撮影か。
     pub fn full_page(&self) -> bool {
         self.full_page
+    }
+}
+
+/// `set_viewport` のパラメータ（幅・高さだけ。RENDER-8・TASK-133）。送る前に寸法（1..=16,384）と
+/// 総画素数（[`MAX_VIEWPORT_PIXELS`] 以下）を検証する（ホスト側でも再検証）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ViewportParams {
+    width: u32,
+    height: u32,
+}
+
+impl ViewportParams {
+    /// 幅・高さ（CSS px。倍率 1）を検証して生成する。
+    pub fn new(width: u32, height: u32) -> Result<Self, ProtocolError> {
+        let dim = 1..=MAX_IMAGE_DIM;
+        if !dim.contains(&u64::from(width)) || !dim.contains(&u64::from(height)) {
+            return Err(ProtocolError::InvalidParams(
+                "viewport dimension out of range",
+            ));
+        }
+        if u64::from(width) * u64::from(height) > MAX_VIEWPORT_PIXELS {
+            return Err(ProtocolError::InvalidParams("viewport has too many pixels"));
+        }
+        Ok(Self { width, height })
     }
 }
 
@@ -342,6 +373,8 @@ pub enum Request {
     Visibility(VisibilityParams),
     /// bounding box 取得。
     BoundingBox(BoundingBoxParams),
+    /// 描画と撮影の大きさの変更。
+    SetViewport(ViewportParams),
     /// DOM の取得（params なし。`page` を照合しない。設計 §14.2）。
     DomSnapshot,
     /// 要素への操作。
@@ -360,6 +393,7 @@ impl Request {
             Self::Screenshot(_) => Method::Screenshot,
             Self::Visibility(_) => Method::Visibility,
             Self::BoundingBox(_) => Method::BoundingBox,
+            Self::SetViewport(_) => Method::SetViewport,
             Self::DomSnapshot => Method::DomSnapshot,
             Self::Act(_) => Method::Act,
             Self::Wait(_) => Method::Wait,
@@ -391,6 +425,12 @@ impl Request {
             }
             Self::BoundingBox(p) => {
                 obj.insert("params".into(), json!({ "selector": p.selector }));
+            }
+            Self::SetViewport(p) => {
+                obj.insert(
+                    "params".into(),
+                    json!({ "width": p.width, "height": p.height }),
+                );
             }
             Self::DomSnapshot => {
                 obj.insert("params".into(), json!({}));
@@ -525,6 +565,11 @@ impl BoundingBoxResult {
     }
 }
 
+/// `set_viewport` の結果（現状フィールドなし。将来拡張用。REPAIR-4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SetViewportResult {}
+
 /// `shutdown` の結果（現状フィールドなし。将来拡張用。REPAIR-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -542,6 +587,8 @@ pub enum MethodResult {
     Visibility(VisibilityResult),
     /// `bounding_box` の結果。
     BoundingBox(BoundingBoxResult),
+    /// `set_viewport` の結果。
+    SetViewport(SetViewportResult),
     /// `dom_snapshot` の結果。
     DomSnapshot(DomSnapshotResult),
     /// `act` の結果。
@@ -849,6 +896,7 @@ fn parse_result(v: &Value, method: Method) -> Result<MethodResult, ProtocolError
         )?)),
         Method::Act => Ok(MethodResult::Act(interactive::parse_act(obj)?)),
         Method::Wait => Ok(MethodResult::Wait(interactive::parse_wait(obj)?)),
+        Method::SetViewport => Ok(MethodResult::SetViewport(SetViewportResult {})),
         Method::Shutdown => Ok(MethodResult::Shutdown(ShutdownResult {})),
     }
 }

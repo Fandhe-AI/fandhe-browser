@@ -1,0 +1,25 @@
+{
+  "case": "set-viewport-device-scale-factor",
+  "direction": "request",
+  "method": "set_viewport",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 91,
+    "method": "set_viewport",
+    "params": {
+      "width": 1280,
+      "height": 720,
+      "device_scale_factor": 1
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 91,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "Scale factor is not accepted, even 1 (RENDER-8, SEC-2)."
+}

@@ -1,0 +1,24 @@
+{
+  "case": "set-viewport-too-many-pixels",
+  "direction": "request",
+  "method": "set_viewport",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 95,
+    "method": "set_viewport",
+    "params": {
+      "width": 16384,
+      "height": 16384
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 95,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "Valid at schema level; the host rejects more than 33554432 pixels before resizing (RENDER-9)."
+}

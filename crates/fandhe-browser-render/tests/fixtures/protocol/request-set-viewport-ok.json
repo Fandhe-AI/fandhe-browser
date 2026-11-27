@@ -1,0 +1,16 @@
+{
+  "case": "set-viewport-ok",
+  "direction": "request",
+  "method": "set_viewport",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 90,
+    "method": "set_viewport",
+    "params": {
+      "width": 1280,
+      "height": 720
+    }
+  },
+  "note": "Width and height are the only keys (RENDER-8)."
+}

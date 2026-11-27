@@ -17,6 +17,7 @@
         "screenshot",
         "visibility",
         "bounding_box",
+        "set_viewport",
         "shutdown",
         "dom_snapshot",
         "act",

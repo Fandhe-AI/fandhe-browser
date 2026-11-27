@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 
 pub(crate) use request::is_valid_url;
 pub(crate) use request::{
-    ActExpect, ActParams, Action, LoadParams, ScreenshotParams, SelectorParams, WaitParams,
+    ActExpect, ActParams, Action, LoadParams, ScreenshotParams, SelectorParams, ViewportParams,
+    WaitParams,
 };
 use request::{Request, parse_request};
 
@@ -41,6 +42,10 @@ pub(crate) const MAX_RESPONSE_FRAME_BYTES: usize = 1_048_576;
 pub(crate) const MAX_HELLO_FRAME_BYTES: usize = 16_384;
 /// `screenshot` 応答フレームの上限。
 pub(crate) const MAX_SCREENSHOT_FRAME_BYTES: usize = 25_165_824;
+/// `set_viewport` の総画素数の上限（2^25。RGBA で 128 MiB。`RENDER-8`・`RENDER-9`）。幅・高さの上限
+/// （[`crate::screenshot::MAX_DIMENSION`]）と合わせて、描画先を作り直す前に検査する。本体（render の
+/// `protocol::ViewportParams`）も同じ値で送る前に検査する。
+pub(crate) const MAX_VIEWPORT_PIXELS: u64 = 33_554_432;
 /// `screenshot` の待機上限（ミリ秒。20 秒。`RENDER-4`）。hello の `limits` と共有する。
 pub(crate) const SCREENSHOT_TIMEOUT_MS: u64 = 20_000;
 pub(crate) const MAX_URL_BYTES: usize = 2048;
@@ -93,6 +98,8 @@ pub(crate) enum Method {
     Screenshot,
     Visibility,
     BoundingBox,
+    /// 描画と撮影の大きさ（幅・高さだけ。`RENDER-8`・TASK-133）。
+    SetViewport,
     /// 操作モードだけ（`--interactive`。設計 §14.3）。
     DomSnapshot,
     /// 操作モードだけ（設計 §14.4。TASK-126）。
@@ -109,6 +116,7 @@ impl Method {
             Self::Screenshot => "screenshot",
             Self::Visibility => "visibility",
             Self::BoundingBox => "bounding_box",
+            Self::SetViewport => "set_viewport",
             Self::DomSnapshot => "dom_snapshot",
             Self::Act => "act",
             Self::Wait => "wait",
@@ -123,6 +131,7 @@ impl Method {
             Self::Screenshot,
             Self::Visibility,
             Self::BoundingBox,
+            Self::SetViewport,
             Self::DomSnapshot,
             Self::Act,
             Self::Wait,
@@ -271,6 +280,10 @@ pub(crate) trait Handler {
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError>;
     fn visibility(&mut self, p: &SelectorParams) -> Result<VisibilityResult, HandlerError>;
     fn bounding_box(&mut self, p: &SelectorParams) -> Result<BoundingBoxResult, HandlerError>;
+    /// 描画と撮影の大きさを変える（`RENDER-8`・TASK-133）。params は検証済み。既定は `unsupported`。
+    fn set_viewport(&mut self, _p: &ViewportParams) -> Result<(), HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
     /// 主フレームの DOM の取得（操作モードだけ。設計 §14.3）。`capabilities` に載せない
     /// ハンドラへはサーバーが渡さないため、既定は `unsupported`。
     fn dom_snapshot(&mut self) -> Result<DomSnapshotResult, HandlerError> {
@@ -531,6 +544,7 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
         Request::BoundingBox(p) => h
             .bounding_box(p)
             .map(|r| json!({ "x": r.x, "y": r.y, "width": r.width, "height": r.height })),
+        Request::SetViewport(p) => h.set_viewport(p).map(|()| json!({})),
         Request::DomSnapshot => h.dom_snapshot().map(|r| {
             json!({
                 "page": r.page.to_json(),

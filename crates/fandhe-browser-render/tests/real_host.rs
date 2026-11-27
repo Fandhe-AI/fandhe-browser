@@ -735,6 +735,7 @@ fn render3_real_host_process_layer() {
             "bounding_box",
             "load",
             "screenshot",
+            "set_viewport",
             "shutdown",
             "visibility"
         ]

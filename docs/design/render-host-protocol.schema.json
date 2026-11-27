@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Fandhe-AI/fandhe-browser/blob/main/docs/design/render-host-protocol.schema.json",
   "title": "fandhe-browser render host protocol (v1)",
-  "description": "本体（fandhe-browser-render の IPC クライアント）と Servo ホスト（別 workspace の servo-host/）の間の stdio プロトコル契約（TASK-38・PLUG-1・SEC-2・REPAIR-4。設計は docs/design/servo-host-design.md §2.1〜§2.5・§3.1）。両側は型を共有しないため、本スキーマと crates/fandhe-browser-render/tests/fixtures/protocol/ のゴールデン fixture を契約の正本とし、型・コーデックは各側（#989・#993）で実装する。トランスポートは stdio のみ（ポートを開かない）で、フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。ホストは起動直後に HelloEvent（{\"v\":1,\"event\":\"hello\",\"data\":{...}}。id を持たず応答と区別できる）を 1 回送る。要求は Request、応答は Response（result か error のどちらか一方。反対側のキーの存在は null でも禁止）。要求の id が有効な RequestId として取り出せない場合（欠落・負数・文字列・範囲外）と JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（無関係な id の応答は返さない。設計 §2.2）。暫定上限（実測後に確定。設計 §2.4）: 要求フレーム 64 KiB、応答フレーム 1 MiB、hello フレーム 16 KiB、スクリーンショット応答フレーム 24 MiB、url 2048 B、selector 1024 B、エラーメッセージ 512 B。上限は確保前に検証する（実装側の契約）。maxLength は文字数であり、UTF-8 バイト数の上限は実装が強制する。未知フィールドの方針（REPAIR-4）: 応答側（Response・result・error・Hello・HelloLimits）は additionalProperties: true で、クライアントは未知フィールドを無視する。要求側（Request・各 *Params）は additionalProperties: false で、ホストは invalid_request / invalid_params で拒否する（fail-closed）。識別面（SEC-2）: どの *Params にも UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・ビューポート・画面サイズのパラメータを置かない。未実装メソッドは成功を装わず unsupported を返す。操作モードのメソッド（dom_snapshot・act・wait。RENDER-10・RENDER-11）は TASK-121 で確定した設計で（設計 §14）、--interactive で起動したホストだけが capabilities に載せる。ホストの実装（TASK-122・TASK-126）までは、その契約 fixture を crates/fandhe-browser-render/tests/fixtures/protocol/interactive/ に置き、スキーマとの整合だけを検証する。dom_snapshot の応答フレームの上限は 12 MiB。ホストからの応答も untrusted として、クライアントがスキーマ相当の検証をする。url の scheme は http / https のみで、file:・data:・javascript:・about:・userinfo 付きは invalid_params で拒否する（実装側の二重検証。設計 §2.5）。Servo 内部のリダイレクト・サブリソースの制限は #1003 に委ねる。",
+  "description": "本体（fandhe-browser-render の IPC クライアント）と Servo ホスト（別 workspace の servo-host/）の間の stdio プロトコル契約（TASK-38・PLUG-1・SEC-2・REPAIR-4。設計は docs/design/servo-host-design.md §2.1〜§2.5・§3.1）。両側は型を共有しないため、本スキーマと crates/fandhe-browser-render/tests/fixtures/protocol/ のゴールデン fixture を契約の正本とし、型・コーデックは各側（#989・#993）で実装する。トランスポートは stdio のみ（ポートを開かない）で、フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。ホストは起動直後に HelloEvent（{\"v\":1,\"event\":\"hello\",\"data\":{...}}。id を持たず応答と区別できる）を 1 回送る。要求は Request、応答は Response（result か error のどちらか一方。反対側のキーの存在は null でも禁止）。要求の id が有効な RequestId として取り出せない場合（欠落・負数・文字列・範囲外）と JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（無関係な id の応答は返さない。設計 §2.2）。暫定上限（実測後に確定。設計 §2.4）: 要求フレーム 64 KiB、応答フレーム 1 MiB、hello フレーム 16 KiB、スクリーンショット応答フレーム 24 MiB、url 2048 B、selector 1024 B、エラーメッセージ 512 B。上限は確保前に検証する（実装側の契約）。maxLength は文字数であり、UTF-8 バイト数の上限は実装が強制する。未知フィールドの方針（REPAIR-4）: 応答側（Response・result・error・Hello・HelloLimits）は additionalProperties: true で、クライアントは未知フィールドを無視する。要求側（Request・各 *Params）は additionalProperties: false で、ホストは invalid_request / invalid_params で拒否する（fail-closed）。識別面（SEC-2）: どの *Params にも UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・ビューポート・画面サイズのパラメータを置かない。例外は SetViewportParams の width・height だけで（RENDER-8・TASK-133）、描画と撮影の大きさにだけ効き、ページから見える innerWidth・innerHeight は描画と同じ値になる（偽らない）。倍率・mobile・画面サイズ・向き・タッチは受けない。未実装メソッドは成功を装わず unsupported を返す。操作モードのメソッド（dom_snapshot・act・wait。RENDER-10・RENDER-11）は TASK-121 で確定した設計で（設計 §14）、--interactive で起動したホストだけが capabilities に載せる。ホストの実装（TASK-122・TASK-126）までは、その契約 fixture を crates/fandhe-browser-render/tests/fixtures/protocol/interactive/ に置き、スキーマとの整合だけを検証する。dom_snapshot の応答フレームの上限は 12 MiB。ホストからの応答も untrusted として、クライアントがスキーマ相当の検証をする。url の scheme は http / https のみで、file:・data:・javascript:・about:・userinfo 付きは invalid_params で拒否する（実装側の二重検証。設計 §2.5）。Servo 内部のリダイレクト・サブリソースの制限は #1003 に委ねる。",
   "$defs": {
     "Version": {
       "description": "プロトコル版。v1 は 1 固定。",
@@ -179,7 +179,7 @@
       }
     },
     "ScreenshotParams": {
-      "description": "スクリーンショット。ビューポートは v1 では固定（例 1280x800）で API にしない（SEC-2）。",
+      "description": "スクリーンショット。大きさは持たず、set_viewport で決めた描画の大きさ（既定 1280x800）で撮る（RENDER-8・SEC-2）。",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -235,6 +235,20 @@
         "width": { "type": "number", "minimum": 0 },
         "height": { "type": "number", "minimum": 0 }
       }
+    },
+    "SetViewportParams": {
+      "description": "描画と撮影の大きさ（RENDER-8・TASK-133）。キーは width・height だけ。値を変える指定（倍率・mobile・画面サイズ・向き・タッチ）は値によらず invalid_params。総画素数 width×height は 33,554,432 以下（スキーマでは表せず、両側の実装が描画先を作り直す前に検査する。RENDER-9）。ページが無ければ次の load から効く。ページがあればレイアウトの大きさが新しい値になるまで待って応答し、query_timeout_ms を過ぎたら timeout（timeout・失敗でも大きさは変わったまま次の load にも残る）。画面の大きさ（device-width）はページの作成時に決まり、次の load で揃う。この要求を知らないホストは unsupported を返し、capabilities に載せない。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1, "maximum": 16384 },
+        "height": { "type": "integer", "minimum": 1, "maximum": 16384 }
+      }
+    },
+    "SetViewportResult": {
+      "type": "object",
+      "additionalProperties": true
     },
     "ShutdownParams": {
       "type": "object",

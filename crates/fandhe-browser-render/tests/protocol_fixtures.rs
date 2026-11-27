@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 const SCHEMA_TEXT: &str = include_str!("../../../docs/design/render-host-protocol.schema.json");
-const METHODS: [&str; 5] = [
+const METHODS: [&str; 6] = [
     "load",
     "screenshot",
     "visibility",
     "bounding_box",
+    "set_viewport",
     "shutdown",
 ];
 /// 操作モードのメソッド（設計 §14。fixture は `interactive/`）。
@@ -573,6 +574,17 @@ fn sec2_params_have_no_identity_surface() {
             "{name} must be closed"
         );
         if let Some(props) = d.get("properties").and_then(Value::as_object) {
+            // 例外は set_viewport の width・height だけ（RENDER-8・TASK-133）。他のキーは同じ検査に通す。
+            if name == "SetViewportParams" {
+                let keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+                assert_eq!(keys, BTreeSet::from(["width", "height"]), "{name}");
+                assert_eq!(d["required"], serde_json::json!(["width", "height"]));
+                for k in ["width", "height"] {
+                    assert_eq!(props[k]["minimum"], 1, "{name}.{k}");
+                    assert_eq!(props[k]["maximum"], 16384, "{name}.{k}");
+                }
+                continue;
+            }
             for p in props.keys() {
                 let l = p.to_lowercase();
                 for bad in FORBIDDEN {

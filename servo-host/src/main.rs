@@ -240,8 +240,14 @@ fn run_selftest() -> ExitCode {
 fn selftest_run(engine: &Engine) -> Result<Duration, String> {
     let url = ServoUrl::parse(SELFTEST_URL).map_err(|e| format!("invalid selftest url: {e}"))?;
     let start = Instant::now();
-    let webview = page::navigate(engine, url, start + SELFTEST_TIMEOUT, Default::default())
-        .map_err(|e| format!("page load did not complete within {SELFTEST_TIMEOUT:?}: {e:?}"))?;
+    let webview = page::navigate(
+        engine,
+        url,
+        start + SELFTEST_TIMEOUT,
+        Default::default(),
+        engine::VIEWPORT,
+    )
+    .map_err(|e| format!("page load did not complete within {SELFTEST_TIMEOUT:?}: {e:?}"))?;
     let elapsed = start.elapsed();
     selftest_stage("page loaded");
     drop(webview);

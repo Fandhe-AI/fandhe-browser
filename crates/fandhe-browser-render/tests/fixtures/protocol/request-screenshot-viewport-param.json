@@ -19,5 +19,5 @@
       "message": "Invalid parameters."
     }
   },
-  "note": "Viewport size is not an API (SEC-2)."
+  "note": "Screenshot takes no size; set_viewport sets it (RENDER-8, SEC-2)."
 }

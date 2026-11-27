@@ -151,6 +151,7 @@ fn hello_then_unsupported_then_shutdown() {
             "screenshot",
             "visibility",
             "bounding_box",
+            "set_viewport",
             "shutdown"
         ])
     );
@@ -431,6 +432,79 @@ fn screenshot_returns_decodable_png_after_load() {
     assert_eq!(rest, 0, "stdout must contain frames only");
     assert!(!stderr.contains("127.0.0.1"), "{stderr}");
 
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+/// 画面いっぱいの要素（`100vw`・`100vh`）だけのページ。描画の大きさがレイアウトに効くかを見る。
+const FULL_BODY: &str = "<html><head><title>full</title></head><body style=\"margin:0\">\
+<div id=\"full\" style=\"position:fixed;left:0;top:0;width:100vw;height:100vh;background:#0f0\"></div>\
+<style>#dev{position:fixed;width:1px;height:1px}@media (device-width:800px) and (device-height:600px){#dev{width:800px}}</style>\
+<div id=\"dev\"></div><script>var innerWidth = innerWidth, innerHeight = innerHeight;</script></body></html>";
+
+/// RENDER-8・TASK-133: `set_viewport` は描画・撮影・レイアウトの大きさを変える。ページが無い間に受けた値は
+/// 次の `load` から効き、ページがあればその場で効き、後の `load` にも残る。倍率などの指定は断り、値を変えない。
+/// ページが `innerWidth` を代入で置き換えても待ちは終わり、`load` の時の画面の大きさ（`device-width`）も揃う。
+#[test]
+fn render8_set_viewport_resizes_rendering_and_layout() {
+    use serde_json::{Value, json};
+    struct Rpc(Host, u64);
+    impl Rpc {
+        fn call(&mut self, method: &str, params: Value) -> Value {
+            self.1 += 1;
+            let req = json!({"v": 1, "id": self.1, "method": method, "params": params});
+            self.0.send(&req.to_string());
+            serde_json::from_str(&self.0.recv()).unwrap()
+        }
+        /// 大きさを撮影の寸法・右下の画素・`#full` の箱で確かめる。
+        fn check(&mut self, w: u32, h: u32) {
+            let r = self.call("screenshot", json!({}));
+            assert_eq!(
+                (&r["result"]["width"], &r["result"]["height"]),
+                (&json!(w), &json!(h)),
+                "{r}"
+            );
+            let png = decode_b64(r["result"]["data_base64"].as_str().expect("data_base64"));
+            let img = image::load_from_memory(&png).expect("png").to_rgba8();
+            let px = img.get_pixel(w - 1, h - 1).0;
+            assert!(px[1] > 200 && px[0] < 60 && px[2] < 60, "{w}x{h}: {px:?}");
+            let r = self.call("bounding_box", json!({"selector": "#full"}));
+            let expected =
+                json!({"x": 0.0, "y": 0.0, "width": f64::from(w), "height": f64::from(h)});
+            assert_eq!(r["result"], expected, "{r}");
+        }
+    }
+    let (port, srv, stop) = serve_http_with(FULL_BODY, false);
+    let mut rpc = Rpc(spawn(&["--stdio"]), 0);
+    let _hello = rpc.0.recv();
+    let load = json!({"url": format!("http://127.0.0.1:{port}/full"), "timeout_ms": 20_000});
+
+    assert_eq!(
+        rpc.call("set_viewport", json!({"width": 800, "height": 600})),
+        json!({"v": 1, "id": 1, "result": {}})
+    );
+    assert!(rpc.call("load", load.clone())["result"].is_object());
+    rpc.check(800, 600);
+    let r = rpc.call("bounding_box", json!({"selector": "#dev"}));
+    assert_eq!(r["result"]["width"], json!(800.0), "{r}");
+
+    assert_eq!(
+        rpc.call("set_viewport", json!({"width": 1024, "height": 300}))["result"],
+        json!({})
+    );
+    rpc.check(1024, 300);
+
+    let bad = json!({"width": 640, "height": 480, "device_scale_factor": 1});
+    assert_eq!(
+        rpc.call("set_viewport", bad)["error"]["kind"],
+        "invalid_params"
+    );
+    assert!(rpc.call("load", load)["result"].is_object());
+    rpc.check(1024, 300);
+
+    assert_eq!(rpc.call("shutdown", json!({}))["result"], json!({}));
+    let (code, _, stderr) = rpc.0.finish();
+    assert_eq!(code, Some(0), "stderr: {stderr}");
     let _ = stop.send(());
     let _ = srv.join();
 }
@@ -2478,6 +2552,7 @@ fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
             "screenshot",
             "visibility",
             "bounding_box",
+            "set_viewport",
             "shutdown",
             "dom_snapshot",
             "act"

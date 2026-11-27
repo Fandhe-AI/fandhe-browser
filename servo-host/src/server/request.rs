@@ -14,8 +14,9 @@ use super::{
     ErrorKind, LOAD_TIMEOUT_DEFAULT_MS, LOAD_TIMEOUT_MAX_MS, MAX_EXPECT_VALUE_BYTES,
     MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_METHOD_BYTES, MAX_NODE, MAX_REQUEST_ID,
     MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SELECTOR_BYTES, MAX_SNAPSHOT_ID_BYTES,
-    MAX_URL_BYTES, Method, PageInfo, WAIT_TIMEOUT_MAX_MS,
+    MAX_URL_BYTES, MAX_VIEWPORT_PIXELS, Method, PageInfo, WAIT_TIMEOUT_MAX_MS,
 };
+use crate::screenshot::MAX_DIMENSION;
 
 /// `load` のパラメータ。UA・ヘッダ等の識別面を持たない（`SEC-2`）。
 pub(crate) struct LoadParams {
@@ -25,9 +26,15 @@ pub(crate) struct LoadParams {
     pub timeout: Duration,
 }
 
-/// `screenshot` のパラメータ。ビューポートは固定で指定できない（`SEC-2`）。
+/// `screenshot` のパラメータ。大きさは持たない（`set_viewport` で決めた描画の大きさで撮る。`RENDER-8`）。
 pub(crate) struct ScreenshotParams {
     pub full_page: bool,
+}
+
+/// `set_viewport` のパラメータ（検証済み。`RENDER-8`・TASK-133）。
+pub(crate) struct ViewportParams {
+    pub width: u32,
+    pub height: u32,
 }
 
 /// `visibility`・`bounding_box` のパラメータ。セレクタは長さだけ検証した値で、JS 評価文字列へ
@@ -83,6 +90,7 @@ pub(crate) enum Request {
     Screenshot(ScreenshotParams),
     Visibility(SelectorParams),
     BoundingBox(SelectorParams),
+    SetViewport(ViewportParams),
     /// params を持たない（`page` を照合しない。設計 §14.2・§14.3）。
     DomSnapshot,
     Act(ActParams),
@@ -188,6 +196,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
                 Request::BoundingBox(params)
             })
         }
+        Method::SetViewport => parse_viewport(p).map(Request::SetViewport).ok_or(invalid),
         Method::Act => parse_act(p).map(Request::Act).ok_or(invalid),
         Method::Wait => parse_wait(p).map(Request::Wait).ok_or(invalid),
         Method::DomSnapshot | Method::Shutdown => {
@@ -201,6 +210,21 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
             })
         }
     }
+}
+
+/// `set_viewport` の params。キーは `width`・`height` だけで、倍率・`mobile`・画面サイズ・向き・タッチは
+/// 受けない（値を変える指定を断る。`RENDER-8`・`SEC-2`）。幅・高さは 1 以上 16,384 以下、総画素数は
+/// [`MAX_VIEWPORT_PIXELS`] 以下（描画先を作り直す前の検査。`RENDER-9`）。
+fn parse_viewport(p: &Map<String, Value>) -> Option<ViewportParams> {
+    if !has_only_keys(p, &["width", "height"]) {
+        return None;
+    }
+    let dim = |k: &str| {
+        let n = as_uint(p.get(k)?, u64::from(MAX_DIMENSION)).filter(|n| *n >= 1)?;
+        Some((n, u32::try_from(n).ok()?))
+    };
+    let ((w, width), (h, height)) = (dim("width")?, dim("height")?);
+    (w.checked_mul(h)? <= MAX_VIEWPORT_PIXELS).then_some(ViewportParams { width, height })
 }
 
 /// バイト数が `min..=max` の文字列（設計 §14.6・hello の `*_bytes` の上限。本体と同じくバイトで数える。

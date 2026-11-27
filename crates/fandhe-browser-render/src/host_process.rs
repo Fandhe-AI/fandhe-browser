@@ -675,8 +675,10 @@ fn request_within_limits(
         Request::Load(p) => p.url().len() <= url_max,
         Request::Visibility(p) => p.selector().len() <= selector_max,
         Request::BoundingBox(p) => p.selector().len() <= selector_max,
-        // 操作モードの要求は、各コンストラクタが上限（設計 §14.6）を検証済み。フレーム長だけを見る（`wait` は送らない）。
+        // 操作モードの要求と `set_viewport` は、各コンストラクタが上限（設計 §14.6・RENDER-8）を検証済み。
+        // フレーム長だけを見る（`wait` は送らない）。
         Request::Screenshot(_)
+        | Request::SetViewport(_)
         | Request::Shutdown
         | Request::DomSnapshot
         | Request::Act(_)
