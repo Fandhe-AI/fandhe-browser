@@ -135,8 +135,6 @@ pub(crate) enum UsageError {
     },
     /// オプションの値が不正（オプション名）。
     InvalidOptionValue { option: &'static str },
-    /// 認識はするが現時点では未対応のオプション（オプション名。成功を装わず拒否する。REPAIR-3）。
-    UnsupportedOption(&'static str),
 }
 
 /// 利用者入力を端末へ安全に出すため、エスケープして長さを切り詰める。
@@ -170,9 +168,6 @@ impl fmt::Display for UsageError {
             }
             Self::InvalidOptionValue { option } => {
                 write!(f, "invalid value for option '{option}'")
-            }
-            Self::UnsupportedOption(option) => {
-                write!(f, "option '{option}' is not supported yet")
             }
         }
     }
@@ -357,6 +352,11 @@ fn write_help(out: &mut impl Write, registry: &Registry<'_>) -> io::Result<()> {
     )?;
     writeln!(out)?;
     writeln!(out, "Screenshot options:")?;
+    writeln!(
+        out,
+        "  {:<18} Capture the whole page height (default: the viewport only)",
+        "--full-page"
+    )?;
     writeln!(
         out,
         "  {:<18} Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)",
@@ -650,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn cli1_help_lists_screenshot_timeout_option() {
+    fn cli1_help_lists_screenshot_options() {
         let registry = Registry {
             default: default_ok,
             commands: COMMANDS,
@@ -660,7 +660,7 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(
             text.contains(
-                "Screenshot options:\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)"
+                "Screenshot options:\n  --full-page        Capture the whole page height (default: the viewport only)\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)"
             ),
             "{text}"
         );
@@ -722,8 +722,6 @@ mod tests {
         );
         let i = UsageError::InvalidOptionValue { option: "--attr" };
         assert_eq!(i.to_string(), "invalid value for option '--attr'");
-        let u = UsageError::UnsupportedOption("--full-page");
-        assert_eq!(u.to_string(), "option '--full-page' is not supported yet");
     }
 
     #[test]

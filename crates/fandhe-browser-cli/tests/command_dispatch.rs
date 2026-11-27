@@ -384,19 +384,24 @@ fn cli1_screenshot_is_wired_and_reports_rendering_unavailable_without_host() {
 }
 
 #[test]
-fn cli1_screenshot_full_page_is_rejected_as_unsupported() {
-    // v1 の描画ホストは full-page 未対応（固定ビューポート）。成功を装わず usage エラーで拒否し、
-    // ファイルを作らない。
+fn cli1_screenshot_full_page_duplicate_is_rejected_before_host_resolution() {
+    // `--full-page`（RENDER-9）の重複指定は usage エラー（終了コード 2）で、ホストを解決せずファイルを作らない。
     let dir = OutDir::new("fullpage");
     let target = dir.file("out.png");
     let out = run(
         "shot-fullpage",
-        &["screenshot", "--full-page", "https://a.example/", &target],
+        &[
+            "screenshot",
+            "--full-page",
+            "--full-page",
+            "https://a.example/",
+            &target,
+        ],
     );
     assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
     assert_eq!(
         out.stderr.trim(),
-        "error: option '--full-page' is not supported yet; run 'fandhe-browser --help' for usage"
+        "error: unexpected argument '--full-page'; run 'fandhe-browser --help' for usage"
     );
     assert!(out.stdout.is_empty());
     assert!(!std::path::Path::new(&target).exists());
@@ -442,6 +447,23 @@ fn cli1_screenshot_valid_timeout_reaches_host_resolution() {
             "https://a.example/",
             &target,
         ],
+    );
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stderr.trim(),
+        "error: rendering is not available (render host not found; set FANDHE_BROWSER_RENDER_HOST, or on macOS/Linux run 'cargo install fandhe-browser-servo-host --locked')"
+    );
+    assert!(!std::path::Path::new(&target).exists());
+}
+
+#[test]
+fn cli1_screenshot_full_page_reaches_host_resolution() {
+    // `--full-page`（RENDER-9・#1624）は引数解析を通り、ホスト未設定の環境では描画不可で失敗する。
+    let dir = OutDir::new("fullpage-ok");
+    let target = dir.file("out.png");
+    let out = run(
+        "shot-fullpage-ok",
+        &["screenshot", "--full-page", "https://a.example/", &target],
     );
     assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
     assert_eq!(
