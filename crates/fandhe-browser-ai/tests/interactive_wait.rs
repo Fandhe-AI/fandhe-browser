@@ -1,7 +1,7 @@
 //! `POST /ai/wait`（操作モードの待機）を、偽の描画ホストで HTTP の層から確かめる結合テスト（TASK-129・`AISNAP-18`・MS-11・
 //! `AISNAP-21`・TASK-129・MS-11）。
 //!
-//! 偽ホストは `dom_snapshot` で設定した順に文書番号と HTML を返し、`wait` の要求を記録する。セレクタの条件（#1652）は
+//! 偽ホストは `dom_snapshot` で設定した順に文書番号と HTML を返し、`wait` の要求を記録する。セレクタ・テキストの条件（#1652）は
 //! `dom_snapshot` の取り直しだけで判定し、`load_complete`（#1653）は断るため、どちらもホストへ `wait` が届かないことを
 //! 確かめる。操作モードの許可は core の `test-support`（dev-dependencies で有効にする）の入口だけで立てる。
 
@@ -428,4 +428,53 @@ async fn aisnap18_selector_wait_skips_busy_gate_without_losing_page() {
     assert!(!s.app().navigation().interactive_lost());
     let res = post(&s, "/ai/wait", &body).await;
     assert_eq!(res.status, 200);
+}
+
+/// テキストの条件の試験用の文書（要素をまたぐ本文、伏せる値と伏せない値の入力欄、描画されない中身）。
+const TEXT_DOC: &str = r#"<html data-fandhe-n="0"><head data-fandhe-n="1"><title data-fandhe-n="2">in-title</title></head><body data-fandhe-n="3"><p data-fandhe-n="4">Order <b data-fandhe-n="5">complete</b></p><input type="password" value="hunter2" data-fandhe-n="6"><textarea autocomplete="current-password" data-fandhe-n="7">ta-secret</textarea></body></html>"#;
+
+/// 伏せない `textarea` と `script` を持つ文書（偽ホストの要素数 8 に収めるため分ける）。
+const TEXT_DOC2: &str = r#"<html data-fandhe-n="0"><head data-fandhe-n="1"></head><body data-fandhe-n="2"><p data-fandhe-n="3">next</p><textarea data-fandhe-n="4">plain-text</textarea><script data-fandhe-n="5">var s = "in-script";</script></body></html>"#;
+
+/// `AISNAP-18`・TASK-129・MS-11・#1652: `text_present` は取り直した伏せた写しの本文テキストで判定する。文書の入れ替わりの
+/// 後に要素をまたぐ本文で成立し、入力欄の値（伏せた値・伏せない `textarea` の中身）・`script`・`title` の中身では成立しない
+/// （期限で `timeout`）。条件の文字列はホストへ渡らない。
+#[tokio::test]
+async fn aisnap18_text_present_on_redacted_copy() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    *host.docs.lock().unwrap() = vec![(1, HTML), (1, HTML), (2, TEXT_DOC)];
+    let s = state(&dir, Arc::clone(&host));
+    let g = navigate(&s).await;
+    let text = |t: &str, ms| {
+        let c = format!(
+            r#"{{"type":"text_present","text":{}}}"#,
+            serde_json::to_string(t).unwrap()
+        );
+        wait_body(g, &c, ms)
+    };
+    let res = post(&s, "/ai/wait", &text("Order complete", 30_000)).await;
+    assert_eq!(json(&res), serde_json::json!({"ok": true, "generation": g}));
+    assert_eq!(host.snapshots(), 3);
+    for (t, want) in [
+        ("complete", (200, String::new())),
+        ("hunter2", (409, "timeout".into())),
+        ("ta-secret", (409, "timeout".into())),
+        ("in-title", (409, "timeout".into())),
+        // 大文字小文字を区別する。
+        ("order complete", (409, "timeout".into())),
+    ] {
+        let res = post(&s, "/ai/wait", &text(t, 1)).await;
+        assert_eq!(code(&res), want, "{t}");
+    }
+    host.docs.lock().unwrap().push((3, TEXT_DOC2));
+    for (t, want) in [
+        ("next", (200, String::new())),
+        ("plain-text", (409, "timeout".into())),
+        ("in-script", (409, "timeout".into())),
+    ] {
+        let res = post(&s, "/ai/wait", &text(t, 1)).await;
+        assert_eq!(code(&res), want, "{t}");
+    }
+    assert!(host.waits().is_empty());
 }
