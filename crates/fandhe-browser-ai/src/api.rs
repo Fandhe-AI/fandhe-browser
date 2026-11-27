@@ -23,10 +23,10 @@
 //!   （Fandhe-AI/fandhe-browser-spec#52）
 //! - 操作モードの同期（最大で `dom_snapshot` の 30 秒＋余裕 5 秒）と読み込みは、専用のスレッドへ移して
 //!   待つ（[`crate::blocking`]。サーバーは current_thread のため、直接呼ぶとその間すべての要求が止まる。TASK-127）
-//! - `POST /ai/navigate`（TASK-127・`AISNAP-16`）は操作モードだけ。`mode` の省略・`static` は 501
-//!   `not_implemented`（2026-11-19 のオーナー判断）。本文の検査と失敗の写像は [`crate::navigate`]。前段の検査は
+//! - `POST /ai/navigate`（TASK-127・`AISNAP-16`）。`mode` の省略・`static` は静的モード（core の `navigate_static`。
+//!   #1630）、`interactive` は操作モード。本文の検査と失敗の写像は [`crate::navigate`]。前段の検査は
 //!   register と同じ（Host → `Origin` 付きは 403 → `Content-Type` が JSON でなければ 415）。成功は
-//!   `{"ok": true, "url", "generation", "mode": "interactive"}`。操作モードへ入れるのは設定キー
+//!   `{"ok": true, "url", "generation", "mode": "static" | "interactive"}`。操作モードへ入れるのは設定キー
 //!   `[rendering] interactive = true` のときだけ（`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）
 //! - 同期の失敗のうち、ホストの `navigator.webdriver` の確認の失敗（SEC-5・#1609）は `interactive_unavailable`
 //!   （409）で返す（2026-11-19 のオーナー判断）
@@ -71,7 +71,7 @@ use serde_json::{Map, Value, json};
 use crate::act::{ActError, act};
 use crate::blocking::run_blocking;
 use crate::interactive::{SyncFailure, sync_interactive};
-use crate::navigate::{NavigateError, navigate};
+use crate::navigate::{NavigateError, navigate_interactive, navigate_static_mode, parse};
 use crate::plugin_api::AiState;
 #[cfg(feature = "plugin-registry")]
 use crate::plugin_api::{ManifestError, PluginManifest, PluginRegistry, RegistryError};
@@ -168,21 +168,37 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
                 if let Err(r) = pre {
                     return r;
                 }
-                match run_blocking(move || navigate(state.app(), state.sync_tracker(), &body)).await
-                {
-                    Some(Ok(ok)) => {
+                let request = match parse(&body) {
+                    Ok(r) => r,
+                    Err(e) => return navigate_error_response(e),
+                };
+                let result = if request.mode == PageMode::Static {
+                    // 取得は async（tokio 上の `Fetcher`）で、ブロッキングしないためスレッドへ移さない。
+                    navigate_static_mode(&state, &request.url).await
+                } else {
+                    match run_blocking(move || {
+                        navigate_interactive(state.app(), state.sync_tracker(), &request.url)
+                    })
+                    .await
+                    {
+                        Some(r) => r,
+                        None => return internal_error_response(),
+                    }
+                };
+                match result.map(|ok| (mode_name(ok.mode()), ok)) {
+                    Ok((Some(mode), ok)) => {
                         let body = json!({
                             "ok": true,
                             "url": ok.url(),
                             "generation": ok.generation().get(),
-                            "mode": "interactive",
+                            "mode": mode,
                         })
                         .to_string()
                         .into_bytes();
                         Response::new(200, body).with_content_type(JSON_CONTENT_TYPE)
                     }
-                    Some(Err(e)) => navigate_error_response(e),
-                    None => internal_error_response(),
+                    Ok((None, _)) => internal_error_response(),
+                    Err(e) => navigate_error_response(e),
                 }
             }
         })
@@ -408,6 +424,15 @@ fn snapshot_response(state: &AiState) -> Response {
     }
 }
 
+/// 応答の `mode` の値。未知のモードを `static` と偽らない（`PageMode` は `#[non_exhaustive]`）。
+fn mode_name(mode: PageMode) -> Option<&'static str> {
+    match mode {
+        PageMode::Static => Some("static"),
+        PageMode::Interactive => Some("interactive"),
+        _ => None,
+    }
+}
+
 /// `POST /ai/navigate` の失敗の応答（2026-11-19 のオーナー判断の表。本文は `{"code","message"}`）。
 fn navigate_error_response(e: NavigateError) -> Response {
     let (status, code) = e.status_and_code();
@@ -493,12 +518,7 @@ pub fn snapshot_body(nav: &NavigationState) -> Result<Vec<u8>, ApiError> {
             build_snapshot(&parsed.document).map_err(|_| ApiError::Snapshot)?
         }
     };
-    // 未知のモードを `static` と偽らない（`PageMode` は `#[non_exhaustive]`）。
-    let mode = match latest.mode() {
-        PageMode::Static => "static",
-        PageMode::Interactive => "interactive",
-        _ => return Err(ApiError::Snapshot),
-    };
+    let mode = mode_name(latest.mode()).ok_or(ApiError::Snapshot)?;
     let value = envelope(latest.url(), generation, mode, &snapshot);
     serde_json::to_vec(&value).map_err(|_| ApiError::Serialize)
 }

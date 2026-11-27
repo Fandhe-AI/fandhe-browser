@@ -466,10 +466,10 @@ mod tests {
             (r#"{"type":"text_present","text":"Go"}"#, 30_000),
             (r#"{"type":"text_present","text":"nope"}"#, 1),
         ] {
-            crate::navigate::navigate(
+            crate::navigate::navigate_interactive(
                 state.app(),
                 state.sync_tracker(),
-                br#"{"url":"https://a.example/","mode":"interactive"}"#,
+                "https://a.example/",
             )
             .expect("navigate");
             let g = state.app().navigation().current_generation().get();
