@@ -56,7 +56,7 @@
       }
     },
     "Error": {
-      "description": "エラー。kind は v1 のホストが返す値の集合で、クライアントは未知の kind を汎用エラーにマップする。invalid_state は操作モードのメソッドと、ページがある間に大きさの違う set_viewport（RENDER-8・TASK-133・MS-12）が返す。stale・not_actionable は操作モードのメソッド（dom_snapshot・act・wait。TASK-121・設計 §14.7）だけが返す。too_large は操作モードのメソッドと screenshot（全ページの大きさ・PNG の上限超過。RENDER-9・TASK-134）が返す。session_lost・busy 等はクライアント側の kind で、ホストは返さない。message は入力値（URL のクエリ等）・機密を含まない固定の英語で、512 文字以下。",
+      "description": "エラー。kind は v1 のホストが返す値の集合で、クライアントは未知の kind を汎用エラーにマップする。invalid_state は操作モードのメソッドと、ページがある間に大きさの違う set_viewport（RENDER-8・TASK-133・MS-12）が返す。stale は操作モードのメソッド（dom_snapshot・act・wait。TASK-121・設計 §14.7）だけが返す。not_actionable は操作モードのメソッドと、要素の screenshot（大きさ 0・写る部分なし。RENDER-9・TASK-134）が返す。too_large は操作モードのメソッドと screenshot（全ページ・要素の大きさ・PNG の上限超過。RENDER-9・TASK-134）が返す。session_lost・busy 等はクライアント側の kind で、ホストは返さない。message は入力値（URL のクエリ等）・機密を含まない固定の英語で、512 文字以下。",
       "type": "object",
       "additionalProperties": true,
       "required": ["kind", "message"],
@@ -108,7 +108,7 @@
           }
         },
         "capabilities": {
-          "description": "ホストが実装しているメソッド名と、その後に続くメソッドの拡張（`<method>.<feature>`。`screenshot.full_page` は全ページの撮影。RENDER-9・TASK-134）。クライアントは知らない名前を無視する。",
+          "description": "ホストが実装しているメソッド名と、その後に続くメソッドの拡張（`<method>.<feature>`。`screenshot.full_page` は全ページ、`screenshot.element` は要素の撮影。RENDER-9・TASK-134）。クライアントは知らない名前を無視する。",
           "type": "array",
           "maxItems": 32,
           "items": { "type": "string", "maxLength": 64 }
@@ -187,7 +187,17 @@
           "description": "true はページ全体（幅は描画の幅のまま、高さを文書の高さまで伸ばす）。capabilities に screenshot.full_page を載せるホストだけが受ける。高さ 16384・総画素数 33554432 を超える文書は切り詰めず too_large（RENDER-9・TASK-134・MS-12）。",
           "type": "boolean",
           "default": false
+        },
+        "selector": {
+          "description": "最初の一致要素の境界ボックスを、外側の画素まで丸めて撮る。capabilities に screenshot.element を載せるホストだけが受ける。full_page: true とは同時に指定できない。スクロールせず、描画先の左右・上へはみ出た部分は写らず、下へはみ出た部分は描画先の高さを伸ばして写す。一致なしは not_found、大きさ 0・写る部分なしは not_actionable、伸ばす高さが 16384・総画素数が 33554432 を超えるなら切り詰めず too_large（RENDER-9・TASK-134・MS-12）。JS 評価文字列へ連結しない（設計 §2.5）。",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
         }
+      },
+      "not": {
+        "required": ["full_page", "selector"],
+        "properties": { "full_page": { "const": true } }
       }
     },
     "ScreenshotResult": {

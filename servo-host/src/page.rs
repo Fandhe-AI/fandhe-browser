@@ -90,6 +90,8 @@ pub(crate) enum PageError {
     InvalidState,
     /// 全ページ撮影の大きさが上限を超えた（描画先を伸ばす前に断る。切り詰めない。`RENDER-9`）。
     TooLarge,
+    /// 要素の撮影を要素の側の理由で断った（一致なし・大きさ 0・上限超え等。kind をそのまま返す。`RENDER-9`・TASK-134）。
+    Element(ErrorKind),
 }
 
 impl PageError {
@@ -102,6 +104,7 @@ impl PageError {
             Self::WebdriverUnset => ErrorKind::Unsupported,
             Self::InvalidState => ErrorKind::InvalidState,
             Self::TooLarge => ErrorKind::TooLarge,
+            Self::Element(kind) => kind,
         }
     }
 }
@@ -285,6 +288,41 @@ impl CurrentPage {
         let value = self.evaluate(engine, layout::PAGE_HEIGHT_SCRIPT.to_owned(), deadline)?;
         let height = layout::parse_page_height(value).map_err(|_| PageError::Script)?;
         let size = screenshot::full_page_size(viewport, height).ok_or(PageError::TooLarge)?;
+        self.capture_resized(engine, viewport, size, deadline)
+    }
+
+    /// 要素を撮る（`RENDER-9`・TASK-134・MS-12）。`script`（`layout::bounding_box_script`）で境界ボックスを測り、
+    /// [`screenshot::element_clip`] で範囲を決めてから、下へはみ出す分だけ描画先を伸ばして撮り、切り出す
+    /// （伸ばし方と既知の制約は [`Self::capture_full_page`] と同じ）。一致なしは `not_found`、大きさ 0・写る部分なしは
+    /// `not_actionable`、上限超えは `too_large`（伸ばす前に断る）。測った後に要素が動いた分は追わない。
+    fn capture_element(
+        &self,
+        engine: &Engine,
+        viewport: (u32, u32),
+        script: String,
+        deadline: Instant,
+    ) -> Result<RgbaImage, PageError> {
+        let value = query_rounds(
+            || (self.delegate.crashed.get(), Instant::now() >= deadline),
+            || self.evaluate(engine, script.clone(), deadline),
+        )?;
+        let b = layout::parse_bounding_box(value).map_err(|e| PageError::Element(e.kind()))?;
+        let clip = screenshot::element_clip(viewport, (b.x, b.y, b.width, b.height))
+            .map_err(PageError::Element)?;
+        let image =
+            self.capture_resized(engine, viewport, (viewport.0, clip.canvas_height), deadline)?;
+        Ok(image::imageops::crop_imm(&image, clip.x, clip.y, clip.width, clip.height).to_image())
+    }
+
+    /// 描画先を `size` に伸ばして撮り、`viewport` へ戻す（`size == viewport` なら伸ばさない）。撮れた画像が `size` と違えば
+    /// 違う範囲の画像を返さず `Capture`。
+    fn capture_resized(
+        &self,
+        engine: &Engine,
+        viewport: (u32, u32),
+        size: (u32, u32),
+        deadline: Instant,
+    ) -> Result<RgbaImage, PageError> {
         if size == viewport {
             return self.capture(engine, deadline);
         }
@@ -647,7 +685,10 @@ impl ServoHandler {
 
 impl Handler for ServoHandler {
     fn features(&self) -> &'static [&'static str] {
-        &[crate::server::SCREENSHOT_FULL_PAGE]
+        &[
+            crate::server::SCREENSHOT_FULL_PAGE,
+            crate::server::SCREENSHOT_ELEMENT,
+        ]
     }
 
     fn capabilities(&self) -> &'static [Method] {
@@ -818,16 +859,24 @@ impl Handler for ServoHandler {
     }
 
     /// 現在ページのビューポート（既定 1280x800。`set_viewport` で変わる）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
-    /// `full_page` ならページ全体（幅はビューポートのまま。[`CurrentPage::capture_full_page`]。`RENDER-9`・TASK-134）。
+    /// `full_page` ならページ全体（幅はビューポートのまま。[`CurrentPage::capture_full_page`]。`RENDER-9`・TASK-134）、
+    /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）。セレクタの検証を最初に行うため、未ロードでも
+    /// 不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
+        let script = p
+            .selector
+            .as_deref()
+            .map(layout::bounding_box_script)
+            .transpose()
+            .map_err(|e| HandlerError(e.kind()))?;
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
-        let captured = if p.full_page {
-            page.capture_full_page(engine, self.viewport, deadline)
-        } else {
-            page.capture(engine, deadline)
+        let captured = match script {
+            Some(script) => page.capture_element(engine, self.viewport, script, deadline),
+            None if p.full_page => page.capture_full_page(engine, self.viewport, deadline),
+            None => page.capture(engine, deadline),
         };
         let image = match captured {
             Ok(img) => img,
@@ -1195,6 +1244,14 @@ mod tests {
         assert_eq!(PageError::DocumentGone.kind(), ErrorKind::Internal);
         assert_eq!(PageError::WebdriverUnset.kind(), ErrorKind::Unsupported);
         assert_eq!(PageError::InvalidState.kind(), ErrorKind::InvalidState);
+        assert_eq!(PageError::TooLarge.kind(), ErrorKind::TooLarge);
+        for k in [
+            ErrorKind::NotFound,
+            ErrorKind::EmptyElement,
+            ErrorKind::TooLarge,
+        ] {
+            assert_eq!(PageError::Element(k).kind(), k);
+        }
     }
 
     /// SEC-5・#1724: 取得の式は確認の定数で始まり、通れば直列化、通らなければ遷移の途中かを返す。定数は変えない。
@@ -1506,20 +1563,24 @@ mod tests {
         assert_eq!(value, Ok(3));
     }
 
-    /// RENDER-3・RENDER-9: 未ロードは full_page でも not_loaded（Engine を作らない）。
+    /// RENDER-3・RENDER-9: 未ロードは full_page・要素でも not_loaded（Engine を作らない）。不正なセレクタは未ロードでも
+    /// invalid_params（先に検証する）。
     #[test]
     fn screenshot_without_page_is_rejected() {
         let mut h = ServoHandler::new(None, false);
-        let err = h
-            .screenshot(&ScreenshotParams { full_page: false })
+        let shot = |h: &mut ServoHandler, full_page, selector: Option<&str>| {
+            h.screenshot(&ScreenshotParams {
+                full_page,
+                selector: selector.map(str::to_owned),
+            })
             .err()
-            .expect("must fail");
-        assert_eq!(err.0, ErrorKind::NotLoaded);
-        let err = h
-            .screenshot(&ScreenshotParams { full_page: true })
-            .err()
-            .expect("must fail");
-        assert_eq!(err.0, ErrorKind::NotLoaded);
+            .expect("must fail")
+            .0
+        };
+        assert_eq!(shot(&mut h, false, None), ErrorKind::NotLoaded);
+        assert_eq!(shot(&mut h, true, None), ErrorKind::NotLoaded);
+        assert_eq!(shot(&mut h, false, Some("#a")), ErrorKind::NotLoaded);
+        assert_eq!(shot(&mut h, false, Some("#a\n")), ErrorKind::InvalidParams);
     }
 
     #[test]

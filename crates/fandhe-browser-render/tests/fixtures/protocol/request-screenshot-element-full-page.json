@@ -1,0 +1,24 @@
+{
+  "case": "screenshot-element-full-page",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 97,
+    "method": "screenshot",
+    "params": {
+      "full_page": true,
+      "selector": "#main"
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 97,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "A page and an element cannot be captured at once (RENDER-9)."
+}

@@ -70,6 +70,52 @@ pub(crate) fn full_page_size(viewport: (u32, u32), doc_height: f64) -> Option<(u
     (u64::from(width) * u64::from(height) <= MAX_VIEWPORT_PIXELS).then_some((width, height))
 }
 
+/// 要素の撮影の範囲（`RENDER-9`・TASK-134・MS-12）。描画先の高さを `canvas_height` にして撮り、`(x, y)` から
+/// `width`x`height` を切り出す（画素。倍率 1 のため CSS px と同じ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ElementClip {
+    pub canvas_height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 要素の境界ボックス `(x, y, width, height)`（ビューポート相対の CSS px。`layout::parse_bounding_box` で有限・0 以上に
+/// 検証済み）から撮影の範囲を決める。外側の画素まで含むよう端を整数へ丸める。スクロールしないため、描画先の左右・上へ
+/// はみ出した部分は写らず、下へはみ出した部分は描画先を伸ばして写す（[`full_page_size`] と同じく幅は変えない）。
+/// 大きさ 0、または写る部分が無ければ `not_actionable`（[`ErrorKind::EmptyElement`]）、伸ばす高さ・総画素数が上限を
+/// 超えたら `too_large`（伸ばす前に断り、切り詰めない）。
+pub(crate) fn element_clip(
+    viewport: (u32, u32),
+    rect: (f64, f64, f64, f64),
+) -> Result<ElementClip, ErrorKind> {
+    let (vw, vh) = viewport;
+    let (x, y, w, h) = rect;
+    let left = x.floor().max(0.0);
+    let top = y.floor().max(0.0);
+    let right = (x + w).ceil().min(f64::from(vw));
+    let bottom = (y + h).ceil();
+    if !(w > 0.0 && h > 0.0 && right > left && bottom > top) {
+        return Err(ErrorKind::EmptyElement);
+    }
+    if bottom > f64::from(MAX_DIMENSION) {
+        return Err(ErrorKind::TooLarge);
+    }
+    // ここまでで 0 <= left < right <= vw、0 <= top < bottom <= 16,384 のため切り捨ては起きない。
+    let canvas_height = (bottom as u32).max(vh);
+    if u64::from(vw) * u64::from(canvas_height) > MAX_VIEWPORT_PIXELS {
+        return Err(ErrorKind::TooLarge);
+    }
+    Ok(ElementClip {
+        canvas_height,
+        x: left as u32,
+        y: top as u32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    })
+}
+
 /// 上限を超える書き込みを拒否する出力先（エンコード中の確保量を抑える）。
 struct LimitedWriter {
     buf: Vec<u8>,
@@ -309,6 +355,51 @@ mod tests {
         // 総画素数: 2048 x 16,384 = 2^25 は通し、幅 2049 は超える。
         assert_eq!(full_page_size((2048, 800), 16_384.0), Some((2048, 16_384)));
         assert_eq!(full_page_size((2049, 800), 16_384.0), None);
+    }
+
+    /// RENDER-9・TASK-134: 要素の範囲は外側の画素まで丸め、下へはみ出す分だけ描画先を伸ばす。左右・上へはみ出た分は
+    /// 切り、写る部分が無い・大きさ 0 は `not_actionable`、高さ・総画素数の上限超えは `too_large`（伸ばす前に断る）。
+    #[test]
+    fn render9_element_clip_rounds_out_and_checks_limits() {
+        let clip = |r| element_clip((1280, 800), r);
+        let ok = |canvas_height, x, y, width, height| {
+            Ok(ElementClip {
+                canvas_height,
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        assert_eq!(clip((10.0, 20.0, 100.0, 50.0)), ok(800, 10, 20, 100, 50));
+        assert_eq!(clip((10.5, 20.5, 100.0, 50.0)), ok(800, 10, 20, 101, 51));
+        // 下へはみ出す: 描画先を要素の下端まで伸ばす。
+        assert_eq!(
+            clip((0.0, 700.0, 1280.0, 300.0)),
+            ok(1000, 0, 700, 1280, 300)
+        );
+        // 左右・上へはみ出す: 描画先の中だけを切り出す。
+        assert_eq!(clip((-50.0, -10.0, 100.0, 30.0)), ok(800, 0, 0, 50, 20));
+        assert_eq!(clip((1200.0, 0.0, 200.0, 10.0)), ok(800, 1200, 0, 80, 10));
+        for r in [
+            (10.0, 20.0, 0.0, 50.0),
+            (10.0, 20.0, 100.0, 0.0),
+            (1280.0, 0.0, 10.0, 10.0),
+            (-20.0, 0.0, 10.0, 10.0),
+            (0.0, -20.0, 10.0, 10.0),
+        ] {
+            assert_eq!(clip(r), Err(ErrorKind::EmptyElement), "{r:?}");
+        }
+        assert_eq!(
+            clip((0.0, 16_000.0, 10.0, 384.0)),
+            ok(16_384, 0, 16_000, 10, 384)
+        );
+        assert_eq!(clip((0.0, 16_000.0, 10.0, 384.5)), Err(ErrorKind::TooLarge));
+        assert_eq!(clip((0.0, 0.0, 10.0, f64::MAX)), Err(ErrorKind::TooLarge));
+        // 総画素数: 2048 x 16,384 = 2^25 は通し、幅 2049 は超える。
+        let tall = (0.0, 0.0, 10.0, 16_384.0);
+        assert!(element_clip((2048, 800), tall).is_ok());
+        assert_eq!(element_clip((2049, 800), tall), Err(ErrorKind::TooLarge));
     }
 
     /// RENDER-9・TASK-134: PNG・base64 の上限超過は `too_large`（`internal` と分ける）。他は `internal`。

@@ -205,6 +205,12 @@ pub fn fake_host() -> ! {
     {
         caps.retain(|c| c != "screenshot.full_page");
     }
+    // `no-element` は要素の撮影を載せない旧ホストを装う（RENDER-9・TASK-134）。
+    if scenario == "no-element"
+        && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
+    {
+        caps.retain(|c| c != "screenshot.element");
+    }
     // 操作モード（`--stdio --interactive`。TASK-123）。`int-no-caps` は版の古いホストを装い、載せない。
     let interactive = std::env::args().any(|a| a == "--interactive");
     if interactive && scenario != "int-no-caps" {
@@ -249,7 +255,10 @@ pub fn fake_host() -> ! {
         let params = &v["params"];
         let logged = match method.as_str() {
             "load" => format!("load {}", params["url"].as_str().unwrap_or("")),
-            "screenshot" => format!("screenshot full_page={}", params["full_page"]),
+            "screenshot" => match params["selector"].as_str() {
+                Some(sel) => format!("screenshot selector={sel}"),
+                None => format!("screenshot full_page={}", params["full_page"]),
+            },
             "set_viewport" => format!("set_viewport {}x{}", params["width"], params["height"]),
             "visibility" | "bounding_box" => {
                 format!("{method} {}", params["selector"].as_str().unwrap_or(""))
@@ -474,15 +483,18 @@ pub fn fake_host() -> ! {
                 }
             }
             "screenshot" => {
-                let height = if params["full_page"] == json!(true) {
-                    2400
+                // 要素の撮影は 120x18（`bounding_box` の答えを丸めた大きさ）。
+                let (width, height) = if params["selector"].is_string() {
+                    (120, 18)
+                } else if params["full_page"] == json!(true) {
+                    (viewport.0, 2400)
                 } else {
-                    viewport.1
+                    viewport
                 };
                 send(
                     &mut stdout,
                     id,
-                    json!({"format": "png", "width": viewport.0, "height": height, "data_base64": "iVBORw0KGgo="}),
+                    json!({"format": "png", "width": width, "height": height, "data_base64": "iVBORw0KGgo="}),
                 );
             }
             "visibility" => {

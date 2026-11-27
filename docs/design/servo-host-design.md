@@ -86,12 +86,12 @@ servo-host/
 - 要求の `id` が有効な `RequestId`（0 以上 2^53-1 以下の整数）として取り出せない場合（欠落・負数・文字列・範囲外）と、JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（対応付けできない無関係な `id` の応答は返さない。fixture `request-id-*`・`request-truncated-json`）。`id` が有効なら、`v` 不一致・未知フィールド等も `invalid_request` を同じ `id` で返す
 - `params` を省略した要求は空オブジェクトとして各 `Params` に照合する（必須項目を持つ `load`・`visibility`・`bounding_box`・`set_viewport` は `invalid_params`、`screenshot`・`shutdown` は許可）
 - 応答は `result` か `error` のどちらか一方だけで、反対側のキーは `null` でも持たない
-- 起動直後にホストが `hello` イベントを最初に送る。内容は `host_version`・`servo_version`・`protocol{min,max}`・`capabilities[]`・`limits{...}`。`capabilities` はメソッド名の後に、メソッドの拡張を `<method>.<feature>` の形で載せる（`screenshot.full_page`。§2.3）。クライアントは `protocol` の互換性を検証し、不一致は接続を閉じて `ProtocolMismatch` 相当のエラーにする。
+- 起動直後にホストが `hello` イベントを最初に送る。内容は `host_version`・`servo_version`・`protocol{min,max}`・`capabilities[]`・`limits{...}`。`capabilities` はメソッド名の後に、メソッドの拡張を `<method>.<feature>` の形で載せる（`screenshot.full_page`・`screenshot.element`。§2.3）。クライアントは `protocol` の互換性を検証し、不一致は接続を閉じて `ProtocolMismatch` 相当のエラーにする。
 
 | メソッド | params | result |
 | -------- | ------ | ------ |
 | `load` | `url`, `timeout_ms` | `final_url`, `status?`（Servo 0.6.0・0.7.0 では省略） |
-| `screenshot` | `full_page`（`true` は capabilities に `screenshot.full_page` が載るホストだけ。§2.3） | `format:"png"`, `width`, `height`, `data_base64` |
+| `screenshot` | `full_page`（`true` は capabilities に `screenshot.full_page` が載るホストだけ）・`selector`（capabilities に `screenshot.element` が載るホストだけ。`full_page: true` と同時には受けない。§2.3） | `format:"png"`, `width`, `height`, `data_base64` |
 | `visibility` | `selector` | `visible`, `reason?` |
 | `bounding_box` | `selector` | `x`, `y`, `width`, `height` |
 | `set_viewport` | `width`, `height` | なし（§2.3。capabilities に載るホストだけ） |
@@ -105,7 +105,8 @@ servo-host/
 
 - `user_agent`・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・画面サイズのパラメータを持たない（例外は次の `set_viewport` の幅・高さだけ）。
 - ビューポートの既定は 1280×800。変えられるのは `set_viewport` の幅・高さだけ（`RENDER-8`・TASK-133・MS-12）で、描画と撮影の大きさにだけ効く。ページから見える `innerWidth`・`innerHeight` は描画と同じ値になる（偽らない。決定記録 [2026-11-25-device-metrics-exception](../decisions/2026-11-25-device-metrics-exception.md)）。倍率・`mobile`・画面サイズ・向き・タッチは受けない。寸法は 1〜16,384、総画素数は 33,554,432 以下で、描画先を作り直す前に両側で検査する（`RENDER-9`）。値は次の `load` から効く。ページがある間は、今と同じ大きさなら通し、違う大きさは何も変えずに `invalid_state` で断る。ページを捨てる要求は無いため、変えられるのは `load` の前・`load` の失敗の後・ホストの起動し直しの後だけ（画面の大きさ `device-width`・`device-height` は WebView の作成時に決まり、Servo 0.8.0 には今のページで揃える公開 API が無いため）。この要求を知らない古いホストは `unsupported` を返す。本体は `hello` の `capabilities` に載るホストにだけ、起動のたびに `hello` の後・`load` の前に送る（既定の大きさは送らない）。描画した後に大きさが変わったら、静的モードはホストを止めて次の描画で起動し直し、操作モードのページがある間は送らずに断る（core の `ViewportMismatch`）。大きさは本体のサーバー全体で 1 つで、接続が切れても戻さない（CDP の `clearDeviceMetricsOverride` で既定へ戻す）。本体の待ちは 5 s に `load` と同じ猶予 2 s を足す。ページから見える `screen.*` も描画の大きさに揃える（`screen_geometry`）。
-- 全ページの撮影（`screenshot` の `full_page: true`。`RENDER-9`・TASK-134・MS-12）は、幅を今の描画の幅のまま、描画先の高さを文書の高さ（`documentElement`・`body` の `scrollHeight` の大きい方。ビューポートより低ければビューポートの高さ）まで一時的に伸ばして撮り、撮った後は失敗しても元の大きさへ戻す（Servo の撮影の矩形は描画先に丸められるため。試作 [servo-interactive-poc.md](./servo-interactive-poc.md)）。大きさは伸ばす前に `set_viewport` と同じ上限（高さ 16,384・総画素数 33,554,432）で検査し、超える文書は切り詰めず `too_large` で断る。新しい識別面は作らない（`screen.*` は変えず、`set_viewport` も送らない）。既知の制約: 横にはみ出した部分は写らない。撮る間はページから見える `innerHeight`・`vh` が伸びた高さ（`screen.height` を超えうる）になり、`vh` で高さを決める要素・`position: fixed` の要素は伸びた高さで写る。伸ばす・戻すで `resize` イベントが 2 回起き、ページのスクリプト（遅延読み込みなど）が動きうる（操作モードでも撮影の後に文書が変わりうる）。高さを測った後に文書が伸びた分は写らない。本体は `hello` の `capabilities` に `screenshot.full_page` が載るホストにだけ送り、載せない旧ホストへは送らずに未対応（core の `Unsupported`）を返す。CLI は `screenshot --full-page` で求め、旧ホストではビューポートで代わりに撮らずに失敗する。撮影の HTTP の口（`AISNAP-19`）と要素の撮影は後続の PR で扱う。
+- 全ページの撮影（`screenshot` の `full_page: true`。`RENDER-9`・TASK-134・MS-12）は、幅を今の描画の幅のまま、描画先の高さを文書の高さ（`documentElement`・`body` の `scrollHeight` の大きい方。ビューポートより低ければビューポートの高さ）まで一時的に伸ばして撮り、撮った後は失敗しても元の大きさへ戻す（Servo の撮影の矩形は描画先に丸められるため。試作 [servo-interactive-poc.md](./servo-interactive-poc.md)）。大きさは伸ばす前に `set_viewport` と同じ上限（高さ 16,384・総画素数 33,554,432）で検査し、超える文書は切り詰めず `too_large` で断る。新しい識別面は作らない（`screen.*` は変えず、`set_viewport` も送らない）。既知の制約: 横にはみ出した部分は写らない。撮る間はページから見える `innerHeight`・`vh` が伸びた高さ（`screen.height` を超えうる）になり、`vh` で高さを決める要素・`position: fixed` の要素は伸びた高さで写る。伸ばす・戻すで `resize` イベントが 2 回起き、ページのスクリプト（遅延読み込みなど）が動きうる（操作モードでも撮影の後に文書が変わりうる）。高さを測った後に文書が伸びた分は写らない。本体は `hello` の `capabilities` に `screenshot.full_page` が載るホストにだけ送り、載せない旧ホストへは送らずに未対応（core の `Unsupported`）を返す。CLI は `screenshot --full-page` で求め、旧ホストではビューポートで代わりに撮らずに失敗する。撮影の HTTP の口（`AISNAP-19`）と CLI の要素の撮影は後続の PR で扱う。
+- 要素の撮影（`screenshot` の `selector`。`RENDER-9`・TASK-134・MS-12）は、最初の一致要素の境界ボックス（`bounding_box` と同じ式）を測り、外側の画素まで丸めた範囲を撮って切り出す。スクロールしないため、描画先の左右・上へはみ出した部分は写らず、下へはみ出した部分は全ページと同じく描画先の高さだけを要素の下端まで伸ばして撮り、元の大きさへ戻す（既知の制約も全ページと同じ）。測った後に要素が動いた分は追わない。誤りは分ける: 一致なしは `not_found`、大きさ 0・写る部分なし（`display: none` を含む）は `not_actionable`、伸ばす高さ・総画素数が上限を超えるなら伸ばす前に `too_large`。セレクタの検証（長さ・制御文字）は未ロードの検査より先。測定と撮影は同じ期限（20 秒）の内。本体は `hello` に `screenshot.element` が載るホストにだけ送り、載せない旧ホストへは送らずに未対応を返す。
 - 起動引数は固定の許可リストのみで、クライアントからの任意引数は渡さない。未実装メソッドは成功を装わず `unsupported` を返す。
 - 上記の「proxy のパラメータを持たない」はプロトコルの `*Params` の話である。起動引数の loopback ポート（§2.6）は OS 隔離の部品として別扱いで、クライアントからは指定できない（#1435）。
 
@@ -496,7 +497,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | 文書が無い（入れ替わりの途中。Servo 0.8.0 は `WebViewNotReady`） | 問わない | 取り直す（#1707・#1720） | 持つ |
 | スクリプトの失敗・想定外の形 | 問わない | `internal` | 持つ |
 
-- 文書が無い評価: Servo 0.8.0 は、主フレームの文書（window）が無いときの評価を `DocumentNotFound` でなく `WebViewNotReady` で返す（`script_thread.rs` の `handle_evaluate_javascript`）。ホストは両方を「文書が無い」に写し、ページを捨てない（#1720・#1722）。`visibility`・`bounding_box` もこの答えだけを期限（5 秒）の内で取り直し、過ぎれば `timeout`。読み取りだけで確認をしないため、通す条件は変わらない。取り直さない `act`・`screenshot`（全ページの高さの評価）は `internal` を返し、ページは持つ
+- 文書が無い評価: Servo 0.8.0 は、主フレームの文書（window）が無いときの評価を `DocumentNotFound` でなく `WebViewNotReady` で返す（`script_thread.rs` の `handle_evaluate_javascript`）。ホストは両方を「文書が無い」に写し、ページを捨てない（#1720・#1722）。`visibility`・`bounding_box` もこの答えだけを期限（5 秒）の内で取り直し、過ぎれば `timeout`。読み取りだけで確認をしないため、通す条件は変わらない。取り直さない `act`・`screenshot`（全ページの高さの評価）は `internal` を返し、ページは持つ（`screenshot` の要素の測定は `bounding_box` と同じく取り直す）
 - 根の要素の無いまま読み込みの済む文書（中身の無い XML 等。`load` では確認を通らず断るため、`act` の遷移の先でだけ起きる）は、`unsupported` でなく期限で `timeout` になる（既知の制約。#1720）。Servo 0.8.0 は本文の最初の塊が届くまで、新しい文書の `readyState` を初期値の `complete` のまま根の要素を持たせない（`servoparser/mod.rs` の `process_response_chunk`・`process_response_eof` で初めて `loading` にする）ため、遷移の途中（上の表の行）と `readyState` では見分けられない
 
 - 番号: ホストの直列化器は、主フレームの要素に前順で 0 から番号を振り、各要素に属性 `data-fandhe-n="<番号>"` を付ける。番号は直列化器の整数のカウンタから整形し、ページ由来の文字列を使わない（確定条件 8）。属性は直列化の出力にだけ書き、ページの DOM には足さない（ページから見えない）。ページ自身が同名の属性を持っていても出力しない
@@ -571,8 +572,8 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 | ---- | -------- | ---- |
 | `invalid_state` | ホスト | 現在の URL が http / https 以外（§2.3 の `set_viewport` では、ページがある間に大きさが違う） |
 | `stale` | ホスト | `page` が現在と違う、`snapshot` が最新の取得でない・取得の後に文書が変わった、番号が範囲外、番号の要素が消えた、照合値の不一致、待機中に文書が変わった |
-| `not_actionable` | ホスト | §14.4 |
-| `too_large` | ホスト | §14.3 の上限超過、`screenshot` の全ページの大きさ・PNG の上限超過（§2.3。いずれも切り詰めない） |
+| `not_actionable` | ホスト | §14.4、`screenshot` の要素の大きさ 0・写る部分なし（§2.3） |
+| `too_large` | ホスト | §14.3 の上限超過、`screenshot` の全ページ・要素の大きさ・PNG の上限超過（§2.3。いずれも切り詰めない） |
 | `unsupported` | ホスト | 未対応のメソッド、新しいウィンドウ・ファイル選択・ダウンロード、主フレームの `navigator.webdriver` が `true` でない文書（§14.3） |
 | `timeout` | ホスト | `wait`、`dom_snapshot`・`act` の時間切れ（`dom_snapshot`・`act` では本体がホストを破棄して `session_lost` にする） |
 | `session_lost`・`busy` | 本体（render） | ホストの破棄・再起動の後、同時実行の超過 |

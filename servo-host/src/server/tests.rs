@@ -50,7 +50,7 @@ impl FakeHandler {
 
 impl Handler for FakeHandler {
     fn features(&self) -> &'static [&'static str] {
-        &[SCREENSHOT_FULL_PAGE]
+        &[SCREENSHOT_FULL_PAGE, SCREENSHOT_ELEMENT]
     }
     fn capabilities(&self) -> &'static [Method] {
         if self.interactive {
@@ -378,6 +378,34 @@ fn resp_kind(input: Value) -> Option<String> {
         .get("error")
         .and_then(|e| e["kind"].as_str())
         .map(str::to_owned)
+}
+
+/// RENDER-9・TASK-134: 撮影の `selector` は 1〜1024 バイトの文字列だけを受け、`full_page: true` とは同時に受けない。
+#[test]
+fn render9_screenshot_selector_params() {
+    let shot = |params: Value| json!({"v":1,"id":1,"method":"screenshot","params":params});
+    for ok in [
+        json!({"selector": "#a"}),
+        json!({"selector": "a".repeat(1024)}),
+        json!({"selector": "#a", "full_page": false}),
+    ] {
+        let (r, calls) = run(jframe(&shot(ok.clone())));
+        assert!(r.frames[1]["result"].is_object(), "{ok}: {}", r.frames[1]);
+        assert_eq!(calls, vec!["screenshot"]);
+    }
+    for bad in [
+        json!({"selector": ""}),
+        json!({"selector": "a".repeat(1025)}),
+        json!({"selector": 1}),
+        json!({"selector": null}),
+        json!({"selector": "#a", "full_page": true}),
+    ] {
+        assert_eq!(
+            resp_kind(shot(bad.clone())).as_deref(),
+            Some("invalid_params"),
+            "{bad}"
+        );
+    }
 }
 
 fn load_req(url: &str) -> Value {

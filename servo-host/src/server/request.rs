@@ -27,8 +27,11 @@ pub(crate) struct LoadParams {
 }
 
 /// `screenshot` のパラメータ。大きさは持たない（`set_viewport` で決めた描画の大きさで撮る。`RENDER-8`・TASK-133・MS-12）。
+/// `full_page: true` と `selector` は同時に受けない（`RENDER-9`・TASK-134・MS-12）。
 pub(crate) struct ScreenshotParams {
     pub full_page: bool,
+    /// 撮る要素のセレクタ（長さだけ検証した値。文字種は `layout` が検証する）。
+    pub selector: Option<String>,
 }
 
 /// `set_viewport` のパラメータ（検証済み。`RENDER-8`・TASK-133・MS-12）。
@@ -169,7 +172,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
             }))
         }
         Method::Screenshot => {
-            if !has_only_keys(p, &["full_page"]) {
+            if !has_only_keys(p, &["full_page", "selector"]) {
                 return Err(invalid);
             }
             let full_page = match p.get("full_page") {
@@ -177,7 +180,21 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(invalid),
             };
-            Ok(Request::Screenshot(ScreenshotParams { full_page }))
+            let selector = match p.get("selector") {
+                None => None,
+                v => Some(
+                    bytes_in(v, 1, MAX_SELECTOR_BYTES)
+                        .ok_or(invalid)?
+                        .to_owned(),
+                ),
+            };
+            if full_page && selector.is_some() {
+                return Err(invalid);
+            }
+            Ok(Request::Screenshot(ScreenshotParams {
+                full_page,
+                selector,
+            }))
         }
         Method::Visibility | Method::BoundingBox => {
             if !has_only_keys(p, &["selector"]) {

@@ -1029,6 +1029,36 @@ fn t_full_page_not_sent_to_old_host() {
     h.shutdown();
 }
 
+/// RENDER-9・TASK-134・MS-12: `hello` に `screenshot.element` を載せない旧ホストへは要素の撮影を送らず `MethodUnsupported`
+/// （ホストは保ち、全ページの撮影は続けて使える）。載せるホストへは `selector` を送る（`full_page` は送らない）。
+#[cfg(unix)]
+fn t_element_not_sent_to_old_host() {
+    let element = || Request::Screenshot(ScreenshotParams::element("#a").expect("p"));
+    let root = Root::new("el-old", "no-element");
+    let mut h = root.host(base_timeouts());
+    h.load(&page(), 1).expect("load");
+    let pid = h.pid();
+    let got = h.call_on_page(&page(), 1, element());
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), pid, "host must be kept");
+    let full = Request::Screenshot(ScreenshotParams::new(true));
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, full)), (1280, 2400));
+    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    assert!(!log.contains("selector="), "{log}");
+    h.shutdown();
+
+    let root = Root::new("el-new", "ok");
+    let mut h = root.host(base_timeouts());
+    h.load(&page(), 1).expect("load");
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, element())), (120, 18));
+    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    assert!(log.contains("screenshot selector=#a\n"), "{log}");
+    h.shutdown();
+}
+
 /// RENDER-9・TASK-134: 操作モードでも、`screenshot.full_page` を載せないホストへは `call_on_page`・`call_interactive` の
 /// どちらからも送らず `MethodUnsupported`（ホストとページは保ち、ビューポートの撮影は続けて使える）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1903,6 +1933,10 @@ fn main() {
         tests.push((
             "full_page_not_sent_to_old_host",
             t_full_page_not_sent_to_old_host,
+        ));
+        tests.push((
+            "element_not_sent_to_old_host",
+            t_element_not_sent_to_old_host,
         ));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

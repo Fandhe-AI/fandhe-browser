@@ -153,7 +153,8 @@ fn hello_then_unsupported_then_shutdown() {
             "bounding_box",
             "set_viewport",
             "shutdown",
-            "screenshot.full_page"
+            "screenshot.full_page",
+            "screenshot.element"
         ])
     );
 
@@ -583,6 +584,74 @@ fn render9_full_page_extends_height_and_restores() {
     assert_eq!(r["error"]["kind"], "too_large", "{r}");
     let r = call("screenshot", json!({}));
     assert_eq!(size(&r), (json!(1280), json!(800)), "{r}");
+
+    assert_eq!(call("shutdown", json!({}))["result"], json!({}));
+    let (code, _, stderr) = host.finish();
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+/// 要素の撮影の fixture: 表示範囲の内（`#a` 赤）・下へはみ出す（`#low` 青）・大きさ 0・非表示・上限を超える下端・`100vh`。
+const ELEMENT_BODY: &str = "<html><head><title>element</title></head><body style=\"margin:0\">\
+<div id=\"a\" style=\"position:absolute;left:10px;top:20px;width:100px;height:50px;background:#f00\"></div>\
+<div id=\"low\" style=\"position:absolute;left:0;top:1500px;width:200px;height:100px;background:#00f\"></div>\
+<div id=\"zero\" style=\"position:absolute;left:0;top:0;width:0;height:10px\"></div>\
+<div id=\"hidden\" style=\"display:none\">x</div>\
+<div id=\"huge\" style=\"position:absolute;left:300px;top:0;width:10px;height:20000px\"></div>\
+<div id=\"vh\" style=\"position:absolute;top:0;width:10px;height:100vh\"></div>\
+</body></html>";
+
+/// RENDER-9・TASK-134・MS-12: 要素の撮影は境界ボックスの大きさで撮り、下へはみ出す要素は描画先を伸ばして撮って元へ戻す
+/// （`100vh`・続くビューポートの撮影。SEC-2）。一致なし・大きさ 0・上限超えは別の誤りで、上限超えは描画先を伸ばさない。
+#[test]
+fn render9_element_screenshot_clips_and_restores() {
+    use serde_json::{Value, json};
+    let (port, srv, stop) = serve_http_with(ELEMENT_BODY, false);
+    let mut host = spawn(&["--stdio"]);
+    let _hello = host.recv();
+    let mut id = 0;
+    let mut call = |method: &str, params: Value| -> Value {
+        id += 1;
+        host.send(&json!({"v": 1, "id": id, "method": method, "params": params}).to_string());
+        serde_json::from_str(&host.recv()).unwrap()
+    };
+    let size = |r: &Value| (r["result"]["width"].clone(), r["result"]["height"].clone());
+    let pixel = |r: &Value| {
+        let png = decode_b64(r["result"]["data_base64"].as_str().expect("data_base64"));
+        let img = image::load_from_memory(&png).expect("png").to_rgba8();
+        img.get_pixel(img.width() / 2, img.height() / 2).0
+    };
+    let load = json!({"url": format!("http://127.0.0.1:{port}/element"), "timeout_ms": 20_000});
+    assert!(call("load", load)["result"].is_object());
+
+    let r = call("screenshot", json!({"selector": "#a"}));
+    assert_eq!(size(&r), (json!(100), json!(50)), "{r}");
+    let p = pixel(&r);
+    assert!(p[0] > 200 && p[1] < 60 && p[2] < 60, "#a {p:?}");
+
+    let r = call("screenshot", json!({"selector": "#low"}));
+    assert_eq!(size(&r), (json!(200), json!(100)), "{r}");
+    let p = pixel(&r);
+    assert!(p[2] > 200 && p[0] < 60 && p[1] < 60, "#low {p:?}");
+    let r = call("bounding_box", json!({"selector": "#vh"}));
+    assert_eq!(r["result"]["height"], json!(800.0), "{r}");
+    let r = call("screenshot", json!({}));
+    assert_eq!(size(&r), (json!(1280), json!(800)), "{r}");
+
+    for (sel, kind) in [
+        ("#nothing", "not_found"),
+        ("#zero", "not_actionable"),
+        ("#hidden", "not_actionable"),
+        ("#huge", "too_large"),
+    ] {
+        let r = call("screenshot", json!({"selector": sel}));
+        assert_eq!(r["error"]["kind"], kind, "{sel}: {r}");
+    }
+    let r = call("screenshot", json!({}));
+    assert_eq!(size(&r), (json!(1280), json!(800)), "{r}");
+    let r = call("screenshot", json!({"selector": "#a", "full_page": true}));
+    assert_eq!(r["error"]["kind"], "invalid_params", "{r}");
 
     assert_eq!(call("shutdown", json!({}))["result"], json!({}));
     let (code, _, stderr) = host.finish();
@@ -2685,7 +2754,8 @@ fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
             "shutdown",
             "dom_snapshot",
             "act",
-            "screenshot.full_page"
+            "screenshot.full_page",
+            "screenshot.element"
         ]
         .into_iter()
         .collect(),
