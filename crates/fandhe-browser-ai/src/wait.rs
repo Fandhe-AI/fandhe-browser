@@ -11,8 +11,8 @@
 //! [`try_sync_interactive_now_at`] で `dom_snapshot`（params なし）を取り直し、伏せた写し（`/ai/snapshot`・`/ai/act` と同じ）に
 //! core の `query_selector_all` を当て、ホストの番号を持つ要素だけを数える。条件の文字列はホストにもページにも渡さない。
 //!
-//! - `stale` は世代（新しい navigate）だけで決める。同じ世代の中の文書の入れ替わり（クリックの遷移・`pushState` 等）では
-//!   判定を続ける。`selector_absent` は「その時点の写しに一致する要素が無い」だけを意味し、遷移で消えた場合も成功にする
+//! - `stale` は世代（新しい navigate）だけで決め、取り直しと照合の後に確かめ直してから答えを返す。同じ世代の中の
+//!   文書の入れ替わり（クリックの遷移・`pushState` 等）では判定を続ける。`selector_absent` は「その時点の写しに一致する要素が無い」だけを意味し、遷移で消えた場合も成功にする
 //! - 期限は取得の結果を見た直後の時刻で判定する（成立していれば期限を過ぎていても成功）。取得はホスト側の 30 秒の期限で
 //!   打ち切られるため、待機は最長で `timeout_ms` に取得 1 回分を足した時間になる
 //! - 描画ゲートが使用中なら待たずに次の周回へ回す（排他を持ったまま期限なしで待たない。#1709）
@@ -297,26 +297,28 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
     };
     let deadline = Instant::now() + Duration::from_millis(u64::from(request.timeout_ms));
     loop {
-        let synced = try_sync_interactive_now_at(app, state.sync_tracker(), generation);
-        // 新しい navigate が始まっていれば、取り直しの成否・判定によらず `stale`（世代だけで決める。`/ai/act` と同じ）。
+        // この回の答え（成立したか・失敗）をいったん持ち、世代を確かめ直してから返す。
+        let met = match try_sync_interactive_now_at(app, state.sync_tracker(), generation) {
+            Ok(()) => match nav.latest_with_generation() {
+                Some((g, latest)) if g == generation => latest
+                    .interactive()
+                    .map(|doc| selector_found(doc, selectors).map(|found| found == *present)),
+                _ => None,
+            },
+            Err(SyncFailure::Busy) => Some(Ok(false)),
+            Err(e) => Some(Err(WaitError::from_sync(e))),
+        };
+        #[cfg(test)]
+        tests::after_match();
+        let now = Instant::now();
+        // 取り直し・照合の間に新しい navigate が始まっていれば、成否・判定・期限によらず `stale`（世代だけで決める。
+        // `/ai/act` と同じ）。
         if nav.current_generation() != generation {
             return Err(WaitError::Stale);
         }
-        match synced {
-            Ok(()) => {
-                let (g, latest) = nav.latest_with_generation().ok_or(WaitError::Stale)?;
-                if g != generation {
-                    return Err(WaitError::Stale);
-                }
-                let doc = latest.interactive().ok_or(WaitError::Stale)?;
-                if selector_found(doc, selectors)? == *present {
-                    return Ok(WaitOk { generation });
-                }
-            }
-            Err(SyncFailure::Busy) => {}
-            Err(e) => return Err(WaitError::from_sync(e)),
+        if met.ok_or(WaitError::Stale)?? {
+            return Ok(WaitOk { generation });
         }
-        let now = Instant::now();
         if now >= deadline {
             return Err(WaitError::Timeout);
         }
@@ -337,6 +339,91 @@ fn selector_found(doc: &InteractiveDocument, selectors: &SelectorList) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use fandhe_browser_core::AppState;
+    use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
+    use fandhe_browser_core::render::{
+        BoundingBox, ElementRef, ElementVisibility, InteractivePageLoad, PageLoad, PageRef,
+        RenderError, Renderer, Screenshot, ScreenshotOptions,
+    };
+    use fandhe_browser_profile::Profile;
+
+    thread_local! {
+        /// 照合の後・世代を確かめ直す前に 1 回だけ呼ぶ合図（sleep に頼らず「照合の間に navigate が始まった」を作る）。
+        static AFTER_MATCH: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// `wait` の待機の回から呼ばれる（`cfg(test)` のときだけ）。
+    pub(super) fn after_match() {
+        if let Some(hook) = AFTER_MATCH.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// `dom_snapshot` で `#go` のある文書を返すだけの偽ホスト。
+    struct Host;
+
+    impl Renderer for Host {
+        fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+            Err(RenderError::RenderingDisabled)
+        }
+        fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
+            Err(RenderError::RenderingDisabled)
+        }
+        fn bounding_box(&self, _: &ElementRef) -> Result<BoundingBox, RenderError> {
+            Err(RenderError::RenderingDisabled)
+        }
+        fn load_interactive(&self, page: &PageRef) -> Result<InteractivePageLoad, RenderError> {
+            Ok(InteractivePageLoad::new(
+                PageLoad::new(page.url()),
+                InteractivePageId::new("s1", 1).unwrap(),
+            ))
+        }
+        fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
+            HostDomSnapshot::new(
+                InteractivePageId::new("s1", 1).unwrap(),
+                "https://a.example/",
+                r#"<html data-fandhe-n="0"><head data-fandhe-n="1"></head><body data-fandhe-n="2"><button id="go" data-fandhe-n="3">Go</button></body></html>"#.to_owned(),
+                4,
+                "snap",
+            )
+            .map_err(|_| RenderError::RenderingDisabled)
+        }
+    }
+
+    /// `AISNAP-18`・TASK-129・MS-11・#1652: 照合の間に新しい navigate が始まったら、条件の成立（ok）・期限切れ
+    /// （timeout）によらず `stale`（世代だけで決める。`/ai/act` と同じ）。
+    #[test]
+    fn aisnap18_selector_wait_is_stale_when_navigate_starts_during_match() {
+        let dir = fandhe_browser_profile::test_base_dir()
+            .join(format!("fandhe-ai-wait-unit-{}", std::process::id()));
+        let profile = Arc::new(Profile::open(&dir).expect("profile"));
+        let app = AppState::new(profile, Arc::new(Host)).allow_interactive_for_tests();
+        let state = AiState::new(Arc::new(app));
+        for (sel, ms) in [("#go", 30_000), ("#nope", 1)] {
+            crate::navigate::navigate(
+                state.app(),
+                state.sync_tracker(),
+                br#"{"url":"https://a.example/","mode":"interactive"}"#,
+            )
+            .expect("navigate");
+            let g = state.app().navigation().current_generation().get();
+            let app = Arc::clone(state.app());
+            AFTER_MATCH.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    app.navigation().begin_navigation().unwrap();
+                }))
+            });
+            let body = format!(
+                r#"{{"generation":{g},"condition":{{"type":"selector_present","selector":"{sel}"}},"timeout_ms":{ms}}}"#
+            );
+            let got = wait(&state, body.as_bytes()).map_err(|e| e.status_and_code());
+            assert_eq!(got, Err((409, "stale")), "{sel}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `AISNAP-18`・TASK-129・MS-11: 本文の検査。条件は `type` で選び、上限時間は 1〜60,000 ms で必須。
     #[test]
