@@ -55,6 +55,8 @@ struct FakeHost {
     snap_gate: Mutex<Gate>,
     /// n 回目の `dom_snapshot` が返す文書番号と HTML（尽きたら最後のもの。空なら `(1, HTML)`）。
     docs: Mutex<Vec<(u64, &'static str)>>,
+    /// 置くと、次の `dom_snapshot` はこの誤りを返す（1 回だけ）。
+    snapshot_error: Mutex<Option<RenderError>>,
 }
 
 impl Default for FakeHost {
@@ -65,6 +67,7 @@ impl Default for FakeHost {
             act_gate: Mutex::new(None),
             snap_gate: Mutex::new(None),
             docs: Mutex::new(Vec::new()),
+            snapshot_error: Mutex::new(None),
         }
     }
 }
@@ -110,6 +113,9 @@ impl Renderer for FakeHost {
     fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
         let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
         pass_gate(&self.snap_gate);
+        if let Some(e) = self.snapshot_error.lock().unwrap().take() {
+            return Err(e);
+        }
         let docs = self.docs.lock().unwrap();
         let (seq, html) = docs.get(n).or(docs.last()).copied().unwrap_or((1, HTML));
         Ok(HostDomSnapshot::new(
@@ -313,6 +319,30 @@ async fn aisnap18_wait_gate_rejects_static_page_committed_after_check() {
     assert!(host.waits().is_empty());
 }
 
+/// `AISNAP-18`・TASK-129・MS-11・#1672: 世代の照合だけで断る。新しい操作モードの世代を確定し（ホストのページ識別子は
+/// 前と同じ）、そのページ識別子の要求を古い世代で渡すと、モード・識別子は合っていても `Stale` でホストへ送らない。
+#[tokio::test]
+async fn aisnap18_wait_gate_rejects_old_generation_of_same_interactive_page() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    navigate(&s).await;
+    let nav = s.app().navigation();
+    let old = nav.latest_with_generation().unwrap().0;
+    let new = navigate(&s).await;
+    let (g, latest) = nav.latest_with_generation().unwrap();
+    assert_eq!(g.get(), new);
+    assert_ne!(old, g);
+    let page = latest.interactive().unwrap().page().clone();
+    assert_eq!(page, host.page());
+    let req = WaitRequest::new(page, WaitCondition::LoadComplete, 100).unwrap();
+    assert!(matches!(s.app().wait(old, &req), Err(RenderError::Stale)));
+    assert!(host.waits().is_empty());
+    // 同じ要求を新しい世代で渡すと送る（断ったのは世代の違いだけ）。
+    assert!(s.app().wait(g, &req).is_ok());
+    assert_eq!(host.waits().len(), 1);
+}
+
 fn selector(kind: &str, sel: &str) -> String {
     format!(
         r#"{{"type":"{kind}","selector":{}}}"#,
@@ -420,10 +450,23 @@ async fn aisnap18_selector_wait_skips_busy_gate_without_losing_page() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the holder did not take the gate");
     let body = wait_body(g, &selector("selector_absent", "#missing"), 1);
-    let got = fandhe_browser_ai::wait::wait(&s, body.as_bytes()).map_err(|e| e.status_and_code());
+    // 待機は別スレッドで送り、期限を設ける（ゲートを待つ取得に変わる退行でも持ち主と互いを待ち続けず、解放してから報告する。#1732）。
+    let (done_tx, done_rx) = sync_channel(1);
+    let waiting = {
+        let s = Arc::clone(&s);
+        let body = body.clone();
+        std::thread::spawn(move || {
+            let r = fandhe_browser_ai::wait::wait(&s, body.as_bytes())
+                .map(|_| ())
+                .map_err(|e| e.status_and_code());
+            let _ = done_tx.send(r);
+        })
+    };
+    let got = done_rx.recv_timeout(std::time::Duration::from_secs(10));
     release_tx.send(()).unwrap();
     assert!(holder.join().unwrap().is_ok());
-    assert_eq!(got.map(|_| ()), Err((409, "timeout")));
+    waiting.join().unwrap();
+    assert_eq!(got, Ok(Err((409, "timeout"))));
     assert_eq!(host.snapshots(), 2, "no snapshot while the gate was busy");
     assert!(!s.app().navigation().interactive_lost());
     let res = post(&s, "/ai/wait", &body).await;
@@ -477,4 +520,45 @@ async fn aisnap18_text_present_on_redacted_copy() {
         assert_eq!(code(&res), want, "{t}");
     }
     assert!(host.waits().is_empty());
+}
+
+/// `AISNAP-18`・`AISNAP-20`・`AISNAP-21`・TASK-129・MS-11・#1731: 待機中の取り直しが失敗したら、その種類の誤りで終わり、
+/// 確定結果を無効にする。前の写しで成立する条件（`#go`）でも成功を返さず、次の待機はホストへ取りに行かずに `session_lost`。
+#[tokio::test]
+async fn aisnap18_selector_wait_fails_on_snapshot_error() {
+    for (error, want) in [
+        (RenderError::SessionLost, (409, "session_lost")),
+        (
+            RenderError::InteractiveUnavailable,
+            (409, "interactive_unavailable"),
+        ),
+        (RenderError::Unsupported, (409, "interactive_unavailable")),
+        (RenderError::Timeout, (502, "wait_failed")),
+        // 同じ世代でホストにページが無い（新しい navigate ではない）は、無効にしてページが失われたとする。
+        (RenderError::PageNotLoaded, (409, "session_lost")),
+    ] {
+        let label = format!("{error:?}");
+        let dir = TempDir::new();
+        let host = Arc::new(FakeHost::default());
+        let s = state(&dir, Arc::clone(&host));
+        let g = navigate(&s).await;
+        *host.snapshot_error.lock().unwrap() = Some(error);
+        let body = wait_body(g, &selector("selector_present", "#go"), 30_000);
+        let res = post(&s, "/ai/wait", &body).await;
+        assert_eq!(code(&res), (want.0, want.1.into()), "{label}");
+        assert_eq!(host.snapshots(), 2, "{label}");
+        assert!(s.app().navigation().interactive_lost(), "{label}");
+        assert!(
+            s.app().navigation().latest_with_generation().is_none(),
+            "{label}"
+        );
+        let res = post(&s, "/ai/wait", &body).await;
+        assert_eq!(code(&res), (409, "session_lost".into()), "{label}");
+        assert_eq!(
+            host.snapshots(),
+            2,
+            "{label}: no snapshot after the page was lost"
+        );
+        assert!(host.waits().is_empty(), "{label}");
+    }
 }
