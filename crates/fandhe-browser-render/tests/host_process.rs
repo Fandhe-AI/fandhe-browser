@@ -1050,7 +1050,12 @@ fn t_interactive_full_page_not_sent_to_old_host() {
     }
     assert_eq!(h.pid(), pid, "host must be kept");
     assert_eq!(shot_size(h.call_interactive(shot())), (1280, 800));
-    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    // Linux の bwrap 下では偽ホストは WorkDir に書く（親の Root は隠れる。#1492）。macOS は Root に書く。
+    let workdir = h.workdir_path().expect("workdir");
+    let log = std::fs::read_to_string(workdir.join("requests"))
+        .or_else(|_| std::fs::read_to_string(root.0.join("requests")))
+        .expect("requests");
+    assert!(log.contains("screenshot full_page=false"), "{log}");
     assert!(!log.contains("full_page=true"), "{log}");
     h.shutdown();
 }
