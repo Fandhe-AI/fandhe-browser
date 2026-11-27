@@ -519,6 +519,53 @@ fn render8_set_viewport_resizes_rendering_and_layout() {
     let _ = srv.join();
 }
 
+/// ページから見える大きさ（`innerWidth`・`screen.*`）を、それぞれ同じ幅・高さの箱にする fixture。
+const SCREEN_BODY: &str = "<html><head><title>screen</title></head><body style=\"margin:0\">\
+<div id=\"inner\" style=\"position:fixed\"></div><div id=\"screen\" style=\"position:fixed\"></div>\
+<div id=\"avail\" style=\"position:fixed\"></div><script>\
+for (const [id, w, h] of [[\"inner\", innerWidth, innerHeight], [\"screen\", screen.width, screen.height], \
+[\"avail\", screen.availWidth, screen.availHeight]]) { const e = document.getElementById(id); \
+e.style.width = w + \"px\"; e.style.height = h + \"px\"; }</script></body></html>";
+
+/// RENDER-8・SEC-2・TASK-133・MS-12: CDP で受ける 2 組の大きさ（Playwright 1280x720・Puppeteer 800x600。決定記録
+/// 2026-11-25-device-metrics-exception）で、ページから見える `innerWidth`・`screen.*` が実描画と一致する。
+#[test]
+fn render8_screen_matches_viewport_for_client_defaults() {
+    use serde_json::{Value, json};
+    let (port, srv, stop) = serve_http_with(SCREEN_BODY, false);
+    for (w, h) in [(1280u32, 720u32), (800, 600)] {
+        let mut host = spawn(&["--stdio"]);
+        let _hello = host.recv();
+        let mut id = 0;
+        let mut call = |method: &str, params: Value| -> Value {
+            id += 1;
+            host.send(&json!({"v": 1, "id": id, "method": method, "params": params}).to_string());
+            serde_json::from_str(&host.recv()).unwrap()
+        };
+        let size = json!({"width": w, "height": h});
+        assert_eq!(call("set_viewport", size)["result"], json!({}));
+        let load = json!({"url": format!("http://127.0.0.1:{port}/screen"), "timeout_ms": 20_000});
+        assert!(call("load", load)["result"].is_object());
+        let r = call("screenshot", json!({}));
+        assert_eq!(
+            (&r["result"]["width"], &r["result"]["height"]),
+            (&json!(w), &json!(h)),
+            "{r}"
+        );
+        for sel in ["#inner", "#screen", "#avail"] {
+            let r = call("bounding_box", json!({"selector": sel}));
+            let got = (&r["result"]["width"], &r["result"]["height"]);
+            let want = (&json!(f64::from(w)), &json!(f64::from(h)));
+            assert_eq!(got, want, "{w}x{h} {sel}: {r}");
+        }
+        assert_eq!(call("shutdown", json!({}))["result"], json!({}));
+        let (code, _, stderr) = host.finish();
+        assert_eq!(code, Some(0), "stderr: {stderr}");
+    }
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
 /// RENDER-3: 既知の表示・非表示要素に対し正しい可視性と理由を返す。引用符を含むセレクタは
 /// データとして解釈され、不正・制御文字は invalid_params、一致なしは not_found。
 #[test]

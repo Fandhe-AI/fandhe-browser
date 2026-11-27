@@ -67,6 +67,12 @@
 //!   ホストを破棄して `SessionLost`（ページを確かめられないホストへ後続の要求を送らない。#1663）
 //! - 応答フレームの上限: `dom_snapshot` は 12 MiB（ホストの申告との小さい方）、`act`・`wait` は 1 MiB
 //!
+//! # 描画の大きさ（RENDER-8・TASK-133・MS-12）
+//!
+//! [`HostProcess::set_viewport`] は値を覚えるだけ。起動のたびに `hello` の後・`load` の前に送り（既定の大きさと、
+//! `set_viewport` を載せない旧ホストには送らない）、描画した後に変わったら静的モードはホストを止めて起動し直す。
+//! 操作モードのページは起動し直さず [`HostProcessError::ViewportMismatch`]（core の `InvalidState`）。
+//!
 //! core の `Renderer` から操作モードを呼ぶ入口と、`RenderError` の対応する variant は TASK-124 で足す。
 //!
 //! # 未実装・暫定
@@ -124,7 +130,7 @@ use crate::egress_proxy::{
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, LoadParams, LoadResult, MAX_LOAD_TIMEOUT_MS,
     MAX_SELECTOR_BYTES, MAX_URL_BYTES, Method, MethodResult, PROTOCOL_VERSION, ProtocolError,
-    Request, RequestId,
+    Request, RequestId, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -243,6 +249,8 @@ pub enum HostProcessError {
     /// ホストが `hello` の `capabilities` に載せないメソッド、または `wait` を、操作モードのページへ送ろうとした（送らない。
     /// ホストは保つ。TASK-129・MS-11・#1653）。
     MethodUnsupported,
+    /// 操作モードのページがある間に、違う描画の大きさで要求した（送らない。ホストもページも保つ。RENDER-8・TASK-133）。
+    ViewportMismatch,
 }
 
 impl fmt::Display for HostProcessError {
@@ -268,6 +276,7 @@ impl fmt::Display for HostProcessError {
             Self::InteractiveUnavailable(_) => "render host interactive mode is unavailable",
             Self::SessionLost => "render host session was lost",
             Self::MethodUnsupported => "render host does not support the method",
+            Self::ViewportMismatch => "render host viewport differs from the loaded page",
         })
     }
 }
@@ -299,6 +308,7 @@ impl fmt::Debug for HostProcessError {
             }
             Self::SessionLost => f.write_str("SessionLost"),
             Self::MethodUnsupported => f.write_str("MethodUnsupported"),
+            Self::ViewportMismatch => f.write_str("ViewportMismatch"),
         }
     }
 }
@@ -624,6 +634,8 @@ struct Running {
     monitor: Option<RssMonitor>,
     exceeded: Arc<AtomicBool>,
     hello: Option<Hello>,
+    /// このホストに効いている描画の大きさ（起動時は既定。`set_viewport` が通ったら更新。RENDER-8・TASK-133）。
+    viewport: ViewportParams,
     /// 子の親スレッドを生かし続けるための停止用 Sender（`teardown` で drop）。
     parent_stop: Option<Sender<()>>,
     isolation: EgressIsolationStatus,
@@ -639,6 +651,8 @@ pub struct HostProcess {
     breaker: CircuitBreaker,
     host_generation: u64,
     loaded: Option<LoadedPage>,
+    /// 求められている描画の大きさ（[`Self::set_viewport`]。既定 1280x800）。
+    viewport: ViewportParams,
     next_id: u64,
     stderr_tail: Arc<Mutex<StderrTail>>,
     /// 隔離なしの警告を出したか（HostProcess ごとに 1 回）。
@@ -749,6 +763,7 @@ impl HostProcess {
             breaker: CircuitBreaker::new(),
             host_generation: 0,
             loaded: None,
+            viewport: ViewportParams::DEFAULT,
             next_id: 1,
             stderr_tail: Arc::new(Mutex::new(StderrTail::new())),
             isolation_warned: false,
@@ -801,12 +816,32 @@ impl HostProcess {
         HostDiagnostics { stderr_tail }
     }
 
+    /// 描画の大きさを覚える（RENDER-8・TASK-133・MS-12）。I/O はしない。起動するたびに `hello` の後・`load` の前に送り
+    /// （[`Self::ensure_running`]）、一度描画した後に変わったら静的な描画の前にホストを止めて起動し直す（ホストは
+    /// ページがある間の変更を断るため）。操作モードのページは起動し直さず [`HostProcessError::ViewportMismatch`]。
+    /// `hello` に `set_viewport` を載せない旧ホストには送らず、既定の大きさのまま描く。
+    pub fn set_viewport(&mut self, viewport: ViewportParams) {
+        self.viewport = viewport;
+    }
+
+    /// 動いているホストの大きさが求める大きさと違うか（`set_viewport` を載せないホストは比べない）。
+    fn viewport_stale(&self) -> bool {
+        self.advertises(Method::SetViewport)
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.viewport != self.viewport)
+    }
+
     /// ページを読み込む。必要ならホストを起動する。
     pub fn load(
         &mut self,
         page: &LoadParams,
         nav_generation: u64,
     ) -> Result<LoadResult, HostProcessError> {
+        if self.viewport_stale() {
+            self.stop();
+        }
         self.ensure_running()?;
         self.load_inner(page, nav_generation)
     }
@@ -848,6 +883,9 @@ impl HostProcess {
             // 操作モードでは起動も読み直しもしない（ホストの状態〔入力値・Cookie・遷移先〕が失われて
             // いるため。TASK-121 の確定条件 3・`AISNAP-21`）。合間に死んだホストも検出する。
             self.ensure_interactive_session()?;
+            if self.viewport_stale() {
+                return Err(HostProcessError::ViewportMismatch);
+            }
             if needs_reload(
                 self.loaded.as_ref(),
                 page.url(),
@@ -868,7 +906,10 @@ impl HostProcess {
                 Err(_) => Err(HostProcessError::SessionLost),
             };
         }
-        // 静的モード: 合間に死んだホストは起動し直してから、世代を見て読み直す（評価は起動の後）。
+        // 静的モード: 合間に死んだホスト・大きさの違うホストは起動し直してから、世代を見て読み直す（評価は起動の後）。
+        if self.viewport_stale() {
+            self.stop();
+        }
         self.ensure_running()?;
         if needs_reload(
             self.loaded.as_ref(),
@@ -923,6 +964,9 @@ impl HostProcess {
             return Err(HostProcessError::InvalidRequest);
         }
         self.ensure_loaded_session()?;
+        if self.viewport_stale() {
+            return Err(HostProcessError::ViewportMismatch);
+        }
         // `wait` と `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、
         // 未対応と引数の誤りを分ける（TASK-129・MS-11・#1653）。
         if method == Method::Wait || !self.advertises(method) {
@@ -1041,6 +1085,11 @@ impl HostProcess {
                 TimeoutPhase::DomSnapshot,
             ),
             Request::Act(_) => (t.act.saturating_add(t.interactive_grace), TimeoutPhase::Act),
+            // ホストの期限（`query_timeout_ms`。既定と同じ 5 s）より長く待つ。
+            Request::SetViewport(_) => (
+                t.element_query.saturating_add(t.load_grace),
+                TimeoutPhase::ElementQuery,
+            ),
             _ => (t.element_query, TimeoutPhase::ElementQuery),
         }
     }
@@ -1195,7 +1244,32 @@ impl HostProcess {
             let _ = self.discard(HostProcessError::Crashed);
         }
         self.breaker.check(Instant::now())?;
-        self.spawn()
+        self.spawn()?;
+        self.apply_viewport()
+    }
+
+    /// 起動したばかりのホストへ、`hello` の後・`load` の前に求める大きさを送る（クラッシュ後・操作モードとの切り替えを
+    /// 含む全ての起動が通る。RENDER-8・TASK-133）。既定の大きさ・`set_viewport` を載せない旧ホストには送らない。
+    /// 失敗したらホストを破棄して返す（違う大きさで描かない）。
+    fn apply_viewport(&mut self) -> Result<(), HostProcessError> {
+        if self.viewport == ViewportParams::DEFAULT || !self.advertises(Method::SetViewport) {
+            return Ok(());
+        }
+        let request = Request::SetViewport(self.viewport);
+        let (wait, phase) = self.wait_for(&request);
+        match self.exchange(&request, wait, phase) {
+            Ok(_) => {
+                if let Some(r) = self.running.as_mut() {
+                    r.viewport = self.viewport;
+                }
+                Ok(())
+            }
+            Err(e @ HostProcessError::Host(_)) => {
+                let _ = self.teardown();
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 隔離の方針を決める。Linux の bwrap では WorkDir 配下の UDS のパスも検査し、使えなければ
@@ -1533,6 +1607,7 @@ impl HostProcess {
             monitor,
             exceeded,
             hello: None,
+            viewport: ViewportParams::DEFAULT,
             parent_stop: Some(parent_stop),
             isolation: launch.status,
             _proxy: launch.proxy.take(),
@@ -2058,6 +2133,19 @@ mod tests {
             (Duration::from_secs(35), TimeoutPhase::DomSnapshot)
         );
         assert_eq!(response_frame_limit(Method::DomSnapshot), 12 * 1024 * 1024);
+    }
+
+    /// RENDER-8・TASK-133: `set_viewport` はホストの期限（5 s）に猶予 2 s を足して待つ。
+    #[test]
+    fn render8_set_viewport_deadline_exceeds_host() {
+        let exe = std::env::current_exe().unwrap();
+        let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
+        let h = HostProcess::new(HostProcessConfig::new(bin));
+        let v = ViewportParams::new(800, 600).unwrap();
+        assert_eq!(
+            h.wait_for(&Request::SetViewport(v)),
+            (Duration::from_secs(7), TimeoutPhase::ElementQuery)
+        );
     }
 
     fn limits(request: u64, url: u64, selector: u64) -> HelloLimits {

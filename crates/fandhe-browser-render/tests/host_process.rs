@@ -39,7 +39,7 @@ use fandhe_browser_render::protocol::{
     BoundingBoxParams, MethodResult, ProtocolError, VisibilityParams,
 };
 #[cfg(unix)]
-use fandhe_browser_render::protocol::{Request, ScreenshotParams};
+use fandhe_browser_render::protocol::{Request, ScreenshotParams, ViewportParams};
 #[cfg(unix)]
 use serde_json::Value;
 use support::*;
@@ -937,6 +937,111 @@ fn t_static_reloads_after_host_died_between_calls() {
     h.shutdown();
 }
 
+/// 撮影して、ホストの描画の大きさ（偽ホストは今の `set_viewport` の値を返す）を得る。
+#[cfg(unix)]
+fn shot_size(r: Result<MethodResult, HostProcessError>) -> (u32, u32) {
+    match r {
+        Ok(MethodResult::Screenshot(s)) => (s.width(), s.height()),
+        other => panic!("screenshot: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+fn vp(w: u32, h: u32) -> ViewportParams {
+    ViewportParams::new(w, h).expect("viewport")
+}
+
+/// RENDER-8・TASK-133・MS-12: 大きさは起動のたびに `hello` の後・`load` の前に送る（クラッシュ後の起動し直しを含む）。
+/// 描画した後に変わったら、ホストを止めて新しい大きさで起動し直す。既定の大きさは送らない。
+#[cfg(unix)]
+fn t_viewport_resent_on_every_spawn() {
+    let root = Root::new("vp-spawn", "ok");
+    let mut h = root.host(base_timeouts());
+    h.set_viewport(vp(800, 600));
+    h.load(&page(), 1).expect("load");
+    kill_between_calls(h.pid().expect("pid"));
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, shot())), (800, 600));
+    h.set_viewport(vp(1280, 720));
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, shot())), (1280, 720));
+    h.set_viewport(ViewportParams::DEFAULT);
+    h.load(&page(), 2).expect("load default");
+    assert_eq!(count(&root.0, "spawns"), 4);
+    h.shutdown();
+    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    let lines: Vec<&str> = log.lines().filter(|l| *l != "shutdown").collect();
+    assert_eq!(
+        lines,
+        [
+            "set_viewport 800x600",
+            "load https://example.com/",
+            "set_viewport 800x600",
+            "load https://example.com/",
+            "screenshot full_page=false",
+            "set_viewport 1280x720",
+            "load https://example.com/",
+            "screenshot full_page=false",
+            "load https://example.com/",
+        ]
+    );
+}
+
+/// RENDER-8・TASK-133: `hello` に `set_viewport` を載せない旧ホストには送らず、起動し直しもしない（既定の大きさで描く）。
+#[cfg(unix)]
+fn t_viewport_not_sent_to_old_host() {
+    let root = Root::new("vp-old", "no-viewport");
+    let mut h = root.host(base_timeouts());
+    h.set_viewport(vp(800, 600));
+    h.load(&page(), 1).expect("load");
+    h.set_viewport(vp(1280, 720));
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, shot())), (1280, 800));
+    assert_eq!(count(&root.0, "spawns"), 1);
+    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    assert!(!log.contains("set_viewport"), "{log}");
+    h.shutdown();
+}
+
+/// RENDER-8・TASK-133: 起動直後の `set_viewport` をホストが断ったら、ホストを捨ててエラーを返す（`load` を送らず、
+/// 違う大きさで描かない）。次の描画は起動し直して送り直す。
+#[cfg(unix)]
+fn t_viewport_rejected_discards_host() {
+    let root = Root::new("vp-reject", "reject-viewport");
+    let mut h = root.host(base_timeouts());
+    h.set_viewport(vp(800, 600));
+    for _ in 0..2 {
+        assert!(matches!(h.load(&page(), 1), Err(HostProcessError::Host(_))));
+        assert_eq!(h.pid(), None, "host is discarded");
+    }
+    assert_eq!(count(&root.0, "spawns"), 2);
+    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    assert!(!log.contains("load"), "{log}");
+}
+
+/// RENDER-8・TASK-133: 操作モードでも起動時に送る。ページがある間に大きさが変わったら、送らず・止めず
+/// `ViewportMismatch`。次の `load` で新しい大きさのホストに起動し直す。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_viewport() {
+    let Some((_root, mut h)) = interactive_host("int-vp", "ok", base_timeouts()) else {
+        return;
+    };
+    h.set_viewport(vp(800, 600));
+    h.load(&page(), 1).expect("load");
+    assert_eq!(shot_size(h.call_interactive(shot())), (800, 600));
+    h.set_viewport(vp(1280, 720));
+    let pid = h.pid();
+    assert!(matches!(
+        h.call_interactive(shot()),
+        Err(HostProcessError::ViewportMismatch)
+    ));
+    assert!(matches!(
+        h.call_on_page(&page(), 1, shot()),
+        Err(HostProcessError::ViewportMismatch)
+    ));
+    assert_eq!(h.pid(), pid, "host is kept");
+    h.load(&page(), 2).expect("load again");
+    assert_eq!(shot_size(h.call_interactive(shot())), (1280, 720));
+    h.shutdown();
+}
+
 /// 実際の隔離（Linux は bwrap、macOS は sandbox-exec）の下で偽ホストを操作モードで動かす。
 /// 使えない環境（ローカルの Linux で bwrap が無い等）では `None`（CI の Linux では使えることを必須にする）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1304,6 +1409,44 @@ fn t_renderer_interactive_roundtrip() {
     r.dom_snapshot().expect("dom_snapshot after reload");
 }
 
+/// RENDER-8・TASK-133・MS-12: `HostRenderer::set_viewport` は静的・操作モードの両方に効き、モードを切り替えて
+/// 起動し直したホストにも送り直す。操作モードのページがある間に変えると `ViewportMismatch`。範囲外は `InvalidParams`。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_renderer_viewport_across_modes() {
+    use fandhe_browser_core::render::{PageRef, RenderError, Renderer, ScreenshotOptions};
+    let Some((_root, r)) = interactive_renderer("rint-vp", "ok") else {
+        return;
+    };
+    let size = |r: &dyn Renderer| {
+        let s = r
+            .capture_screenshot(&ScreenshotOptions::new())
+            .expect("shot");
+        (s.width, s.height)
+    };
+    assert!(matches!(
+        r.set_viewport(0, 600),
+        Err(RenderError::InvalidParams)
+    ));
+    r.set_viewport(800, 600).expect("set_viewport");
+    r.load(&PageRef::new("https://example.com/a"))
+        .expect("load");
+    assert_eq!(size(&r), (800, 600));
+    r.load_interactive(&PageRef::new("https://example.com/b"))
+        .expect("load_interactive");
+    assert_eq!(size(&r), (800, 600));
+    r.set_viewport(1280, 720).expect("set_viewport");
+    assert!(matches!(
+        r.capture_screenshot(&ScreenshotOptions::new()),
+        Err(RenderError::ViewportMismatch)
+    ));
+    r.load_interactive(&PageRef::new("https://example.com/c"))
+        .expect("load_interactive again");
+    assert_eq!(size(&r), (1280, 720));
+    r.load(&PageRef::new("https://example.com/d"))
+        .expect("load");
+    assert_eq!(size(&r), (1280, 720));
+}
+
 /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める（`stop`）前に落ちていたホストは失敗に数える。応答の直後に
 /// 落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1645,6 +1788,21 @@ fn main() {
         "static_reloads_after_host_died_between_calls",
         t_static_reloads_after_host_died_between_calls,
     ));
+    #[cfg(unix)]
+    {
+        tests.push((
+            "viewport_resent_on_every_spawn",
+            t_viewport_resent_on_every_spawn,
+        ));
+        tests.push((
+            "viewport_not_sent_to_old_host",
+            t_viewport_not_sent_to_old_host,
+        ));
+        tests.push((
+            "viewport_rejected_discards_host",
+            t_viewport_rejected_discards_host,
+        ));
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         tests.push((
@@ -1684,6 +1842,11 @@ fn main() {
             t_renderer_interactive_roundtrip,
         ));
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
+        tests.push(("interactive_viewport", t_interactive_viewport));
+        tests.push((
+            "renderer_viewport_across_modes",
+            t_renderer_viewport_across_modes,
+        ));
         tests.push(("stop_counts_crashed_host", t_stop_counts_crashed_host));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));
         tests.push(("renderer_interactive_wait", t_renderer_interactive_wait));

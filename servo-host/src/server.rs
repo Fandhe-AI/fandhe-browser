@@ -155,6 +155,8 @@ pub(crate) enum ErrorKind {
     Internal,
     /// 現在の URL が http / https 以外（操作モード。設計 §14.7）。
     InvalidState,
+    /// ページがある間に、違う大きさの `set_viewport` を受けた（kind は `invalid_state`。文言だけ分ける。`RENDER-8`・TASK-133・MS-12）。
+    ViewportInUse,
     /// 上限を超えた（切り詰めない。操作モード）。
     TooLarge,
     /// `page`・`snapshot`・番号・照合値が現在と違う、要素が消えた、待機中に文書が変わった（設計 §14.7）。
@@ -174,7 +176,7 @@ impl ErrorKind {
             Self::Timeout => "timeout",
             Self::LoadFailed => "load_failed",
             Self::Internal => "internal",
-            Self::InvalidState => "invalid_state",
+            Self::InvalidState | Self::ViewportInUse => "invalid_state",
             Self::TooLarge => "too_large",
             Self::Stale => "stale",
             Self::NotActionable => "not_actionable",
@@ -193,6 +195,7 @@ impl ErrorKind {
             Self::LoadFailed => "Navigation failed.",
             Self::Internal => "Internal host error.",
             Self::InvalidState => "Current document is not an http(s) page.",
+            Self::ViewportInUse => "Viewport cannot change while a page is loaded.",
             Self::TooLarge => "Result exceeds the size limit.",
             Self::Stale => "The page or element is stale.",
             Self::NotActionable => "The element is not actionable.",

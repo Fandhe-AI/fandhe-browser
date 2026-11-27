@@ -295,6 +295,12 @@ pub struct ViewportParams {
 }
 
 impl ViewportParams {
+    /// ホストの既定の大きさ（1280x800。`set_viewport` を送らないホストもこの大きさで描く）。
+    pub const DEFAULT: Self = Self {
+        width: 1280,
+        height: 800,
+    };
+
     /// 幅・高さ（CSS px。倍率 1）を検証して生成する。
     pub fn new(width: u32, height: u32) -> Result<Self, ProtocolError> {
         let dim = 1..=MAX_IMAGE_DIM;
@@ -307,6 +313,16 @@ impl ViewportParams {
             return Err(ProtocolError::InvalidParams("viewport has too many pixels"));
         }
         Ok(Self { width, height })
+    }
+
+    /// 幅（CSS px）。
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// 高さ（CSS px）。
+    pub fn height(&self) -> u32 {
+        self.height
     }
 }
 

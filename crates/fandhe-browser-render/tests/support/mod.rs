@@ -193,6 +193,12 @@ pub fn fake_host() -> ! {
     if scenario == "bad-protocol-range" {
         hello["data"]["protocol"] = json!({"min": 2, "max": 2});
     }
+    // `no-viewport` は `set_viewport` を載せない旧ホストを装う（RENDER-8・TASK-133）。
+    if scenario == "no-viewport"
+        && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
+    {
+        caps.retain(|c| c != "set_viewport");
+    }
     // 操作モード（`--stdio --interactive`。TASK-123）。`int-no-caps` は版の古いホストを装い、載せない。
     let interactive = std::env::args().any(|a| a == "--interactive");
     if interactive && scenario != "int-no-caps" {
@@ -217,6 +223,9 @@ pub fn fake_host() -> ! {
 
     let mut stdin = std::io::stdin().lock();
     let mut requests = 0u32;
+    // 実ホストと同じく、ページがある間は違う大きさを断る。撮影の寸法は今の大きさ（RENDER-8・TASK-133）。
+    let mut viewport = (1280u64, 800u64);
+    let mut has_page = false;
     loop {
         let Ok(bytes) = read_frame(&mut stdin, MAX_REQUEST_FRAME_BYTES) else {
             // `int-linger` は標準入力が閉じても自発的には終わらない（停止がホスト本体へ伝わったことを、
@@ -235,6 +244,7 @@ pub fn fake_host() -> ! {
         let logged = match method.as_str() {
             "load" => format!("load {}", params["url"].as_str().unwrap_or("")),
             "screenshot" => format!("screenshot full_page={}", params["full_page"]),
+            "set_viewport" => format!("set_viewport {}x{}", params["width"], params["height"]),
             "visibility" | "bounding_box" => {
                 format!("{method} {}", params["selector"].as_str().unwrap_or(""))
             }
@@ -396,6 +406,7 @@ pub fn fake_host() -> ! {
         let _ = requests;
         match method.as_str() {
             "load" => {
+                has_page = true;
                 append(&root.join("loads"), "x");
                 let url = v["params"]["url"].as_str().expect("url").to_string();
                 let mut res = json!({"final_url": url, "status": 200});
@@ -432,16 +443,29 @@ pub fn fake_host() -> ! {
                 id,
                 json!({"page": page_of(count(&root, "loads"))}),
             ),
+            "set_viewport" => {
+                let size = (
+                    params["width"].as_u64().expect("width"),
+                    params["height"].as_u64().expect("height"),
+                );
+                // `reject-viewport` は起動直後の `set_viewport` も断るホストを装う（RENDER-8）。
+                if scenario == "reject-viewport" || (has_page && size != viewport) {
+                    send_error(&mut stdout, id, "invalid_state");
+                } else {
+                    viewport = size;
+                    send(&mut stdout, id, json!({}));
+                }
+            }
             "screenshot" => {
                 let height = if params["full_page"] == json!(true) {
                     2400
                 } else {
-                    800
+                    viewport.1
                 };
                 send(
                     &mut stdout,
                     id,
-                    json!({"format": "png", "width": 1280, "height": height, "data_base64": "iVBORw0KGgo="}),
+                    json!({"format": "png", "width": viewport.0, "height": height, "data_base64": "iVBORw0KGgo="}),
                 );
             }
             "visibility" => {

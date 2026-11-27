@@ -149,6 +149,8 @@ struct PageDelegate {
     navigation_requested: Cell<bool>,
     /// `act` の間に、扱わない要求（新しいウィンドウ・ファイル選択）が来たか（`unsupported` で返す。設計 §14.4）。
     unsupported_requested: Cell<bool>,
+    /// WebView を作った時の描画の大きさ（`set_viewport`）。ページから見える画面の値（`screen.*`）をこれにする。
+    viewport: (u32, u32),
 }
 
 impl PageDelegate {
@@ -213,6 +215,19 @@ impl WebViewDelegate for PageDelegate {
         _result: InputEventResult,
     ) {
         self.pending_inputs.borrow_mut().remove(&event_id);
+    }
+
+    /// 画面（`screen.width`・`availWidth`・`outerWidth` 等）を描画の大きさと同じにし、原点に置く。未実装だと
+    /// `screen.*` が 0 になり、実描画と食い違う（決定記録 2026-11-25-device-metrics-exception・`RENDER-8`・`SEC-2`）。
+    /// ページがある間は大きさが変わらないため（`set_viewport` が断る）、WebView を作った時の値で足りる。
+    fn screen_geometry(&self, _webview: WebView) -> Option<servo::ScreenGeometry> {
+        let (w, h) = self.viewport;
+        let size = servo::DeviceIntSize::new(i32::try_from(w).ok()?, i32::try_from(h).ok()?);
+        Some(servo::ScreenGeometry {
+            size,
+            available_size: size,
+            window_rect: servo::DeviceIntRect::from_size(size),
+        })
     }
 
     fn notify_crashed(&self, _webview: WebView, _reason: String, _backtrace: Option<String>) {
@@ -309,6 +324,7 @@ pub(crate) fn navigate(
 ) -> Result<CurrentPage, PageError> {
     let delegate = Rc::new(PageDelegate {
         doc_seq,
+        viewport,
         ..PageDelegate::default()
     });
     // 画面の大きさ（CSS の `device-width`・`device-height`）は WebView を作った時の描画先の大きさで決まり、
@@ -609,7 +625,7 @@ impl Handler for ServoHandler {
     fn set_viewport(&mut self, p: &ViewportParams) -> Result<(), HandlerError> {
         let size = (p.width, p.height);
         if self.page.is_some() && size != self.viewport {
-            return Err(HandlerError(ErrorKind::InvalidState));
+            return Err(HandlerError(ErrorKind::ViewportInUse));
         }
         self.viewport = size;
         Ok(())
