@@ -71,6 +71,7 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
 
 - `Emulation.setDeviceMetricsOverride` は、Playwright（1280x720）・Puppeteer（800x600）が既定のビューポートで送る 2 つの引数と完全に一致する場合だけ受理する。効かせるのは `width`・`height` だけで、Servo ホストの描画と撮影の大きさにする。他の項目は保持せず無視する。それ以外の引数は `-32602`、Servo ホスト未設定は `-32601`
 - `Emulation.setTouchEmulationEnabled` は `{enabled: false}` だけを何もせず受理し（値を保持しない）、`enabled: true` は `-32602`
+- `Emulation.clearDeviceMetricsOverride` は引数なし（`{}`）だけを受理し、Servo ホストの既定の大きさ（1280x800）へ戻す。引数付きは `-32602`（#1623。既定へ戻すだけで、受ける大きさを増やさない）
 - 受理した値を API の応答のフィールドへ写さず、UA・ヘッダ・`navigator`・本体の JS へ反映しない（撮影画像の実寸が描画の大きさになるのは認める）。ページから見える画面の値（`innerWidth`・`screen.*`）は実描画の値と一致させる
 - 2 つの引数それぞれで描画・撮影の実寸とページから見える画面の値が一致すること、2 つの引数以外と `enabled: true` が拒否されることを回帰テストで固定した実装に限る
 

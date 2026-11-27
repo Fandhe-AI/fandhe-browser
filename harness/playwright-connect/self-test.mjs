@@ -84,7 +84,7 @@ const ALL = ["connect", "newContext", "newPage", "goto", "selector"];
   assert.deepEqual(f.calls.attrArgs, ["data-role", { timeout: 200 }]);
   // 既知の失敗回避オプションが渡ること（harness/playwright-trace/README.md）。
   assert.deepEqual(f.calls.connectArgs, ["http://127.0.0.1:1", { noDefaults: true, timeout: 200 }]);
-  assert.deepEqual(f.calls.contextArgs, { acceptDownloads: false, viewport: null });
+  assert.deepEqual(f.calls.contextArgs, { acceptDownloads: false });
 }
 for (const at of ALL) {
   const r = await run(fake({ failAt: at }));

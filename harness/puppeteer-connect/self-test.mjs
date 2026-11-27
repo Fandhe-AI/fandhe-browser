@@ -52,8 +52,8 @@ const run = (f, ms = 200) =>
   assert.equal(r.step, "disconnect");
   assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:ok", "selector:ok", "disconnect:ok"]);
   assert.equal(f.calls.disconnect, 1);
-  // 測定条件: defaultViewport は null で渡す（Emulation.setDeviceMetricsOverride を送らせない。SEC-2）。
-  assert.equal(f.calls.connectOpts.defaultViewport, null);
+  // 測定条件: defaultViewport は既定のまま渡さない（#1623・RENDER-8）。
+  assert.equal("defaultViewport" in f.calls.connectOpts, false);
   assert.equal(f.calls.connectOpts.browserWSEndpoint, "ws://127.0.0.1:1/x");
 }
 for (const [at, expected] of [

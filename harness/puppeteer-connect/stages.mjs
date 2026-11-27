@@ -45,9 +45,8 @@ export async function runStages({ puppeteer, endpoint, stageTimeoutMs = 10000, o
       browser = await puppeteer.connect({
         browserWSEndpoint: endpoint,
         protocolTimeout: stageTimeoutMs,
-        // 既定ビューポートを無効にする。有効だと newPage が Emulation.setDeviceMetricsOverride を送るが、
-        // 画面寸法の識別面を変える実装はしない（SEC-2）。docs/design/puppeteer-compat.md の測定条件。
-        defaultViewport: null,
+        // defaultViewport は既定（800x600）のまま。newPage が送る Emulation.setDeviceMetricsOverride・
+        // setTouchEmulationEnabled は既定の値だけ受理される（#1623・TASK-133・RENDER-8・SEC-2）。
       });
     },
     async () => {
