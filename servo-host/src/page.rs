@@ -435,7 +435,8 @@ fn checkpoint(crashed: bool, expired: bool, http: impl FnOnce() -> bool) -> Resu
 ///
 /// 返すのは「確認を通り、評価の間に文書番号が変わらなかった」答えと、その番号だけ。通っても通らなくても番号が
 /// 進んでいれば取り直す（どの文書の答えか分からない）。番号が同じで通らなければ `WebdriverUnset`。遷移の途中
-/// （`true`）は今は番号によらず `WebdriverUnset` に倒す（取り直しへの変更は #1707）。`stopped` は (停止したか, 期限を過ぎたか)。
+/// （`true`）と文書が消えた評価は、番号によらず期限内で取り直す（#1707）。途中かの答えはページの自己申告で、
+/// 待つか断るかの選び分けにだけ使い、通す根拠には使わない（偽っても期限で `timeout`）。`stopped` は (停止したか, 期限を過ぎたか)。
 /// `is_http` は文書番号が前に見た時から変わったときだけ呼ぶ（Servo の `WebView::url()` は呼ぶたびに URL を複製する。
 /// URL が変われば通知が来て文書番号が進む）。Servo に依存しない形にして総当たりで試す。
 fn snapshot_rounds(
@@ -457,11 +458,12 @@ fn snapshot_rounds(
         let answer = eval();
         gate()?;
         let same = doc_seq() == before;
-        match answer? {
-            JSValue::Boolean(true) => return Err(PageError::WebdriverUnset),
-            JSValue::Boolean(false) if same => return Err(PageError::WebdriverUnset),
-            v if same => return Ok((v, before)),
-            _ => {}
+        match answer {
+            Ok(JSValue::Boolean(false)) if same => return Err(PageError::WebdriverUnset),
+            Ok(JSValue::Boolean(_)) | Err(PageError::DocumentGone) => {}
+            Ok(v) if same => return Ok((v, before)),
+            Ok(_) => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -615,10 +617,7 @@ impl Handler for ServoHandler {
         let (value, doc_seq) = match rounds {
             Ok(r) => r,
             Err(e) => {
-                if matches!(
-                    e,
-                    PageError::Crashed | PageError::DocumentGone | PageError::WebdriverUnset
-                ) {
+                if matches!(e, PageError::Crashed | PageError::WebdriverUnset) {
                     self.page = None;
                 }
                 return Err(HandlerError(e.kind()));
@@ -1196,8 +1195,8 @@ mod tests {
         (r, n.get().min(rounds.len()))
     }
 
-    /// RENDER-11・SEC-5・#1724: 長さ 3 までの全部の筋書きで、成功は「最後の答えが通る・番号が同じ」ときだけで値は
-    /// その答えのもの、「通らない・番号が同じ」は `WebdriverUnset`、停止は何と重なっても `Crashed`、期限の後は評価しない。
+    /// RENDER-11・SEC-5・#1724・#1707: 長さ 3 までの全部の筋書きで、成功は「最後の答えが通る・番号が同じ」ときだけで値は
+    /// その答えのもの、`WebdriverUnset` は「通らない・番号が同じ」ときだけ、停止は何と重なっても `Crashed`、期限の後は評価しない。
     #[test]
     fn sec5_snapshot_rounds_exhaustive() {
         use A::*;
@@ -1226,6 +1225,10 @@ mod tests {
                 (r, Some(&Round(Fail, false, false, false))) => {
                     assert_eq!(r, Err(PageError::WebdriverUnset), "{s:?}");
                 }
+                // ページを捨てる不成立は「通らない・番号が同じ」の答えからだけ（途中・消えた では捨てない。#1707）。
+                (Err(PageError::WebdriverUnset | PageError::DocumentGone), _) => {
+                    panic!("dropped without a settled failure: {s:?}")
+                }
                 _ => {}
             }
         }
@@ -1246,15 +1249,19 @@ mod tests {
             run(&[r(Fail, true), r(Pass, false)]),
             (Ok((JSValue::Number(1.0), 1)), 2)
         );
-        assert_eq!(run(&[r(Loading, false)]).0, Err(PageError::WebdriverUnset));
-        assert_eq!(run(&[r(Loading, true)]).0, Err(PageError::WebdriverUnset));
-        assert_eq!(run(&[r(Gone, false)]).0, Err(PageError::DocumentGone));
+        // 遷移の途中・文書が消えた は番号によらず取り直す（#1707）。消えたままなら期限で `timeout`（ページは持つ）。
+        for a in [Loading, Gone] {
+            for advance in [false, true] {
+                assert_eq!(
+                    run(&[r(a, advance), r(Pass, false)]),
+                    (Ok((JSValue::Number(1.0), u64::from(advance))), 2),
+                    "{a:?} {advance}"
+                );
+            }
+            assert_eq!(run(&[r(a, false)]), (Err(PageError::Timeout), 1), "{a:?}");
+        }
         assert_eq!(run(&[r(Script, false)]).0, Err(PageError::Script));
-        // 評価のエラーは文書番号が進んでも取り直さない（期限内・URL は有効で、2 周目なら通る筋書きでも 1 回で返す）。
-        assert_eq!(
-            run(&[r(Gone, true), r(Pass, false)]),
-            (Err(PageError::DocumentGone), 1)
-        );
+        // スクリプトの失敗は文書番号が進んでも取り直さない（期限内・URL は有効で、2 周目なら通る筋書きでも 1 回で返す）。
         assert_eq!(
             run(&[r(Script, true), r(Pass, false)]),
             (Err(PageError::Script), 1)
