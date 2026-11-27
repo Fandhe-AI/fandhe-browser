@@ -1633,7 +1633,7 @@ fn t_renderer_interactive_act() {
         )
         .unwrap()
     };
-    let Some((_root, r)) = interactive_renderer("ract-ok", "ok") else {
+    let Some((root, r)) = interactive_renderer("ract-ok", "ok") else {
         return;
     };
     assert!(matches!(
@@ -1660,6 +1660,35 @@ fn t_renderer_interactive_act() {
     assert!(matches!(r.act(&big), Err(RenderError::InvalidParams)));
     r.act(&request())
         .expect("host kept after a rejected request");
+    // #1674: 正常な `select`・`press` のフレームがホストへ届く（`kind` と `values`・`key`）。
+    let with = |tag: &str, action| {
+        let page = InteractivePageId::new("0123456789abcdef0123456789abcdef", 1).unwrap();
+        ActRequest::new(page, "s1", 0, tag, [None; 3], action).unwrap()
+    };
+    let select = ActAction::Select {
+        values: vec!["blue".into(), "red".into()],
+    };
+    r.act(&with("select", select)).expect("select");
+    let press = ActAction::Press {
+        key: "Enter".into(),
+    };
+    r.act(&with("input", press)).expect("press");
+    // Linux の bwrap 下では偽ホストは WorkDir に書く（親の Root は隠れる。#1492）。macOS は Root に書く。
+    let (_, _, workdir) = r.interactive_host_for_tests().expect("interactive host");
+    let log = std::fs::read_to_string(workdir.join("requests"))
+        .or_else(|_| std::fs::read_to_string(root.0.join("requests")))
+        .expect("requests");
+    let acts: Vec<&str> = log.lines().filter(|l| l.starts_with("act ")).collect();
+    assert_eq!(
+        acts,
+        [
+            "act \"fill\" values=null key=null",
+            "act \"fill\" values=null key=null",
+            "act \"select\" values=[\"blue\",\"red\"] key=null",
+            "act \"press\" values=null key=\"Enter\"",
+        ],
+        "{log}"
+    );
     for (kind, want) in [
         ("stale", "Stale"),
         ("not_actionable", "NotActionable"),
@@ -1685,6 +1714,15 @@ fn t_renderer_interactive_act() {
         };
         assert_eq!(got, want, "{kind}");
     }
+    // `AISNAP-17`（#1698）: 同じセッションで文書番号が進んだ成功の応答は受け入れ、新しい番号と `navigated` を返す。
+    let Some((_root, r)) = interactive_renderer("ract-ip-new", "ip-new") else {
+        return;
+    };
+    r.load_interactive(&PageRef::new("https://example.com/a"))
+        .expect("load_interactive");
+    let out = r.act(&request()).expect("act with a newer doc_seq");
+    assert_eq!((out.page().doc_seq(), out.navigated()), (2, true));
+    assert!(r.interactive_host_for_tests().is_some(), "host dropped");
     // `AISNAP-17`（#1663）: 成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）なら、ホストを破棄して
     // `SessionLost`。以後も読み直さず `SessionLost`。
     for scenario in ["ip-sess", "ip-old"] {

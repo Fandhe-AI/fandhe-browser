@@ -71,6 +71,11 @@ pub enum ProtocolError {
         /// 適用された上限。
         max: usize,
     },
+    /// 送ろうとした要求の直列化が上限を超えた。全体の長さは数えない（上限で書き出しを打ち切る。#1676）。
+    RequestTooLarge {
+        /// 適用された上限。
+        max: usize,
+    },
     /// 本体が UTF-8 でない。
     InvalidUtf8,
     /// 本体が JSON として不正（再帰深さ超過を含む）。
@@ -97,6 +102,9 @@ impl fmt::Display for ProtocolError {
             Self::InvalidLength => f.write_str("invalid frame length"),
             Self::FrameTooLarge { len, max } => {
                 write!(f, "frame too large: {len} bytes (max {max})")
+            }
+            Self::RequestTooLarge { max } => {
+                write!(f, "request frame too large: exceeds {max} bytes")
             }
             Self::InvalidUtf8 => f.write_str("frame is not valid utf-8"),
             Self::InvalidJson => f.write_str("frame is not valid json"),

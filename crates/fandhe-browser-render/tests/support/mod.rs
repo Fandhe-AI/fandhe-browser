@@ -254,6 +254,11 @@ pub fn fake_host() -> ! {
             "visibility" | "bounding_box" => {
                 format!("{method} {}", params["selector"].as_str().unwrap_or(""))
             }
+            // 操作の種類と `values`・`key` を記録する（`fill` の `text` は記録しない。#1674）。
+            "act" => {
+                let a = &params["action"];
+                format!("act {} values={} key={}", a["kind"], a["values"], a["key"])
+            }
             other => other.to_string(),
         };
         append(&root.join("requests"), &format!("{logged}\n"));
@@ -363,6 +368,12 @@ pub fn fake_host() -> ! {
             ("ip-sess", "act") => {
                 let page = json!({"session": "fedcba9876543210fedcba9876543210", "doc_seq": count(&root, "loads")});
                 send(&mut stdout, id, json!({"page": page, "navigated": false}));
+                continue;
+            }
+            // 同じセッションで文書番号を 1 つ進め `navigated: true` を返す（本体が受け入れること。#1698）。
+            ("ip-new", "act") => {
+                let page = page_of(count(&root, "loads") + 1);
+                send(&mut stdout, id, json!({"page": page, "navigated": true}));
                 continue;
             }
             ("ip-old", "act") => {
