@@ -466,7 +466,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.1 範囲と起動
 
-- 追加するメソッドは `dom_snapshot`（TASK-122・MS-10）・`act`・`wait`（TASK-126・MS-11）の 3 つ。いまのホストは `wait` を実装せず capabilities に載せない（§14.5。#1653）。撮影の範囲（`RENDER-9`・TASK-134・MS-12）と画面サイズ（`RENDER-8`・TASK-133）は含めない
+- 追加するメソッドは `dom_snapshot`（TASK-122・MS-10）・`act`・`wait`（TASK-126・MS-11）の 3 つ。いまのホストは `wait` を実装せず capabilities に載せない（§14.5）。撮影の範囲（`RENDER-9`・TASK-134・MS-12）と画面サイズ（`RENDER-8`・TASK-133）は含めない
 - プロトコルの版（`v`）は 1 のまま。追加のメソッドは `hello` の `capabilities` で知らせ、載せていないホストは `unsupported` を返す（§2.2 と同じ）
 - ホストは固定の起動引数 `--interactive` のときだけ操作モードのメソッドを `capabilities` に載せて受け付け、`hello` の `limits` に §14.6 の項目を足す（fixture `hello-interactive-ok` は `wait` を実装したホストの hello。いまのホストは `dom_snapshot`・`act` だけを載せ、いまのホストの hello は fixture `hello-interactive-current` で、servo-host の単体テストが実ハンドラの hello と比べる。§14.5）。`--interactive` は egress の引数（`--egress-proxy-port`・`--egress-relay-uds`。§2.6）と一緒のときだけ受け付け、単独なら起動を拒否する（fail-closed）
 - 本体は、いま動いているホストの実際の隔離状態が `Isolated` で、`allow_private_network_access = false` のときだけ `--interactive` を付けて起動する（確定条件 7・`AISNAP-16`）。ホスト側の上の条件は本体の検査の重ねで、隔離の成立を証明するものではない。内部アドレスへの接続は egress プロキシが止める（TASK-120 の前提）
@@ -523,16 +523,24 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 ### 14.5 待機（`wait`。確定条件 8・`AISNAP-18`・TASK-129・MS-11）
 
-- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` は `load_complete` だけ（スタブ。#1653）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価せず、ホストの `wait` にも足さない。ページが判定のスクリプトを差し替えうるため（TASK-130（MS-11）の指摘 S-8）、本体が伏せた写しで判定する（次々項。#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版とメソッド名は変えない（`v` は 1・ワイヤ上の名前は `wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）。いまの実ホストは `wait` を `hello` の `capabilities` に載せない（次項）
-- 以下と次々項は `wait` を実装したときの契約（いまは送らない。次項）。`page` は同じセッションで、`doc_seq` は現在以下（下限。現在より先なら `stale`）。本体は待つ前に DOM を取り直さず、確定結果の文書の識別子を送る（`load_complete` の判定に DOM は要らず、大きい文書の取得の失敗で待機が止まらないように）
-- 現状（2026-11-24 の利用者の判断。#1636）: 入口だけを入れる。ホストは `wait` をまだ実装せず capabilities に載せない。要求はまず形を検査し、いまの形（`load_complete`）に合う要求は `unsupported`、合わない要求（セレクタ・テキストの条件・未知の `kind`・範囲外の `timeout_ms` 等）は `invalid_params` を返す。本体の `/ai/wait` は本文と前提（操作の排他・確定結果・世代）を検査したうえで、`load_complete` を受け付けず `invalid_params`（400）で断り、ホストへ送らない（セレクタ・テキストの条件は本体だけで判定する。次項）。描画層も `wait` をどの経路でも送らない（`HostRenderer::wait` は引数を検査したうえで常に `Unsupported`、`HostProcess::call_interactive` は `MethodUnsupported`、`call_on_page` は `InvalidRequest`。main の旧ホストも同じプロトコル v1 で `wait` を載せ、`hello` だけでは直した版と区別できないため。版で区別する仕組みは #1653 で決める）。セレクタ・テキストの条件は本体の判定で入れた（#1652）。`load_complete` は、クリックの遷移で Servo が URL の変更（`notify_url_changed`）を読み込みの開始（`LoadStatus::Started`）より先に届け、遷移元の文書の完了と取り違えうるため、egress 中継で主フレームの遷移の応答を観測する形で戻す（#1653）
+- 要求は `page`・`condition`・`timeout_ms`（必須・1〜60,000）。`condition` は `load_complete` だけ（スタブ。入れない理由は §14.5 の「`load_complete` を入れない理由」）。セレクタ・テキストの条件（`selector_present`・`selector_absent`・`text_present`）はページの JS では評価せず、ホストの `wait` にも足さない。ページが判定のスクリプトを差し替えうるため（TASK-130（MS-11）の指摘 S-8）、本体が伏せた写しで判定する（「本体のセレクタ・テキストの条件」の項。#1652）。ほかの `kind` は `invalid_params`。セレクタ・テキストの条件は TASK-126（#1613。2026-11-19）で入れたが、公開した版（0.1.2 まで）には含まれないため、プロトコルの版とメソッド名は変えない（`v` は 1・ワイヤ上の名前は `wait` のまま。条件を足すときは本体とホストを同じ版で揃える。CLI はホストの版の一致を起動時に確かめる）。いまの実ホストは `wait` を `hello` の `capabilities` に載せない（次項）
+- 以下と「`load_complete` を実装したとき」の項は `wait` を実装したときの契約（いまは送らない。次項）。`page` は同じセッションで、`doc_seq` は現在以下（下限。現在より先なら `stale`）。本体は待つ前に DOM を取り直さず、確定結果の文書の識別子を送る（`load_complete` の判定に DOM は要らず、大きい文書の取得の失敗で待機が止まらないように）
+- 現状（2026-11-24 の利用者の判断。#1636）: 入口だけを入れる。ホストは `wait` をまだ実装せず capabilities に載せない。要求はまず形を検査し、いまの形（`load_complete`）に合う要求は `unsupported`、合わない要求（セレクタ・テキストの条件・未知の `kind`・範囲外の `timeout_ms` 等）は `invalid_params` を返す。本体の `/ai/wait` は本文と前提（操作の排他・確定結果・世代）を検査したうえで、`load_complete` を受け付けず `invalid_params`（400）で断り、ホストへ送らない（セレクタ・テキストの条件は本体だけで判定する。次項）。描画層も `wait` をどの経路でも送らない（`HostRenderer::wait` は引数を検査したうえで常に `Unsupported`、`HostProcess::call_interactive` は `MethodUnsupported`、`call_on_page` は `InvalidRequest`。main の旧ホストも同じプロトコル v1 で `wait` を載せ、`hello` だけでは直した版と区別できないため。版で区別する仕組みは `load_complete` を入れるときに決める）。セレクタ・テキストの条件は本体の判定で入れた（#1652）。`load_complete` は入れない（次項。#1653 で決めた）
+- `load_complete` を入れない理由（2026-11-28。#1653。Servo 0.8.0 のソースで確かめた。実測はしていない）: 許可した主フレームの遷移が終わったか（文書になったか・取り消されたか）を、遷移と同じ根拠で知る手段が無い
+  - クリックの遷移で、Servo は URL の変更（`notify_url_changed`）を読み込みの開始（`LoadStatus::Started`）より先に別のイベント処理で届ける。`LoadStatus::Complete` で判定すると、遷移元の文書の完了を遷移先の完了と取り違えうる（#1636）
+  - 取り消しが埋め込み側へ届かない: 応答が `204`・`205` の遷移は script の `AbortLoadUrl` で保留を閉じるだけで、delegate への通知も WebDriver の `NavigationStop` も出ない。`LoadCancelled` の失敗も通知なしで終わる。待つ側は終わりを知れない
+  - egress の中継では観測できない: 本体のプロキシも中継も `CONNECT` の宛先と暗号化済みのバイト列しか見ず、HTTPS の状態コードは TLS の内側にある。h2 で 1 本のトンネルに要求が多重化される。TLS の終端・印のヘッダは `SEC-2` の識別面を変えるため採らない
+  - 要求側の印も確実でない: `load_web_resource` の `is_for_main_frame` は iframe の中のリンク・`location`・フォーム送信でも真になりうる（`Destination::IFrame` にするのは iframe の `src` 経由だけ）。リダイレクトのたびに渡る URL は最初の URL のまま
+- `act` の `navigated: false` は、遷移が起きない保証ではない。応答ヘッダが届くまで 2 秒（`ACT_NAVIGATION_WAIT`）を超える遷移と、`204` など文書のできない応答では偽になる（§14.4）。遷移先は `selector_present`・`text_present` で、遷移先にだけある要素・テキストを待つ
+- 読み込みの完了を待つ需要が出たら、撮影（`take_screenshot`）の準備完了を障壁に使う案（Servo は保留中の遷移が無くなり文書が complete になるまで準備完了にしない。取り消しは `doc_seq` が変わらないことで分かる）を 1 PR の試作で実測する（`204` のリンク・遅い `204`・iframe の中の遷移・`history.back()`）
+- スタブ（`load_complete` の型・本体の入口の検査・描画層の `wait` の要求・ホストの要求の形の検査）は残す。spec の `AISNAP-18` は条件に「読み込み完了」を挙げており、上の試作もこの経路に入れるため。外すと公開 crate の core の API とプロトコル v1 のスキーマを壊す
 - 本体のセレクタ・テキストの条件（#1652）: 本体の `/ai/wait` は `selector_present`・`selector_absent`（`selector` は 1〜1,024 バイト。受け付け時に core の `parse_selector_list` で解析し、誤りは排他を取る前に `invalid_params`）と `text_present`（`text` は 1〜1,024 バイト）を受け付ける。本文の上限は 8 KiB（1,024 バイトの条件を最も長く `\uXXXX` で符号化しても収まる）。待機中にホストへ送るのは `dom_snapshot`（params なし）だけで、条件の文字列はホストにもページにも渡さない。取得のたびに `/ai/snapshot`・`/ai/act` と同じく `build_interactive_document_with` で伏せた写しを作って確定結果を差し替え、その写しに core の `query_selector_all` を当て、ホストの番号を持つ要素だけを数える（照合の上限は `wait_failed`。一致の時点での打ち切りは #1710）。取得は前の取得の終わりから 500 ms ごと（§14.6）
   - `text_present` は、同じ写しのテキストノードを文書順に区切りなしで連結した本文（`textContent` と同じく要素の境目に空白を足さない）に、大文字小文字・空白を区別して部分一致するかで判定する。`textarea`・`script`・`style`・`noscript`・`template`・`title`・`iframe`・`noembed`・`noframes` の直下のテキストは含めない（名前空間は問わない）（`textarea` の中身はフォームの値で、伏せる対象でなくても含めない）。入力欄の値は属性のため入らず、伏せた値は写しに無いため一致しない。本文の長さは写しの HTML の上限（8 MiB）までで、超えたら `wait_failed`（パーサーが NUL を U+FFFD に置き換えるため HTML より長くなりうる）
   - `stale` は世代（新しい navigate）だけで決める（2026-11-25 の利用者の判断）。取得と照合の後、成否・判定・期限より先に世代を確かめ直すため、条件が成立する写しでも、取得や照合の間に navigate が始まっていれば `stale`（`/ai/act` と同じ）。同じ世代の中の文書の入れ替わり（クリックの遷移・`pushState`・hash）では判定を続け、`selector_absent` は遷移で要素が消えた場合も成功にする（その時点の写しに一致する要素が無い、だけを意味する）
   - 期限は取得の結果を見た直後の時刻で判定する（成立していれば期限の後でも成功、不成立で期限を過ぎていれば `timeout`。確定結果は保つ）。取得はホストの 30 秒の期限で打ち切られるため、待機は最長で `timeout_ms` に取得 1 回分を足した時間になる
   - 描画ゲートが使用中（撮影・CDP 等）なら待たずに次の周回へ回し（core の `try_dom_snapshot_at`。#1709）、確定結果を無効にしない。それ以外の取得の失敗は `/ai/act` の直前の取り直しと同じく確定結果を無効にし、`session_lost`・`interactive_unavailable`・`wait_failed` で返す
   - 条件を持つ型の `Debug` は長さだけを出し、エラーの `message` は固定の英文（条件の文字列をログ・エラー・応答に出さない）
-- `load_complete` を実装したときは、条件が成立すれば `page` を返し、`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。いまのホストは `unsupported`（前項）
+- `load_complete` を実装したときは、条件が成立すれば `page` を返し、`timeout_ms` までに成立しなければ `timeout`（ホストは破棄しない）。いまのホストは `unsupported`（「現状」の項）
 - 同時に待てるのは 1 件（`max_in_flight` が 1）。待機中の他の要求を `busy` で返すのは本体（`AISNAP-18`）
 
 ### 14.6 上限・時間切れ・メモリ（確定条件 4〜6）

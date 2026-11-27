@@ -954,7 +954,7 @@ impl HostProcess {
 
     /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・MS-10・設計 §14）。`wait` は送らずに
     /// [`HostProcessError::MethodUnsupported`]（main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの
-    /// 完了を遷移先の完了と取り違えるため、`hello` だけでは直した版と区別できない。#1653 で版の区別と一緒に戻す）。
+    /// 完了を遷移先の完了と取り違えるため、`hello` だけでは直した版と区別できない。`load_complete` を入れるときに版の区別と一緒に戻す。設計 §14.5）。
     /// 読み取りだけの描画要求（`screenshot`・`visibility`・`bounding_box`）も同じページへ送る（TASK-127。
     /// 操作モードのホストは `capabilities` に載せている。§14.3）。
     ///
