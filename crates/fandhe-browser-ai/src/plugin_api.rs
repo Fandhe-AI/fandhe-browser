@@ -31,7 +31,8 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use fandhe_browser_core::AppState;
+use fandhe_browser_core::static_navigation::CommitGate;
+use fandhe_browser_core::{AppState, FetchOptions, Fetcher};
 
 use crate::interactive::SyncTracker;
 
@@ -660,6 +661,12 @@ pub struct AiState {
     /// `/ai/snapshot` 同士は読み取りどうしで重ならない（同期の直列化は [`SyncTracker`] のロック）。
     /// ロックの順は「操作 → 同期 → 描画ゲート → `HostRenderer` → ナビゲーション」。
     operation: std::sync::RwLock<()>,
+    /// 静的モードの `/ai/navigate` の取得器（接続プール。#1630・`AISNAP-16`）。cdp の `Page.navigate` と同じ既定の
+    /// `FetchOptions`（内部アドレスを拒否する）で作る。作れなかったら `None` で、静的モードは `internal_error`。
+    fetcher: Option<Fetcher>,
+    /// 静的モードの世代の払い出しと確定の直列化（core の `navigate_static` の `gate`。cdp のゲートとは別で、
+    /// 同じ `AppState::navigation()` の世代の審判は core の `NavigationState` が行う）。
+    commit_gate: CommitGate,
     #[cfg(feature = "plugin-registry")]
     plugins: PluginRegistry,
 }
@@ -667,10 +674,17 @@ pub struct AiState {
 impl AiState {
     /// 空のレジストリで構築する。
     pub fn new(app: Arc<AppState>) -> Self {
+        Self::with_fetch_options(app, FetchOptions::default())
+    }
+
+    /// 静的モードの取得器の設定を差し替えて構築する（テストでループバックを許す。本番は [`Self::new`]）。
+    pub(crate) fn with_fetch_options(app: Arc<AppState>, options: FetchOptions) -> Self {
         Self {
             app,
             sync: SyncTracker::new(),
             operation: std::sync::RwLock::new(()),
+            fetcher: Fetcher::new(options).ok(),
+            commit_gate: CommitGate::default(),
             #[cfg(feature = "plugin-registry")]
             plugins: PluginRegistry::new(),
         }
@@ -684,6 +698,16 @@ impl AiState {
     /// 操作モードの同期の記録（TASK-125）。
     pub fn sync_tracker(&self) -> &SyncTracker {
         &self.sync
+    }
+
+    /// 静的モードの取得器（作れなかったら `None`）。
+    pub(crate) fn fetcher(&self) -> Option<&Fetcher> {
+        self.fetcher.as_ref()
+    }
+
+    /// 静的モードの確定の直列化。
+    pub(crate) fn commit_gate(&self) -> &CommitGate {
+        &self.commit_gate
     }
 
     /// 操作の排他（TASK-128。`busy` の判定に使う）。

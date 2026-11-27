@@ -2,8 +2,8 @@
 //! （TASK-127・`AISNAP-16`・`AISNAP-21`）。
 //!
 //! 操作モードの許可は core の `test-support`（dev-dependencies で有効にする）の入口だけで立てる。
-//! 2026-11-19 のオーナー判断: `mode` の省略・`static` は 501、`navigator.webdriver` の確認の失敗は
-//! `interactive_unavailable`（409）、HTTP ステータスの表。
+//! 2026-11-19 のオーナー判断: `navigator.webdriver` の確認の失敗は `interactive_unavailable`（409）、HTTP
+//! ステータスの表。`mode` の省略・`static` は静的モード（#1630。取得の試験は `navigate.rs` の単体試験）。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -180,7 +180,8 @@ async fn aisnap16_navigate_interactive_then_snapshot() {
     assert_eq!(host.calls(), (1, 1), "no re-sync right after navigate");
 }
 
-/// 前段の検査（Host・Origin・Content-Type）・本文の検査・501・未許可では、世代を進めず描画実装も呼ばない。
+/// 前段の検査（Host・Origin・Content-Type）・本文の検査（静的モードの URL の検証を含む）・未許可では、世代を進めず
+/// 描画実装も呼ばない。
 #[tokio::test]
 async fn aisnap16_rejections_have_no_side_effects() {
     let dir = TempDir::new();
@@ -216,12 +217,13 @@ async fn aisnap16_rejections_have_no_side_effects() {
         );
     }
     for (body, status, code) in [
-        (r#"{"url":"https://a.example/"}"#, 501, "not_implemented"),
+        (r#"{"url":"file:///etc/passwd"}"#, 400, "invalid_params"),
         (
-            r#"{"url":"https://a.example/","mode":"static"}"#,
-            501,
-            "not_implemented",
+            r#"{"url":"http://127.0.0.1/","mode":"static"}"#,
+            400,
+            "invalid_params",
         ),
+        (r#"{"url":""}"#, 400, "invalid_params"),
         (
             r#"{"url":"file:///etc/passwd","mode":"interactive"}"#,
             400,
@@ -369,4 +371,48 @@ async fn s1_failed_navigate_releases_interactive_host() {
     host.bad_numbers.store(true, Ordering::SeqCst);
     assert_eq!(navigate(&s, body).await.status, 502);
     assert_eq!(host.releases.load(Ordering::SeqCst), 2, "check failure");
+}
+
+/// #1630・#1750・`AISNAP-16`: 操作モードのホストが動いている間に静的モードの navigate が来たら、静的モードで確定し、
+/// 操作モードのホストは止める（core が別のスレッドで止め、navigate の応答は止めきるのを待たない）。`/ai/snapshot` は
+/// 静的モードの新しいページを返し、前の操作モードのページを返さない。
+#[tokio::test]
+async fn aisnap16_static_navigate_stops_interactive_host() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host), true);
+    let res = navigate(&s, OK_BODY).await;
+    assert_eq!(res.status, 200);
+    let interactive = json(&res)["generation"].as_u64().unwrap();
+    assert_eq!(host.releases.load(Ordering::SeqCst), 0);
+
+    let res = navigate(&s, r#"{"url":"about:blank"}"#).await;
+    assert_eq!(res.status, 200);
+    let v = json(&res);
+    assert_eq!(v["mode"], "static");
+    assert_eq!(v["url"], "about:blank");
+    assert!(v["generation"].as_u64().unwrap() > interactive);
+    // 停止は別のスレッドで行われる。止まるまで待つ（期限つき）。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while host.releases.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "host not released");
+        std::thread::yield_now();
+    }
+    assert_eq!(host.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        host.calls(),
+        (1, 1),
+        "static navigate does not use the host"
+    );
+    let res = snapshot(&s).await;
+    assert_eq!(res.status, 200);
+    let v = json(&res);
+    assert_eq!(
+        (v["mode"].as_str(), v["url"].as_str()),
+        (Some("static"), Some("about:blank"))
+    );
+    assert!(
+        !v["tree"].to_string().contains("Go"),
+        "interactive page is gone"
+    );
 }

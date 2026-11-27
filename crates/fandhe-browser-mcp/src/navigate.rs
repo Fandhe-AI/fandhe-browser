@@ -4,9 +4,8 @@
 //!
 //! ホストの `POST /ai/navigate`（AISNAP-16）へ `{"url"}`、`interactive` が真なら `{"url", "mode": "interactive"}`
 //! を送る（TASK-132・PLUG-11）。操作モードの成功応答は `{"ok", "url", "generation", "mode"}` で、`generation` は
-//! click・fill に渡す世代になる。ai crate は TASK-127 で操作モードだけを実装し、`mode` の省略は `not_implemented`
-//! （501）を返す（2026-11-19 のオーナー判断。静的モードは別 issue。REPAIR-3）。URL の最終的な SSRF・内部
-//! アドレス判定はホストの責務で、ここは scheme 許可リストによる早期拒否に留める。
+//! click・fill に渡す世代になる。`mode` の省略は静的モードで、成功応答の `mode` は `static`（ai の #1630）。
+//! URL の最終的な SSRF・内部アドレス判定はホストの責務で、ここは scheme 許可リストによる早期拒否に留める。
 
 use rmcp::serde_json::{self, Value, json};
 

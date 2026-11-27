@@ -1,7 +1,8 @@
 //! 静的モードの読み込み（取得・ページ JS の処理・確定。TASK-42・TASK-112・`CDP-1`・`JS-4`・`JS-6`・#1630）。
 //!
-//! 呼び出し元は cdp の `Page.navigate`（`navigate_gated`）。結果の確定は [`NavigationState`] の世代で審判し、
-//! CDP の文言（`errorText`・`loaderId`）への写しは cdp 側が行う。本モジュールは非同期ランタイムに依存しない
+//! 呼び出し元は cdp の `Page.navigate`（`navigate_gated`）と ai の `POST /ai/navigate` の静的モード（`AISNAP-16`・
+//! #1630）。結果の確定は [`NavigationState`] の世代で審判し、CDP の文言（`errorText`・`loaderId`）・HTTP の `code`
+//! への写しは呼び出し側が行う。本モジュールは非同期ランタイムに依存しない
 //! （`await` するのは [`Fetcher::get`] とページスクリプト実行アクターだけ）。
 //!
 //! 順序の不変条件: 世代の払い出し（[`NavigationState::begin_navigation`]）と結果の確定
@@ -13,7 +14,6 @@
 //!
 //! - HTML は `FetchResponse::body_text_lossy`（UTF-8 lossy）で文字列化する簡易実装。文字コード判定は
 //!   `CORE-5`・TASK-25 で置き換える。
-//! - ai の `POST /ai/navigate` の静的モード（`AISNAP-16`）からはまだ呼ばない（#1630 の 2 本目）。
 //!
 //! # ページ JS 実行（TASK-112・`JS-4`・`JS-6`）
 //!
@@ -265,7 +265,7 @@ pub fn monotonic_seconds() -> f64 {
 }
 
 /// `url` を静的モードで読み込み、`nav` の直近結果を更新する。結果の確定を `gate` のロック内で行い、完了順の通し番号を
-/// 付ける。呼び出し元は cdp の `navigate_gated`。
+/// 付ける。呼び出し元は cdp の `navigate_gated` と ai の `navigate_static_mode`。
 ///
 /// 4xx/5xx も完了したナビゲーションとして確定する（[`Fetcher::get`] は判断を呼び出し側へ委ねる）。取得失敗時は直近結果が
 /// `None` のまま（begin で無効化済み）。確定 URL が `max_final_url_len` を超えたら確定しない。`Err` は世代の払い出し・

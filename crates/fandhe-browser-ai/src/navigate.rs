@@ -1,14 +1,17 @@
 //! `POST /ai/navigate` の本体（TASK-127・`AISNAP-16`・`AISNAP-21`）。
 //!
-//! HTTP の受け口（Host・Origin・Content-Type の検査と応答）は [`crate::api`]。本モジュールは本文の検査と、
-//! 操作モードの読み込み（core の [`AppState::load_interactive`] → 検査 → [`AppState::commit_interactive`]）を行う。
-//! ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ（[`crate::blocking`]）。
+//! HTTP の受け口（Host・Origin・Content-Type の検査と応答）は [`crate::api`]。本モジュールは本文の検査（[`parse`]）と、
+//! 2 つのモードの読み込みを行う。
+//!
+//! - 静的モード（`mode` の省略・`static`。#1630）: [`navigate_static_mode`]。取得・ページ JS の処理・確定は core の
+//!   [`navigate_static`]（cdp の `Page.navigate` と同じ経路）。async で、サーバーの tokio ランタイムの上で待つ
+//!   （`Fetcher` は tokio を前提とし、ai は tokio に依存しないため専用のスレッドへは移さない）。操作モードのホストの
+//!   停止は core が別のスレッドで行い、待たない（#1750）
+//! - 操作モード（`mode: "interactive"`）: [`navigate_interactive`]。core の [`AppState::load_interactive`] → 検査 →
+//!   [`AppState::commit_interactive`]。ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ（[`crate::blocking`]）
 //!
 //! # 2026-11-19 のオーナー判断（TASK-127・#1616）
 //!
-//! - 今回は `mode: "interactive"` だけを入れる。`mode: "static"` と省略時は [`NavigateError::NotImplemented`]
-//!   （501）。静的モードの取得とページ JS の処理は cdp crate の `Page.navigate` の経路にあり、ai から呼べない
-//!   （ai は cdp に依存しない）。core へ移すのは別 issue
 //! - ホストが主フレームの `navigator.webdriver` の確認で断った場合（SEC-5・#1609）は、`interactive_unavailable`
 //!   （409）で返し、message で区別する
 //! - 操作モードは、設定（`[rendering] interactive`。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）で許されていて、
@@ -26,12 +29,15 @@ use std::fmt;
 
 use fandhe_browser_core::interactive::{MAX_INTERACTIVE_URL_BYTES, build_interactive_document};
 use fandhe_browser_core::render::{PageRef, RenderError};
+use fandhe_browser_core::state::PageMode;
+use fandhe_browser_core::static_navigation::{StaticNavFailure, navigate_static};
 use fandhe_browser_core::{
     AppState, InteractiveLoadError, NavigationGeneration, StateError, check_network_target_url,
 };
 use serde_json::Value;
 
 use crate::interactive::SyncTracker;
+use crate::plugin_api::AiState;
 
 /// 本文の上限（バイト）。URL の上限（2048）に余裕を足したもの。
 pub const MAX_NAVIGATE_BODY_BYTES: usize = 8 * 1024;
@@ -42,6 +48,7 @@ pub const MAX_NAVIGATE_BODY_BYTES: usize = 8 * 1024;
 pub struct NavigateOk {
     url: String,
     generation: NavigationGeneration,
+    mode: PageMode,
 }
 
 impl NavigateOk {
@@ -53,6 +60,10 @@ impl NavigateOk {
     pub fn generation(&self) -> NavigationGeneration {
         self.generation
     }
+    /// 読み込んだモード。
+    pub fn mode(&self) -> PageMode {
+        self.mode
+    }
 }
 
 /// `POST /ai/navigate` の失敗（`AISNAP-16`・`AISNAP-21`）。[`Self::status_and_code`] が HTTP へ写す。
@@ -62,8 +73,6 @@ impl NavigateOk {
 pub enum NavigateError {
     /// 本文が JSON でない・未知のキー・型の違い・URL の不正（scheme・内部アドレス・長さ）。
     InvalidParams,
-    /// `mode` が `static` か省略（2026-11-19 のオーナー判断で当面は未実装）。
-    NotImplemented,
     /// 操作モードを始められない（設定で許されていない・隔離が成立しない・内部アドレスを許す設定・
     /// ホストが未対応）。
     Unavailable,
@@ -77,6 +86,10 @@ pub enum NavigateError {
     SessionLost,
     /// 読み込み・DOM の取得・検査に失敗した。
     LoadFailed,
+    /// 静的モードの取得・確定に失敗した（取得の失敗・確定 URL の長さ超過・評価コンテキストの上限。#1630）。
+    FetchFailed,
+    /// 静的モードの取得器を作れなかった（起動時の `Fetcher::new` の失敗）。
+    Internal,
 }
 
 impl NavigateError {
@@ -84,12 +97,12 @@ impl NavigateError {
     pub fn status_and_code(self) -> (u16, &'static str) {
         match self {
             Self::InvalidParams => (400, "invalid_params"),
-            Self::NotImplemented => (501, "not_implemented"),
             Self::Unavailable | Self::PageUnsupported => (409, "interactive_unavailable"),
             Self::Stale => (409, "stale"),
             Self::RenderingDisabled => (409, "rendering_disabled"),
             Self::SessionLost => (409, "session_lost"),
-            Self::LoadFailed => (502, "load_failed"),
+            Self::LoadFailed | Self::FetchFailed => (502, "load_failed"),
+            Self::Internal => (500, "internal_error"),
         }
     }
 }
@@ -98,27 +111,30 @@ impl fmt::Display for NavigateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidParams => "invalid navigate parameters",
-            Self::NotImplemented => "static mode navigation is not implemented yet",
             Self::Unavailable => "interactive mode is unavailable",
             Self::PageUnsupported => "page does not meet interactive mode requirements",
             Self::Stale => "navigation superseded by a newer navigation",
             Self::RenderingDisabled => "rendering is disabled",
             Self::SessionLost => "rendering host session was lost",
             Self::LoadFailed => "failed to load page in interactive mode",
+            Self::FetchFailed => "failed to load page",
+            Self::Internal => "internal error",
         })
     }
 }
 
 impl std::error::Error for NavigateError {}
 
-/// 本文を検査した結果（読み込む URL）。
+/// 本文を検査した結果（読み込む URL とモード）。
 #[derive(Debug, PartialEq, Eq)]
-struct Request {
-    url: String,
+pub(crate) struct Request {
+    pub(crate) url: String,
+    pub(crate) mode: PageMode,
 }
 
-/// 本文を検査する（副作用なし）。`{"url": <文字列>, "mode": "static" | "interactive"}`。未知のキーは拒否する。
-fn parse(body: &[u8]) -> Result<Request, NavigateError> {
+/// 本文を検査する（副作用なし）。`{"url": <文字列>, "mode": "static" | "interactive"}`。`mode` の省略は `static`。
+/// 未知のキーは拒否する。
+pub(crate) fn parse(body: &[u8]) -> Result<Request, NavigateError> {
     if body.len() > MAX_NAVIGATE_BODY_BYTES {
         return Err(NavigateError::InvalidParams);
     }
@@ -131,31 +147,80 @@ fn parse(body: &[u8]) -> Result<Request, NavigateError> {
         .get("url")
         .and_then(Value::as_str)
         .ok_or(NavigateError::InvalidParams)?;
-    match obj.get("mode") {
-        None => return Err(NavigateError::NotImplemented),
-        Some(Value::String(m)) if m == "static" => return Err(NavigateError::NotImplemented),
-        Some(Value::String(m)) if m == "interactive" => {}
+    let mode = match obj.get("mode") {
+        None => PageMode::Static,
+        Some(Value::String(m)) if m == "static" => PageMode::Static,
+        Some(Value::String(m)) if m == "interactive" => PageMode::Interactive,
         Some(_) => return Err(NavigateError::InvalidParams),
-    }
+    };
     if url.len() > MAX_INTERACTIVE_URL_BYTES {
         return Err(NavigateError::InvalidParams);
     }
-    // Page.navigate と同じ検査（scheme・IP リテラル・`localhost`。SSRF）。操作モードは内部アドレスを許す
+    if mode == PageMode::Static {
+        // scheme・IP リテラルの検査は core の `navigate_static` が `Fetcher::validate_url` で行う（cdp の
+        // `Page.navigate` と同じ規則・同じ 1 か所。名前解決後の内部アドレスは取得時に断る。SSRF）。
+        return Ok(Request {
+            url: url.to_owned(),
+            mode,
+        });
+    }
+    // 描画ホストへ渡す URL の検査（scheme・IP リテラル・`localhost`。SSRF）。操作モードは内部アドレスを許す
     // 設定では始めないため、常に許さない側で検査する（`AISNAP-16`）。
     let url = check_network_target_url(url, false).map_err(|_| NavigateError::InvalidParams)?;
-    Ok(Request { url })
+    Ok(Request { url, mode })
 }
 
-/// `POST /ai/navigate` を処理する（ブロッキングする。呼び出し元はスレッドへ移す）。
+/// 静的モードで読み込む（`AISNAP-16`・#1630）。取得・ページ JS の処理・確定は core の [`navigate_static`] が行い、
+/// 世代の払い出しと確定は [`AiState::commit_gate`] のロック内で行う（#1750 の順序）。前の確定結果が操作モードなら、
+/// その Servo ホストは core が別のスレッドで止める（待たない）。
 ///
-/// 検査 → 許可の確認 → 世代の払い出し → 読み込みと DOM の取得 → 検査 → 保存。世代を払い出す前の失敗では
+/// 失敗の写し: 世代を払い出す前の URL の検証で弾いたら `invalid_params`（状態を変えない）、追い越されたら
+/// `stale`、それ以外（取得の失敗・確定 URL の長さ超過・評価コンテキストの上限・世代の枯渇）は `load_failed`。
+pub(crate) async fn navigate_static_mode(
+    state: &AiState,
+    url: &str,
+) -> Result<NavigateOk, NavigateError> {
+    let fetcher = state.fetcher().ok_or(NavigateError::Internal)?;
+    let app = state.app();
+    let out = navigate_static(
+        fetcher,
+        app.navigation(),
+        url,
+        state.commit_gate(),
+        app.page_scripts(),
+        app.script_contexts(),
+        MAX_INTERACTIVE_URL_BYTES,
+    )
+    .await
+    .map_err(|_| NavigateError::FetchFailed)?;
+    match (out.committed, &out.failure) {
+        (Some(c), None) => Ok(NavigateOk {
+            url: c.url,
+            generation: c.generation,
+            mode: PageMode::Static,
+        }),
+        (_, failure) => Err(from_static(failure.as_ref(), out.began.is_some())),
+    }
+}
+
+/// 確定しなかった静的モードの読み込みを写す（`began` は世代を払い出したか）。
+fn from_static(failure: Option<&StaticNavFailure>, began: bool) -> NavigateError {
+    match failure {
+        Some(StaticNavFailure::Fetch(_)) if !began => NavigateError::InvalidParams,
+        Some(StaticNavFailure::Superseded) => NavigateError::Stale,
+        _ => NavigateError::FetchFailed,
+    }
+}
+
+/// 操作モードで読み込む（ブロッキングする。呼び出し元はスレッドへ移す）。`url` は [`parse`] が検査した値。
+///
+/// 許可の確認 → 世代の払い出し → 読み込みと DOM の取得 → 検査 → 保存。世代を払い出す前の失敗では
 /// 状態を変えない。払い出した後の失敗では、確定結果は無いまま（CDP の `Page.navigate` の失敗と同じ）。
-pub fn navigate(
+pub(crate) fn navigate_interactive(
     app: &AppState,
     tracker: &SyncTracker,
-    body: &[u8],
+    url: &str,
 ) -> Result<NavigateOk, NavigateError> {
-    let request = parse(body)?;
     if !app.interactive_allowed() {
         return Err(NavigateError::Unavailable);
     }
@@ -174,7 +239,7 @@ pub fn navigate(
         .inspect_err(|_| release())
         .map_err(|_| NavigateError::LoadFailed)?;
     let (_load, snapshot) = app
-        .load_interactive(generation, &PageRef::new(&request.url))
+        .load_interactive(generation, &PageRef::new(url))
         .inspect_err(|_| release())
         .map_err(|e| match e {
             InteractiveLoadError::NotAllowed => NavigateError::Unavailable,
@@ -197,7 +262,11 @@ pub fn navigate(
             _ => NavigateError::LoadFailed,
         })?;
     tracker.record(generation);
-    Ok(NavigateOk { url, generation })
+    Ok(NavigateOk {
+        url,
+        generation,
+        mode: PageMode::Interactive,
+    })
 }
 
 fn from_render(e: &RenderError) -> NavigateError {
@@ -214,25 +283,30 @@ fn from_render(e: &RenderError) -> NavigateError {
 mod tests {
     use super::*;
 
-    /// `AISNAP-16`・2026-11-19 の判断: 本文の検査。`mode` の省略・`static` は未実装（501）、内部アドレス・
-    /// 不正な scheme・未知のキー・長すぎる URL は `invalid_params`。
+    /// `AISNAP-16`: 本文の検査。`mode` の省略・`static` は静的モード（#1630。URL の scheme・アドレスの検査は core の
+    /// `navigate_static` が行う）。操作モードの内部アドレス・不正な scheme、未知のキー・長すぎる URL は `invalid_params`。
     #[test]
     fn aisnap16_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
         assert_eq!(
             p(r#"{"url":"https://a.example/","mode":"interactive"}"#),
             Ok(Request {
-                url: "https://a.example/".into()
+                url: "https://a.example/".into(),
+                mode: PageMode::Interactive,
             })
         );
-        assert_eq!(
-            p(r#"{"url":"https://a.example/"}"#),
-            Err(NavigateError::NotImplemented)
-        );
-        assert_eq!(
-            p(r#"{"url":"https://a.example/","mode":"static"}"#),
-            Err(NavigateError::NotImplemented)
-        );
+        for body in [
+            r#"{"url":"https://a.example/"}"#,
+            r#"{"url":"https://a.example/","mode":"static"}"#,
+        ] {
+            assert_eq!(
+                p(body),
+                Ok(Request {
+                    url: "https://a.example/".into(),
+                    mode: PageMode::Static,
+                })
+            );
+        }
         for bad in [
             r#"{"url":"https://a.example/","mode":"x"}"#,
             r#"{"url":"https://a.example/","mode":"interactive","x":1}"#,
@@ -246,11 +320,42 @@ mod tests {
         ] {
             assert_eq!(p(bad), Err(NavigateError::InvalidParams), "{bad}");
         }
-        let long = format!(
-            r#"{{"url":"https://a.example/{}","mode":"interactive"}}"#,
-            "a".repeat(MAX_INTERACTIVE_URL_BYTES)
-        );
-        assert_eq!(p(&long), Err(NavigateError::InvalidParams));
+        for mode in ["interactive", "static"] {
+            let long = format!(
+                r#"{{"url":"https://a.example/{}","mode":"{mode}"}}"#,
+                "a".repeat(MAX_INTERACTIVE_URL_BYTES)
+            );
+            assert_eq!(p(&long), Err(NavigateError::InvalidParams), "{mode}");
+        }
+    }
+
+    /// #1630: 静的モードの失敗の写し。払い出す前の URL の検証は `invalid_params`、払い出した後の取得の失敗・
+    /// 確定 URL の長さ超過は `load_failed`、追い越しは `stale`。
+    #[test]
+    fn aisnap16_static_failure_mapping() {
+        let fetch = || {
+            StaticNavFailure::Fetch(fandhe_browser_core::Error::InvalidInput {
+                message: "x".to_owned(),
+            })
+        };
+        let cases = [
+            (Some(fetch()), false, NavigateError::InvalidParams),
+            (Some(fetch()), true, NavigateError::FetchFailed),
+            (
+                Some(StaticNavFailure::FinalUrlTooLong),
+                true,
+                NavigateError::FetchFailed,
+            ),
+            (
+                Some(StaticNavFailure::Superseded),
+                true,
+                NavigateError::Stale,
+            ),
+            (None, true, NavigateError::FetchFailed),
+        ];
+        for (failure, began, want) in cases {
+            assert_eq!(from_static(failure.as_ref(), began), want, "{failure:?}");
+        }
     }
 
     /// 2026-11-19 の判断の HTTP の表。
@@ -259,13 +364,14 @@ mod tests {
         use NavigateError::*;
         let got: Vec<_> = [
             InvalidParams,
-            NotImplemented,
             Unavailable,
             PageUnsupported,
             Stale,
             RenderingDisabled,
             SessionLost,
             LoadFailed,
+            FetchFailed,
+            Internal,
         ]
         .into_iter()
         .map(NavigateError::status_and_code)
@@ -274,18 +380,107 @@ mod tests {
             got,
             vec![
                 (400, "invalid_params"),
-                (501, "not_implemented"),
                 (409, "interactive_unavailable"),
                 (409, "interactive_unavailable"),
                 (409, "stale"),
                 (409, "rendering_disabled"),
                 (409, "session_lost"),
                 (502, "load_failed"),
+                (502, "load_failed"),
+                (500, "internal_error"),
             ]
         );
         assert_eq!(
             PageUnsupported.to_string(),
             "page does not meet interactive mode requirements"
         );
+    }
+
+    /// ループバックで 1 回だけ `html` を返す HTTP サーバー。URL を返す。
+    fn serve_once(html: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/page", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+        });
+        url
+    }
+
+    async fn dispatch(state: &std::sync::Arc<AiState>, raw_head: &str, body: &str) -> Value {
+        use fandhe_backend_http::request::{ParseOutcome, parse_request_head};
+        let ParseOutcome::Complete { head, .. } =
+            parse_request_head(raw_head.as_bytes()).expect("parse")
+        else {
+            panic!("incomplete");
+        };
+        let res = crate::api::router_with_state(std::sync::Arc::clone(state))
+            .dispatch(&head, body.as_bytes())
+            .await;
+        let mut v: Value = serde_json::from_slice(&res.body).expect("json");
+        v["status"] = res.status.into();
+        v
+    }
+
+    /// #1630・`AISNAP-16`: MCP の navigate ツールが送る `mode` 無しの本文（`fandhe-browser-mcp` の
+    /// `request_body(url, false)`）で 501 にならず、静的モードで取得・確定し、`/ai/snapshot` が同じ世代の
+    /// 静的モードの要約を返す。取得に失敗したら `load_failed` で、確定結果は残らない。
+    #[tokio::test]
+    async fn aisnap16_static_navigate_without_mode() {
+        let dir = fandhe_browser_profile::test_base_dir()
+            .join(format!("fandhe-ai-static-nav-{}", std::process::id()));
+        let profile =
+            std::sync::Arc::new(fandhe_browser_profile::Profile::open(&dir).expect("profile"));
+        let app = std::sync::Arc::new(AppState::with_disabled_renderer(profile));
+        let options =
+            fandhe_browser_core::FetchOptions::new().with_allow_private_network_access(true);
+        let state = std::sync::Arc::new(AiState::with_fetch_options(app, options));
+        let post = |len: usize| {
+            format!(
+                "POST /ai/navigate HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n"
+            )
+        };
+        let snapshot = "GET /ai/snapshot HTTP/1.1\r\nHost: 127.0.0.1:9222\r\n\r\n";
+
+        let url = serve_once("<title>Static</title><h1>Hello static</h1>");
+        let body = serde_json::json!({ "url": url }).to_string();
+        let v = dispatch(&state, &post(body.len()), &body).await;
+        assert_eq!(v["status"], 200, "{v}");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["mode"], "static");
+        assert_eq!(v["url"], url.as_str());
+        let generation = v["generation"].as_u64().expect("generation");
+        assert_eq!(generation, 1);
+
+        let v = dispatch(&state, snapshot, "").await;
+        assert_eq!(v["status"], 200, "{v}");
+        assert_eq!(v["mode"], "static");
+        assert_eq!(v["generation"].as_u64(), Some(generation));
+        assert!(v["tree"].to_string().contains("Hello static"));
+
+        // 閉じたポート（接続の拒否）: 世代は払い出した後の失敗。
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}/", l.local_addr().expect("addr"))
+        };
+        let body = serde_json::json!({ "url": closed, "mode": "static" }).to_string();
+        let v = dispatch(&state, &post(body.len()), &body).await;
+        assert_eq!(
+            (v["status"].as_u64(), v["code"].as_str()),
+            (Some(502), Some("load_failed"))
+        );
+        let v = dispatch(&state, snapshot, "").await;
+        assert_eq!(
+            (v["status"].as_u64(), v["code"].as_str()),
+            (Some(409), Some("no_navigation"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
