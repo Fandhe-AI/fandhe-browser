@@ -767,7 +767,20 @@ impl RenderGate {
         nav: &NavigationState,
         f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
-        let r = self.with_page_locked(nav, f);
+        self.with_page_checked(nav, false, |r, _, _| f(r))
+    }
+
+    /// [`Self::with_page`] と同じで、`f` に予約の中で確定した世代とモードを渡す。`refuse_redacted` なら、予約の中で
+    /// 操作モードかつ [`NavigationState::mark_redact_all`] の印がある世代を、ホストへ送らずに
+    /// [`RenderError::Redacted`] で断る（撮影。`AISNAP-17`・`RENDER-9`・TASK-134・MS-12・#1624）。印は予約と同じロックの中で付き、
+    /// `/ai/act` の入力はこのゲートを待ってから送られるため、「印なしで予約 → 入力 → 撮影」の順は起きない。
+    fn with_page_checked<T>(
+        &self,
+        nav: &NavigationState,
+        refuse_redacted: bool,
+        f: impl FnOnce(&dyn Renderer, NavigationGeneration, PageMode) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
+        let r = self.with_page_locked(nav, refuse_redacted, f);
         self.drain_released();
         r
     }
@@ -780,21 +793,30 @@ impl RenderGate {
     fn with_page_locked<T>(
         &self,
         nav: &NavigationState,
-        f: impl FnOnce(&dyn Renderer) -> Result<T, RenderError>,
+        refuse_redacted: bool,
+        f: impl FnOnce(&dyn Renderer, NavigationGeneration, PageMode) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
         // 書き込みは値全体の置き換えのみで途中状態が無いため、poison は回復して使う。
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
         self.send_reserved(
             nav,
-            |generation, latest| (generation, latest.cloned()),
-            |(generation, latest), renderer| {
+            |generation, latest| {
+                let redacted = refuse_redacted
+                    && latest.is_some_and(|l| l.mode() == PageMode::Interactive)
+                    && nav.redacts_all(generation);
+                (generation, latest.cloned(), redacted)
+            },
+            |(generation, latest, redacted), renderer| {
                 let Some(latest) = latest else {
                     return Err(RenderError::PageNotLoaded);
                 };
+                if redacted {
+                    return Err(RenderError::Redacted);
+                }
                 // 操作モードのページはホストが保っている。静的な `load` で読み直すと入力・遷移の状態が
                 // 失われるため呼ばない（ホストが居なくなっていれば描画実装が `SessionLost` を返す。TASK-124）。
                 if latest.mode() == PageMode::Interactive {
-                    return f(renderer);
+                    return f(renderer, generation, PageMode::Interactive);
                 }
                 if *loaded != Some(generation) {
                     // 静的な読み込みは操作モードのホストを止める。保留中の停止があれば先に下ろし、止める経路を一つにする
@@ -803,7 +825,7 @@ impl RenderGate {
                     renderer.load(&PageRef::new(latest.url()))?;
                     *loaded = Some(generation);
                 }
-                f(renderer)
+                f(renderer, generation, latest.mode())
             },
         )
     }
@@ -987,6 +1009,19 @@ impl RenderGate {
     }
 }
 
+/// [`AppState::capture_screenshot`] の結果（`RENDER-9`・TASK-134・MS-12・#1624）。世代とモードは、撮影を送った描画ゲートの予約の中で
+/// 確定した値（`RENDER-9` の「どちらのモードかを応答に構造化して含める」に使う）。
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct CapturedScreenshot {
+    /// 撮影した画像。
+    pub screenshot: Screenshot,
+    /// 撮影したページの世代。
+    pub generation: NavigationGeneration,
+    /// 撮影したページのモード。
+    pub mode: PageMode,
+}
+
 /// 操作モードの読み込み（[`AppState::load_interactive`]）の失敗（TASK-127・`AISNAP-16`・`AISNAP-21`）。
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1158,22 +1193,32 @@ impl AppState {
     ///
     /// 世代の判定（`load` の挿入）を経ない生のハンドル。ページを描画するときは、世代を
     /// 判定する [`Self::capture_screenshot`]・[`Self::element_visibility`]・
-    /// [`Self::bounding_box`] を使うこと（`RENDER-3`・TASK-38）。
+    /// [`Self::bounding_box`] を使うこと（`RENDER-3`・TASK-38）。撮影をこのハンドルで直に呼ぶと、機密の入力があった
+    /// 世代の拒否（[`RenderError::Redacted`]）も通らない。
     pub fn renderer(&self) -> &Arc<dyn Renderer> {
         &self.render.renderer
     }
 
-    /// 現在のページのスクリーンショットを取得する（`RENDER-1`・`RENDER-3`・TASK-38）。
+    /// 現在のページのスクリーンショットを取得する（`RENDER-1`・`RENDER-3`・`RENDER-9`・TASK-38・TASK-134・#1624）。
     ///
     /// ナビゲーション世代が前回の `load` 成功時から変わっていれば、先に [`Renderer::load`] を
-    /// 呼ぶ。ページが無ければ [`RenderError::PageNotLoaded`]。同期でブロックしうるため、
+    /// 呼ぶ。ページが無ければ [`RenderError::PageNotLoaded`]。操作モードで機密の入力があった世代
+    /// （[`NavigationState::redacts_all`]）は、描画ゲートの予約の中で断り [`RenderError::Redacted`]（ホストへ送らない）。
+    /// 画像と一緒に、同じ予約で確定した世代とモードを返す（後から読んだ値と画素を取り違えない）。同期でブロックしうるため、
     /// async の呼び出し元（cdp・ai。結線は別 issue）は `spawn_blocking` 等で呼ぶこと。
     pub fn capture_screenshot(
         &self,
         options: &ScreenshotOptions,
-    ) -> Result<Screenshot, RenderError> {
+    ) -> Result<CapturedScreenshot, RenderError> {
         self.render
-            .with_page(&self.navigation, |r| r.capture_screenshot(options))
+            .with_page_checked(&self.navigation, true, |r, generation, mode| {
+                r.capture_screenshot(options)
+                    .map(|screenshot| CapturedScreenshot {
+                        screenshot,
+                        generation,
+                        mode,
+                    })
+            })
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
@@ -1732,6 +1777,55 @@ mod tests {
                 }
             }
         })
+    }
+
+    /// `AISNAP-17`・`RENDER-9`・#1624: 操作モードで機密の入力の印がある世代は撮影せず、ホストへ送らずに
+    /// [`RenderError::Redacted`]。新しい navigate で印が外れると撮れ、予約で確定した世代とモードを返す。
+    #[test]
+    fn render9_capture_refuses_redacted_interactive_generation() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "capture-redacted");
+        let g = commit_interactive_page(&app);
+        app.navigation().mark_redact_all(g).unwrap();
+        let renders = r.renders();
+        assert!(matches!(
+            app.capture_screenshot(&ScreenshotOptions::new()),
+            Err(RenderError::Redacted)
+        ));
+        assert_eq!(r.renders(), renders, "no request to the host");
+
+        let g2 = app.navigation().begin_navigation().unwrap();
+        app.navigation()
+            .commit_navigation(g2, NavigationResult::new("https://c.example/", "<p>c</p>"))
+            .unwrap();
+        let shot = app.capture_screenshot(&ScreenshotOptions::new()).unwrap();
+        assert_eq!((shot.generation, shot.mode), (g2, PageMode::Static));
+        assert_eq!(shot.screenshot.data, vec![0]);
+        assert_eq!(
+            r.urls().last().map(String::as_str),
+            Some("https://c.example/")
+        );
+    }
+
+    /// `RENDER-9`・#1624: 印のない操作モードの世代は、読み直さずに撮り、その世代と操作モードを返す。印で断るのは操作
+    /// モードだけ（静的なページはホストが URL を読み直し、入力した値を持たない）。
+    #[test]
+    fn render9_capture_returns_generation_and_mode() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "capture-mode");
+        let g = commit_interactive_page(&app);
+        let loads = r.loads();
+        let shot = app.capture_screenshot(&ScreenshotOptions::new()).unwrap();
+        assert_eq!((shot.generation, shot.mode), (g, PageMode::Interactive));
+        assert_eq!(r.loads(), loads, "no static reload");
+
+        let g2 = app.navigation().begin_navigation().unwrap();
+        app.navigation()
+            .commit_navigation(g2, NavigationResult::new("https://c.example/", "<p>c</p>"))
+            .unwrap();
+        app.navigation().mark_redact_all(g2).unwrap();
+        let shot = app.capture_screenshot(&ScreenshotOptions::new()).unwrap();
+        assert_eq!((shot.generation, shot.mode), (g2, PageMode::Static));
     }
 
     /// #1709・`AISNAP-18`・TASK-129・MS-11: 先行する処理が描画ゲートを持つ間に `try_dom_snapshot_at` を呼ぶと、待たずに
