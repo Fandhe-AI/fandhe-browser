@@ -1446,6 +1446,94 @@ mod tests {
         assert_eq!(nav.current_generation().get(), before);
     }
 
+    /// `CDP-1`・`CDP-4`: 結果の各欄（払い出した世代・確定・取得の観測値）を経路ごとに固める（#1630 の移設の前後で同じ）。
+    #[tokio::test]
+    async fn cdp1_navigate_outcome_fields_per_path() {
+        let port = serve("404 Not Found", "missing");
+        let nav = NavigationState::new();
+        let f = allowed_fetcher();
+        let url = format!("http://127.0.0.1:{port}/");
+        let out = navigate(&f, &nav, &url).await.unwrap();
+        let g1 = nav.current_generation();
+        assert_eq!(out.began, Some(g1));
+        assert_eq!(out.script, ScriptStage::NotAttempted);
+        let c = out.committed.unwrap();
+        assert_eq!((c.url.as_str(), c.generation, c.seq), (url.as_str(), g1, 1));
+        assert_eq!(c.result.unwrap().html(), "missing");
+        let doc = out.document.unwrap();
+        assert_eq!(doc.status, 404);
+        assert_eq!(doc.content_type.as_deref(), Some("text/html"));
+        assert_eq!(doc.mime_type, "text/html");
+        assert_eq!(doc.encoded_body_len, 7);
+        assert!(doc.request_time <= doc.response_time);
+
+        // `about:blank` は取得しない（`document` なし）。確定の世代は clear で 1 つ進んだ値。
+        let out = navigate(&f, &nav, "about:blank").await.unwrap();
+        assert_eq!(out.began.map(|g| g.get()), Some(g1.get() + 1));
+        assert_eq!(out.document, None);
+        let c = out.committed.unwrap();
+        assert_eq!(
+            (c.url.as_str(), c.generation),
+            ("about:blank", nav.current_generation())
+        );
+
+        // 検証で弾いた遷移は世代を払い出さない。`loaderId` は今の世代。
+        let before = nav.current_generation();
+        let out = navigate(&f, &nav, "not a url").await.unwrap();
+        assert_eq!(out.began, None);
+        assert_eq!(out.loader_id, format!("{:x}", before.get()));
+        assert_eq!((out.committed, out.document), (None, None));
+
+        // 払い出した後の取得失敗（閉じたポート）は確定せず、直近結果を無効にしたまま。
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let out = navigate(&f, &nav, &format!("http://127.0.0.1:{closed_port}/"))
+            .await
+            .unwrap();
+        assert_eq!(out.began.map(|g| g.get()), Some(before.get() + 1));
+        assert_eq!(out.error_text, Some("net::ERR_FAILED"));
+        assert_eq!((out.committed, out.document), (None, None));
+        assert!(nav.latest().is_none());
+    }
+
+    /// `CDP-1`: 取得中に同じ状態で後続の遷移が始まったら、古い遷移は `net::ERR_ABORTED` で何も確定しない
+    /// （JS を起動する前に中断する）。
+    #[tokio::test]
+    async fn cdp1_navigate_superseded_during_fetch_is_aborted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            drain_request_head(&mut s);
+            let _ = accepted_tx.send(());
+            let _ = go_rx.recv();
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold");
+        });
+        let nav = NavigationState::new();
+        let f = allowed_fetcher();
+        let url = format!("http://127.0.0.1:{port}/");
+        let first = navigate(&f, &nav, &url);
+        let rest = async {
+            until(|| accepted_rx.try_recv().is_ok()).await;
+            nav.begin_navigation().unwrap();
+            go_tx.send(()).unwrap();
+        };
+        let (first, ()) = tokio::join!(first, rest);
+        let first = first.unwrap();
+        assert_eq!(first.error_text, Some("net::ERR_ABORTED"));
+        assert_eq!(first.began.map(|g| g.get()), Some(1));
+        assert_eq!(first.script, ScriptStage::NotAttempted);
+        assert_eq!((first.committed, first.document), (None, None));
+        assert!(nav.latest().is_none());
+        assert_eq!(nav.current_generation().get(), 2);
+    }
+
     #[test]
     fn cdp1_fetch_error_text_is_fixed_table() {
         use std::time::Duration;
