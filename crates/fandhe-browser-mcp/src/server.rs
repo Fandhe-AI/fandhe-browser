@@ -7,7 +7,8 @@
 //! `snapshot` ツール（TASK-94.4・PLUG-4）はホストの `GET /ai/snapshot` の簡約スナップショットを
 //! text コンテンツ 1 件で返す（`structuredContent` との二重出力でトークンを増やさない）。
 //! `click`・`fill` ツール（TASK-132・PLUG-11）はホストの `POST /ai/act` を呼び、`navigate` の `interactive` 引数で
-//! 入った操作モードのページを操作する。撮影のツールは持たない（AI 向けの撮影は 2026-11-28 のオーナー判断で
+//! 入った操作モードのページを操作する。`wait_for` ツール（同）はホストの `POST /ai/wait` で、セレクタに一致する要素か
+//! テキストが現れるまで待つ（読み込みの完了は待たない。#1653）。撮影のツールは持たない（AI 向けの撮影は 2026-11-28 のオーナー判断で
 //! 止めた。#1624）。
 //! 起動時のホストへの自己申告は `register.rs` が担う（TASK-94.5・PLUG-3）。
 
@@ -23,6 +24,7 @@ use crate::act::{self, ActOutcome, Action};
 use crate::host;
 use crate::navigate::{self, NavigateOutcome};
 use crate::snapshot::{self, SnapshotOutcome};
+use crate::wait::{self, WaitOutcome};
 
 /// サーバーが採用する MCP プロトコル版。stdio は initialize ハンドシェイクを使うため、
 /// それを持つ 2025-11-25 に固定する（`LATEST` は将来 initialize を廃した版へ進み得る）。
@@ -77,6 +79,21 @@ pub(crate) struct FillParams {
     sensitive: bool,
 }
 
+/// wait_for ツールの入力。
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(crate = "rmcp::serde")]
+#[schemars(crate = "rmcp::schemars")]
+pub(crate) struct WaitForParams {
+    /// この CSS セレクタに一致する要素が現れるまで待つ（text と排他）。
+    selector: Option<String>,
+    /// このテキストがページの本文に現れるまで待つ（大文字小文字・空白を区別する部分一致。selector と排他）。
+    text: Option<String>,
+    /// snapshot（または navigate）の generation。
+    generation: u64,
+    /// 待つ上限（ミリ秒。1〜60000）。
+    timeout_ms: u64,
+}
+
 fn error_result(message: &str, extra: rmcp::serde_json::Value) -> CallToolResult {
     let mut v = json!({ "ok": false, "error": message });
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
@@ -99,7 +116,7 @@ impl FandheBrowserMcp {
             Err(e) => return error_result(&e.to_string(), json!({})),
         };
         let body = navigate::request_body(url, params.interactive);
-        let resp = match post_host(addr, "/ai/navigate", body).await {
+        let resp = match post_host(addr, "/ai/navigate", body, host::DEFAULT_TOTAL_TIMEOUT).await {
             Ok(r) => r,
             Err(e) => return e,
         };
@@ -204,6 +221,38 @@ impl FandheBrowserMcp {
         )
         .await
     }
+
+    /// 操作モードのページで、要素かテキストが現れるまで待つ。条件の文字列は結果・エラーに出さない。
+    #[tool(
+        description = "Wait on a page opened with navigate(interactive: true) until an element matching selector, or the given text, appears. Pass exactly one of selector or text, the generation from snapshot or navigate, and timeout_ms (1-60000). Does not wait for page load completion."
+    )]
+    async fn wait_for(&self, Parameters(p): Parameters<WaitForParams>) -> CallToolResult {
+        let checked = wait::validate_condition(p.selector.as_deref(), p.text.as_deref())
+            .and_then(|c| Ok((c, wait::validate_timeout(p.timeout_ms)?)));
+        let (condition, timeout_ms) = match checked {
+            Ok(v) => v,
+            Err(e) => return error_result(&e.to_string(), json!({ "code": "invalid_params" })),
+        };
+        let addr = match host::resolve_from_env() {
+            Ok(a) => a,
+            Err(e) => return error_result(&e.to_string(), json!({})),
+        };
+        let body = wait::request_body(&condition, p.generation, timeout_ms);
+        let timeout = wait::request_timeout(timeout_ms);
+        let resp = match post_host(addr, "/ai/wait", body, timeout).await {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        match wait::interpret(resp.status, &resp.body) {
+            WaitOutcome::Success { generation } => {
+                CallToolResult::structured(json!({ "ok": true, "generation": generation }))
+            }
+            WaitOutcome::Failure { status, code } => error_result(
+                "host rejected wait",
+                json!({ "status": status, "code": code }),
+            ),
+        }
+    }
 }
 
 /// click・fill の引数の検証失敗。ホストの `/ai/act` が同じ入力に返す `invalid_params` を code に入れ、本体と同じ
@@ -217,6 +266,7 @@ async fn post_host(
     addr: std::net::SocketAddr,
     path: &'static str,
     body: Vec<u8>,
+    timeout: std::time::Duration,
 ) -> Result<host::HostResponse, CallToolResult> {
     let Some(permit) = host::try_acquire() else {
         return Err(error_result("too many concurrent host requests", json!({})));
@@ -225,7 +275,7 @@ async fn post_host(
     // 枠は blocking クロージャが終わるまで保持する（呼び出しが取り消されても解放しない）。
     let res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        host::post_json(addr, path, &body)
+        host::post_json(addr, path, &body, timeout)
     })
     .await;
     match res {
@@ -251,7 +301,7 @@ async fn act_on_host(
         Err(e) => return error_result(&e.to_string(), json!({})),
     };
     let body = act::request_body(&target, generation, &action);
-    let resp = match post_host(addr, "/ai/act", body).await {
+    let resp = match post_host(addr, "/ai/act", body, host::DEFAULT_TOTAL_TIMEOUT).await {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -300,9 +350,9 @@ mod tests {
     }
 
     /// PLUG-3 / PLUG-11 / TASK-94.3 / TASK-94.4 / TASK-132: ツール一覧は navigate（url 必須）・snapshot（必須引数なし）・
-    /// click（generation 必須）・fill（generation・text 必須）。
+    /// click（generation 必須）・fill（generation・text 必須）・wait_for（generation・timeout_ms 必須）。
     #[test]
-    fn plug3_tool_list_has_navigate_snapshot_click_fill() {
+    fn plug3_tool_list_has_navigate_snapshot_click_fill_wait_for() {
         let router = FandheBrowserMcp::tool_router();
         let tools = serde_json::to_value(router.list_all()).expect("serialize");
         let find = |name: &str| {
@@ -311,7 +361,7 @@ mod tests {
                 .and_then(|a| a.iter().find(|t| t["name"] == name))
                 .cloned()
         };
-        assert_eq!(tools.as_array().map(Vec::len), Some(4));
+        assert_eq!(tools.as_array().map(Vec::len), Some(5));
         // 起動時の自己申告（TASK-94.5）で申告するツール名と公開ツールが一致すること。
         let mut names: Vec<&str> = tools
             .as_array()
@@ -326,16 +376,20 @@ mod tests {
         assert!(snap["inputSchema"].get("required").is_none());
         let click = find("click").expect("click");
         assert_eq!(click["inputSchema"]["required"], json!(["generation"]));
-        let mut fill_required: Vec<String> = find("fill").expect("fill")["inputSchema"]["required"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        fill_required.sort_unstable();
-        assert_eq!(fill_required, ["generation", "text"]);
+        let required = |name: &str| {
+            let mut r: Vec<String> = find(name).expect(name)["inputSchema"]["required"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            r.sort_unstable();
+            r
+        };
+        assert_eq!(required("fill"), ["generation", "text"]);
+        assert_eq!(required("wait_for"), ["generation", "timeout_ms"]);
     }
 
     /// PLUG-3 / TASK-94.2: 採用するプロトコル版は 2025-11-25 に固定されている。

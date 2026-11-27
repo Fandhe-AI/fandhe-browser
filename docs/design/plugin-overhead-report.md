@@ -4,7 +4,7 @@
 - **対応タスク**: TASK-95（95.4）
 - **マイルストーン**: MS-9
 - **参考**: PoC-15・[可観測性の出力形式](./observability.md)・[MCP エンベロープ測定レポート](./mcp-envelope-report.md)
-- **基準コミット**: `3a12b99a`（#1621・PR #1745。MCP の公開ツールを 2 件から 4 件にした後の再測定。前回は Linux・`983bae9`）
+- **基準コミット**: `c5738b19` に #1621 の 2 本目（MCP の公開ツールを 4 件から 5 件にした）を載せた作業ツリーでの再測定。前回は `3a12b99a`（PR #1745）
 - **関連 Issue**: #375（RSS）・#376（cold start）・#377（レイテンシ）・#378（本レポート）・#379（目標達成の判定）
 
 本レポートは測定結果の記録であり、`PLUG-3` の目標を達成したかどうかの判定は含まない。判定は #379（人間担当）が行う。
@@ -26,9 +26,9 @@
 ## 実測結果（逐語）
 
 ```jsonl
-{"event":"plugin_overhead","metric":"idle_rss","tier":"official","samples":3,"host_only_bytes":7471104,"host_plus_plugin_bytes":10420224,"plugin_bytes":2392064,"increment_bytes":2949120,"target_increment_max_bytes":10485760,"timestamp_unix_ms":1795802497542}
-{"event":"plugin_overhead","metric":"cold_start","tier":"official","trials":5,"median_us":6630,"min_us":4848,"max_us":8219,"target_median_max_us":50000,"timestamp_unix_ms":1795802497542}
-{"event":"plugin_overhead","metric":"call_latency","tier":"official","calls":30,"p50_us":384,"p95_us":600,"mean_us":424,"min_us":312,"max_us":606,"target_p50_max_us":20000,"target_p95_max_us":100000,"timestamp_unix_ms":1795802497542}
+{"event":"plugin_overhead","metric":"idle_rss","tier":"official","samples":3,"host_only_bytes":7503872,"host_plus_plugin_bytes":10452992,"plugin_bytes":2424832,"increment_bytes":2949120,"target_increment_max_bytes":10485760,"timestamp_unix_ms":1795805052354}
+{"event":"plugin_overhead","metric":"cold_start","tier":"official","trials":5,"median_us":6832,"min_us":3913,"max_us":7224,"target_median_max_us":50000,"timestamp_unix_ms":1795805052354}
+{"event":"plugin_overhead","metric":"call_latency","tier":"official","calls":30,"p50_us":438,"p95_us":751,"mean_us":451,"min_us":283,"max_us":760,"target_p50_max_us":20000,"target_p95_max_us":100000,"timestamp_unix_ms":1795805052354}
 ```
 
 ## 読み方の注意（PoC-15 との差の要約）

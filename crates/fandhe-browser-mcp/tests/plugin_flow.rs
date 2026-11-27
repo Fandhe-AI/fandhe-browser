@@ -1,5 +1,6 @@
 //! 登録 → 一覧 → navigate → snapshot を 1 セッションで通す結合テスト（TASK-94.6・PLUG-2・PLUG-3・PLUG-4・MS-9）。
-//! 操作モードの navigate → click → fill の通しと、click・fill の入力検証・失敗応答も扱う（TASK-132・PLUG-11・MS-11）。
+//! 操作モードの navigate → click → fill → wait_for の通しと、click・fill・wait_for の入力検証・失敗応答も扱う
+//! （TASK-132・PLUG-11・MS-11）。
 //!
 //! 実バイナリを起動し、loopback の偽ホスト（`TcpListener`）とスキーマ契約
 //! （`docs/design/host-api.schema.json`）で、起動時の自己申告フローとツール呼び出しの
@@ -244,7 +245,7 @@ fn plug3_plug4_full_flow_register_navigate_snapshot_in_one_session() {
     let list = s.request(2, "tools/list", json!({}));
     assert_eq!(
         tool_names(&list),
-        vec!["click", "fill", "navigate", "snapshot"]
+        vec!["click", "fill", "navigate", "snapshot", "wait_for"]
     );
     assert_eq!(declared, tool_names(&list));
 
@@ -548,5 +549,80 @@ fn plug11_click_fill_reject_bad_args_and_hide_host_text() {
     assert_eq!(
         request_json(&req),
         json!({"ref":"e1","generation":1,"action":{"type":"fill","text":"FILL-SECRET","sensitive":false}})
+    );
+}
+
+/// PLUG-11 / AISNAP-18 / TASK-132: wait_for は `/ai/wait` へ selector_present・text_present を送り、成功は generation を返す。
+/// 不正な引数はホストへ送らず `invalid_params`（2 件目の要求が次の正しい呼び出しのものであることで確かめる）。
+/// ホストの timeout は status と code だけを返し、自由文と条件の文字列を出さない。
+#[test]
+fn plug11_wait_for_sends_conditions_and_hides_text() {
+    let (addr, rx, _extra) = scripted_host(vec![
+        common::REGISTER_OK.as_bytes().to_vec(),
+        http("200 OK", r#"{"ok":true,"generation":5}"#),
+        http(
+            "409 Conflict",
+            r#"{"code":"timeout","message":"HOST-SECRET"}"#,
+        ),
+    ]);
+    let mut s = McpSession::spawn(&addr);
+    s.initialize();
+    let long = "a".repeat(1025);
+    let bad = [
+        json!({"generation":5,"timeout_ms":1000}),
+        json!({"selector":"#a","text":"x","generation":5,"timeout_ms":1000}),
+        json!({"text":"","generation":5,"timeout_ms":1000}),
+        json!({"selector":long,"generation":5,"timeout_ms":1000}),
+        json!({"selector":"#a","generation":5,"timeout_ms":0}),
+        json!({"selector":"#a","generation":5,"timeout_ms":60001}),
+    ];
+    for (i, args) in bad.iter().enumerate() {
+        let r = s.request(
+            10 + i as i64,
+            "tools/call",
+            json!({"name":"wait_for","arguments":args}),
+        );
+        assert_eq!(r["isError"], true, "{args}");
+        assert_eq!(r["structuredContent"]["code"], "invalid_params", "{args}");
+    }
+    let ok = s.request(
+        20,
+        "tools/call",
+        json!({"name":"wait_for","arguments":{"selector":"#done","generation":5,"timeout_ms":60000}}),
+    );
+    assert_ne!(ok["isError"], true);
+    assert_eq!(ok["structuredContent"], json!({"ok":true,"generation":5}));
+    let late = s.request(
+        21,
+        "tools/call",
+        json!({"name":"wait_for","arguments":{"text":"WAIT-TEXT","generation":5,"timeout_ms":10}}),
+    );
+    assert_eq!(late["isError"], true);
+    assert_eq!(late["structuredContent"]["status"], 409);
+    assert_eq!(late["structuredContent"]["code"], "timeout");
+    let shown = late.to_string();
+    assert!(
+        !shown.contains("HOST-SECRET") && !shown.contains("WAIT-TEXT"),
+        "{shown}"
+    );
+    let (code, _) = s.finish();
+    assert_eq!(code, Some(0));
+
+    let recv = || rx.recv_timeout(Duration::from_secs(5)).expect("request");
+    let _register = recv();
+    let sel_req = recv();
+    assert!(
+        sel_req.starts_with("POST /ai/wait HTTP/1.1\r\n"),
+        "{sel_req}"
+    );
+    assert_eq!(
+        request_json(&sel_req),
+        json!({"generation":5,"timeout_ms":60000,
+            "condition":{"type":"selector_present","selector":"#done"}})
+    );
+    assert_eq!(
+        request_json(&recv()),
+        json!({"generation":5,"timeout_ms":10,
+            "condition":{"type":"text_present","text":"WAIT-TEXT"}})
     );
 }
