@@ -860,6 +860,8 @@ impl RenderGate {
     /// [`Self::with_interactive`] の待たない入口（#1709・`AISNAP-18`・TASK-129・MS-11）。ゲートを `try_lock` で 1 回だけ
     /// 取りにいき、使用中なら予約もホストへの要求もせずに [`RenderError::Busy`]（ゲートを一度も持たないため、停止の保留は
     /// 持ち主が使い終わった時点で行う）。取れたら [`Self::with_interactive`] と同じ本体を通す。期限は呼び出し側が持つ。
+    /// 待たないのはゲートの取得だけで、取れた後の本体（ナビゲーションのロック・ホストの応答待ち・保留中の停止）は同期で
+    /// 行い、呼び出し側の期限は効かない（#1717）。
     fn try_with_interactive<T>(
         &self,
         nav: &NavigationState,
@@ -1215,7 +1217,9 @@ impl AppState {
 
     /// [`Self::dom_snapshot_at`] の待たない入口（#1709・`AISNAP-18`・TASK-129・MS-11）。先行する描画処理がゲートを持って
     /// いれば、待たずにホストへ送らずに [`RenderError::Busy`]。取れたら [`Self::dom_snapshot_at`] と同じ道を通る。期限は
-    /// 呼び出し側が持ち、`Busy` の後に取り直すかを決める（ai の `operation_lock().try_write()` と同じ型）。
+    /// 呼び出し側が持ち、`Busy` の後に取り直すかを決める（ai の `operation_lock().try_write()` と同じ型）。待たないのは
+    /// ゲートの取得だけで、取れた後（ナビゲーションのロック・ホストの応答待ち・保留中のホストの停止）は同期で行い、
+    /// 呼び出し側の期限は効かない（#1717）。
     /// 呼び出し元は ai の `/ai/wait` のセレクタ・テキストの条件の取り直し（`try_sync_interactive_now_at`。#1652）。
     pub fn try_dom_snapshot_at(
         &self,
@@ -1706,9 +1710,32 @@ mod tests {
         g
     }
 
+    /// `try_dom_snapshot_at` を別スレッドで呼び、期限までに戻った結果を返す（#1716・#1712）。待つ取り方に戻って期限に
+    /// 達したら、`release` でゲートの持ち主を離してからスレッドを回収し、失敗にする（固まらずに落ちる）。戻った場合は
+    /// 期限まで待たない。
+    fn try_dom_snapshot_at_or_release(
+        app: &AppState,
+        g: NavigationGeneration,
+        release: impl FnOnce(),
+    ) -> Result<HostDomSnapshot, RenderError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _ = tx.send(app.try_dom_snapshot_at(g));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(r) => r,
+                Err(e) => {
+                    // 先に離す（scope は抜ける前に、ゲートを待つスレッドを回収する）。
+                    release();
+                    panic!("try_dom_snapshot_at waited for the gate: {e}");
+                }
+            }
+        })
+    }
+
     /// #1709・`AISNAP-18`・TASK-129・MS-11: 先行する処理が描画ゲートを持つ間に `try_dom_snapshot_at` を呼ぶと、待たずに
-    /// [`RenderError::Busy`] が返り、ホストへ要求を送らない（同じスレッドでゲートを持ったまま呼ぶ。待つ取り方なら
-    /// 戻らない）。確定結果は残る。
+    /// [`RenderError::Busy`] が返り、ホストへ要求を送らない。確定結果は残る。
     #[test]
     fn try_dom_snapshot_at_is_busy_while_the_gate_is_held() {
         let r = CountingRenderer::new();
@@ -1716,8 +1743,8 @@ mod tests {
         let g = commit_interactive_page(&app);
         let renders = r.renders();
         let held = app.render.loaded.lock().unwrap();
-        assert!(matches!(app.try_dom_snapshot_at(g), Err(RenderError::Busy)));
-        drop(held);
+        let got = try_dom_snapshot_at_or_release(&app, g, || drop(held));
+        assert!(matches!(got, Err(RenderError::Busy)));
         assert_eq!(r.renders(), renders, "no request while the gate is held");
         assert!(app.navigation().latest().is_some(), "the result is kept");
     }
@@ -1770,7 +1797,10 @@ mod tests {
             });
             entered_rx.recv().unwrap();
             app.navigation().begin_navigation().unwrap();
-            assert!(matches!(app.try_dom_snapshot_at(g), Err(RenderError::Busy)));
+            let got = try_dom_snapshot_at_or_release(&app, g, || {
+                let _ = go_tx.send(());
+            });
+            assert!(matches!(got, Err(RenderError::Busy)));
             assert_eq!(r.releases(), 0, "deferred while the gate is busy");
             assert_ne!(app.render.release_pending.load(Ordering::SeqCst), 0);
             go_tx.send(()).unwrap();
