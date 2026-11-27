@@ -66,6 +66,12 @@ impl Host {
 
     /// 次のフレームを読む（制限時間付き。超過なら子を kill して失敗）。
     fn recv(&mut self) -> String {
+        self.recv_stalled(Duration::ZERO, || {}).0
+    }
+
+    /// 次のフレームを読む。`first` の間に届かなければ `stalled` を 1 回呼び、そこから [`LIMIT`] まで待つ。
+    /// 戻り値の真偽は `stalled` を呼んだか（応答の保留中に合図を出す試験用）。
+    fn recv_stalled(&mut self, first: Duration, stalled: impl FnOnce()) -> (String, bool) {
         // 子の stdout は借用で別スレッドへ渡せないため、1 フレームずつ都度スレッドで読む。
         let mut out = self.child.stdout.take().expect("stdout");
         let (tx, rx) = mpsc::channel();
@@ -77,12 +83,18 @@ impl Host {
             });
             let _ = tx.send((out, r));
         });
-        match rx.recv_timeout(LIMIT) {
+        let mut waited = false;
+        let got = rx.recv_timeout(first).or_else(|_| {
+            waited = !first.is_zero();
+            stalled();
+            rx.recv_timeout(LIMIT)
+        });
+        match got {
             Ok((out, r)) => {
                 self.child.stdout = Some(out);
                 let body = r.expect("read frame");
                 self.stdout.extend_from_slice(&body);
-                String::from_utf8(body).expect("utf8")
+                (String::from_utf8(body).expect("utf8"), waited)
             }
             Err(_) => {
                 let _ = self.child.kill();
@@ -987,13 +999,28 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                             _ => (
                                 format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    if ct == SLOW_HTML { "text/html" } else { ct },
+                                    if ct == SLOW_HTML || ct == HEAD_FIRST_HTML {
+                                        "text/html"
+                                    } else {
+                                        ct
+                                    },
                                     body.len()
                                 ),
                                 body,
                             ),
                         };
                         let _ = conn.write_all(head.as_bytes());
+                        if ct == HEAD_FIRST_HTML {
+                            // ヘッダだけを先に届け、本文はテストが解放するまで書かない（上限つき。解放し忘れでスレッドを
+                            // 残さない）。
+                            let _ = conn.flush();
+                            let until = std::time::Instant::now() + Duration::from_secs(30);
+                            while !HEAD_FIRST_RELEASE.load(std::sync::atomic::Ordering::SeqCst)
+                                && std::time::Instant::now() < until
+                            {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
                         let _ = conn.write_all(&body);
                     });
                 }
@@ -1015,6 +1042,12 @@ const SLOW_HTML: &str = "slow-html";
 static SLOW_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// [`SLOW_HTML`] の要求が最初に届いた時刻（遷移が始まった時刻の近似。クリックの処理の時間を測定から外す）。
 static SLOW_ARRIVED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// [`serve_routes`] の擬似種別: ヘッダを書き、[`HEAD_FIRST_RELEASE`] が立つまで本文（`text/html`）を書かない
+/// （ヘッダと本文の間の `dom_snapshot` の試験用。#1707）。[`SLOW_HTML`] とは合図を分ける（別の試験と干渉させない）。
+const HEAD_FIRST_HTML: &str = "head-first-html";
+/// [`HEAD_FIRST_HTML`] の本文を解放する。使うのは `interactive_snapshot_between_headers_and_body` だけ。
+static HEAD_FIRST_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 const RED_HTML: &str = "<body style=\"margin:0;background:#f00\">";
 const RED_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><rect width='200' height='200' fill='red'/></svg>";
 const RED_CSS: &str = "#t{background:#f00}";
@@ -2289,9 +2322,8 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
-    // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は成功し、
-    // 入れ替わりの最中の取得はページを捨てうるため、ページを捨てない撮影（JS を評価しない）で遷移先の赤い背景が
-    // 描画されるまで待ってから取得する。
+    // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は遷移元を返すため、
+    // 撮影（JS を評価しない）で遷移先の赤い背景が描画されるまで待ってから取得する（入れ替わりの最中の取得は取り直す。#1707）。
     let mut sid = 30;
     let (img, _) = poll_shot(&mut h, &mut sid, |i| {
         i.get_pixel(5, i.height() - 5).0 == [255, 0, 0, 255]
@@ -3123,6 +3155,85 @@ fn interactive_act_edge_paths() {
         r#"{"kind":"click"}"#,
     );
     assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    finish_host(h, id + 1);
+}
+
+/// `RENDER-11`・`SEC-5`・TASK-122・#1707・#1719: 遷移の途中（ヘッダが届き本文がまだ）に `dom_snapshot` を取っても
+/// ページを捨てず（`unsupported`・`not_loaded` にしない）、本文が届いて確認を通るまで期限内で取り直して遷移先を返す。
+///
+/// サーバーは本文を合図まで書かない。本文の保留中は取得を繰り返し、応答は成功（遷移元）だけ許す。ホストが応答を
+/// 2 秒返さなくなったら（遷移先の文書で取り直している）本文を解放し、保留されていた応答が遷移先の DOM（`#arrived`）
+/// であることを確かめる。2 秒は解放の合図にだけ使い、「起きない」ことの確認には使わない。
+#[test]
+fn interactive_snapshot_between_headers_and_body() {
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "/from".to_owned(),
+        (
+            "text/html",
+            b"<!doctype html><a id=go href=\"/to\" style=\"display:block;width:200px;height:30px\">go</a>".to_vec(),
+        ),
+    );
+    m.insert(
+        "/to".to_owned(),
+        (
+            HEAD_FIRST_HTML,
+            b"<!doctype html><p id=arrived>ok</p>".to_vec(),
+        ),
+    );
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/from"), proxy);
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "go"),
+        r#"{"tag":"a","id":"go"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    id += 1;
+    assert_eq!(r["result"]["navigated"], true, "{r}");
+
+    let deadline = std::time::Instant::now() + LIMIT;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the host never stalled"
+        );
+        h.send(&format!(r#"{{"v":1,"id":{id},"method":"dom_snapshot"}}"#));
+        let (raw, released) = h.recv_stalled(Duration::from_secs(2), || {
+            HEAD_FIRST_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        let r: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(r["id"], id, "{r}");
+        id += 1;
+        let url = r["result"]["url"].as_str().unwrap_or_else(|| {
+            panic!("dom_snapshot failed during navigation: {r}");
+        });
+        if !released {
+            assert!(url.ends_with("/from"), "{r}");
+            continue;
+        }
+        assert!(url.ends_with("/to"), "{r}");
+        assert!(
+            r["result"]["html"]
+                .as_str()
+                .is_some_and(|s| s.contains(r#"id="arrived""#)),
+            "{r}"
+        );
+        break;
+    }
+    // ページは保たれ、次の取得も遷移先を返す。
+    let r = request(&mut h, id, "dom_snapshot");
+    assert!(
+        r["result"]["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/to")),
+        "{r}"
+    );
     finish_host(h, id + 1);
 }
 
