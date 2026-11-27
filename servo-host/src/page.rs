@@ -584,6 +584,10 @@ impl Handler for ServoHandler {
         })
     }
 
+    fn discard_snapshot(&mut self) {
+        self.snapshot = None;
+    }
+
     /// 主フレームの DOM を番号つきの HTML で返す（`RENDER-11`・TASK-122。設計 §14.3）。
     ///
     /// `page` は照合しない（いまの文書を返す。§14.2）。現在の URL が http / https でなければ

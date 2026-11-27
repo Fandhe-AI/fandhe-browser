@@ -2091,6 +2091,39 @@ fn interactive_failed_snapshot_invalidates_previous_snapshot() {
     finish_host(h, id + 3);
 }
 
+/// RENDER-11・SEC-5（#1726）: HTML は上限内でも、符号化した応答が上限を超えて `too_large` になった取得は
+/// 残らない。返していない次の識別子を当てた `act` も `stale`。
+#[test]
+fn interactive_oversized_response_leaves_no_snapshot() {
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    // `"` は HTML では 1 バイト、JSON では `\"` の 2 バイト。7 MiB で HTML は 8 MiB 以内、応答は 12 MiB 超。
+    m.insert(
+        "/quote".to_owned(),
+        ("text/html", concat!(
+            "<!doctype html><button id=b style=\"display:block;width:100px;height:30px\" onclick=\"",
+            "var p=document.createElement('p');p.hidden=true;p.textContent=String.fromCharCode(34).repeat(7*1024*1024);",
+            "document.body.appendChild(p)\">grow</button>"
+        ).as_bytes().to_vec()),
+    );
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/quote"), proxy);
+    let b = node_of(snap["html"].as_str().unwrap(), "b");
+    let expect = r#"{"tag":"button","id":"b"}"#;
+    let click = r#"{"kind":"click"}"#;
+    let r = act_req(&mut h, id, &snap, b, expect, click);
+    assert_eq!(r["result"]["navigated"], false, "{r}");
+    let r = request(&mut h, id + 1, "dom_snapshot");
+    assert_eq!(r["error"]["kind"], "too_large", "{r}");
+    let n: u64 = snap["snapshot"].as_str().unwrap()[1..].parse().unwrap();
+    let mut next = snap.clone();
+    next["snapshot"] = serde_json::json!(format!("s{}", n + 1));
+    let r = act_req(&mut h, id + 2, &next, b, expect, click);
+    assert_eq!(r["error"]["kind"], "stale", "{r}");
+    finish_host(h, id + 3);
+}
+
 // ---- navigator.webdriver の定義（SEC-5・TASK-119） ----
 
 /// SEC-5: head 内の最初のインラインスクリプトの時点の検査結果を、`#wd` の `data-wd` に書く。
