@@ -96,6 +96,21 @@ pub trait Renderer: Send + Sync {
     /// 操作モードのページとホストを捨てる（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。確定結果が操作モードでなくなったときに
     /// [`crate::state::AppState`] の描画ゲートから呼ばれる。既定実装は何もしない（操作モードを持たない実装）。
     fn release_interactive(&self) {}
+
+    /// 描画の大きさ（CSS px）を決める（TASK-133・`RENDER-8`・MS-12。cdp の `Emulation.setDeviceMetricsOverride` から
+    /// 呼ばれる）。値を覚えるだけで I/O はせず、次の描画から効く。一度描画した後に変わったら、実装は次の描画で
+    /// ホストを起動し直す。操作モードのページがある間に違う大きさで操作すると [`RenderError::ViewportMismatch`]。
+    /// 範囲外は [`RenderError::InvalidParams`]。既定実装は [`RenderError::RenderingDisabled`]（成功を装わない）。
+    fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
+        let _ = (width, height);
+        Err(RenderError::RenderingDisabled)
+    }
+
+    /// [`Self::set_viewport`] を受けられるか（cdp が、引数を見る前に描画層の無効〔`-32601`〕を判定するため）。
+    /// 既定実装は `false`。
+    fn supports_viewport(&self) -> bool {
+        false
+    }
 }
 
 /// 待機の上限時間の最大（ミリ秒。ホストの `wait_timeout_max_ms` と同じ。`AISNAP-18`・TASK-129・MS-11）。
@@ -689,6 +704,9 @@ pub enum RenderError {
     InvalidState,
     /// 上限を超えた（切り詰めない。`RENDER-11` の `too_large`）。
     TooLarge,
+    /// 操作モードのページが、求められた大きさと違う大きさで描かれている。ページを読み込み直すと新しい大きさになる
+    /// （`RENDER-8`・TASK-133。[`Renderer::set_viewport`]）。
+    ViewportMismatch,
     /// ホストが要求を受け付けなかった（ホストの kind `unsupported`）。操作モードの `load`・`dom_snapshot` では、
     /// 主フレームの `navigator.webdriver` が `true` でない文書を断ったことを表す（SEC-5・#1609。設計 §14.3）。
     /// ai はこれを `interactive_unavailable` で返す（TASK-127。2026-11-19 のオーナー判断）。`act` では、操作が
@@ -728,6 +746,7 @@ impl std::fmt::Debug for RenderError {
             Self::NotInteractive => f.write_str("NotInteractive"),
             Self::InteractiveUnavailable => f.write_str("InteractiveUnavailable"),
             Self::InvalidState => f.write_str("InvalidState"),
+            Self::ViewportMismatch => f.write_str("ViewportMismatch"),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::Unsupported => f.write_str("Unsupported"),
             Self::Stale => f.write_str("Stale"),
@@ -772,6 +791,12 @@ impl std::fmt::Display for RenderError {
             Self::InteractiveUnavailable => write!(f, "interactive mode is unavailable"),
             Self::InvalidState => write!(f, "current document is not an http(s) page"),
             Self::TooLarge => write!(f, "render result exceeds the size limit"),
+            Self::ViewportMismatch => {
+                write!(
+                    f,
+                    "page was rendered at a different viewport; reload the page"
+                )
+            }
             Self::Unsupported => write!(f, "render host does not support the request"),
             Self::Stale => write!(f, "target changed after the snapshot"),
             Self::NotActionable => write!(f, "target is not actionable"),

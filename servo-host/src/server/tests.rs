@@ -621,6 +621,16 @@ fn handler_errors_map_to_fixed_messages() {
             "unsupported",
             "Method is not supported.",
         ),
+        (
+            ErrorKind::InvalidState,
+            "invalid_state",
+            "Current document is not an http(s) page.",
+        ),
+        (
+            ErrorKind::ViewportInUse,
+            "invalid_state",
+            "Viewport cannot change while a page is loaded.",
+        ),
     ];
     for (kind, name, msg) in table {
         let (mut h, _) = FakeHandler::new();

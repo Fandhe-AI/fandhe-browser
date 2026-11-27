@@ -48,6 +48,7 @@ mod base64;
 
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fandhe_browser_core::check_network_target_url;
 use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
@@ -60,7 +61,8 @@ use fandhe_browser_core::render::{
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
     ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadParams, MethodResult,
-    PageInfo, Request, ScreenshotParams, VisibilityParams, WaitCondition, WaitParams,
+    PageInfo, Request, ScreenshotParams, ViewportParams, VisibilityParams, WaitCondition,
+    WaitParams,
 };
 
 /// PNG ファイルの先頭 8 バイト。
@@ -117,6 +119,9 @@ struct Inner {
 /// 遅延起動で、`new` ではホストを起動しない。cli（#236）が `AppState` へ注入する。
 pub struct HostRenderer {
     inner: Mutex<Inner>,
+    /// 求められている描画の大きさ（上位 32 ビットが幅・下位が高さ。検証済み）。cdp の非同期のハンドラが描画中の
+    /// ロックを待たずに書けるよう、ロックの外に置き、[`Self::lock`] で両方のホストへ写す（RENDER-8・TASK-133）。
+    viewport: AtomicU64,
     allow_private_network_access: bool,
     load_timeout_ms: Option<u32>,
 }
@@ -151,6 +156,7 @@ impl HostRenderer {
                 nav_generation: 0,
                 current: None,
             }),
+            viewport: AtomicU64::new(pack(ViewportParams::DEFAULT)),
             allow_private_network_access: config.allow_private_network_access,
             load_timeout_ms: config.load_timeout_ms,
         }
@@ -159,9 +165,19 @@ impl HostRenderer {
     /// 状態のロックを取る。poison 時は複数段階の状態（子プロセス・世代）が不整合でありうる
     /// ため回復せず、fail-closed でエラーにする。
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, RenderError> {
-        self.inner
+        let mut inner = self
+            .inner
             .lock()
-            .map_err(|_| RenderError::Internal("renderer state poisoned".to_owned()))
+            .map_err(|_| RenderError::Internal("renderer state poisoned".to_owned()))?;
+        let v = self.viewport.load(Ordering::Acquire);
+        let viewport = u32::try_from(v >> 32)
+            .ok()
+            .zip(u32::try_from(v & u64::from(u32::MAX)).ok())
+            .and_then(|(w, h)| ViewportParams::new(w, h).ok())
+            .unwrap_or(ViewportParams::DEFAULT);
+        inner.process.set_viewport(viewport);
+        inner.interactive.set_viewport(viewport);
+        Ok(inner)
     }
 
     /// 現在のページに対する描画系要求を送る共通経路。
@@ -236,6 +252,11 @@ impl fmt::Debug for HostRenderer {
     }
 }
 
+/// 大きさを 1 つの `u64` にする（上位 32 ビットが幅）。
+fn pack(v: ViewportParams) -> u64 {
+    (u64::from(v.width()) << 32) | u64::from(v.height())
+}
+
 fn internal(reason: &'static str) -> RenderError {
     RenderError::Internal(reason.to_owned())
 }
@@ -280,6 +301,8 @@ fn map_host_error(err: HostProcessError) -> RenderError {
         HostProcessError::SessionLost => RenderError::SessionLost,
         // `wait` を申告しないホスト（いまの実ホスト。#1653）。`call_interactive` が生存の確認の後、上限の検査より先に断る。
         HostProcessError::MethodUnsupported => RenderError::Unsupported,
+        // 操作モードのページがある間に大きさが変わった（RENDER-8・TASK-133）。
+        HostProcessError::ViewportMismatch => RenderError::ViewportMismatch,
     }
 }
 
@@ -363,6 +386,18 @@ impl Renderer for HostRenderer {
             }
             _ => Err(RenderError::ProtocolMismatch),
         }
+    }
+
+    /// 大きさを覚える（ロックも I/O もしない。両方のホストへ写すのは次の描画の [`Self::lock`]。RENDER-8・TASK-133）。
+    fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
+        let viewport =
+            ViewportParams::new(width, height).map_err(|_| RenderError::InvalidParams)?;
+        self.viewport.store(pack(viewport), Ordering::Release);
+        Ok(())
+    }
+
+    fn supports_viewport(&self) -> bool {
+        true
     }
 
     /// 操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。core の描画ゲートが、確定結果が操作モードで
