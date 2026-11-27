@@ -6,15 +6,15 @@
 //!   失敗したら古い内容を返さず [`SyncFailure`] を返し、core の確定結果を無効にする（`AISNAP-20`・`AISNAP-21`。
 //!   2026-11-19 のオーナー判断）。無効にした後は新しい navigate まで `/ai/snapshot` は [`SyncFailure::SessionLost`]、
 //!   CDP は文書なしになる。同期の途中で新しい navigate が始まった場合（[`SyncFailure::Stale`]）は、core が世代を
-//!   見て無効化を拒否する（新しい navigate を壊さないため）。混雑で後回しにした場合（TASK-128・TASK-129 の `busy`）も無効にしない形で足す
+//!   見て無効化を拒否する（新しい navigate を壊さないため）。描画ゲートが使用中（[`SyncFailure::Busy`]。`/ai/wait` の取り直しだけが返す）も無効にしない
 //! - 伏せる値の第 2 層は core が保存の前に行う（`fandhe_browser_core::interactive` の doc）
 //! - 解決: [`resolve_target`] が同期済みの写しの上で ref かセレクタを一意に解決し、ホストの番号を返す。
 //!   セレクタはホストへ渡さない（設計 §14.4）。呼び出し元は `POST /ai/act`（TASK-128）
 //!
-//! # 未実装（REPAIR-3）
+//! # 最小間隔の例外
 //!
-//! - 最小間隔の例外（間に `act`・`wait` があれば取り直す）は、`act`・`wait`（TASK-128・TASK-129）が
-//!   [`SyncTracker`] の記録を消す形で足す
+//! - 最小間隔の例外（間に `act`・`wait` があれば取り直す）は、`act`（TASK-128）が [`SyncTracker`] の記録を消す形で
+//!   入れた。`wait` のセレクタの条件は取り直すたびに記録するため消さない（#1652）。テキストの条件（#1652 の 2 本目）も同じ
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -87,6 +87,8 @@ pub enum SyncFailure {
     Unavailable,
     /// ホストの応答の検査・取得に失敗した。
     Failed,
+    /// 描画ゲートが使用中だった（[`try_sync_interactive_now_at`] だけが返す。ホストへ送らず、確定結果も無効にしない）。
+    Busy,
 }
 
 impl SyncFailure {
@@ -97,6 +99,7 @@ impl SyncFailure {
             // `Stale` は描画ゲートの中で別の世代・静的ページに変わっていた（`AppState::dom_snapshot_at`）。
             RenderError::PageNotLoaded | RenderError::Stale => Self::Stale,
             RenderError::Unsupported | RenderError::InteractiveUnavailable => Self::Unavailable,
+            RenderError::Busy => Self::Busy,
             // `dom_snapshot` の時間切れは render の `HostRenderer` がホストを破棄して `SessionLost` で返す
             // （設計 §14.6・TASK-123）。ここへ `Timeout` などが来たら同期の失敗として扱う。
             _ => Self::Failed,
@@ -122,13 +125,13 @@ impl SyncFailure {
 /// 後の要求は前の同期の完了を待ち、その記録を見て取り直さない。ロックの順は「同期 → 描画ゲート →
 /// ナビゲーション」で、描画ゲートを持ったまま同期のロックを取る経路は無い。
 pub fn sync_interactive(app: &AppState, tracker: &SyncTracker) -> Result<(), SyncFailure> {
-    sync_inner(app, tracker, false, None)
+    sync_inner(app, tracker, false, None, false)
 }
 
 /// [`sync_interactive`] を最小間隔によらず行う（`AISNAP-17`・TASK-128）。
 /// 失敗の扱い（無効化・エラー）は [`sync_interactive`] と同じ。
 pub fn sync_interactive_now(app: &AppState, tracker: &SyncTracker) -> Result<(), SyncFailure> {
-    sync_inner(app, tracker, true, None)
+    sync_inner(app, tracker, true, None, false)
 }
 
 /// [`sync_interactive_now`] を、確定結果の世代が `generation` のときだけ行う（`POST /ai/act` の直前の取り直し。
@@ -139,7 +142,18 @@ pub fn sync_interactive_now_at(
     tracker: &SyncTracker,
     generation: NavigationGeneration,
 ) -> Result<(), SyncFailure> {
-    sync_inner(app, tracker, true, Some(generation))
+    sync_inner(app, tracker, true, Some(generation), false)
+}
+
+/// [`sync_interactive_now_at`] の待たない版（`POST /ai/wait` の取り直し。`AISNAP-18`・TASK-129・MS-11・#1652・#1709）。
+/// 描画ゲートが使用中ならホストへ送らず、確定結果も無効にせずに [`SyncFailure::Busy`]（期限は呼び出し元が持ち、
+/// 取り直すかを決める）。それ以外の失敗の扱い（無効化を含む）は [`sync_interactive_now_at`] と同じ。
+pub fn try_sync_interactive_now_at(
+    app: &AppState,
+    tracker: &SyncTracker,
+    generation: NavigationGeneration,
+) -> Result<(), SyncFailure> {
+    sync_inner(app, tracker, true, Some(generation), true)
 }
 
 fn sync_inner(
@@ -147,6 +161,7 @@ fn sync_inner(
     tracker: &SyncTracker,
     force: bool,
     expected: Option<NavigationGeneration>,
+    try_gate: bool,
 ) -> Result<(), SyncFailure> {
     let mut last = tracker.last.lock().unwrap_or_else(PoisonError::into_inner);
     let nav = app.navigation();
@@ -171,8 +186,12 @@ fn sync_inner(
         return Ok(());
     }
     // 取得は描画ゲートの中でも同じ世代の操作モードに固定する（確認の後に別のページが確定していれば取り直さない）。
-    let result = app
-        .dom_snapshot_at(generation)
+    let fetched = if try_gate {
+        app.try_dom_snapshot_at(generation)
+    } else {
+        app.dom_snapshot_at(generation)
+    };
+    let result = fetched
         .map_err(|e| SyncFailure::from_render(&e))
         .and_then(|snapshot| {
             // `sensitive` の操作があった世代では、すべての入力欄の値を消して組み立てる（`AISNAP-17`）。
@@ -184,6 +203,10 @@ fn sync_inner(
                 .map_err(|e| SyncFailure::from_state(&e))
         });
     if let Err(e) = result {
+        // ゲートを取れなかっただけ（ホストへ送っていない）。無効にすると新しい navigate まで操作できなくなる（#1709）。
+        if e == SyncFailure::Busy {
+            return Err(e);
+        }
         // 新しい navigate が始まっていれば core が世代とモードを見て拒否する（その結果は消さない）。
         // `PageNotLoaded` は同じ世代でも出る（ホストに現在のページが無い）ため、`Stale` でも無効化を試み、
         // 無効にできたら新しい navigate ではなくページが失われたとして `SessionLost` を返す。
