@@ -24,9 +24,9 @@ pub(crate) const DEFAULT_HOST_ADDR: &str = "127.0.0.1:9333";
 /// 登録エンドポイントのパス。
 const REGISTER_PATH: &str = "/ai/plugins/register";
 /// マニフェストで申告するツール名。`server.rs` が公開するツール（navigate: TASK-94.3・
-/// snapshot: TASK-94.4）と一致させる。実装との整合は `tests/plugin_flow.rs` の
+/// snapshot: TASK-94.4・click / fill: TASK-132）と一致させる（辞書順）。実装との整合は `tests/plugin_flow.rs` の
 /// `plug3_plug4_full_flow_register_navigate_snapshot_in_one_session` で検証済み（TASK-94.6）。
-pub(crate) const DECLARED_TOOLS: [&str; 2] = ["navigate", "snapshot"];
+pub(crate) const DECLARED_TOOLS: [&str; 4] = ["click", "fill", "navigate", "snapshot"];
 /// 応答の読み取り上限（バイト）。
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 /// 接続タイムアウト。
@@ -114,7 +114,8 @@ fn manifest_for(tools: &[&str]) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "transport": "stdio",
         "tools": tools,
-        "permissions": ["network.fetch", "dom.read"],
+        // click・fill（TASK-132・PLUG-11）がページを書き換えるため dom.write も申告する。
+        "permissions": ["network.fetch", "dom.read", "dom.write"],
         "protocolVersion": SERVER_PROTOCOL_VERSION.as_str(),
         "runtime": "native",
         "language": "rust",
@@ -349,12 +350,15 @@ mod tests {
     /// PLUG-3 / TASK-94.5: マニフェストの各キーが具体値で、スキーマ契約に適合する。
     #[test]
     fn plug3_manifest_values_match_schema() {
-        let m = manifest_for(&["navigate", "snapshot"]);
+        let m = manifest_for(&DECLARED_TOOLS);
         assert_eq!(m["id"], "fandhe-browser-mcp");
         assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(m["transport"], "stdio");
-        assert_eq!(m["tools"], json!(["navigate", "snapshot"]));
-        assert_eq!(m["permissions"], json!(["network.fetch", "dom.read"]));
+        assert_eq!(m["tools"], json!(["click", "fill", "navigate", "snapshot"]));
+        assert_eq!(
+            m["permissions"],
+            json!(["network.fetch", "dom.read", "dom.write"])
+        );
         assert_eq!(m["protocolVersion"], "2025-11-25");
         assert_eq!(m["runtime"], "native");
         assert_eq!(m["language"], "rust");
