@@ -266,6 +266,10 @@ fn validate_url(url: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+/// `hello.capabilities` に載る、全ページ撮影（`screenshot` の `full_page: true`）の拡張名（`RENDER-9`・TASK-134・MS-12）。
+/// メソッド名の後に `<method>.<feature>` の形で載る。載せないホスト（旧ホスト）へは全ページの撮影を送らない。
+pub const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
+
 /// `screenshot` のパラメータ。大きさは持たない（[`ViewportParams`] で決めた描画の大きさで撮る。RENDER-8・TASK-133・MS-12）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

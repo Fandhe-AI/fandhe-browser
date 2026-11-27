@@ -49,6 +49,9 @@ impl FakeHandler {
 }
 
 impl Handler for FakeHandler {
+    fn features(&self) -> &'static [&'static str] {
+        &[SCREENSHOT_FULL_PAGE]
+    }
     fn capabilities(&self) -> &'static [Method] {
         if self.interactive {
             &[
@@ -975,8 +978,8 @@ fn interactive_hello_matches_fixture() {
 /// `hello-interactive-current` と同じ capabilities（集合）・limits を申告する（`wait` はまだ載せない。#1653）。
 #[test]
 fn servo_handler_interactive_hello_matches_current_fixture() {
-    let caps = crate::page::ServoHandler::new(None, true).capabilities();
-    let msg = hello_message(caps);
+    let h = crate::page::ServoHandler::new(None, true);
+    let msg = hello_message(h.capabilities(), h.features());
     let fx = load_fixture("interactive/hello-interactive-current.json");
     let set = |v: &Value| {
         v.as_array()
@@ -996,7 +999,7 @@ fn servo_handler_interactive_hello_matches_current_fixture() {
 #[test]
 fn hello_declares_wait_limit_only_with_wait() {
     let limit =
-        |caps: &[Method]| hello_message(caps)["data"]["limits"]["wait_timeout_max_ms"].clone();
+        |caps: &[Method]| hello_message(caps, &[])["data"]["limits"]["wait_timeout_max_ms"].clone();
     assert_eq!(
         limit(&[Method::Load, Method::DomSnapshot, Method::Act]),
         Value::Null

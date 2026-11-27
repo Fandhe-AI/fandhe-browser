@@ -87,6 +87,8 @@ pub(crate) enum PageError {
     WebdriverUnset,
     /// 主フレームの URL が http / https でない（`about:blank` へ移った後など。ページは持つ）。
     InvalidState,
+    /// 全ページ撮影の大きさが上限を超えた（描画先を伸ばす前に断る。切り詰めない。`RENDER-9`）。
+    TooLarge,
 }
 
 impl PageError {
@@ -99,6 +101,7 @@ impl PageError {
             Self::DocumentGone => ErrorKind::NotLoaded,
             Self::WebdriverUnset => ErrorKind::Unsupported,
             Self::InvalidState => ErrorKind::InvalidState,
+            Self::TooLarge => ErrorKind::TooLarge,
         }
     }
 }
@@ -265,6 +268,36 @@ impl CurrentPage {
             ScreenshotCaptureError::WebViewDoesNotExist => PageError::Crashed,
             _ => PageError::Capture,
         })
+    }
+
+    /// ページ全体を撮る（`RENDER-9`・TASK-134・MS-12）。`take_screenshot` の矩形は描画先に丸められるため、描画先の高さを
+    /// 文書の高さまで一時的に伸ばして撮り、元の大きさ `viewport` へ戻す（試作 `docs/design/servo-interactive-poc.md`）。
+    /// 幅は変えない（幅を変えるとレイアウトが組み直され、描画の大きさで見た姿と違う画像になるため。横にはみ出した部分は写らない）。
+    /// 大きさは伸ばす前に上限で検査し、超えたら `TooLarge`。撮る間はページから見える `innerHeight`・`vh` が伸びた
+    /// 高さになり（`screen.*` は変えない）、`vh` で高さを決める要素・`position: fixed` の要素は伸びた高さで写る（既知の制約）。
+    /// 伸ばす・戻すの指示は、撮影・評価の要求と同じ順で Servo の各スレッドへ届くため、撮影は伸びた後、後の要求は戻った後を見る。
+    fn capture_full_page(
+        &self,
+        engine: &Engine,
+        viewport: (u32, u32),
+        deadline: Instant,
+    ) -> Result<RgbaImage, PageError> {
+        let value = self.evaluate(engine, layout::PAGE_HEIGHT_SCRIPT.to_owned(), deadline)?;
+        let height = layout::parse_page_height(value).map_err(|_| PageError::Script)?;
+        let size = screenshot::full_page_size(viewport, height).ok_or(PageError::TooLarge)?;
+        if size == viewport {
+            return self.capture(engine, deadline);
+        }
+        self.webview.resize(size.into());
+        let shot = self.capture(engine, deadline);
+        // 失敗しても戻す（後の要求とページから見える大きさを `set_viewport` の値に揃える）。
+        self.webview.resize(viewport.into());
+        let image = shot?;
+        // 伸ばした大きさで撮れていなければ、違う範囲の画像を返さない。
+        if (image.width(), image.height()) != size {
+            return Err(PageError::Capture);
+        }
+        Ok(image)
     }
 
     /// 操作モードの条件の確認（SEC-5・TASK-127・#1609 の案 2。2026-11-19 の判断）: 主フレームで
@@ -586,6 +619,10 @@ impl ServoHandler {
 }
 
 impl Handler for ServoHandler {
+    fn features(&self) -> &'static [&'static str] {
+        &[crate::server::SCREENSHOT_FULL_PAGE]
+    }
+
     fn capabilities(&self) -> &'static [Method] {
         if self.interactive {
             &[
@@ -766,22 +803,22 @@ impl Handler for ServoHandler {
     }
 
     /// 現在ページのビューポート（既定 1280x800。`set_viewport` で変わる）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
-    ///
-    /// 将来仕様: `full_page=true` は文書の高さに合わせた撮影が要り、固定ビューポート（設計 §2.3・
-    /// `SEC-2`）と衝突するため v1 では `unsupported` を返す（成功を装わない。`REPAIR-3`）。
+    /// `full_page` ならページ全体（幅はビューポートのまま。[`CurrentPage::capture_full_page`]。`RENDER-9`・TASK-134）。
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
-        if p.full_page {
-            return Err(HandlerError(ErrorKind::Unsupported));
-        }
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
-        let image = match page.capture(engine, deadline) {
+        let captured = if p.full_page {
+            page.capture_full_page(engine, self.viewport, deadline)
+        } else {
+            page.capture(engine, deadline)
+        };
+        let image = match captured {
             Ok(img) => img,
             Err(e) => {
-                // クラッシュしたページは保持しない（以後は not_loaded になる）。
-                if e == PageError::Crashed {
+                // クラッシュ・文書消失したページは保持しない（以後は not_loaded になる。`run_query` と同じ）。
+                if matches!(e, PageError::Crashed | PageError::DocumentGone) {
                     self.page = None;
                 }
                 return Err(HandlerError(e.kind()));
@@ -1411,7 +1448,7 @@ mod tests {
         assert_eq!(value, Ok(3));
     }
 
-    /// RENDER-3: 未ロードは not_loaded、full_page は unsupported（Engine を作らない）。
+    /// RENDER-3・RENDER-9: 未ロードは full_page でも not_loaded（Engine を作らない）。
     #[test]
     fn screenshot_without_page_is_rejected() {
         let mut h = ServoHandler::new(None, false);
@@ -1424,7 +1461,7 @@ mod tests {
             .screenshot(&ScreenshotParams { full_page: true })
             .err()
             .expect("must fail");
-        assert_eq!(err.0, ErrorKind::Unsupported);
+        assert_eq!(err.0, ErrorKind::NotLoaded);
     }
 
     #[test]

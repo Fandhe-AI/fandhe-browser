@@ -1000,6 +1000,66 @@ fn t_viewport_not_sent_to_old_host() {
     h.shutdown();
 }
 
+/// RENDER-9・TASK-134・MS-12: `hello` に `screenshot.full_page` を載せない旧ホストへは全ページの撮影を送らず
+/// `MethodUnsupported`（ホストは保ち、ビューポートの撮影は続けて使える）。載せるホストへは `full_page: true` を送る。
+#[cfg(unix)]
+fn t_full_page_not_sent_to_old_host() {
+    let full = || Request::Screenshot(ScreenshotParams::new(true));
+    let root = Root::new("fp-old", "no-full-page");
+    let mut h = root.host(base_timeouts());
+    h.load(&page(), 1).expect("load");
+    let pid = h.pid();
+    let got = h.call_on_page(&page(), 1, full());
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), pid, "host must be kept");
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, shot())), (1280, 800));
+    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    assert!(!log.contains("full_page=true"), "{log}");
+    h.shutdown();
+
+    let root = Root::new("fp-new", "ok");
+    let mut h = root.host(base_timeouts());
+    h.load(&page(), 1).expect("load");
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, full())), (1280, 2400));
+    let log = std::fs::read_to_string(root.0.join("requests")).expect("requests");
+    assert!(log.contains("screenshot full_page=true"), "{log}");
+    h.shutdown();
+}
+
+/// RENDER-9・TASK-134: 操作モードでも、`screenshot.full_page` を載せないホストへは `call_on_page`・`call_interactive` の
+/// どちらからも送らず `MethodUnsupported`（ホストとページは保ち、ビューポートの撮影は続けて使える）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_full_page_not_sent_to_old_host() {
+    let Some((root, mut h)) = interactive_host("int-fp", "no-full-page", base_timeouts()) else {
+        return;
+    };
+    let full = || Request::Screenshot(ScreenshotParams::new(true));
+    h.load(&page(), 1).expect("load");
+    let pid = h.pid();
+    for got in [
+        h.call_on_page(&page(), 1, full()),
+        h.call_interactive(full()),
+    ] {
+        assert!(
+            matches!(got, Err(HostProcessError::MethodUnsupported)),
+            "{got:?}"
+        );
+    }
+    assert_eq!(h.pid(), pid, "host must be kept");
+    assert_eq!(shot_size(h.call_interactive(shot())), (1280, 800));
+    // Linux の bwrap 下では偽ホストは WorkDir に書く（親の Root は隠れる。#1492）。macOS は Root に書く。
+    let workdir = h.workdir_path().expect("workdir");
+    let log = std::fs::read_to_string(workdir.join("requests"))
+        .or_else(|_| std::fs::read_to_string(root.0.join("requests")))
+        .expect("requests");
+    assert!(log.contains("screenshot full_page=false"), "{log}");
+    assert!(!log.contains("full_page=true"), "{log}");
+    h.shutdown();
+}
+
 /// RENDER-8・TASK-133: 起動直後の `set_viewport` をホストが断ったら、ホストを捨ててエラーを返す（`load` を送らず、
 /// 違う大きさで描かない）。次の描画は起動し直して送り直す。
 #[cfg(unix)]
@@ -1802,6 +1862,10 @@ fn main() {
             "viewport_rejected_discards_host",
             t_viewport_rejected_discards_host,
         ));
+        tests.push((
+            "full_page_not_sent_to_old_host",
+            t_full_page_not_sent_to_old_host,
+        ));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -1820,6 +1884,10 @@ fn main() {
         tests.push((
             "interactive_unadvertised_render_request_is_unsupported",
             t_interactive_unadvertised_render_request_is_unsupported,
+        ));
+        tests.push((
+            "interactive_full_page_not_sent_to_old_host",
+            t_interactive_full_page_not_sent_to_old_host,
         ));
         tests.push((
             "interactive_hang_destroys_host",

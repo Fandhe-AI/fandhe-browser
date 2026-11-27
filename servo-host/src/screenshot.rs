@@ -18,7 +18,8 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
 use crate::server::{
-    ErrorKind, MAX_SCREENSHOT_FRAME_BYTES, SCREENSHOT_TIMEOUT_MS, ScreenshotResult,
+    ErrorKind, MAX_SCREENSHOT_FRAME_BYTES, MAX_VIEWPORT_PIXELS, SCREENSHOT_TIMEOUT_MS,
+    ScreenshotResult,
 };
 
 /// PNG バイト列の上限（16 MiB。設計 §2.4）。
@@ -32,7 +33,7 @@ const RESPONSE_ENVELOPE_RESERVE: usize = 256;
 /// 上限超過を示す `io::Error` のメッセージ（エンコーダ越しに上限超過を見分けるための目印）。
 const LIMIT_MESSAGE: &str = "png size limit exceeded";
 
-/// スクリーンショット生成の失敗。いずれも `internal` に写す（スキーマに新しい kind を足さない）。
+/// スクリーンショット生成の失敗。上限の超過は `too_large`（切り詰めない。`RENDER-9`）、他は `internal`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) enum ScreenshotError {
@@ -47,8 +48,26 @@ pub(crate) enum ScreenshotError {
 impl ScreenshotError {
     /// プロトコルの `error.kind` への対応。
     pub(crate) fn kind(self) -> ErrorKind {
-        ErrorKind::Internal
+        match self {
+            Self::TooLarge => ErrorKind::TooLarge,
+            Self::InvalidDimensions | Self::Encode => ErrorKind::Internal,
+        }
     }
+}
+
+/// 全ページ撮影の大きさ（`RENDER-9`・TASK-134・MS-12）。幅は描画の幅のまま、高さは文書の高さ（CSS px。倍率 1 のため
+/// 画素と同じ）を切り上げ、描画の高さより低ければ描画の高さにする。高さ・総画素数が上限を超えたら `None`
+/// （描画先を伸ばす前に断り、切り詰めない）。有限でない `doc_height` も `None`。
+pub(crate) fn full_page_size(viewport: (u32, u32), doc_height: f64) -> Option<(u32, u32)> {
+    let (width, min_height) = viewport;
+    // `f64::max` は NaN を捨てるため、先に有限かを見る。
+    let height = doc_height.ceil().max(f64::from(min_height));
+    if !doc_height.is_finite() || height > f64::from(MAX_DIMENSION) {
+        return None;
+    }
+    // 上の検査で 1..=16,384 に収まっているため切り捨ては起きない。
+    let height = height as u32;
+    (u64::from(width) * u64::from(height) <= MAX_VIEWPORT_PIXELS).then_some((width, height))
 }
 
 /// 上限を超える書き込みを拒否する出力先（エンコード中の確保量を抑える）。
@@ -274,13 +293,29 @@ mod tests {
         assert_eq!(w.buf, vec![1, 2, 3, 4]);
     }
 
+    /// RENDER-9・TASK-134: 全ページの高さは切り上げ、描画の高さを下限にする。幅は描画の幅のまま。
+    /// 高さ 16,384・総画素数 2^25 の上限ちょうどは通し、1 を超えたら `None`（伸ばす前に断る）。
     #[test]
-    fn errors_map_to_internal_and_timeout_is_20s() {
-        for e in [
-            ScreenshotError::InvalidDimensions,
-            ScreenshotError::TooLarge,
-            ScreenshotError::Encode,
-        ] {
+    fn render9_full_page_size_checks_limits_before_resize() {
+        assert_eq!(full_page_size((1280, 800), 3000.0), Some((1280, 3000)));
+        assert_eq!(full_page_size((1280, 800), 2999.2), Some((1280, 3000)));
+        assert_eq!(full_page_size((1280, 800), 0.0), Some((1280, 800)));
+        assert_eq!(full_page_size((1280, 800), 640.0), Some((1280, 800)));
+        assert_eq!(full_page_size((1280, 800), 16_384.0), Some((1280, 16_384)));
+        assert_eq!(full_page_size((1280, 800), 16_384.5), None);
+        assert_eq!(full_page_size((1280, 800), 36_000.0), None);
+        assert_eq!(full_page_size((1280, 800), f64::INFINITY), None);
+        assert_eq!(full_page_size((1280, 800), f64::NAN), None);
+        // 総画素数: 2048 x 16,384 = 2^25 は通し、幅 2049 は超える。
+        assert_eq!(full_page_size((2048, 800), 16_384.0), Some((2048, 16_384)));
+        assert_eq!(full_page_size((2049, 800), 16_384.0), None);
+    }
+
+    /// RENDER-9・TASK-134: PNG・base64 の上限超過は `too_large`（`internal` と分ける）。他は `internal`。
+    #[test]
+    fn errors_map_to_kinds_and_timeout_is_20s() {
+        assert_eq!(ScreenshotError::TooLarge.kind(), ErrorKind::TooLarge);
+        for e in [ScreenshotError::InvalidDimensions, ScreenshotError::Encode] {
             assert_eq!(e.kind(), ErrorKind::Internal);
         }
         assert_eq!(SCREENSHOT_TIMEOUT, Duration::from_secs(20));

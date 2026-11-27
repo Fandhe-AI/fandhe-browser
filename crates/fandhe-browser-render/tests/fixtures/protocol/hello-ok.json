@@ -18,7 +18,8 @@
         "visibility",
         "bounding_box",
         "set_viewport",
-        "shutdown"
+        "shutdown",
+        "screenshot.full_page"
       ],
       "limits": {
         "request_frame_bytes": 65536,
