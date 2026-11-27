@@ -4,7 +4,7 @@
 - **対応タスク**: TASK-97（97.2）
 - **マイルストーン**: MS-9
 - **参考**: 方式 B（`AISNAP-1`・`GET /ai/snapshot`）・PoC-15・[PLUG-4 レポート](./mcp-token-reduction-report.md)
-- **基準コミット**: `3a12b99a`（#1621・PR #1745。MCP の公開ツールを 2 件から 4 件〔navigate・snapshot・click・fill〕にした後。トークン表・レイテンシとも 100 回で再生成した。トークン数は前回〔`5383534`・TASK-125 後〕と同じ）。前回までの測定は Linux・`5383534`（当初は `5142a53`）
+- **基準コミット**: `c5738b19` に #1621 の 2 本目（MCP の公開ツールを 4 件から 5 件〔`wait_for` を追加〕）を載せた作業ツリー。トークン表・レイテンシとも 100 回で再生成した。トークン数は前回〔`3a12b99a`・PR #1745〕と同じ。前回までの測定は Linux・`5383534`（当初は `5142a53`）
 - **関連 Issue**: #385（ハーネス）・#386（実測とレポート化）・#830（TASK-23.8 の再測定）・#387（目標妥当性の判断）
 
 本レポートは測定結果の記録であり、`PLUG-5` に数値目標はないため判定は含まない。目標としての妥当性の判断は #387 が行う。
@@ -58,30 +58,30 @@
 
 | fixture | path | p50Ms | p95Ms | meanMs |
 | ------- | ---- | ----- | ----- | ------ |
-| example-minimal | direct | 0.192 | 0.252 | 0.183 |
-| example-minimal | mcp | 0.292 | 0.442 | 0.293 |
-| example-minimal | increment | 0.096 | 0.189 | 0.110 |
-| wikipedia-article | direct | 11.904 | 12.713 | 12.001 |
-| wikipedia-article | mcp | 13.405 | 14.384 | 13.521 |
-| wikipedia-article | increment | 1.496 | 1.918 | 1.520 |
-| hn-list | direct | 3.769 | 3.886 | 3.772 |
-| hn-list | mcp | 4.360 | 4.510 | 4.373 |
-| hn-list | increment | 0.601 | 0.746 | 0.601 |
-| login-form | direct | 0.202 | 0.255 | 0.199 |
-| login-form | mcp | 0.272 | 0.331 | 0.269 |
-| login-form | increment | 0.071 | 0.080 | 0.070 |
-| mdn-docs | direct | 5.087 | 5.267 | 5.106 |
-| mdn-docs | mcp | 6.129 | 6.285 | 6.144 |
-| mdn-docs | increment | 1.033 | 1.213 | 1.038 |
-| ALL | direct | 3.769 | 12.130 | 4.252 |
-| ALL | mcp | 4.360 | 13.631 | 4.920 |
-| ALL | increment | 0.596 | 1.668 | 0.668 |
+| example-minimal | direct | 0.170 | 0.329 | 0.190 |
+| example-minimal | mcp | 0.266 | 0.511 | 0.301 |
+| example-minimal | increment | 0.101 | 0.214 | 0.111 |
+| wikipedia-article | direct | 12.479 | 13.183 | 12.529 |
+| wikipedia-article | mcp | 14.120 | 14.613 | 14.120 |
+| wikipedia-article | increment | 1.557 | 1.904 | 1.591 |
+| hn-list | direct | 3.954 | 4.257 | 4.001 |
+| hn-list | mcp | 4.589 | 4.927 | 4.707 |
+| hn-list | increment | 0.638 | 0.788 | 0.705 |
+| login-form | direct | 0.193 | 0.262 | 0.197 |
+| login-form | mcp | 0.264 | 0.349 | 0.270 |
+| login-form | increment | 0.072 | 0.098 | 0.073 |
+| mdn-docs | direct | 5.293 | 5.457 | 5.288 |
+| mdn-docs | mcp | 6.403 | 6.607 | 6.417 |
+| mdn-docs | increment | 1.112 | 1.275 | 1.129 |
+| ALL | direct | 3.954 | 12.663 | 4.441 |
+| ALL | mcp | 4.589 | 14.260 | 5.163 |
+| ALL | increment | 0.638 | 1.738 | 0.722 |
 
 ## 所見
 
 - 方式 B 本体の対生 HTML 削減率は 5 サイト中 3 サイトで正（example-minimal 26.2%・wikipedia-article 41.3%・login-form 39.1%）、hn-list（-10.7%）・mdn-docs（-32.6%）は負（平均 12.7%、範囲 -32.6% から 41.3%）。MCP 応答行全体では平均 -8.8%。TASK-125 で応答に `generation`・`mode` を足し（`AISNAP-20`）、方式 B 本体が各サイト 8 トークン増えた。snapshot が JSON ツリー形式のため一部ページで生 HTML より大きい（`AISNAP-6`・TASK-19 の論点）
 - エンベロープ（JSON-RPC フレーム等）のトークン増分は 41 から 5878 トークン（平均 2208.0）、方式 B 本体に対して 11.5% から 53.9%（平均 27.3%）。小さいページほど比率が大きい
-- レイテンシ増分（MCP - 直接）は全体で p50 0.596 ms、p95 1.668 ms、平均 0.668 ms。小ページ（example-minimal・login-form）は約 0.1 ms、wikipedia-article は p50 1.496 ms。前回（Linux・`5383534`）は全体で p50 0.997 ms、p95 2.687 ms。環境が違うため参考比較にとどまる
+- レイテンシ増分（MCP - 直接）は全体で p50 0.638 ms、p95 1.738 ms、平均 0.722 ms。小ページ（example-minimal・login-form）は約 0.1 ms、wikipedia-article は p50 1.557 ms。前回（Linux・`5383534`）は全体で p50 0.997 ms、p95 2.687 ms。環境が違うため参考比較にとどまる
 - PLUG-4 レポートは MCP の text コンテンツのみを数えるが、本レポートの mcpLine は JSON-RPC 応答行全体を数える。両レポートの数値は定義が異なる
 - 入力は合成 fixture であり、実ページの値ではない。レイテンシは測定環境に依存する
 

@@ -1,7 +1,8 @@
 //! ホスト（fandhe-browser 本体）への最小 HTTP/1.1 クライアント（TASK-94.3・PLUG-2・PLUG-3・MS-9）。
 //!
 //! `navigate` ツール（`POST /ai/navigate`）・`snapshot` ツール（`GET /ai/snapshot`・TASK-94.4・
-//! PLUG-4）・`click`/`fill` ツール（`POST /ai/act`・TASK-132・PLUG-11）がホストを呼ぶために使う。PLUG-1 により
+//! PLUG-4）・`click`/`fill` ツール（`POST /ai/act`）・`wait_for` ツール（`POST /ai/wait`。TASK-132・PLUG-11）が
+//! ホストを呼ぶために使う。PLUG-1 により
 //! workspace 内の他 crate へは依存できず、HTTP クライアント系の新規依存も承認されていないため、
 //! `std::net` のみで実装する。接続先は loopback の IP リテラルに限り（DNS 解決なし・SSRF 防止）、
 //! 接続・全体の期限と応答サイズ上限を持ち、リダイレクトは追従しない。
@@ -18,10 +19,11 @@ pub(crate) const HOST_ADDR_ENV: &str = "FANDHE_BROWSER_HOST_ADDR";
 /// 既定の接続先（ホスト公開サーバーの既定 loopback アドレス）。
 pub(crate) const DEFAULT_HOST_ADDR: &str = "127.0.0.1:9333";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// 要求全体の期限。ホスト側の取得待ちを含むため長めに取る。操作モードの navigate はホストで読み込み
+/// 要求全体の既定の期限（`wait_for` は待つ長さに応じて要求ごとに渡す。`crate::wait::request_timeout`）。
+/// ホスト側の取得待ちを含むため長めに取る。操作モードの navigate はホストで読み込み
 /// （既定 30 秒）・DOM の取得（30 秒）・猶予を合わせて 60 秒を超えうるため、それを覆う 90 秒にする
 /// （render の `host_process` の段ごとの期限。TASK-132・PLUG-11）。
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 /// navigate 用の応答読み取り上限（バイト）。
 pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// ホストへの同時リクエスト数の上限（blocking スレッド無制限増加の防止）。
@@ -194,12 +196,21 @@ fn map_io(e: &std::io::Error) -> HostError {
 }
 
 /// JSON 本文を `path` へ POST し応答を返す（ブロッキング。`spawn_blocking` から呼ぶ）。
+/// `total_timeout` は接続から応答の読み終わりまでの期限。
 pub(crate) fn post_json(
     addr: SocketAddr,
     path: &'static str,
     body: &[u8],
+    total_timeout: Duration,
 ) -> Result<HostResponse, HostError> {
-    request(addr, "POST", path, Some(body), MAX_RESPONSE_BYTES)
+    request(
+        addr,
+        "POST",
+        path,
+        Some(body),
+        MAX_RESPONSE_BYTES,
+        total_timeout,
+    )
 }
 
 /// `path` へ GET し応答を返す（ブロッキング）。応答上限は呼び出し側が指定する（snapshot 用）。
@@ -208,7 +219,14 @@ pub(crate) fn get(
     path: &'static str,
     max_response_bytes: usize,
 ) -> Result<HostResponse, HostError> {
-    request(addr, "GET", path, None, max_response_bytes)
+    request(
+        addr,
+        "GET",
+        path,
+        None,
+        max_response_bytes,
+        DEFAULT_TOTAL_TIMEOUT,
+    )
 }
 
 fn request(
@@ -217,8 +235,9 @@ fn request(
     path: &'static str,
     body: Option<&[u8]>,
     max_response_bytes: usize,
+    total_timeout: Duration,
 ) -> Result<HostResponse, HostError> {
-    let deadline = Instant::now() + TOTAL_TIMEOUT;
+    let deadline = Instant::now() + total_timeout;
     let mut stream =
         TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| HostError::Connect)?;
     // std の connect_timeout は SO_ERROR を確かめない。保留中の接続エラー（拒否）は
@@ -227,7 +246,7 @@ fn request(
         return Err(HostError::Connect);
     }
     stream
-        .set_write_timeout(Some(TOTAL_TIMEOUT))
+        .set_write_timeout(Some(total_timeout))
         .map_err(|_| HostError::Io)?;
     stream
         .write_all(&build_request(addr, method, path, body))
@@ -360,6 +379,20 @@ mod tests {
         ] {
             assert_eq!(parse_response(bad), Err(HostError::MalformedResponse));
         }
+    }
+
+    /// PLUG-11 / TASK-132: 要求ごとに渡した期限で打ち切る（応答しないホストは `Timeout`。既定の 90 秒を待たない）。
+    #[test]
+    fn plug11_post_json_honors_per_request_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 受け付けたまま応答しない（接続は試験の終わりまで保つ）。
+        let hold = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+        let started = Instant::now();
+        let r = post_json(addr, "/ai/wait", b"{}", Duration::from_millis(300));
+        assert_eq!(r, Err(HostError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(hold.join());
     }
 
     /// PLUG-4 / TASK-94.4: 同時実行枠は上限で打ち切られ、drop で返却される。
