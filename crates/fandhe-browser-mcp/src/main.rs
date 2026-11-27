@@ -15,7 +15,9 @@
 //! 登録済み（409 `duplicate_plugin_id`）の場合のみ警告して継続する（再起動時の暫定対処）。
 //! navigate（TASK-94.3）はホストの `POST /ai/navigate` を `host.rs` 経由で呼ぶ。
 //! snapshot（TASK-94.4・PLUG-4）はホストの `GET /ai/snapshot` を同様に呼ぶ。
+//! click・fill（TASK-132・PLUG-11）はホストの `POST /ai/act` を同様に呼ぶ。
 
+mod act;
 mod host;
 mod limit;
 mod navigate;

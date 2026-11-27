@@ -1,4 +1,5 @@
 //! 登録 → 一覧 → navigate → snapshot を 1 セッションで通す結合テスト（TASK-94.6・PLUG-2・PLUG-3・PLUG-4・MS-9）。
+//! 操作モードの navigate → click → fill の通しと、click・fill の入力検証・失敗応答も扱う（TASK-132・PLUG-11・MS-11）。
 //!
 //! 実バイナリを起動し、loopback の偽ホスト（`TcpListener`）とスキーマ契約
 //! （`docs/design/host-api.schema.json`）で、起動時の自己申告フローとツール呼び出しの
@@ -241,7 +242,10 @@ fn plug3_plug4_full_flow_register_navigate_snapshot_in_one_session() {
     declared.sort();
 
     let list = s.request(2, "tools/list", json!({}));
-    assert_eq!(tool_names(&list), vec!["navigate", "snapshot"]);
+    assert_eq!(
+        tool_names(&list),
+        vec!["click", "fill", "navigate", "snapshot"]
+    );
     assert_eq!(declared, tool_names(&list));
 
     let nav = s.request(
@@ -411,4 +415,138 @@ fn plug2_register_timeout_fails_closed() {
     assert_eq!(code, Some(1));
     assert_eq!(out, "");
     assert!(err.contains("timed out waiting for host"), "{err}");
+}
+
+/// 偽ホストが受けた要求の本文を JSON として取り出す。
+fn request_json(req: &str) -> Value {
+    serde_json::from_str(req.split_once("\r\n\r\n").expect("body").1).expect("json body")
+}
+
+/// PLUG-11 / TASK-132: navigate(interactive) → click → fill を 1 セッションで通す。要求は `/ai/navigate`（mode 付き）・
+/// `/ai/act` の形で、navigate の generation を click・fill へ渡せる。fill の文字列は結果に出ない。
+#[test]
+fn plug11_interactive_navigate_click_fill_in_one_session() {
+    let (addr, rx, _extra) = scripted_host(vec![
+        common::REGISTER_OK.as_bytes().to_vec(),
+        http(
+            "200 OK",
+            r#"{"ok":true,"url":"https://example.com/next","generation":5,"mode":"interactive"}"#,
+        ),
+        http("200 OK", r#"{"ok":true,"generation":5,"navigated":false}"#),
+        http("200 OK", r#"{"ok":true,"generation":5,"navigated":true}"#),
+    ]);
+    let mut s = McpSession::spawn(&addr);
+    s.initialize();
+    let nav = s.request(
+        2,
+        "tools/call",
+        json!({"name":"navigate","arguments":{"url":"https://example.com/","interactive":true}}),
+    );
+    assert_ne!(nav["isError"], true);
+    assert_eq!(
+        nav["structuredContent"],
+        json!({"ok":true,"url":"https://example.com/next","generation":5,"mode":"interactive"})
+    );
+    let click = s.request(
+        3,
+        "tools/call",
+        json!({"name":"click","arguments":{"ref":"e2","generation":5}}),
+    );
+    assert_eq!(
+        click["structuredContent"],
+        json!({"ok":true,"generation":5,"navigated":false})
+    );
+    let fill = s.request(
+        4,
+        "tools/call",
+        json!({"name":"fill","arguments":{"selector":"#pw","generation":5,
+            "text":"FILL-SECRET","sensitive":true}}),
+    );
+    assert_eq!(
+        fill["structuredContent"],
+        json!({"ok":true,"generation":5,"navigated":true})
+    );
+    assert!(!fill.to_string().contains("FILL-SECRET"));
+    let (code, _) = s.finish();
+    assert_eq!(code, Some(0));
+
+    let recv = || rx.recv_timeout(Duration::from_secs(5)).expect("request");
+    let _register = recv();
+    let nav_req = recv();
+    assert!(
+        nav_req.starts_with("POST /ai/navigate HTTP/1.1\r\n"),
+        "{nav_req}"
+    );
+    assert_eq!(
+        request_json(&nav_req),
+        json!({"url":"https://example.com/","mode":"interactive"})
+    );
+    let click_req = recv();
+    assert!(
+        click_req.starts_with("POST /ai/act HTTP/1.1\r\n"),
+        "{click_req}"
+    );
+    assert_eq!(
+        request_json(&click_req),
+        json!({"ref":"e2","generation":5,"action":{"type":"click"}})
+    );
+    let fill_req = recv();
+    assert_eq!(
+        request_json(&fill_req),
+        json!({"selector":"#pw","generation":5,
+            "action":{"type":"fill","text":"FILL-SECRET","sensitive":true}})
+    );
+}
+
+/// PLUG-11 / TASK-132: 不正な引数はホストへ送らず isError。ホストの失敗は status と code だけを返し、
+/// 自由文と fill の文字列を出さない。不正な呼び出しが要求を出していないことは、次の正しい呼び出しの要求が
+/// 偽ホストに 2 件目として届くことで確かめる。
+#[test]
+fn plug11_click_fill_reject_bad_args_and_hide_host_text() {
+    let (addr, rx, _extra) = scripted_host(vec![
+        common::REGISTER_OK.as_bytes().to_vec(),
+        http(
+            "409 Conflict",
+            r#"{"code":"stale","message":"HOST-SECRET"}"#,
+        ),
+    ]);
+    let mut s = McpSession::spawn(&addr);
+    s.initialize();
+    let long = "a".repeat(1025);
+    let text = "t".repeat(8193);
+    let bad = [
+        json!({"name":"click","arguments":{"generation":1}}),
+        json!({"name":"click","arguments":{"ref":"e1","selector":"#a","generation":1}}),
+        json!({"name":"click","arguments":{"ref":"","generation":1}}),
+        json!({"name":"click","arguments":{"selector":long,"generation":1}}),
+        json!({"name":"fill","arguments":{"ref":"e1","generation":1,"text":text}}),
+    ];
+    for (i, call) in bad.iter().enumerate() {
+        let r = s.request(10 + i as i64, "tools/call", call.clone());
+        assert_eq!(r["isError"], true, "{call}");
+        assert_eq!(r["structuredContent"]["ok"], false, "{call}");
+        assert_eq!(r["structuredContent"]["code"], "invalid_params", "{call}");
+    }
+    let r = s.request(
+        20,
+        "tools/call",
+        json!({"name":"fill","arguments":{"ref":"e1","generation":1,"text":"FILL-SECRET"}}),
+    );
+    assert_eq!(r["isError"], true);
+    assert_eq!(r["structuredContent"]["status"], 409);
+    assert_eq!(r["structuredContent"]["code"], "stale");
+    let shown = r.to_string();
+    assert!(
+        !shown.contains("HOST-SECRET") && !shown.contains("FILL-SECRET"),
+        "{shown}"
+    );
+    let (code, _) = s.finish();
+    assert_eq!(code, Some(0));
+
+    let _register = rx.recv_timeout(Duration::from_secs(5)).expect("register");
+    let req = rx.recv_timeout(Duration::from_secs(5)).expect("act");
+    assert_eq!(
+        request_json(&req),
+        json!({"ref":"e1","generation":1,"action":{"type":"fill","text":"FILL-SECRET","sensitive":false}})
+    );
 }

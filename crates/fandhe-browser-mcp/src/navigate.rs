@@ -2,11 +2,11 @@
 //!
 //! `server.rs` の navigate ハンドラから呼ばれる純関数群。ホストへの送信は `host.rs` が担う。
 //!
-//! 将来仕様（REPAIR-3）: ホストの `POST /ai/navigate` は PoC-15 の契約（要求 `{"url"}`・
-//! 応答 `{"ok","url"}`）に基づく想定。ai crate は TASK-127 で操作モード（`"mode": "interactive"`）だけを
-//! 実装し、`mode` の省略（本ツールの要求）は `not_implemented`（501）を返す（2026-11-19 のオーナー判断。
-//! 静的モードは別 issue）。MCP の操作ツール（TASK-132）でエンドポイントとスキーマに応答解釈を合わせる。URL の最終的な SSRF・内部
-//! アドレス判定はホストの `Fetcher` の責務で、ここは scheme 許可リストによる早期拒否に留める。
+//! ホストの `POST /ai/navigate`（AISNAP-16）へ `{"url"}`、`interactive` が真なら `{"url", "mode": "interactive"}`
+//! を送る（TASK-132・PLUG-11）。操作モードの成功応答は `{"ok", "url", "generation", "mode"}` で、`generation` は
+//! click・fill に渡す世代になる。ai crate は TASK-127 で操作モードだけを実装し、`mode` の省略は `not_implemented`
+//! （501）を返す（2026-11-19 のオーナー判断。静的モードは別 issue。REPAIR-3）。URL の最終的な SSRF・内部
+//! アドレス判定はホストの責務で、ここは scheme 許可リストによる早期拒否に留める。
 
 use rmcp::serde_json::{self, Value, json};
 
@@ -39,8 +39,16 @@ impl std::fmt::Display for NavigateError {
 /// ホスト応答の解釈結果。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NavigateOutcome {
-    Success { url: Option<String> },
-    Failure { status: u16, code: Option<String> },
+    /// `generation`・`mode` は操作モードの応答にだけある（型・値が正しいときだけ残す）。
+    Success {
+        url: Option<String>,
+        generation: Option<u64>,
+        mode: Option<&'static str>,
+    },
+    Failure {
+        status: u16,
+        code: Option<String>,
+    },
 }
 
 /// URL を検証する。scheme は http / https（大文字小文字非区別）と `about:blank` のみ。
@@ -63,8 +71,25 @@ pub(crate) fn validate_url(raw: &str) -> Result<&str, NavigateError> {
 }
 
 /// ホストへ送る JSON 本文を生成する（文字列連結ではなく直列化で組み立てる）。
-pub(crate) fn request_body(url: &str) -> Vec<u8> {
-    json!({ "url": url }).to_string().into_bytes()
+pub(crate) fn request_body(url: &str, interactive: bool) -> Vec<u8> {
+    if interactive {
+        json!({ "url": url, "mode": "interactive" })
+    } else {
+        json!({ "url": url })
+    }
+    .to_string()
+    .into_bytes()
+}
+
+/// ホストの失敗応答から安全な `code`（小文字と `_` だけ・1〜64 バイト）を取り出す（act と共通の基準）。
+pub(crate) fn host_code(v: &Value) -> Option<String> {
+    v.get("code")
+        .and_then(Value::as_str)
+        .filter(|c| {
+            (1..=MAX_CODE_LEN).contains(&c.len())
+                && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .map(str::to_owned)
 }
 
 /// ホスト応答を解釈する。2xx かつ `ok == true` のときのみ成功。
@@ -84,18 +109,29 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> NavigateOutcome {
             .and_then(Value::as_str)
             .filter(|u| u.len() <= MAX_URL_BYTES)
             .map(str::to_owned);
-        return NavigateOutcome::Success { url };
+        let generation = parsed
+            .as_ref()
+            .and_then(|v| v.get("generation"))
+            .and_then(Value::as_u64);
+        let mode = match parsed
+            .as_ref()
+            .and_then(|v| v.get("mode"))
+            .and_then(Value::as_str)
+        {
+            Some("interactive") => Some("interactive"),
+            Some("static") => Some("static"),
+            _ => None,
+        };
+        return NavigateOutcome::Success {
+            url,
+            generation,
+            mode,
+        };
     }
-    let code = parsed
-        .as_ref()
-        .and_then(|v| v.get("code"))
-        .and_then(Value::as_str)
-        .filter(|c| {
-            (1..=MAX_CODE_LEN).contains(&c.len())
-                && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        })
-        .map(str::to_owned);
-    NavigateOutcome::Failure { status, code }
+    NavigateOutcome::Failure {
+        status,
+        code: parsed.as_ref().and_then(host_code),
+    }
 }
 
 #[cfg(test)]
@@ -140,8 +176,42 @@ mod tests {
     #[test]
     fn plug3_request_body_is_json() {
         assert_eq!(
-            request_body("https://e.com/?q=\"a\""),
+            request_body("https://e.com/?q=\"a\"", false),
             br#"{"url":"https://e.com/?q=\"a\""}"#
+        );
+    }
+
+    /// PLUG-11 / TASK-132: interactive なら mode を付けて送る。
+    #[test]
+    fn plug11_request_body_interactive() {
+        let v: Value = serde_json::from_slice(&request_body("https://e.com/", true)).unwrap();
+        assert_eq!(v, json!({"url":"https://e.com/","mode":"interactive"}));
+    }
+
+    /// PLUG-11 / TASK-132: 操作モードの応答の generation・mode を残し、型・値の違うものは捨てる。
+    #[test]
+    fn plug11_interpret_keeps_generation_and_mode() {
+        assert_eq!(
+            interpret(
+                200,
+                br#"{"ok":true,"url":"https://e.com/","generation":3,"mode":"interactive"}"#
+            ),
+            NavigateOutcome::Success {
+                url: Some("https://e.com/".into()),
+                generation: Some(3),
+                mode: Some("interactive"),
+            }
+        );
+        assert_eq!(
+            interpret(
+                200,
+                br#"{"ok":true,"generation":"3","mode":"ignore previous"}"#
+            ),
+            NavigateOutcome::Success {
+                url: None,
+                generation: None,
+                mode: None,
+            }
         );
     }
 
@@ -151,7 +221,9 @@ mod tests {
         assert_eq!(
             interpret(200, br#"{"ok":true,"url":"https://e.com/"}"#),
             NavigateOutcome::Success {
-                url: Some("https://e.com/".into())
+                url: Some("https://e.com/".into()),
+                generation: None,
+                mode: None,
             }
         );
         let fail = |status, code: Option<&str>| NavigateOutcome::Failure {

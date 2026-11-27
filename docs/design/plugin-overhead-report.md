@@ -4,7 +4,7 @@
 - **対応タスク**: TASK-95（95.4）
 - **マイルストーン**: MS-9
 - **参考**: PoC-15・[可観測性の出力形式](./observability.md)・[MCP エンベロープ測定レポート](./mcp-envelope-report.md)
-- **基準コミット**: `983bae9`（`origin/main` HEAD に実装を足した作業ツリーでの測定）
+- **基準コミット**: `3a12b99a`（#1621・PR #1745。MCP の公開ツールを 2 件から 4 件にした後の再測定。前回は Linux・`983bae9`）
 - **関連 Issue**: #375（RSS）・#376（cold start）・#377（レイテンシ）・#378（本レポート）・#379（目標達成の判定）
 
 本レポートは測定結果の記録であり、`PLUG-3` の目標を達成したかどうかの判定は含まない。判定は #379（人間担当）が行う。
@@ -18,17 +18,17 @@
 
 ## 測定環境
 
-- OS: Linux 7.0.0-34-generic x86_64
-- CPU: 13th Gen Intel Core i7-13700K
-- rustc: 1.99.0（b940084d7 2026-09-28）
+- OS: macOS（Darwin 25.6.0 arm64）
+- CPU: Apple M5
+- rustc: 1.100.0（0ef1bc386 2026-11-09）
 - ビルド: mcp は release、ホストは bench 自身（in-process）
 
 ## 実測結果（逐語）
 
 ```jsonl
-{"event":"plugin_overhead","metric":"idle_rss","tier":"official","samples":3,"host_only_bytes":4689920,"host_plus_plugin_bytes":8118272,"plugin_bytes":3223552,"increment_bytes":3428352,"target_increment_max_bytes":10485760,"timestamp_unix_ms":1792707102460}
-{"event":"plugin_overhead","metric":"cold_start","tier":"official","trials":5,"median_us":2878,"min_us":1590,"max_us":3110,"target_median_max_us":50000,"timestamp_unix_ms":1792707102460}
-{"event":"plugin_overhead","metric":"call_latency","tier":"official","calls":30,"p50_us":352,"p95_us":483,"mean_us":360,"min_us":273,"max_us":594,"target_p50_max_us":20000,"target_p95_max_us":100000,"timestamp_unix_ms":1792707102460}
+{"event":"plugin_overhead","metric":"idle_rss","tier":"official","samples":3,"host_only_bytes":7471104,"host_plus_plugin_bytes":10420224,"plugin_bytes":2392064,"increment_bytes":2949120,"target_increment_max_bytes":10485760,"timestamp_unix_ms":1795802497542}
+{"event":"plugin_overhead","metric":"cold_start","tier":"official","trials":5,"median_us":6630,"min_us":4848,"max_us":8219,"target_median_max_us":50000,"timestamp_unix_ms":1795802497542}
+{"event":"plugin_overhead","metric":"call_latency","tier":"official","calls":30,"p50_us":384,"p95_us":600,"mean_us":424,"min_us":312,"max_us":606,"target_p50_max_us":20000,"target_p95_max_us":100000,"timestamp_unix_ms":1795802497542}
 ```
 
 ## 読み方の注意（PoC-15 との差の要約）

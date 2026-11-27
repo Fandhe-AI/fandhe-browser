@@ -167,7 +167,7 @@ fn plug3_stdio_large_message_within_limit_is_accepted() {
     assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
 }
 
-/// PLUG-2 / TASK-94.5: 起動時に navigate・snapshot を申告するマニフェストをホストへ POST する。
+/// PLUG-2 / TASK-94.5 / TASK-132: 起動時に公開する 4 ツールを申告するマニフェストをホストへ POST する。
 #[test]
 fn plug2_startup_registers_manifest_with_host() {
     let (host_addr, reg) = common::register_only();
@@ -181,7 +181,10 @@ fn plug2_startup_registers_manifest_with_host() {
     let body: Value =
         serde_json::from_str(req.split_once("\r\n\r\n").expect("body").1).expect("manifest json");
     assert_eq!(body["id"], "fandhe-browser-mcp");
-    assert_eq!(body["tools"], serde_json::json!(["navigate", "snapshot"]));
+    assert_eq!(
+        body["tools"],
+        serde_json::json!(["click", "fill", "navigate", "snapshot"])
+    );
 }
 
 /// PLUG-2 / TASK-94.5: 非 loopback の接続先は接続せず失敗終了し、MCP セッションは開始しない。

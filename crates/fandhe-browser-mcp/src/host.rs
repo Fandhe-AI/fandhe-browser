@@ -1,7 +1,7 @@
 //! ホスト（fandhe-browser 本体）への最小 HTTP/1.1 クライアント（TASK-94.3・PLUG-2・PLUG-3・MS-9）。
 //!
-//! `navigate` ツール（`POST /ai/navigate`）と `snapshot` ツール（`GET /ai/snapshot`・TASK-94.4・
-//! PLUG-4）がホストを呼ぶために使う。PLUG-1 により
+//! `navigate` ツール（`POST /ai/navigate`）・`snapshot` ツール（`GET /ai/snapshot`・TASK-94.4・
+//! PLUG-4）・`click`/`fill` ツール（`POST /ai/act`・TASK-132・PLUG-11）がホストを呼ぶために使う。PLUG-1 により
 //! workspace 内の他 crate へは依存できず、HTTP クライアント系の新規依存も承認されていないため、
 //! `std::net` のみで実装する。接続先は loopback の IP リテラルに限り（DNS 解決なし・SSRF 防止）、
 //! 接続・全体の期限と応答サイズ上限を持ち、リダイレクトは追従しない。
@@ -18,8 +18,10 @@ pub(crate) const HOST_ADDR_ENV: &str = "FANDHE_BROWSER_HOST_ADDR";
 /// 既定の接続先（ホスト公開サーバーの既定 loopback アドレス）。
 pub(crate) const DEFAULT_HOST_ADDR: &str = "127.0.0.1:9333";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// 要求全体の期限。ホスト側の取得待ちを含むため長めに取る。
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 要求全体の期限。ホスト側の取得待ちを含むため長めに取る。操作モードの navigate はホストで読み込み
+/// （既定 30 秒）・DOM の取得（30 秒）・猶予を合わせて 60 秒を超えうるため、それを覆う 90 秒にする
+/// （render の `host_process` の段ごとの期限。TASK-132・PLUG-11）。
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 /// navigate 用の応答読み取り上限（バイト）。
 pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// ホストへの同時リクエスト数の上限（blocking スレッド無制限増加の防止）。
