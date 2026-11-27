@@ -48,8 +48,8 @@ use crate::screenshot::{self, SCREENSHOT_TIMEOUT};
 use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
     DomSnapshotResult, ErrorKind, Handler, HandlerError, LoadParams, LoadResult, MAX_URL_BYTES,
-    Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams, VisibilityResult,
-    is_valid_url,
+    Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams, ViewportParams,
+    VisibilityResult, is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -296,7 +296,7 @@ impl CurrentPage {
     }
 }
 
-/// WebView を生成し、`Complete` と最初のフレームを `deadline` まで待つ。
+/// WebView を生成して描画の大きさを `viewport` にし、`Complete` と最初のフレームを `deadline` まで待つ。
 ///
 /// URL の scheme 検証はしない（`--selftest` の `data:` を通すため）。外部入力の経路
 /// （[`ServoHandler`]）は呼び出し前に必ず検証すること。
@@ -305,11 +305,21 @@ pub(crate) fn navigate(
     url: ServoUrl,
     deadline: Instant,
     doc_seq: Rc<Cell<u64>>,
+    viewport: (u32, u32),
 ) -> Result<CurrentPage, PageError> {
     let delegate = Rc::new(PageDelegate {
         doc_seq,
         ..PageDelegate::default()
     });
+    // 画面の大きさ（CSS の `device-width`・`device-height`）は WebView を作った時の描画先の大きさで決まり、
+    // 後から変える公開 API が無い（Servo 0.8.0）。作る前に描画先を合わせ、`innerWidth` と食い違わせない
+    // （決定記録 2026-11-25-device-metrics-exception）。描画先だけを直接変えると Servo の描画側と食い違うため、
+    // 空の WebView 越しに変える。
+    if engine.rendering_context().size2d().to_tuple() != viewport {
+        WebViewBuilder::new(engine.servo(), engine.rendering_context())
+            .build()
+            .resize(viewport.into());
+    }
     let webview = WebViewBuilder::new(engine.servo(), engine.rendering_context())
         .delegate(delegate.clone())
         .user_content_manager(engine.user_content_manager())
@@ -382,6 +392,8 @@ pub(crate) struct ServoHandler {
     snapshot_seq: u64,
     /// 最新の `dom_snapshot` の対応（番号 → 要素 ID）。文書が変わる `load` で捨てる。
     snapshot: Option<Snapshot>,
+    /// 描画と撮影の大きさ（`set_viewport`。既定は [`VIEWPORT`]）。次の `load` からも使う（`RENDER-8`・TASK-133・MS-12）。
+    viewport: (u32, u32),
 }
 
 /// `dom_snapshot` 1 回分の対応。ホストは最新の 1 件だけを持つ（設計 §14.4）。
@@ -480,6 +492,7 @@ impl ServoHandler {
             doc_seq: Rc::default(),
             snapshot_seq: 0,
             snapshot: None,
+            viewport: VIEWPORT,
         }
     }
 
@@ -529,7 +542,7 @@ impl ServoHandler {
         let deadline = Instant::now() + p.timeout;
         self.ensure_engine()?;
         let engine = self.engine.as_ref().ok_or(PageError::Engine)?;
-        let page = navigate(engine, url, deadline, self.doc_seq.clone())?;
+        let page = navigate(engine, url, deadline, self.doc_seq.clone(), self.viewport)?;
         if page.delegate.crashed.get() {
             return Err(PageError::Crashed);
         }
@@ -564,6 +577,7 @@ impl Handler for ServoHandler {
                 Method::Screenshot,
                 Method::Visibility,
                 Method::BoundingBox,
+                Method::SetViewport,
                 Method::DomSnapshot,
                 Method::Act,
             ]
@@ -573,6 +587,7 @@ impl Handler for ServoHandler {
                 Method::Screenshot,
                 Method::Visibility,
                 Method::BoundingBox,
+                Method::SetViewport,
             ]
         }
     }
@@ -584,6 +599,20 @@ impl Handler for ServoHandler {
             status: page.status,
             page: self.interactive.then(|| self.page_info()),
         })
+    }
+
+    /// 描画と撮影の大きさを決める（`RENDER-8`・TASK-133・MS-12）。値は覚えて次の `load` から効かせる。
+    /// ページがある間は、今と同じ大きさなら何もせず通し、違えば何も変えずに `invalid_state` で断る。
+    /// 画面の大きさ（CSS の `device-width`・`device-height`）は WebView を作った時に決まり、Servo 0.8.0 には
+    /// 作った後に揃える公開 API が無いため、今のページを描き直すと `innerWidth` と食い違う（ページから見える値を
+    /// 実描画と一致させる条件を破る。決定記録 2026-11-25-device-metrics-exception・`SEC-2`）。
+    fn set_viewport(&mut self, p: &ViewportParams) -> Result<(), HandlerError> {
+        let size = (p.width, p.height);
+        if self.page.is_some() && size != self.viewport {
+            return Err(HandlerError(ErrorKind::InvalidState));
+        }
+        self.viewport = size;
+        Ok(())
     }
 
     fn discard_snapshot(&mut self) {
@@ -720,7 +749,7 @@ impl Handler for ServoHandler {
         })
     }
 
-    /// 現在ページのビューポート（固定 1280x800）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
+    /// 現在ページのビューポート（既定 1280x800。`set_viewport` で変わる）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
     ///
     /// 将来仕様: `full_page=true` は文書の高さに合わせた撮影が要り、固定ビューポート（設計 §2.3・
     /// `SEC-2`）と衝突するため v1 では `unsupported` を返す（成功を装わない。`REPAIR-3`）。
@@ -904,7 +933,8 @@ impl CurrentPage {
         let Ok(Some((x, y))) = point else {
             return Err(ErrorKind::NotActionable);
         };
-        if !(0..i64::from(VIEWPORT.0)).contains(&x) || !(0..i64::from(VIEWPORT.1)).contains(&y) {
+        let size = self.webview.size();
+        if !(0..size.width as i64).contains(&x) || !(0..size.height as i64).contains(&y) {
             return Err(ErrorKind::NotActionable);
         }
         // CSS px の点（`Point2D<f32, CSSPixel>`。euclid は再輸出されないため、再輸出された型から単位を付け替える）。
@@ -1398,6 +1428,7 @@ mod tests {
                 Method::Screenshot,
                 Method::Visibility,
                 Method::BoundingBox,
+                Method::SetViewport,
             ]
         );
     }

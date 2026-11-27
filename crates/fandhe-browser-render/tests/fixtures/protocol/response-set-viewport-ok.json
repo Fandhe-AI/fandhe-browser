@@ -1,0 +1,11 @@
+{
+  "case": "set-viewport-ok",
+  "direction": "response",
+  "method": "set_viewport",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 90,
+    "result": {}
+  }
+}

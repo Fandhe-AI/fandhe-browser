@@ -84,7 +84,7 @@ servo-host/
 - 要求: `{"v":1,"id":<u64>,"method":"...","params":{...}}`
 - 応答: `{"v":1,"id":...,"result":{...}}` または `{"v":1,"id":...,"error":{"kind":"...","message":"..."}}`
 - 要求の `id` が有効な `RequestId`（0 以上 2^53-1 以下の整数）として取り出せない場合（欠落・負数・文字列・範囲外）と、JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（対応付けできない無関係な `id` の応答は返さない。fixture `request-id-*`・`request-truncated-json`）。`id` が有効なら、`v` 不一致・未知フィールド等も `invalid_request` を同じ `id` で返す
-- `params` を省略した要求は空オブジェクトとして各 `Params` に照合する（必須項目を持つ `load`・`visibility`・`bounding_box` は `invalid_params`、`screenshot`・`shutdown` は許可）
+- `params` を省略した要求は空オブジェクトとして各 `Params` に照合する（必須項目を持つ `load`・`visibility`・`bounding_box`・`set_viewport` は `invalid_params`、`screenshot`・`shutdown` は許可）
 - 応答は `result` か `error` のどちらか一方だけで、反対側のキーは `null` でも持たない
 - 起動直後にホストが `hello` イベントを最初に送る。内容は `host_version`・`servo_version`・`protocol{min,max}`・`capabilities[]`・`limits{...}`。クライアントは `protocol` の互換性を検証し、不一致は接続を閉じて `ProtocolMismatch` 相当のエラーにする。
 
@@ -94,6 +94,7 @@ servo-host/
 | `screenshot` | `full_page` | `format:"png"`, `width`, `height`, `data_base64` |
 | `visibility` | `selector` | `visible`, `reason?` |
 | `bounding_box` | `selector` | `x`, `y`, `width`, `height` |
+| `set_viewport` | `width`, `height` | なし（§2.3。capabilities に載るホストだけ） |
 | `shutdown` | なし | なし |
 | `dom_snapshot`・`act`・`wait` | §14 | §14（操作モード。`--interactive` のホストだけ。TASK-121 で設計を確定し、実装は TASK-122・TASK-126） |
 
@@ -102,8 +103,8 @@ servo-host/
 
 ### 2.3 識別面を変える API は載せない（`SEC-2`）
 
-- `user_agent`・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・画面サイズのパラメータを持たない。
-- ビューポートは v1 では固定値（例 1280×800）とし API 化しない。画面サイズは識別面に当たりうるため、必要になったら [anti-bot-review](./anti-bot-review.md) の判断を経る。
+- `user_agent`・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・画面サイズのパラメータを持たない（例外は次の `set_viewport` の幅・高さだけ）。
+- ビューポートの既定は 1280×800。変えられるのは `set_viewport` の幅・高さだけ（`RENDER-8`・TASK-133・MS-12）で、描画と撮影の大きさにだけ効く。ページから見える `innerWidth`・`innerHeight` は描画と同じ値になる（偽らない。決定記録 [2026-11-25-device-metrics-exception](../decisions/2026-11-25-device-metrics-exception.md)）。倍率・`mobile`・画面サイズ・向き・タッチは受けない。寸法は 1〜16,384、総画素数は 33,554,432 以下で、描画先を作り直す前に両側で検査する（`RENDER-9`）。値は次の `load` から効く。ページがある間は、今と同じ大きさなら通し、違う大きさは何も変えずに `invalid_state` で断る。ページを捨てる要求は無いため、変えられるのは `load` の前・`load` の失敗の後・ホストの起動し直しの後だけ（画面の大きさ `device-width`・`device-height` は WebView の作成時に決まり、Servo 0.8.0 には今のページで揃える公開 API が無いため）。この要求を知らない古いホストは `unsupported` を返す。
 - 起動引数は固定の許可リストのみで、クライアントからの任意引数は渡さない。未実装メソッドは成功を装わず `unsupported` を返す。
 - 上記の「proxy のパラメータを持たない」はプロトコルの `*Params` の話である。起動引数の loopback ポート（§2.6）は OS 隔離の部品として別扱いで、クライアントからは指定できない（#1435）。
 
@@ -151,7 +152,7 @@ servo-host/
   - 版の検査（`RENDER-3`・`SEC-2`・`REPAIR-4`・#1540・#1553）: cli はホストの解決・検証（と `required` の隔離判定）の後、起動前に `--version` を 1 回だけ実行して CLI の版（`CARGO_PKG_VERSION`）と完全一致するか比べる。不一致・起動不能・非 0 終了・時間超過・出力過多・形式違いはすべて起動エラー（fail-closed）で、両方の版と揃え方（`cargo install fandhe-browser-servo-host --version <CLI の版> --locked --force`）を示す。上限は時間 10 s・stdout 256 バイト・版トークン 64 バイト、環境は `env_clear` に引き継ぎ許可リストのみ（`HostProcess` と同じ）。この実行は `HostProcess` と同じ判定・同じ OS サンドボックスで包む（render の `run_host_version`。Linux は bwrap の `--unshare-net` のまま中継・UDS を渡さず、macOS はすべての送信を拒否する Seatbelt、Windows は隔離なし）。プロキシは起動せず、到達できる送信先を持たせない。`required` は隔離できなければホストを実行せず起動エラー、`best-effort` は警告して隔離なしで実行する（cli は `HostProcess` と通知先を共有し、警告は 1 回）。cwd と `HOME` は専用 WorkDir（0700・終了時に削除）で、利用者の cwd は継承しない。`best-effort` でも隔離の probe は起動時に行う（結果はプロセス内でキャッシュ）。`HostProcess` の起動引数は `--stdio` のまま変えない。ホストの出力は文法を通った版だけを表示する。利便のための整合確認で信頼の境界ではない。
   - 版の検査の既知の制約: (1) 検査の後に同じパスを `--stdio` で再び exec するため、検査と実行の間の差し替え（TOCTOU）は防げない（信頼の境界ではない）。(2) 版が一致しないと描画を使わない用途（`launch` 等）も止まり、起動時に最大 10 s の同期待ちがある。(3) 隔離なしの経路と macOS では時間切れのとき直接の子だけを止める（孫が残り得るが、時間上限と fail-closed は保つ）。Linux の bwrap 下では `--die-with-parent` と pid 名前空間で孫まで消える。
   - 版を上げる手順: `servo-host/Cargo.toml` は別 workspace のため `[workspace.package]` の version を継承しない。ルートの version を上げるときは `servo-host/Cargo.toml` の `[package] version` も同じ値に更新する（`Cargo.lock` も追従）。ずれると描画系コマンドと launch が全面的に起動拒否になるため、`make check-publish-ready`（`scripts/check-publish-ready.sh`）が両者の一致を検査する。
-  - タイムアウトは handshake 10 s・load 既定 30 s（上限 60 s）・screenshot 20 s・visibility / bounding_box 5 s・shutdown 猶予 3 s。load はホスト自身の `timeout` 応答が先に届くよう、待ち時間に暫定 2 s を上乗せする。タイムアウト時は kill してホストを破棄する。
+  - タイムアウトは handshake 10 s・load 既定 30 s（上限 60 s）・screenshot 20 s・visibility / bounding_box / set_viewport 5 s・shutdown 猶予 3 s。load はホスト自身の `timeout` 応答が先に届くよう、待ち時間に暫定 2 s を上乗せする。タイムアウト時は kill してホストを破棄する。
 
 ### 2.7 資源制限・クラッシュ・ライフサイクル
 
@@ -556,7 +557,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 | kind | 返すもの | 意味 |
 | ---- | -------- | ---- |
-| `invalid_state` | ホスト | 現在の URL が http / https 以外 |
+| `invalid_state` | ホスト | 現在の URL が http / https 以外（§2.3 の `set_viewport` では、ページがある間に大きさが違う） |
 | `stale` | ホスト | `page` が現在と違う、`snapshot` が最新の取得でない・取得の後に文書が変わった、番号が範囲外、番号の要素が消えた、照合値の不一致、待機中に文書が変わった |
 | `not_actionable` | ホスト | §14.4 |
 | `too_large` | ホスト | §14.3 の上限超過（切り詰めない） |

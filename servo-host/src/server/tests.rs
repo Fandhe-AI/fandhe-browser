@@ -56,6 +56,7 @@ impl Handler for FakeHandler {
                 Method::Screenshot,
                 Method::Visibility,
                 Method::BoundingBox,
+                Method::SetViewport,
                 Method::DomSnapshot,
                 Method::Act,
                 Method::Wait,
@@ -67,6 +68,7 @@ impl Handler for FakeHandler {
                 Method::Screenshot,
                 Method::Visibility,
                 Method::BoundingBox,
+                Method::SetViewport,
                 Method::Shutdown,
             ]
         }
@@ -127,6 +129,9 @@ impl Handler for FakeHandler {
             visible: true,
             reason: None,
         })
+    }
+    fn set_viewport(&mut self, _p: &ViewportParams) -> Result<(), HandlerError> {
+        self.record("set_viewport")
     }
     fn bounding_box(&mut self, _p: &SelectorParams) -> Result<BoundingBoxResult, HandlerError> {
         self.record("bounding_box")?;
@@ -473,6 +478,68 @@ fn identity_surface_params_are_rejected_for_every_method() {
             );
             assert!(calls.is_empty(), "{method}/{key}");
         }
+    }
+}
+
+/// RENDER-8・SEC-2・TASK-133・MS-12: `set_viewport` が受けるのは `width`・`height` だけ。値を変える指定（`mobile`・倍率・
+/// 画面サイズ・向き・タッチ）は値によらず `invalid_params` で、ハンドラへ渡さない。寸法は 1〜16,384、総画素数は
+/// [`MAX_VIEWPORT_PIXELS`] 以下（描画先を作り直す前に断る。RENDER-9）。
+#[test]
+fn render8_set_viewport_accepts_only_width_and_height_in_bounds() {
+    let send = |params: Value| {
+        run(jframe(
+            &json!({"v":1,"id":5,"method":"set_viewport","params":params}),
+        ))
+    };
+    let ok = |w: Value, h: Value| json!({"width": w, "height": h});
+    let mut rejected: Vec<Value> = [
+        ("mobile", json!(false)),
+        ("device_scale_factor", json!(1)),
+        ("screen_width", json!(1280)),
+        (
+            "screen_orientation",
+            json!({"angle": 0, "type": "landscapePrimary"}),
+        ),
+        ("has_touch", json!(false)),
+    ]
+    .into_iter()
+    .map(|(k, v)| {
+        let mut p = ok(json!(1280), json!(720));
+        p[k] = v;
+        p
+    })
+    .collect();
+    rejected.extend(
+        [
+            (0, 720),
+            (1280, 0),
+            (16_385, 1),
+            (1, 16_385),
+            (16_384, 16_384),
+            (16_384, 2_049),
+        ]
+        .map(|(w, h)| ok(json!(w), json!(h))),
+    );
+    rejected.extend([
+        ok(json!(1280.5), json!(720)),
+        ok(json!("1280"), json!(720)),
+        json!({"width": 1280}),
+    ]);
+    for params in rejected {
+        let (r, calls) = send(params.clone());
+        assert_eq!(r.frames[1]["error"]["kind"], "invalid_params", "{params}");
+        assert!(calls.is_empty(), "{params}");
+    }
+    // 上限ちょうど（16,384 × 2,048 = 2^25）と最小、整数表記の小数は通す。
+    assert_eq!(16_384 * 2_048, MAX_VIEWPORT_PIXELS);
+    for params in [
+        ok(json!(16_384), json!(2_048)),
+        ok(json!(1), json!(1)),
+        ok(json!(1280.0), json!(720)),
+    ] {
+        let (r, calls) = send(params.clone());
+        assert_eq!(r.frames[1], json!({"v":1,"id":5,"result":{}}), "{params}");
+        assert_eq!(calls, vec!["set_viewport"], "{params}");
     }
 }
 

@@ -17,7 +17,7 @@ use fandhe_browser_render::codec::{
 };
 use fandhe_browser_render::protocol::{
     BoundingBoxParams, HostErrorKind, ImageFormat, LoadParams, Method, MethodResult, ProtocolError,
-    Request, RequestId, ScreenshotParams, VisibilityParams,
+    Request, RequestId, ScreenshotParams, ViewportParams, VisibilityParams,
 };
 use serde_json::Value;
 
@@ -36,6 +36,7 @@ fn fixture(name: &str) -> (Option<Method>, Vec<u8>, Value) {
         Some("screenshot") => Some(Method::Screenshot),
         Some("visibility") => Some(Method::Visibility),
         Some("bounding_box") => Some(Method::BoundingBox),
+        Some("set_viewport") => Some(Method::SetViewport),
         Some("shutdown") => Some(Method::Shutdown),
         _ => None,
     };
@@ -66,7 +67,7 @@ fn render3_hello_fixtures() {
     assert_eq!(hello.limits.request_frame_bytes, 65536);
     assert_eq!(hello.limits.screenshot_frame_bytes, 25_165_824);
     assert_eq!(hello.limits.max_in_flight, 1);
-    assert_eq!(hello.capabilities.len(), 5);
+    assert_eq!(hello.capabilities.len(), 6);
 
     let (_, unknown, _) = fixture("hello-unknown-field");
     assert!(decode_hello(&unknown).is_ok());
@@ -144,6 +145,14 @@ fn render3_response_fixtures_with_method() {
         (bb.x(), bb.y(), bb.width(), bb.height()),
         (8.5, -2.0, 120.25, 18.0)
     );
+
+    let (m, b, _) = fixture("response-set-viewport-ok");
+    assert!(matches!(
+        decode_response(&b, m.expect("m"))
+            .expect("set_viewport")
+            .outcome,
+        Ok(MethodResult::SetViewport(_))
+    ));
 
     let (m, b, _) = fixture("response-shutdown-ok");
     assert!(matches!(
@@ -295,6 +304,29 @@ fn render3_request_fixtures_encode_and_reject() {
             "{name}"
         );
     }
+    // RENDER-8・TASK-133・MS-12・RENDER-9: 寸法の範囲外と総画素数の超過は送る前に断る（ホスト側でも再検証）。
+    assert_encodes_to(
+        "request-set-viewport-ok",
+        &Request::SetViewport(ViewportParams::new(1280, 720).expect("p")),
+    );
+    for name in [
+        "request-set-viewport-zero",
+        "request-set-viewport-too-many-pixels",
+    ] {
+        let (_, _, m) = fixture(name);
+        let dim = |k: &str| u32::try_from(m["params"][k].as_u64().expect(k)).expect(k);
+        assert_eq!(
+            ViewportParams::new(dim("width"), dim("height")),
+            Err(ProtocolError::InvalidParams(if name.ends_with("pixels") {
+                "viewport has too many pixels"
+            } else {
+                "viewport dimension out of range"
+            })),
+            "{name}"
+        );
+    }
+    assert!(ViewportParams::new(16_384, 2_048).is_ok());
+    assert!(ViewportParams::new(16_384, 2_049).is_err());
     let (_, _, m) = fixture("request-visibility-selector-too-long");
     let selector = m["params"]["selector"].as_str().expect("selector");
     assert!(VisibilityParams::new(selector).is_err());
@@ -326,6 +358,8 @@ const HOST_SIDE_ONLY: &[&str] = &[
     "request-load-user-agent",
     "request-screenshot-full-page-string",
     "request-screenshot-viewport-param",
+    // set_viewport の型は幅・高さしか持たず、倍率を送れない（RENDER-8・TASK-133・MS-12・SEC-2）。
+    "request-set-viewport-device-scale-factor",
     "request-visibility-no-params",
     "request-bounding-box-no-params",
     // クライアントは screenshot の params を常に付けるため no-params は再現できない（ホストは受理）。
@@ -343,6 +377,10 @@ fn render3_every_fixture_is_classified() {
         "request-visibility-ok",
         "request-bounding-box-ok",
         "request-shutdown-ok",
+        "request-set-viewport-ok",
+        "request-set-viewport-zero",
+        "request-set-viewport-too-many-pixels",
+        "response-set-viewport-ok",
         "request-load-file-scheme",
         "request-load-data-scheme",
         "request-load-javascript-scheme",
@@ -411,7 +449,7 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .collect()
     };
     let id = RequestId::new(1).expect("id");
-    let cases: [(Request, &str); 4] = [
+    let cases: [(Request, &str); 5] = [
         (
             Request::Load(LoadParams::new("https://example.com/", Some(1000)).expect("p")),
             "LoadParams",
@@ -427,6 +465,10 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         (
             Request::BoundingBox(BoundingBoxParams::new("a").expect("p")),
             "BoundingBoxParams",
+        ),
+        (
+            Request::SetViewport(ViewportParams::new(800, 600).expect("p")),
+            "SetViewportParams",
         ),
     ];
     let forbidden = [
@@ -451,6 +493,11 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .cloned()
             .collect();
         assert_eq!(keys, props(def), "{def}");
+        if def == "SetViewportParams" {
+            // 例外は幅・高さだけ（RENDER-8・TASK-133・MS-12）。倍率・mobile・画面サイズ・向き・タッチのキーは出さない。
+            assert_eq!(keys, BTreeSet::from(["width".into(), "height".into()]));
+            continue;
+        }
         assert!(forbidden.iter().all(|f| !keys.contains(*f)), "{def}");
     }
     assert!(Request::Shutdown.to_json(id).get("params").is_none());
