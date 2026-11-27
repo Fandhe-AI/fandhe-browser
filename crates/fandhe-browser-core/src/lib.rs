@@ -96,6 +96,7 @@
 //! - [`observability::InMemoryRecorder`]（`REPAIR-9`・`TASK-10.3`・#221。
 //!   テスト・簡易集計用で本番の出力先ではない）
 
+pub mod base64;
 pub mod config;
 pub mod cssom;
 pub mod cssom_profile;

@@ -721,6 +721,10 @@ pub enum RenderError {
     /// 描画ゲート（[`crate::state::AppState`] の描画系の直列化）が使用中で、待たずに断った（#1709・`AISNAP-18`・TASK-129・
     /// MS-11）。ゲートを一度も持っておらず、ホストへ要求を送っていない。期限は呼び出し側が持ち、取り直すかを決める。
     Busy,
+    /// 操作モードで、`sensitive` の操作か伏せる対象への操作があった世代のページは撮影しない（入力した機密の値が
+    /// 画素でページの外へ出るため。`AISNAP-17`・`RENDER-9`・TASK-134・MS-12・#1624）。[`crate::state::AppState::capture_screenshot`] が
+    /// 描画ゲートの予約の中で判定して返し、ホストへ要求を送っていない。新しい navigate で外れる。
+    Redacted,
     /// 上記に分類できない内部エラー。
     ///
     /// `message` はファイルパス等の内部実装詳細を含みうるため、`Display` と `Debug`
@@ -753,6 +757,7 @@ impl std::fmt::Debug for RenderError {
             Self::NotActionable => f.write_str("NotActionable"),
             Self::InvalidParams => f.write_str("InvalidParams"),
             Self::Busy => f.write_str("Busy"),
+            Self::Redacted => f.write_str("Redacted"),
             // 内部詳細（ファイルパス等）を含みうるため、variant 名のみを出力し
             // メッセージ本体は伏せる。詳細取得は `internal_detail()` を使うこと。
             Self::Internal(_) => f.write_str("Internal(..)"),
@@ -802,6 +807,7 @@ impl std::fmt::Display for RenderError {
             Self::NotActionable => write!(f, "target is not actionable"),
             Self::InvalidParams => write!(f, "invalid render request parameters"),
             Self::Busy => write!(f, "render gate is busy"),
+            Self::Redacted => write!(f, "page holds redacted input and cannot be captured"),
             Self::Internal(_) => write!(f, "internal render error"),
         }
     }
