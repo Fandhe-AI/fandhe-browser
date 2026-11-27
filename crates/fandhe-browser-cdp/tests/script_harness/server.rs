@@ -14,6 +14,11 @@ use std::time::Duration;
 
 use fandhe_backend_core::server::Server;
 use fandhe_browser_cdp::{CdpState, endpoints};
+#[cfg(feature = "test-support")]
+use fandhe_browser_core::render::{
+    BoundingBox, ElementRef, ElementVisibility, RenderError, Screenshot, ScreenshotOptions,
+};
+use fandhe_browser_core::render::{DisabledRenderer, Renderer};
 use fandhe_browser_core::{AppState, ScriptContextHandle};
 use fandhe_browser_profile::Profile;
 use serde_json::Value;
@@ -128,7 +133,11 @@ impl Drop for TestServer {
 /// ランタイムで動かす（workspace の tokio は `rt-multi-thread` を持たず、feature 追加は
 /// 依存変更になるため行わない）。スレッドは [`TestServer`] の drop で停止・終了を待つ。
 pub fn start_server() -> TestServer {
-    start_server_with(endpoints, ScriptContextHandle::disabled())
+    start_server_with(
+        endpoints,
+        ScriptContextHandle::disabled(),
+        Arc::new(DisabledRenderer::new()),
+    )
 }
 
 /// [`start_server`] のループバック許可版（`Page.navigate` が `127.0.0.1` の fixture へ届く。
@@ -139,6 +148,7 @@ pub fn start_server_allowing_loopback() -> TestServer {
     start_server_with(
         fandhe_browser_cdp::test_support::endpoints_allowing_loopback,
         ScriptContextHandle::disabled(),
+        Arc::new(DisabledRenderer::new()),
     )
 }
 
@@ -146,13 +156,40 @@ pub fn start_server_allowing_loopback() -> TestServer {
 /// ゲート）を渡す版。cli 本番が `AppState` へ配線するのと同じ入口で、実 Playwright の
 /// セレクタ段階（utility world への注入スクリプト評価）を通すために使う
 /// （TASK-44.9・#1220・`CDP-2`）。本番の `endpoints()` は内部アドレスを拒否する。
+/// 描画層は [`ViewportOnlyRenderer`]（既定のビューポートの `newPage` を通すため。#1623・`RENDER-8`）。
 #[cfg(feature = "test-support")]
 #[allow(dead_code)] // 取り込むテストバイナリごとに使う項目が異なる（未使用は当該バイナリのみ）
 pub fn start_server_allowing_loopback_with_scripts(scripts: ScriptContextHandle) -> TestServer {
     start_server_with(
         fandhe_browser_cdp::test_support::endpoints_allowing_loopback,
         scripts,
+        Arc::new(ViewportOnlyRenderer),
     )
+}
+
+/// 大きさの指定（`set_viewport`）だけを受け、描画は [`DisabledRenderer`] と同じく無効のままの描画層。
+/// Playwright の `newPage` が既定のビューポートで送る `Emulation.setDeviceMetricsOverride` は描画層が無いと
+/// `-32601` になるため、Servo ホスト無しの接続試験でそこを通す（#1623・TASK-133・`RENDER-8`）。
+#[cfg(feature = "test-support")]
+struct ViewportOnlyRenderer;
+
+#[cfg(feature = "test-support")]
+impl Renderer for ViewportOnlyRenderer {
+    fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+        DisabledRenderer.capture_screenshot(o)
+    }
+    fn element_visibility(&self, e: &ElementRef) -> Result<ElementVisibility, RenderError> {
+        DisabledRenderer.element_visibility(e)
+    }
+    fn bounding_box(&self, e: &ElementRef) -> Result<BoundingBox, RenderError> {
+        DisabledRenderer.bounding_box(e)
+    }
+    fn set_viewport(&self, _width: u32, _height: u32) -> Result<(), RenderError> {
+        Ok(())
+    }
+    fn supports_viewport(&self) -> bool {
+        true
+    }
 }
 
 fn start_server_with(
@@ -160,10 +197,11 @@ fn start_server_with(
         &Arc<CdpState>,
     ) -> Result<fandhe_browser_cdp::CdpEndpoints, fandhe_browser_cdp::WsConfigError>,
     scripts: ScriptContextHandle,
+    renderer: Arc<dyn Renderer>,
 ) -> TestServer {
     let dir = TempDir::new();
     let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
-    let app = Arc::new(AppState::with_disabled_renderer(profile).with_script_contexts(scripts));
+    let app = Arc::new(AppState::new(profile, renderer).with_script_contexts(scripts));
     let st = Arc::new(CdpState::new(app));
     let state = Arc::clone(&st);
     let stop = Arc::new(StopSignal::default());

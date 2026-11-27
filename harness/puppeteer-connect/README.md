@@ -49,6 +49,8 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 
 測定条件（#1334・#1623）: `stages.mjs` は `puppeteer.connect` に `defaultViewport` を渡さない（既定の 800x600）。
 `newPage` が送る `Emulation.setDeviceMetricsOverride`・`setTouchEmulationEnabled` は既定の値だけ受理される（`RENDER-8`・`SEC-2`）。
+受理は描画層（Servo ホスト）があるときだけで、無ければ `-32601` で `newPage` が止まる。実測のサーバー（`fandhe-browser launch`）には
+`FANDHE_BROWSER_RENDER_HOST` でホストを渡す（本体の隣に `fandhe-browser-servo-host` があれば不要）。
 実機の測定は `puppeteer-core` の一時導入による手動実行（自己テストは偽 `connect` に `defaultViewport` が渡らないことを検査する）。
 結果は `docs/design/puppeteer-compat.md` に記す。
 
