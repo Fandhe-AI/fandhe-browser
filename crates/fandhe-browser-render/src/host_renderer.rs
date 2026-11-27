@@ -409,8 +409,9 @@ impl Renderer for HostRenderer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.interactive_loaded = false;
-        // 同期に止める（猶予を待たずに落とし、待つのは後始末の時間だけ。CDP の navigate の開始もそれだけ待つ。利用者の
-        // 判断で同期の停止を受け入れ。止める要求の前に落ちていたらブレーカーに数える）。
+        // 同期に止める（猶予を待たずに落とし、待つのは後始末の時間だけ。止める要求の前に落ちていたらブレーカーに数える）。
+        // 呼び出し元の core の描画ゲートは、ゲートを持ったまま呼ぶ（次のホストの起動は回収の後）。CDP の navigate から
+        // 届いた停止は、ゲートが別のスレッドで行い、CDP のハンドラを待たせない（#1649）。
         inner.interactive.stop();
     }
 
