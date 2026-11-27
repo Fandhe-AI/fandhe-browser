@@ -104,7 +104,7 @@ servo-host/
 ### 2.3 識別面を変える API は載せない（`SEC-2`）
 
 - `user_agent`・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・画面サイズのパラメータを持たない（例外は次の `set_viewport` の幅・高さだけ）。
-- ビューポートの既定は 1280×800。変えられるのは `set_viewport` の幅・高さだけ（`RENDER-8`・TASK-133）で、描画と撮影の大きさにだけ効く。ページから見える `innerWidth`・`innerHeight` は描画と同じ値になる（偽らない。決定記録 [2026-11-25-device-metrics-exception](../decisions/2026-11-25-device-metrics-exception.md)）。倍率・`mobile`・画面サイズ・向き・タッチは受けない。寸法は 1〜16,384、総画素数は 33,554,432 以下で、描画先を作り直す前に両側で検査する（`RENDER-9`）。ページが無い間に受けた値は次の `load` から効く。この要求を知らない古いホストは `unsupported` を返す。
+- ビューポートの既定は 1280×800。変えられるのは `set_viewport` の幅・高さだけ（`RENDER-8`・TASK-133・MS-12）で、描画と撮影の大きさにだけ効く。ページから見える `innerWidth`・`innerHeight` は描画と同じ値になる（偽らない。決定記録 [2026-11-25-device-metrics-exception](../decisions/2026-11-25-device-metrics-exception.md)）。倍率・`mobile`・画面サイズ・向き・タッチは受けない。寸法は 1〜16,384、総画素数は 33,554,432 以下で、描画先を作り直す前に両側で検査する（`RENDER-9`）。値は次の `load` から効く。ページがある間は、今と同じ大きさなら通し、違う大きさは何も変えずに `invalid_state` で断る。ページを捨てる要求は無いため、変えられるのは `load` の前・`load` の失敗の後・ホストの起動し直しの後だけ（画面の大きさ `device-width`・`device-height` は WebView の作成時に決まり、Servo 0.8.0 には今のページで揃える公開 API が無いため）。この要求を知らない古いホストは `unsupported` を返す。
 - 起動引数は固定の許可リストのみで、クライアントからの任意引数は渡さない。未実装メソッドは成功を装わず `unsupported` を返す。
 - 上記の「proxy のパラメータを持たない」はプロトコルの `*Params` の話である。起動引数の loopback ポート（§2.6）は OS 隔離の部品として別扱いで、クライアントからは指定できない（#1435）。
 
@@ -557,7 +557,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 
 | kind | 返すもの | 意味 |
 | ---- | -------- | ---- |
-| `invalid_state` | ホスト | 現在の URL が http / https 以外 |
+| `invalid_state` | ホスト | 現在の URL が http / https 以外（§2.3 の `set_viewport` では、ページがある間に大きさが違う） |
 | `stale` | ホスト | `page` が現在と違う、`snapshot` が最新の取得でない・取得の後に文書が変わった、番号が範囲外、番号の要素が消えた、照合値の不一致、待機中に文書が変わった |
 | `not_actionable` | ホスト | §14.4 |
 | `too_large` | ホスト | §14.3 の上限超過（切り詰めない） |

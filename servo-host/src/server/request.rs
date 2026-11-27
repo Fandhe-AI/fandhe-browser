@@ -26,12 +26,12 @@ pub(crate) struct LoadParams {
     pub timeout: Duration,
 }
 
-/// `screenshot` のパラメータ。大きさは持たない（`set_viewport` で決めた描画の大きさで撮る。`RENDER-8`）。
+/// `screenshot` のパラメータ。大きさは持たない（`set_viewport` で決めた描画の大きさで撮る。`RENDER-8`・TASK-133・MS-12）。
 pub(crate) struct ScreenshotParams {
     pub full_page: bool,
 }
 
-/// `set_viewport` のパラメータ（検証済み。`RENDER-8`・TASK-133）。
+/// `set_viewport` のパラメータ（検証済み。`RENDER-8`・TASK-133・MS-12）。
 pub(crate) struct ViewportParams {
     pub width: u32,
     pub height: u32,
@@ -213,7 +213,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
 }
 
 /// `set_viewport` の params。キーは `width`・`height` だけで、倍率・`mobile`・画面サイズ・向き・タッチは
-/// 受けない（値を変える指定を断る。`RENDER-8`・`SEC-2`）。幅・高さは 1 以上 16,384 以下、総画素数は
+/// 受けない（値を変える指定を断る。`RENDER-8`・TASK-133・MS-12・`SEC-2`）。幅・高さは 1 以上 16,384 以下、総画素数は
 /// [`MAX_VIEWPORT_PIXELS`] 以下（描画先を作り直す前の検査。`RENDER-9`）。
 fn parse_viewport(p: &Map<String, Value>) -> Option<ViewportParams> {
     if !has_only_keys(p, &["width", "height"]) {

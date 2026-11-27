@@ -42,7 +42,7 @@ pub(crate) const MAX_RESPONSE_FRAME_BYTES: usize = 1_048_576;
 pub(crate) const MAX_HELLO_FRAME_BYTES: usize = 16_384;
 /// `screenshot` 応答フレームの上限。
 pub(crate) const MAX_SCREENSHOT_FRAME_BYTES: usize = 25_165_824;
-/// `set_viewport` の総画素数の上限（2^25。RGBA で 128 MiB。`RENDER-8`・`RENDER-9`）。幅・高さの上限
+/// `set_viewport` の総画素数の上限（2^25。RGBA で 128 MiB。`RENDER-8`・TASK-133・MS-12・`RENDER-9`）。幅・高さの上限
 /// （[`crate::screenshot::MAX_DIMENSION`]）と合わせて、描画先を作り直す前に検査する。本体（render の
 /// `protocol::ViewportParams`）も同じ値で送る前に検査する。
 pub(crate) const MAX_VIEWPORT_PIXELS: u64 = 33_554_432;
@@ -98,7 +98,7 @@ pub(crate) enum Method {
     Screenshot,
     Visibility,
     BoundingBox,
-    /// 描画と撮影の大きさ（幅・高さだけ。`RENDER-8`・TASK-133）。
+    /// 描画と撮影の大きさ（幅・高さだけ。`RENDER-8`・TASK-133・MS-12）。
     SetViewport,
     /// 操作モードだけ（`--interactive`。設計 §14.3）。
     DomSnapshot,
@@ -280,7 +280,7 @@ pub(crate) trait Handler {
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError>;
     fn visibility(&mut self, p: &SelectorParams) -> Result<VisibilityResult, HandlerError>;
     fn bounding_box(&mut self, p: &SelectorParams) -> Result<BoundingBoxResult, HandlerError>;
-    /// 描画と撮影の大きさを変える（`RENDER-8`・TASK-133）。params は検証済み。既定は `unsupported`。
+    /// 描画と撮影の大きさを変える（`RENDER-8`・TASK-133・MS-12）。params は検証済み。既定は `unsupported`。
     fn set_viewport(&mut self, _p: &ViewportParams) -> Result<(), HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }

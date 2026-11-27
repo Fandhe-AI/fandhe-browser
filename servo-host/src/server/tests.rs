@@ -481,7 +481,7 @@ fn identity_surface_params_are_rejected_for_every_method() {
     }
 }
 
-/// RENDER-8・SEC-2・TASK-133: `set_viewport` が受けるのは `width`・`height` だけ。値を変える指定（`mobile`・倍率・
+/// RENDER-8・SEC-2・TASK-133・MS-12: `set_viewport` が受けるのは `width`・`height` だけ。値を変える指定（`mobile`・倍率・
 /// 画面サイズ・向き・タッチ）は値によらず `invalid_params` で、ハンドラへ渡さない。寸法は 1〜16,384、総画素数は
 /// [`MAX_VIEWPORT_PIXELS`] 以下（描画先を作り直す前に断る。RENDER-9）。
 #[test]

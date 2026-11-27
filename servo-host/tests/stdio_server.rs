@@ -437,14 +437,17 @@ fn screenshot_returns_decodable_png_after_load() {
 }
 
 /// 画面いっぱいの要素（`100vw`・`100vh`）だけのページ。描画の大きさがレイアウトに効くかを見る。
+/// `#dev` は画面の大きさ（`device-width`・`device-height`）が 800x600 のときだけ幅 800。
 const FULL_BODY: &str = "<html><head><title>full</title></head><body style=\"margin:0\">\
 <div id=\"full\" style=\"position:fixed;left:0;top:0;width:100vw;height:100vh;background:#0f0\"></div>\
 <style>#dev{position:fixed;width:1px;height:1px}@media (device-width:800px) and (device-height:600px){#dev{width:800px}}</style>\
 <div id=\"dev\"></div><script>var innerWidth = innerWidth, innerHeight = innerHeight;</script></body></html>";
 
-/// RENDER-8・TASK-133: `set_viewport` は描画・撮影・レイアウトの大きさを変える。ページが無い間に受けた値は
-/// 次の `load` から効き、ページがあればその場で効き、後の `load` にも残る。倍率などの指定は断り、値を変えない。
-/// ページが `innerWidth` を代入で置き換えても待ちは終わり、`load` の時の画面の大きさ（`device-width`）も揃う。
+/// RENDER-8・TASK-133・MS-12: `set_viewport` は描画・撮影・レイアウトの大きさを決める。ページが無い間に受けた値は
+/// 次の `load` から効き、後の `load` にも残る。`load` の時の画面の大きさ（`device-width`）も揃う。ページがある間は
+/// 同じ大きさなら通し、違う大きさは `invalid_state` で断って何も変えない（画面の大きさを今のページで揃えられず、
+/// ページから見える値が描画と食い違うため。`SEC-2`）。倍率などの指定は断る。ページが `innerWidth` を代入で
+/// 置き換えても影響しない。
 #[test]
 fn render8_set_viewport_resizes_rendering_and_layout() {
     use serde_json::{Value, json};
@@ -488,11 +491,18 @@ fn render8_set_viewport_resizes_rendering_and_layout() {
     let r = rpc.call("bounding_box", json!({"selector": "#dev"}));
     assert_eq!(r["result"]["width"], json!(800.0), "{r}");
 
+    // 違う大きさは断り、描画・レイアウト・画面の大きさのどれも変えない。
     assert_eq!(
-        rpc.call("set_viewport", json!({"width": 1024, "height": 300}))["result"],
+        rpc.call("set_viewport", json!({"width": 1024, "height": 300}))["error"]["kind"],
+        "invalid_state"
+    );
+    rpc.check(800, 600);
+    let r = rpc.call("bounding_box", json!({"selector": "#dev"}));
+    assert_eq!(r["result"]["width"], json!(800.0), "{r}");
+    assert_eq!(
+        rpc.call("set_viewport", json!({"width": 800, "height": 600}))["result"],
         json!({})
     );
-    rpc.check(1024, 300);
 
     let bad = json!({"width": 640, "height": 480, "device_scale_factor": 1});
     assert_eq!(
@@ -500,7 +510,7 @@ fn render8_set_viewport_resizes_rendering_and_layout() {
         "invalid_params"
     );
     assert!(rpc.call("load", load)["result"].is_object());
-    rpc.check(1024, 300);
+    rpc.check(800, 600);
 
     assert_eq!(rpc.call("shutdown", json!({}))["result"], json!({}));
     let (code, _, stderr) = rpc.0.finish();

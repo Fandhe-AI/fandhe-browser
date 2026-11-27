@@ -11,7 +11,7 @@
 //!   fail-closed で行う。未知フィールドは無視する（REPAIR-4）
 //! - UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy 等の識別面を変えるパラメータの型は置かない
 //!   （SEC-2。`docs/design/anti-bot-review.md`）。例外は [`ViewportParams`] の幅・高さだけで、描画と撮影の
-//!   大きさにだけ効く（倍率・mobile・画面サイズ・向き・タッチは持たない。RENDER-8・TASK-133）
+//!   大きさにだけ効く（倍率・mobile・画面サイズ・向き・タッチは持たない。RENDER-8・TASK-133・MS-12）
 //!
 //! serde（derive）はルート Cargo.toml の配置方針で core 限定のため使わず、`Value` から
 //! 手作業で解釈する。フレームの読み書きは [`crate::codec`] が担当する。
@@ -47,7 +47,7 @@ const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_BYTES: usize = 64;
 const MAX_REASON_BYTES: usize = 64;
 const MAX_IMAGE_DIM: u64 = 16384;
-/// `set_viewport` の総画素数の上限（2^25。ホストの `MAX_VIEWPORT_PIXELS` と同じ値。RENDER-8・RENDER-9）。
+/// `set_viewport` の総画素数の上限（2^25。ホストの `MAX_VIEWPORT_PIXELS` と同じ値。RENDER-8・TASK-133・MS-12・RENDER-9）。
 pub const MAX_VIEWPORT_PIXELS: u64 = 33_554_432;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 25_165_824;
 
@@ -142,7 +142,7 @@ pub enum Method {
     Visibility,
     /// 要素の bounding box。
     BoundingBox,
-    /// 描画と撮影の大きさ（RENDER-8・TASK-133）。
+    /// 描画と撮影の大きさ（RENDER-8・TASK-133・MS-12）。
     SetViewport,
     /// 主フレームの DOM の取得（操作モード。RENDER-11・TASK-123）。
     DomSnapshot,
@@ -266,7 +266,7 @@ fn validate_url(url: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// `screenshot` のパラメータ。大きさは持たない（[`ViewportParams`] で決めた描画の大きさで撮る。RENDER-8）。
+/// `screenshot` のパラメータ。大きさは持たない（[`ViewportParams`] で決めた描画の大きさで撮る。RENDER-8・TASK-133・MS-12）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ScreenshotParams {
@@ -285,7 +285,7 @@ impl ScreenshotParams {
     }
 }
 
-/// `set_viewport` のパラメータ（幅・高さだけ。RENDER-8・TASK-133）。送る前に寸法（1..=16,384）と
+/// `set_viewport` のパラメータ（幅・高さだけ。RENDER-8・TASK-133・MS-12）。送る前に寸法（1..=16,384）と
 /// 総画素数（[`MAX_VIEWPORT_PIXELS`] 以下）を検証する（ホスト側でも再検証）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

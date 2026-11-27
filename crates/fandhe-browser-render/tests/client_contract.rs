@@ -304,7 +304,7 @@ fn render3_request_fixtures_encode_and_reject() {
             "{name}"
         );
     }
-    // RENDER-8・RENDER-9: 寸法の範囲外と総画素数の超過は送る前に断る（ホスト側でも再検証）。
+    // RENDER-8・TASK-133・MS-12・RENDER-9: 寸法の範囲外と総画素数の超過は送る前に断る（ホスト側でも再検証）。
     assert_encodes_to(
         "request-set-viewport-ok",
         &Request::SetViewport(ViewportParams::new(1280, 720).expect("p")),
@@ -358,7 +358,7 @@ const HOST_SIDE_ONLY: &[&str] = &[
     "request-load-user-agent",
     "request-screenshot-full-page-string",
     "request-screenshot-viewport-param",
-    // set_viewport の型は幅・高さしか持たず、倍率を送れない（RENDER-8・SEC-2）。
+    // set_viewport の型は幅・高さしか持たず、倍率を送れない（RENDER-8・TASK-133・MS-12・SEC-2）。
     "request-set-viewport-device-scale-factor",
     "request-visibility-no-params",
     "request-bounding-box-no-params",
@@ -494,7 +494,7 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .collect();
         assert_eq!(keys, props(def), "{def}");
         if def == "SetViewportParams" {
-            // 例外は幅・高さだけ（RENDER-8）。倍率・mobile・画面サイズ・向き・タッチのキーは出さない。
+            // 例外は幅・高さだけ（RENDER-8・TASK-133・MS-12）。倍率・mobile・画面サイズ・向き・タッチのキーは出さない。
             assert_eq!(keys, BTreeSet::from(["width".into(), "height".into()]));
             continue;
         }

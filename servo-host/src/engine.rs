@@ -15,7 +15,7 @@
 //!   argv からは `args` が検証した loopback ポートだけが [`LoopbackProxy`] として proxy pref に入る。
 //!   環境変数・ファイルから Servo の設定へ流す経路は持たない（SEC-2・RENDER-3・#1435）。
 //!   ビューポートの既定は定数 [`VIEWPORT`]。変えられるのはプロトコルの `set_viewport`（幅・高さだけ。
-//!   `RENDER-8`・`page::ServoHandler`）だけで、引数・環境変数からは変えない。起動時に、全ページの文書の最初に走らせる固定の定義
+//!   `RENDER-8`・TASK-133・MS-12・`page::ServoHandler`）だけで、引数・環境変数からは変えない。起動時に、全ページの文書の最初に走らせる固定の定義
 //!   （[`NAVIGATOR_WEBDRIVER_SCRIPT`]。SEC-5・TASK-119）を登録する
 //! - 標準出力へは書かない（将来 stdout はフレーム専用になる。設計 §2.1）。
 

@@ -265,32 +265,6 @@ impl CurrentPage {
         }
     }
 
-    /// 描画の大きさを変え、レイアウトの大きさがその値になるまで `deadline` まで待つ（`RENDER-8`。直後の撮影が前の
-    /// 大きさの描画を写さないように。`WebView::resize` は描画先を共有する全 WebView に効く）。`innerWidth` はページが
-    /// 代入で置き換えられるため、待ちの条件にはメディアクエリを使う。期限切れ・失敗でも大きさは変わったまま残る。
-    /// 画面の大きさ（`device-width`）は作成時の値のままで、次の `load` で揃う（[`navigate`]）。
-    fn resize(
-        &self,
-        engine: &Engine,
-        size: (u32, u32),
-        deadline: Instant,
-    ) -> Result<(), PageError> {
-        self.webview.resize(size.into());
-        let script = format!(
-            "matchMedia('(width: {}px) and (height: {}px)').matches",
-            size.0, size.1
-        );
-        while !matches!(
-            self.evaluate(engine, script.clone(), deadline)?,
-            JSValue::Boolean(true)
-        ) {
-            if Instant::now() >= deadline {
-                return Err(PageError::Timeout);
-            }
-        }
-        Ok(())
-    }
-
     /// 読み取り専用スクリプトを `deadline` まで待って評価する（`evaluate_javascript`。TASK-38.4）。
     ///
     /// エラー詳細（メッセージ・スタック）はセレクタ等を含みうるため捨てる。呼び出しごとに新しい
@@ -418,7 +392,7 @@ pub(crate) struct ServoHandler {
     snapshot_seq: u64,
     /// 最新の `dom_snapshot` の対応（番号 → 要素 ID）。文書が変わる `load` で捨てる。
     snapshot: Option<Snapshot>,
-    /// 描画と撮影の大きさ（`set_viewport`。既定は [`VIEWPORT`]）。次の `load` からも使う（`RENDER-8`）。
+    /// 描画と撮影の大きさ（`set_viewport`。既定は [`VIEWPORT`]）。次の `load` からも使う（`RENDER-8`・TASK-133・MS-12）。
     viewport: (u32, u32),
 }
 
@@ -627,17 +601,18 @@ impl Handler for ServoHandler {
         })
     }
 
-    /// 描画と撮影の大きさを変える（`RENDER-8`・TASK-133）。ページが無ければ覚えて次の `load` で効かせる。
-    /// 待ちが期限（[`layout::QUERY_TIMEOUT`]）を過ぎたら `timeout`。大きさはページ発の値として偽らず、そのまま
-    /// `innerWidth`・`innerHeight` に出る（決定記録 2026-11-25-device-metrics-exception）。
+    /// 描画と撮影の大きさを決める（`RENDER-8`・TASK-133・MS-12）。値は覚えて次の `load` から効かせる。
+    /// ページがある間は、今と同じ大きさなら何もせず通し、違えば何も変えずに `invalid_state` で断る。
+    /// 画面の大きさ（CSS の `device-width`・`device-height`）は WebView を作った時に決まり、Servo 0.8.0 には
+    /// 作った後に揃える公開 API が無いため、今のページを描き直すと `innerWidth` と食い違う（ページから見える値を
+    /// 実描画と一致させる条件を破る。決定記録 2026-11-25-device-metrics-exception・`SEC-2`）。
     fn set_viewport(&mut self, p: &ViewportParams) -> Result<(), HandlerError> {
-        self.viewport = (p.width, p.height);
-        let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
-            return Ok(());
-        };
-        let deadline = Instant::now() + layout::QUERY_TIMEOUT;
-        page.resize(engine, self.viewport, deadline)
-            .map_err(|e| HandlerError(e.kind()))
+        let size = (p.width, p.height);
+        if self.page.is_some() && size != self.viewport {
+            return Err(HandlerError(ErrorKind::InvalidState));
+        }
+        self.viewport = size;
+        Ok(())
     }
 
     fn discard_snapshot(&mut self) {
