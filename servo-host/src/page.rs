@@ -1250,6 +1250,15 @@ mod tests {
         assert_eq!(run(&[r(Loading, true)]).0, Err(PageError::WebdriverUnset));
         assert_eq!(run(&[r(Gone, false)]).0, Err(PageError::DocumentGone));
         assert_eq!(run(&[r(Script, false)]).0, Err(PageError::Script));
+        // 評価のエラーは文書番号が進んでも取り直さない（期限内・URL は有効で、2 周目なら通る筋書きでも 1 回で返す）。
+        assert_eq!(
+            run(&[r(Gone, true), r(Pass, false)]),
+            (Err(PageError::DocumentGone), 1)
+        );
+        assert_eq!(
+            run(&[r(Script, true), r(Pass, false)]),
+            (Err(PageError::Script), 1)
+        );
         assert_eq!(run(&[r(Crash, false)]).0, Err(PageError::Crashed));
         assert_eq!(run(&[r(Late, false)]).0, Err(PageError::Timeout));
         assert_eq!(
