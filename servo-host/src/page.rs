@@ -590,6 +590,14 @@ impl Handler for ServoHandler {
         self.snapshot = None;
     }
 
+    /// 要求を待つ間もイベントループを回し、ページから始まる遷移・取得を進める（#1708。`AISNAP-18` の前提）。
+    /// 文書が変われば文書番号が進み、次の取得・操作がそれを見る（`dom_snapshot`・`act` の照合はそのまま）。
+    fn idle(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.servo().spin_event_loop();
+        }
+    }
+
     /// 主フレームの DOM を番号つきの HTML で返す（`RENDER-11`・TASK-122。設計 §14.3）。
     ///
     /// `page` は照合しない（いまの文書を返す。§14.2）。現在の URL が http / https でなければ

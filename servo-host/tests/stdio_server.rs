@@ -4,7 +4,7 @@
 //! フレーム（u32 LE 長さ接頭辞 + UTF-8 JSON）を対話的に読み書きし、hello・`load`（ループバック
 //! HTTP サーバー相手。外部ネットワークへ出ない）・`screenshot`（PNG の復号と上下の色。#232）・
 //! 未実装メソッドの `unsupported`・`shutdown`・プロトコル違反時の終了コード・stdout の純粋性・
-//! ログの秘匿・IntersectionObserver の公開とコールバック（#1294・#1297）・ページから始まる遷移の scheme 制限（`RENDER-10`・#1581）・`navigator.webdriver` の定義（`SEC-5`・TASK-119）を確かめる。このテストバイナリ自体は Servo をリンクしない（`image` は PNG の復号のみ）。
+//! ログの秘匿・IntersectionObserver の公開とコールバック（#1294・#1297）・ページから始まる遷移の scheme 制限（`RENDER-10`・#1581）・`navigator.webdriver` の定義（`SEC-5`・TASK-119）・要求を待つ間のページの進み（#1708）を確かめる。このテストバイナリ自体は Servo をリンクしない（`image` は PNG の復号のみ）。
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -3268,4 +3268,81 @@ fn page_alert_does_not_block_load_or_pollute_stdout() {
     assert_eq!(rest, 0, "stdout must contain frames only");
     assert!(!stderr.contains("ALERT_MARKER_1597"), "{stderr}");
     assert!(!stderr.contains("SECOND_ALERT_1597"), "{stderr}");
+}
+
+/// `probe` に `paths` の要求がすべて届くまで、ホストへ要求を送らずに待つ（期限 10 秒）。届いた要求には空の HTML を
+/// 返す。期限までに揃わなければ、届いた経路を添えて失敗させる。
+fn wait_for_requests(probe: &TcpListener, paths: &[&str]) {
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while !paths.iter().all(|p| seen.iter().any(|s: &String| s == p)) {
+        assert!(
+            Instant::now() < until,
+            "requests did not arrive while the host waited: want {paths:?}, got {seen:?}"
+        );
+        let Ok((mut conn, _)) = probe.accept() else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let _ = conn.set_nonblocking(false);
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 4096];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        if let Some(path) = req.split(' ').nth(1) {
+            seen.push(path.to_owned());
+        }
+        let _ = conn.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    }
+}
+
+/// #1708・`AISNAP-18`・TASK-129（#1652 の前提 2）: ホストは次の要求を待つ間もイベントループを回す。クリックの
+/// 1 秒後にページが始める fetch・XHR と遷移の要求が、ホストへ要求を送らない間に届くことを期限つきで待つ
+/// （`act` は遷移の要求を `ACT_SETTLE` しか待たないため、1 秒後の要求は `act` の中では出ない）。
+#[test]
+fn interactive_page_progresses_while_host_waits_for_requests() {
+    let (l, port) = bind_loopback();
+    let (probe, probe_port) = bind_loopback();
+    probe.set_nonblocking(true).expect("nonblocking");
+    let to = format!("http://127.0.0.1:{probe_port}");
+    let button = "style=\"display:block;width:200px;height:30px\"";
+    let html = format!(
+        "<!doctype html>\
+<button id=fx {button} onclick=\"setTimeout(function(){{fetch('{to}/fetch');\
+var x=new XMLHttpRequest();x.open('GET','{to}/xhr');x.send()}},1000)\">fx</button>\
+<button id=nav {button} onclick=\"setTimeout(function(){{location='{to}/nav'}},1000)\">nav</button>"
+    );
+    let mut m = std::collections::HashMap::new();
+    m.insert("/from".to_owned(), ("text/html", html.into_bytes()));
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, mut id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/from"), proxy);
+    let html = snap["html"].as_str().unwrap().to_owned();
+
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "fx"),
+        r#"{"tag":"button","id":"fx"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    id += 1;
+    assert!(r["result"].is_object(), "{r}");
+    wait_for_requests(&probe, &["/fetch", "/xhr"]);
+
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "nav"),
+        r#"{"tag":"button","id":"nav"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    id += 1;
+    assert_eq!(r["result"]["navigated"], false, "{r}");
+    wait_for_requests(&probe, &["/nav"]);
+    finish_host(h, id);
 }

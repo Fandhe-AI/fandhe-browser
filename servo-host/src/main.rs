@@ -150,7 +150,7 @@ fn run_stdio(egress: Egress, interactive: bool) -> ExitCode {
     let mut log = std::io::stderr();
     #[cfg(not(unix))]
     let mut log = std::io::stderr().lock();
-    let outcome = server::serve(std::io::stdin().lock(), frames, &mut handler, &mut log);
+    let outcome = server::serve(std::io::stdin(), frames, &mut handler, &mut log);
     let code = match outcome {
         ServeOutcome::Shutdown | ServeOutcome::InputClosed => 0,
         ServeOutcome::ProtocolViolation(_) => EXIT_PROTOCOL_VIOLATION,
