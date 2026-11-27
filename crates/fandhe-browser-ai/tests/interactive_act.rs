@@ -632,6 +632,37 @@ async fn aisnap17_act_gate_rejects_page_changed_after_check() {
     assert!(host.acts().is_empty());
 }
 
+/// `AISNAP-17`・TASK-128・MS-11・#1672: 世代の照合だけで断る。新しい操作モードの世代を確定し（ホストのページ識別子は
+/// 前と同じ）、そのページ識別子の要求を古い世代で渡すと、モード・識別子は合っていても `Stale` でホストへ送らない。
+#[tokio::test]
+async fn aisnap17_act_gate_rejects_old_generation_of_same_interactive_page() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    navigate(&s).await;
+    let nav = s.app().navigation();
+    let (old, before) = nav.latest_with_generation().unwrap();
+    let page = before.interactive().unwrap().page().clone();
+    navigate(&s).await;
+    let (g, latest) = nav.latest_with_generation().unwrap();
+    assert_ne!(old, g);
+    assert_eq!(latest.interactive().unwrap().page(), &page);
+    let req = ActRequest::new(
+        page,
+        "snap",
+        5,
+        "button",
+        [Some("go"), None, None],
+        ActAction::Click,
+    )
+    .unwrap();
+    assert!(matches!(s.app().act_at(old, &req), Err(RenderError::Stale)));
+    assert!(host.acts().is_empty());
+    // 同じ要求を新しい世代で渡すと送る（断ったのは世代の違いだけ）。
+    assert!(s.app().act_at(g, &req).is_ok());
+    assert_eq!(host.acts().len(), 1);
+}
+
 /// `AISNAP-17`・`AISNAP-20`・TASK-128・MS-11（#1637）: 操作の直前の取り直しは要求の世代に固定する。確かめた後に新しい
 /// ページが確定していたら、そのページを取り直さず、無効にもせずに `Stale`。
 #[tokio::test]
