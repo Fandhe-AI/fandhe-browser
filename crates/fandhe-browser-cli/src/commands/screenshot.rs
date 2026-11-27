@@ -1,6 +1,6 @@
 //! スクリーンショット取得コマンド `screenshot`（TASK-47.5・Issue #286・`CLI-1`・MS-5）。
 //!
-//! `screenshot [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
+//! `screenshot [--full-page] [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
 //! `HostRenderer`）へ URL を 1 回読み込ませ、PNG を `OUTPUT` に書いて 1 行を stdout へ出し終了する
 //! （one-shot）。実行中の `launch` インスタンスや直前の `navigate` で開いたページは参照できない
 //! （navigate.rs と同じ理由。ai に `/ai/navigate` が無く、CDP クライアントには新規依存が要るため）。
@@ -24,9 +24,12 @@
 //!
 //! - 出力形式 `width=<W> height=<H> bytes=<N> url=<final_url>` は暫定。`CLI-3` の確定と合わせて見直す
 //! - `--profile-dir`（TASK-47.6・#287）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
-//! - `--full-page`: v1 の描画ホストが未対応（固定ビューポート 1280x800。`servo-host-design.md` §2.3・
-//!   `SEC-2`）のため、解析時に usage エラーで拒否する。出力は常にビューポートの画像。ホストが対応したら
-//!   `ScreenshotOptions::with_full_page` を配線する（`RENDER-1`・`REPAIR-3`）
+//! - `--full-page`（`RENDER-9`・TASK-134・MS-12・#1624）: 指定したときだけページ全体を撮る。既定はビューポートだけ。
+//!   幅は描画の幅のまま、高さを文書の高さまで伸ばす（横にはみ出した部分は写らない。設計 `servo-host-design.md` §2.3）。
+//!   上限（高さ 16384・総画素数 33,554,432）を超える文書は切り詰めず失敗する。`hello` に `screenshot.full_page` を
+//!   載せない旧ホストではビューポートで代わりに撮らず失敗する。one-shot は常に静的モードのため、出力行に
+//!   モードを載せない（`RENDER-9` のモードの表示は撮影の HTTP の口で扱う）
+//! - 要素の撮影（`RENDER-9`）は未対応（TASK-134 の後続）
 //! - `--timeout` は `load` のみ。スクリーンショット段階・ホスト起動の上限は固定のまま（設定化は未定）。
 //!   `--timeout=<N>` 形式は未対応（`--profile-dir`・`--port` と同じく別引数の値だけ受け付ける）
 //! - 上書きオプション・stdout への出力（`-`）・クリップやスケールの指定は未対応
@@ -70,6 +73,8 @@ pub(crate) struct ScreenshotCommandOptions {
     /// ページ読み込み（`load`）の上限（ミリ秒。`--timeout` の秒数を変換済み）。
     /// `None` はホスト既定（30 秒）。スクリーンショット段階の上限には効かない。
     pub(crate) load_timeout_ms: Option<u32>,
+    /// ページ全体を撮る（`--full-page`。`RENDER-9`）。`false` はビューポートだけ。
+    pub(crate) full_page: bool,
 }
 
 /// `--timeout` のオプション名。
@@ -132,6 +137,7 @@ pub(crate) fn parse_screenshot_args(
     let mut only_positionals = false;
     let mut profile = ProfileSelection::OsDefault;
     let mut load_timeout_ms = None;
+    let mut full_page = false;
     let mut iter = args.as_slice().iter();
     while let Some(arg) = iter.next() {
         if only_positionals || !arg.starts_with('-') {
@@ -146,7 +152,9 @@ pub(crate) fn parse_screenshot_args(
         }
         match arg.as_str() {
             "--" => only_positionals = true,
-            "--full-page" => return Err(UsageError::UnsupportedOption("--full-page")),
+            // 重複指定は他のオプションと揃えて拒否する。
+            "--full-page" if full_page => return Err(UsageError::UnexpectedArgument(arg.clone())),
+            "--full-page" => full_page = true,
             _ => return Err(UsageError::UnknownOption(arg.clone())),
         }
     }
@@ -161,6 +169,7 @@ pub(crate) fn parse_screenshot_args(
         output: PathBuf::from(output),
         profile,
         load_timeout_ms,
+        full_page,
     })
 }
 
@@ -258,6 +267,9 @@ pub(crate) enum ScreenshotError {
     OutputPath(OutputPathError),
     /// 描画の失敗。
     Render(RenderError),
+    /// `--full-page` を、全ページの撮影を `hello` に載せないホスト（旧版）に求めた（`RENDER-9`）。
+    /// ビューポートで代わりに撮らない。
+    FullPageUnsupported,
     /// PNG 以外の形式が返った。
     UnsupportedFormat,
     /// ファイル書き込みの失敗。
@@ -278,6 +290,11 @@ const RENDER_HOST_EXITED_BEFORE_HELLO_MESSAGE: &str = concat!(
     " --locked --force'; if FANDHE_BROWSER_RENDER_HOST is set, point it at the new binary"
 );
 
+/// 旧ホストに `--full-page` を求めたときの表示（`RENDER-9`）。版の不一致は起動前に別の文言で落ちるため、ここに届くのは
+/// 版が同じで全ページの撮影を持たない古いビルドだけ。版は案内せず、ホストの入れ直しを促す。
+const FULL_PAGE_UNSUPPORTED_MESSAGE: &str =
+    "render host does not support full-page screenshots; reinstall or rebuild the render host";
+
 impl fmt::Display for ScreenshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -294,8 +311,13 @@ impl fmt::Display for ScreenshotError {
                 RenderError::HostUnavailable => "render host is unavailable",
                 RenderError::ProtocolMismatch => "render host protocol mismatch",
                 RenderError::PageNotLoaded => "page could not be loaded for rendering",
+                // 全ページの大きさ・PNG の上限超過（`RENDER-9`）。画像は切り詰めない。
+                RenderError::TooLarge => {
+                    "screenshot exceeds the size limit (the image is not truncated)"
+                }
                 _ => "rendering failed",
             }),
+            Self::FullPageUnsupported => f.write_str(FULL_PAGE_UNSUPPORTED_MESSAGE),
             Self::UnsupportedFormat => f.write_str("unsupported screenshot image format"),
             Self::Write(_) => f.write_str("failed to write screenshot file"),
         }
@@ -309,7 +331,10 @@ impl std::error::Error for ScreenshotError {
             Self::OutputPath(e) => Some(e),
             Self::Render(e) => Some(e),
             Self::Write(e) => Some(e),
-            Self::NoDocument | Self::UserinfoNotAllowed | Self::UnsupportedFormat => None,
+            Self::NoDocument
+            | Self::UserinfoNotAllowed
+            | Self::UnsupportedFormat
+            | Self::FullPageUnsupported => None,
         }
     }
 }
@@ -380,8 +405,13 @@ pub(crate) fn capture_with(
         .load(&PageRef::new(options.url.clone()))
         .map_err(ScreenshotError::Render)?;
     let shot = renderer
-        .capture_screenshot(&ScreenshotOptions::new())
-        .map_err(ScreenshotError::Render)?;
+        .capture_screenshot(&ScreenshotOptions::new().with_full_page(options.full_page))
+        .map_err(|e| match e {
+            // 静的モードの撮影で `Unsupported` になるのは、`hello` に全ページを載せないホストへ送らずに断った
+            // ときだけ（render の `MethodUnsupported`）。
+            RenderError::Unsupported if options.full_page => ScreenshotError::FullPageUnsupported,
+            e => ScreenshotError::Render(e),
+        })?;
     match shot.format {
         ImageFormat::Png => {}
         _ => return Err(ScreenshotError::UnsupportedFormat),
@@ -466,14 +496,17 @@ mod tests {
             output: PathBuf::from("out.png"),
             profile: ProfileSelection::OsDefault,
             load_timeout_ms: None,
+            full_page: false,
         }
     }
 
     type LoadFn = fn() -> Result<PageLoad, RenderError>;
+    type ShotFn = fn() -> Result<Screenshot, RenderError>;
 
     /// 呼び出しを記録するモック。
     struct Mock {
         load_result: LoadFn,
+        shot_result: ShotFn,
         loads: Mutex<Vec<String>>,
         full_pages: Mutex<Vec<bool>>,
     }
@@ -485,6 +518,14 @@ mod tests {
         fn with(load_result: LoadFn) -> Self {
             Self {
                 load_result,
+                shot_result: || {
+                    Ok(Screenshot::new(
+                        ImageFormat::Png,
+                        2,
+                        3,
+                        vec![0x89, b'P', b'N', b'G', 1, 2, 3],
+                    ))
+                },
                 loads: Mutex::new(Vec::new()),
                 full_pages: Mutex::new(Vec::new()),
             }
@@ -498,12 +539,7 @@ mod tests {
         }
         fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
             self.full_pages.lock().unwrap().push(o.full_page);
-            Ok(Screenshot::new(
-                ImageFormat::Png,
-                2,
-                3,
-                vec![0x89, b'P', b'N', b'G', 1, 2, 3],
-            ))
+            (self.shot_result)()
         }
         fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
             Err(RenderError::ElementNotFound)
@@ -542,6 +578,7 @@ mod tests {
             output: PathBuf::from("o.png"),
             profile: ProfileSelection::OsDefault,
             load_timeout_ms: None,
+            full_page: false,
         };
         assert_eq!(
             parse_screenshot_args(&args(&["https://a.example/", "o.png"])).unwrap(),
@@ -574,19 +611,28 @@ mod tests {
             parse_screenshot_args(&args(&["--full-page=1", "u", "o"])).unwrap_err(),
             UsageError::UnknownOption("--full-page=1".into())
         );
-        let unsupported = UsageError::UnsupportedOption("--full-page");
+        assert_eq!(
+            parse_screenshot_args(&args(&["--full-page", "u", "--full-page", "o"])).unwrap_err(),
+            UsageError::UnexpectedArgument("--full-page".into())
+        );
+    }
+
+    /// `CLI-1`・`RENDER-9`: `--full-page` はどの位置でも受け、未指定はビューポートだけ。`--` より後ろは位置引数。
+    #[test]
+    fn cli1_screenshot_parse_full_page() {
         for form in [
             ["--full-page", "u", "o"],
             ["u", "--full-page", "o"],
             ["u", "o", "--full-page"],
         ] {
-            assert_eq!(
-                parse_screenshot_args(&args(&form)).unwrap_err(),
-                unsupported
-            );
+            let o = parse_screenshot_args(&args(&form)).expect("ok");
+            assert!(o.full_page, "{form:?}");
+            assert_eq!((o.url.as_str(), o.output.as_path()), ("u", Path::new("o")));
         }
-        // `--` より後ろは位置引数として扱うため拒否されない。
-        assert!(parse_screenshot_args(&args(&["--", "--full-page", "o"])).is_ok());
+        assert!(!parse_screenshot_args(&args(&["u", "o"])).unwrap().full_page);
+        let o = parse_screenshot_args(&args(&["--", "--full-page", "o"])).expect("ok");
+        assert_eq!(o.url, "--full-page");
+        assert!(!o.full_page);
     }
 
     fn timeout_of(v: &[&str]) -> Result<Option<u32>, UsageError> {
@@ -766,6 +812,53 @@ mod tests {
         assert_eq!(shot.data, vec![0x89, b'P', b'N', b'G', 1, 2, 3]);
         assert_eq!(*mock.full_pages.lock().unwrap(), vec![false]);
         assert_eq!(*mock.loads.lock().unwrap(), vec!["https://a.example/"]);
+    }
+
+    /// `CLI-1`・`RENDER-9`: `--full-page` はホストへ `full_page: true` を求める。
+    #[test]
+    fn cli1_screenshot_capture_with_requests_full_page() {
+        let mock = Mock::ok();
+        let o = ScreenshotCommandOptions {
+            full_page: true,
+            ..opts("https://a.example/")
+        };
+        capture_with(&mock, &o).unwrap();
+        assert_eq!(*mock.full_pages.lock().unwrap(), vec![true]);
+    }
+
+    /// `RENDER-9`: 撮影の失敗の表示。旧ホストへの `--full-page` は代わりに撮らず版の案内を出し、
+    /// 上限超過は切り詰めないことを示す。`--full-page` なしの `Unsupported` は従来どおり汎用の文言。
+    #[test]
+    fn render9_screenshot_capture_failures_have_fixed_messages() {
+        let full = ScreenshotCommandOptions {
+            full_page: true,
+            ..opts("https://a.example/")
+        };
+        let viewport = opts("https://a.example/");
+        let unsupported = || Err(RenderError::Unsupported);
+        let too_large = || Err(RenderError::TooLarge);
+        let cases: [(&ScreenshotCommandOptions, ShotFn, &str); 4] = [
+            (&full, unsupported, FULL_PAGE_UNSUPPORTED_MESSAGE),
+            (&viewport, unsupported, "rendering failed"),
+            (
+                &full,
+                too_large,
+                "screenshot exceeds the size limit (the image is not truncated)",
+            ),
+            (
+                &viewport,
+                too_large,
+                "screenshot exceeds the size limit (the image is not truncated)",
+            ),
+        ];
+        for (o, shot, expected) in cases {
+            let mock = Mock {
+                shot_result: shot,
+                ..Mock::ok()
+            };
+            let err = capture_with(&mock, o).unwrap_err();
+            assert_eq!(err.to_string(), expected, "full_page={}", o.full_page);
+        }
     }
 
     /// `CLI-1`: 無効レンダラーは成功を装わず固定文言で失敗する。

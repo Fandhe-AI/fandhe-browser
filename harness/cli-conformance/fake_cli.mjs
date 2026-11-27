@@ -179,9 +179,12 @@ if (cmd === "--help" || cmd === "-h" || cmd === "help") {
   else fail(1, "no element matches the selector");
 } else if (cmd === "screenshot") {
   const pos = [];
+  let fullPage = false;
   for (let i = 1; i < args.length; i++) {
-    if (args[i] === "--full-page") usage("option '--full-page' is not supported yet");
-    else if (args[i] === "--timeout") {
+    if (args[i] === "--full-page") {
+      if (fullPage) usage("unexpected argument '--full-page'");
+      fullPage = true;
+    } else if (args[i] === "--timeout") {
       const v = args[++i];
       if (!/^[0-9]+$/.test(v || "") || Number(v) < 1 || Number(v) > 60) usage("invalid value for option '--timeout'");
     } else if (args[i].startsWith("-")) usage(`unknown option '${args[i]}'`);

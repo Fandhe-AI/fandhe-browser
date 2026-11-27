@@ -835,7 +835,7 @@ if selected CT-QUERY-E3; then
   fi
 fi
 aux_shot_exists
-aux_simple CT-SHOT-E2 2 "*" "=error: option '--full-page' is not supported yet$USAGE_SUFFIX" screenshot --full-page "$FIXTURE_URL" "$(native_path "$BASE/n-full.png")"
+aux_simple CT-SHOT-E2 2 "*" "=error: unexpected argument '--full-page'$USAGE_SUFFIX" screenshot --full-page --full-page "$FIXTURE_URL" "$(native_path "$BASE/n-full.png")"
 aux_simple CT-SHOT-E3 1 "*" "=error: screenshot requires a fetched document (about:blank has no content)" screenshot about:blank "$(native_path "$BASE/n-blank.png")"
 aux_shot_timeout
 aux_simple CT-PROFILE-E1 2 "*" "=error: missing required argument 'PATH'$USAGE_SUFFIX" navigate --profile-dir
