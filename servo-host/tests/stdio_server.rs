@@ -2054,6 +2054,43 @@ fn interactive_dom_snapshot_rejects_oversized_html() {
     assert_eq!(rest, 0);
 }
 
+/// RENDER-11・SEC-5: 取得が成功しなかった後は、前の取得の要素も操作させない。クリックでページを 8 MiB 超に
+/// 増やすと次の取得は too_large（遷移は無く文書番号は同じ）で、前の取得の識別子の `act` は stale。
+#[test]
+fn interactive_failed_snapshot_invalidates_previous_snapshot() {
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "/grow".to_owned(),
+        ("text/html", concat!(
+            "<!doctype html><button id=b style=\"display:block;width:100px;height:30px\" onclick=\"",
+            "var p=document.createElement('p');p.hidden=true;p.textContent='a'.repeat(8*1024*1024+16);",
+            "document.body.appendChild(p)\">grow</button>"
+        ).as_bytes().to_vec()),
+    );
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, id, snap) = interactive_page(&format!("http://127.0.0.1:{port}/grow"), proxy);
+    let b = node_of(snap["html"].as_str().unwrap(), "b");
+    let click = |h: &mut Host, id| {
+        act_req(
+            h,
+            id,
+            &snap,
+            b,
+            r#"{"tag":"button","id":"b"}"#,
+            r#"{"kind":"click"}"#,
+        )
+    };
+    let r = click(&mut h, id);
+    assert_eq!(r["result"]["navigated"], false, "{r}");
+    let r = request(&mut h, id + 1, "dom_snapshot");
+    assert_eq!(r["error"]["kind"], "too_large", "{r}");
+    let r = click(&mut h, id + 2);
+    assert_eq!(r["error"]["kind"], "stale", "{r}");
+    finish_host(h, id + 3);
+}
+
 // ---- navigator.webdriver の定義（SEC-5・TASK-119） ----
 
 /// SEC-5: head 内の最初のインラインスクリプトの時点の検査結果を、`#wd` の `data-wd` に書く。
