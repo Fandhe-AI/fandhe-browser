@@ -7,8 +7,9 @@
 //!
 //! 契約の正本は `docs/design/render-host-protocol.schema.json` と
 //! `crates/fandhe-browser-render/tests/fixtures/protocol/`（本体側とは型を共有しない）。
-//! フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。同時 in-flight は 1 で、要求を 1 件読んで処理し、
-//! 応答を返してから次を読む同期ループ。対応ビヘイビア: `RENDER-3`・`RENDER-4`・`PLUG-1`・`SEC-2`
+//! フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。同時 in-flight は 1 で、要求を 1 件受けて処理し、
+//! 応答を返してから次を受ける同期ループ。フレームの読み取りは専用スレッドが担い（容量 0 のチャネルで 1 件ずつ渡す）、
+//! 要求を待つ間はハンドラの [`Handler::idle`] を回す（ページから始まる遷移・取得を進める。#1708）。対応ビヘイビア: `RENDER-3`・`RENDER-4`・`PLUG-1`・`SEC-2`
 //! （関連 `REPAIR-3`・`REPAIR-4`。設計 `docs/design/servo-host-design.md` §2.1〜§2.5）。
 //!
 //! 操作モードのメソッド（dom_snapshot は TASK-122、act・wait は TASK-126。設計 §14）は、ハンドラの `capabilities` に載るときだけ受け付け、
@@ -21,7 +22,8 @@
 mod request;
 
 use std::io::{ErrorKind as IoErrorKind, Read, Write};
-use std::time::Instant;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -76,6 +78,9 @@ pub(crate) const MAX_EXPECT_VALUE_BYTES: usize = 256;
 pub(crate) const MAX_NODE: u64 = 199_999;
 /// `snapshot` の識別子の上限（バイト）。
 pub(crate) const MAX_SNAPSHOT_ID_BYTES: usize = 64;
+
+/// 要求を待つ間に [`Handler::idle`] を呼ぶ間隔（受信の待ちの上限。#1708）。
+const IDLE_INTERVAL: Duration = Duration::from_millis(10);
 
 /// 同梱する Servo の版。`servo` crate は版の定数を公開しないため手で持ち、
 /// `Cargo.toml` の pin との一致をテストで検証する。
@@ -282,6 +287,9 @@ pub(crate) trait Handler {
     fn wait(&mut self, _p: &WaitParams) -> Result<WaitResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
+    /// 次の要求を待つ間に [`IDLE_INTERVAL`] ごとに呼ばれる（`ServoHandler` はイベントループを 1 回回し、ページから
+    /// 始まる遷移・取得を進める。#1708）。待たずに戻ること。既定は何もしない。
+    fn idle(&mut self) {}
 }
 
 /// 全メソッドを `unsupported` で拒否するスタブ（サーバーループの単体テスト専用）。
@@ -361,6 +369,41 @@ fn read_frame<R: Read>(r: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
         return Err(FrameError::Violation("truncated frame body"));
     }
     Ok(Some(body))
+}
+
+/// 読み取り専用スレッドを起こし、読んだフレームを 1 件ずつ渡す受け口を返す。EOF・違反・読み取りの失敗を渡したら
+/// 終わる。容量 0 のため、先読みは渡す前の 1 件まで（応答の前に次の要求を処理しない）。受け口が捨てられた後は
+/// 次に渡すときに終わり、stdin の読み取りで止まっていればプロセスの終了で消える。
+type FrameResult = Result<Option<Vec<u8>>, FrameError>;
+
+fn spawn_reader<R: Read + Send + 'static>(
+    mut r: R,
+) -> std::io::Result<mpsc::Receiver<FrameResult>> {
+    let (tx, rx) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("frame-reader".into())
+        .spawn(move || {
+            loop {
+                let frame = read_frame(&mut r);
+                let last = !matches!(frame, Ok(Some(_)));
+                if tx.send(frame).is_err() || last {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
+/// 次のフレームを待つ。待つ間は [`Handler::idle`] を回す。
+fn next_frame<H: Handler>(rx: &mpsc::Receiver<FrameResult>, h: &mut H) -> FrameResult {
+    loop {
+        match rx.recv_timeout(IDLE_INTERVAL) {
+            Ok(f) => return f,
+            Err(RecvTimeoutError::Timeout) => h.idle(),
+            // 読み取りスレッドが結果を渡さずに消えた（panic）。
+            Err(RecvTimeoutError::Disconnected) => return Err(FrameError::Io(IoErrorKind::Other)),
+        }
+    }
 }
 
 /// 1 フレームを書いて flush する。上限超過は書く前に `Violation` で返す。
@@ -527,13 +570,13 @@ fn log_line(log: &mut impl Write, line: std::fmt::Arguments<'_>) {
 ///
 /// 戻り値が終了理由。違反時は応答を返さない。`log` へは要求ごとのメソッド名・`id`・結果の
 /// kind・所要時間と終了理由だけを書く（URL・セレクタ・params は出さない）。
-pub(crate) fn serve<R: Read, W: Write, H: Handler>(
-    mut r: R,
+pub(crate) fn serve<R: Read + Send + 'static, W: Write, H: Handler>(
+    r: R,
     mut w: W,
     h: &mut H,
     log: &mut impl Write,
 ) -> ServeOutcome {
-    let outcome = serve_inner(&mut r, &mut w, h, log);
+    let outcome = serve_inner(r, &mut w, h, log);
     match &outcome {
         ServeOutcome::Shutdown => log_line(log, format_args!("host stopping: shutdown requested")),
         ServeOutcome::InputClosed => log_line(log, format_args!("host stopping: input closed")),
@@ -545,8 +588,8 @@ pub(crate) fn serve<R: Read, W: Write, H: Handler>(
     outcome
 }
 
-fn serve_inner<R: Read, W: Write, H: Handler>(
-    r: &mut R,
+fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
+    r: R,
     w: &mut W,
     h: &mut H,
     log: &mut impl Write,
@@ -559,8 +602,12 @@ fn serve_inner<R: Read, W: Write, H: Handler>(
     if let Err(e) = write_frame(w, &hello, MAX_HELLO_FRAME_BYTES) {
         return io_outcome(e);
     }
+    let rx = match spawn_reader(r) {
+        Ok(rx) => rx,
+        Err(e) => return ServeOutcome::Io(e.kind()),
+    };
     loop {
-        let frame = match read_frame(r) {
+        let frame = match next_frame(&rx, h) {
             Ok(Some(f)) => f,
             Ok(None) => return ServeOutcome::InputClosed,
             Err(e) => return io_outcome(e),

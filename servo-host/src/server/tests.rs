@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -21,6 +23,8 @@ struct FakeHandler {
     interactive: bool,
     /// `dom_snapshot` が返す HTML。
     html: String,
+    /// `idle` のたびに、それまでの `load` の回数を送る（待つ間の経路の試験だけが設定する。#1708）。
+    idle_tx: Option<mpsc::Sender<usize>>,
 }
 
 impl FakeHandler {
@@ -33,6 +37,7 @@ impl FakeHandler {
                 error: None,
                 interactive: false,
                 html: "<html data-fandhe-n=\"0\"></html>".to_owned(),
+                idle_tx: None,
             },
             calls,
         )
@@ -89,6 +94,13 @@ impl Handler for FakeHandler {
     }
     fn discard_snapshot(&mut self) {
         self.calls.borrow_mut().push("discard_snapshot");
+    }
+    fn idle(&mut self) {
+        // `calls` には残さない（入力の届く時機で回数が変わり、他の試験の期待値を揺らすため）。
+        if let Some(tx) = &self.idle_tx {
+            let loads = self.calls.borrow().iter().filter(|c| **c == "load").count();
+            let _ = tx.send(loads);
+        }
     }
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         self.record("act")?;
@@ -916,4 +928,93 @@ fn hello_declares_wait_limit_only_with_wait() {
         limit(&[Method::Load, Method::Wait]),
         json!(WAIT_TIMEOUT_MAX_MS)
     );
+}
+
+/// チャネルから届いたバイト列を順に読ませる入力（送り手が捨てられたら EOF）。要求を待つ間の経路の試験用（#1708）。
+struct ChanReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Cursor<Vec<u8>>,
+}
+
+impl std::io::Read for ChanReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.buf.read(out)?;
+            if n > 0 || out.is_empty() {
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(b) => self.buf = Cursor::new(b),
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+/// `idle` が `loads` 回目の `load` の後に呼ばれるまで待つ（期限 10 秒。過ぎたら失敗）。
+fn wait_idle(rx: &mpsc::Receiver<usize>, loads: usize) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(n) if n == loads => return,
+            Ok(_) => {}
+            Err(e) => panic!("idle was not called after {loads} load(s): {e:?}"),
+        }
+    }
+}
+
+/// `AISNAP-18` の前提・`RENDER-3`・#1708: 要求を待つ間は `idle` が呼ばれ、その後に届いた要求は従来どおり処理され、
+/// 入力が閉じれば `InputClosed` で終わる。要求は `idle` が呼ばれたのを見てから送る（固定の待ちに頼らない）。
+#[test]
+fn idle_runs_while_waiting_and_frames_still_flow() {
+    let (mut h, calls) = FakeHandler::new();
+    let (idle_tx, idle_rx) = mpsc::channel();
+    h.idle_tx = Some(idle_tx);
+    let (frame_tx, frame_rx) = mpsc::channel();
+    let feeder = std::thread::spawn(move || {
+        wait_idle(&idle_rx, 0);
+        frame_tx
+            .send(jframe(&load_req("https://example.com/a")))
+            .unwrap();
+        // 応答の後も待つ間は回る。
+        wait_idle(&idle_rx, 1);
+    });
+    let input = ChanReader {
+        rx: frame_rx,
+        buf: Cursor::new(Vec::new()),
+    };
+    let mut out = Vec::new();
+    let mut log = Vec::new();
+    let outcome = serve(input, &mut out, &mut h, &mut log);
+    feeder.join().expect("feeder");
+    assert_eq!(outcome, ServeOutcome::InputClosed);
+    let frames = split_frames(&out);
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(
+        frames[1],
+        json!({"v":1,"id":1,"result":{"final_url":"https://example.com/","status":200}})
+    );
+    assert_eq!(*calls.borrow(), vec!["load"]);
+}
+
+/// `AISNAP-18` の前提・`RENDER-3`・#1708: `next_frame` は待つ間 `idle` を回し、届いたフレームをそのまま返す。
+/// 読み取りスレッドが結果を渡さずに消えた（送り手の破棄）ときは `Io(Other)` を返し、待ち続けない。
+#[test]
+fn next_frame_idles_then_returns_frame_and_reports_reader_loss() {
+    let (mut h, _) = FakeHandler::new();
+    let (idle_tx, idle_rx) = mpsc::channel();
+    h.idle_tx = Some(idle_tx);
+    let (tx, rx) = mpsc::sync_channel::<FrameResult>(0);
+    let feeder = std::thread::spawn(move || {
+        wait_idle(&idle_rx, 0);
+        tx.send(Ok(Some(b"frame".to_vec()))).unwrap();
+        wait_idle(&idle_rx, 0);
+    });
+    assert!(matches!(next_frame(&rx, &mut h), Ok(Some(f)) if f == b"frame"));
+    assert!(matches!(
+        next_frame(&rx, &mut h),
+        Err(FrameError::Io(IoErrorKind::Other))
+    ));
+    feeder.join().expect("feeder");
 }
