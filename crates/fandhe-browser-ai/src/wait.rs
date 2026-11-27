@@ -22,7 +22,7 @@
 //!
 //! - `load_complete` は本文と前提の検査を通っても `invalid_params`（400）で断り、ホストへ `wait` を送らない（ホストも
 //!   `wait` を capabilities に載せない）。クリックの遷移で前の文書の完了と取り違えうるため（Servo は URL の変更を読み込みの
-//!   開始より先に届ける）、遷移の応答を egress の中継で観測する形で戻す（#1653）
+//!   開始より先に届け、取り消し〔`204` 等〕は届けない）、入れないと決めた（#1653。理由と代わりの待ち方は設計 §14.5）
 //! - 照合は一致をすべて集めてから数える。番号付きの一致が見つかった時点で打ち切るのは #1710
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
@@ -318,7 +318,7 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
             request.timeout_ms,
         )
         .map_err(|e| WaitError::from_render(&e))?;
-        // スタブ: `load_complete` はまだ受け付けない（#1653）。ホストへは送らないため、確定結果と描画の取り直しの印
+        // スタブ: `load_complete` は受け付けない（#1653・設計 §14.5）。ホストへは送らないため、確定結果と描画の取り直しの印
         // （`crate::interactive`）はそのまま。
         return Err(WaitError::InvalidParams);
     }

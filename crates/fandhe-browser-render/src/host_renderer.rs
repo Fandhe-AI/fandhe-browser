@@ -503,7 +503,7 @@ impl Renderer for HostRenderer {
 
     /// 待機（TASK-129・`AISNAP-18`・MS-11）。スタブ: 引数を検査して、常に [`RenderError::Unsupported`]（ホストへ送らない）。
     /// main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの完了を遷移先の完了と取り違えるため、
-    /// `hello` の申告だけでは直した版と区別できない。版で区別する仕組みと送信は #1653 で戻す。
+    /// `hello` の申告だけでは直した版と区別できない。版で区別する仕組みと送信は `load_complete` を入れるときに戻す（設計 §14.5）。
     fn wait(&self, request: &WaitRequest) -> Result<WaitOutcome, RenderError> {
         wait_params(request)?;
         Err(RenderError::Unsupported)
