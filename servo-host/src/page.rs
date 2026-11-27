@@ -60,6 +60,9 @@ const POST_LOAD_FRAME_WAIT_MAX: Duration = Duration::from_secs(10);
 /// Servo が組み込みのエラーページに付けるタイトル（ネットワークエラー・証明書エラー）。
 const ERROR_PAGE_TITLES: [&str; 2] = ["Error loading page", "Certificate error"];
 
+/// 操作モードの条件の確認の式（SEC-5・#1609）。`load` の後と `dom_snapshot` で同じ定数を使う。
+const WEBDRIVER_CHECK_SCRIPT: &str = "navigator.webdriver===true";
+
 /// ページ層の失敗。`server::ErrorKind` への対応は [`PageError::kind`] に置く。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -82,6 +85,8 @@ pub(crate) enum PageError {
     DocumentGone,
     /// 操作モードで、主フレームの `navigator.webdriver` が `true` でない（SEC-5。ページを破棄する。#1609）。
     WebdriverUnset,
+    /// 主フレームの URL が http / https でない（`about:blank` へ移った後など。ページは持つ）。
+    InvalidState,
 }
 
 impl PageError {
@@ -93,6 +98,7 @@ impl PageError {
             Self::Engine | Self::Capture | Self::Script => ErrorKind::Internal,
             Self::DocumentGone => ErrorKind::NotLoaded,
             Self::WebdriverUnset => ErrorKind::Unsupported,
+            Self::InvalidState => ErrorKind::InvalidState,
         }
     }
 }
@@ -253,7 +259,7 @@ impl CurrentPage {
     /// 入った時点で走るため、`head` の無い XML の文書には入らない。そうした文書では操作モードを使わせない。
     /// ページが `navigator` の個体を上書きした場合も同じく断る（偽る方向には働かない）。
     fn check_webdriver(&self, engine: &Engine, deadline: Instant) -> Result<(), PageError> {
-        match self.evaluate(engine, "navigator.webdriver===true".to_owned(), deadline)? {
+        match self.evaluate(engine, WEBDRIVER_CHECK_SCRIPT.to_owned(), deadline)? {
             JSValue::Boolean(true) => Ok(()),
             _ => Err(PageError::WebdriverUnset),
         }
@@ -402,6 +408,64 @@ fn snapshot_element<'a>(
         .and_then(|s| s.element_ids.get(node))
 }
 
+/// `dom_snapshot` で評価する式。操作モードの条件の確認（[`WEBDRIVER_CHECK_SCRIPT`]）と直列化を同じ 1 回の評価で
+/// 行う（オーナー判断 2026-11-27・#1724）。答えは、通れば直列化の結果、通らなければ遷移の途中か（真偽値）。
+fn snapshot_script() -> String {
+    format!(
+        "{WEBDRIVER_CHECK_SCRIPT}?{}:(document.readyState==='loading'||document.documentElement===null)",
+        dom::serialize_script()
+    )
+}
+
+/// 取得の関所。評価の前と後で同じものを呼び、停止 > 期限 > URL が対象外 の順で最初の 1 つを返す（設計 §14.3）。
+/// `http` は停止・期限に当たらなかったときだけ呼ぶ。
+fn checkpoint(crashed: bool, expired: bool, http: impl FnOnce() -> bool) -> Result<(), PageError> {
+    if crashed {
+        Err(PageError::Crashed)
+    } else if expired {
+        Err(PageError::Timeout)
+    } else if !http() {
+        Err(PageError::InvalidState)
+    } else {
+        Ok(())
+    }
+}
+
+/// `dom_snapshot` の周回: 関所 → [`snapshot_script`] の評価 1 回 → 関所 → 答えの扱い を繰り返す（設計 §14.3）。
+///
+/// 返すのは「確認を通り、評価の間に文書番号が変わらなかった」答えと、その番号だけ。通っても通らなくても番号が
+/// 進んでいれば取り直す（どの文書の答えか分からない）。番号が同じで通らなければ `WebdriverUnset`。遷移の途中
+/// （`true`）は今は番号によらず `WebdriverUnset` に倒す（取り直しへの変更は #1707）。`stopped` は (停止したか, 期限を過ぎたか)。
+/// `is_http` は文書番号が前に見た時から変わったときだけ呼ぶ（Servo の `WebView::url()` は呼ぶたびに URL を複製する。
+/// URL が変われば通知が来て文書番号が進む）。Servo に依存しない形にして総当たりで試す。
+fn snapshot_rounds(
+    stopped: impl Fn() -> (bool, bool),
+    is_http: impl Fn() -> bool,
+    doc_seq: impl Fn() -> u64,
+    mut eval: impl FnMut() -> Result<JSValue, PageError>,
+) -> Result<(JSValue, u64), PageError> {
+    let mut http_seen = None;
+    let mut gate = || {
+        let ((crashed, expired), seq) = (stopped(), doc_seq());
+        checkpoint(crashed, expired, || http_seen == Some(seq) || is_http())?;
+        http_seen = Some(seq);
+        Ok(())
+    };
+    loop {
+        let before = doc_seq();
+        gate()?;
+        let answer = eval();
+        gate()?;
+        let same = doc_seq() == before;
+        match answer? {
+            JSValue::Boolean(true) => return Err(PageError::WebdriverUnset),
+            JSValue::Boolean(false) if same => return Err(PageError::WebdriverUnset),
+            v if same => return Ok((v, before)),
+            _ => {}
+        }
+    }
+}
+
 impl ServoHandler {
     pub(crate) fn new(proxy: Option<LoopbackProxy>, interactive: bool) -> Self {
         Self {
@@ -520,56 +584,57 @@ impl Handler for ServoHandler {
         })
     }
 
+    fn discard_snapshot(&mut self) {
+        self.snapshot = None;
+    }
+
     /// 主フレームの DOM を番号つきの HTML で返す（`RENDER-11`・TASK-122。設計 §14.3）。
     ///
     /// `page` は照合しない（いまの文書を返す。§14.2）。現在の URL が http / https でなければ
     /// `invalid_state`（`about:blank` へ移った後など。#1581 の引き継ぎ）。
     fn dom_snapshot(&mut self) -> Result<DomSnapshotResult, HandlerError> {
+        // 取得が成功するまで、前の取得の要素も操作させない（`act` は `stale`。失敗の枝ごとに書かない）。
+        self.snapshot = None;
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
-        let current_url = || {
+        let http = || {
             page.webview
                 .url()
-                .filter(|u| matches!(u.scheme(), "http" | "https"))
-                .map(|u| u.to_string())
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
         };
-        // 評価の待ちの間もイベントループが回り、遷移や `pushState` の通知が処理されうる。評価の前後で
-        // 文書番号が変わったら、古い文書の HTML・要素 ID に新しい URL・番号を付けないよう結果を捨て、
-        // 期限内で取り直す（設計 §14.2・§14.3）。期限を過ぎたら timeout。
+        // 評価の待ちの間もイベントループが回り、遷移や `pushState` の通知が処理されうる。古い文書の HTML・要素 ID に
+        // 新しい URL・番号を付けないよう、評価の間に文書番号が変わった答えは捨てて期限内で取り直す（§14.2・§14.3）。
         let deadline = Instant::now() + Duration::from_millis(DOM_SNAPSHOT_TIMEOUT_MS);
-        let (s, url, doc_seq) = loop {
-            let before = self.doc_seq.get();
-            current_url().ok_or(HandlerError(ErrorKind::InvalidState))?;
-            // 遷移した先の文書も操作の対象になる前に確かめる（`act` は、取得した文書の番号が現在と同じ
-            // 最新の取得の要素だけを操作する。`Snapshot::doc_seq`）。
-            let value = match page
-                .check_webdriver(engine, deadline)
-                .and_then(|()| page.evaluate(engine, dom::serialize_script(), deadline))
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    if matches!(
-                        e,
-                        PageError::Crashed | PageError::DocumentGone | PageError::WebdriverUnset
-                    ) {
-                        self.page = None;
-                    }
-                    return Err(HandlerError(e.kind()));
+        let rounds = snapshot_rounds(
+            || (page.delegate.crashed.get(), Instant::now() >= deadline),
+            http,
+            || self.doc_seq.get(),
+            || page.evaluate(engine, snapshot_script(), deadline),
+        );
+        let (value, doc_seq) = match rounds {
+            Ok(r) => r,
+            Err(e) => {
+                if matches!(
+                    e,
+                    PageError::Crashed | PageError::DocumentGone | PageError::WebdriverUnset
+                ) {
+                    self.page = None;
                 }
-            };
-            let url = current_url().ok_or(HandlerError(ErrorKind::InvalidState))?;
-            if self.doc_seq.get() == before {
-                break (dom::parse_serialized(value), url, before);
-            }
-            if Instant::now() >= deadline {
-                return Err(HandlerError(ErrorKind::Timeout));
+                return Err(HandlerError(e.kind()));
             }
         };
-        let s = s.map_err(|e| HandlerError(e.kind()))?;
-        if url.len() > MAX_URL_BYTES {
+        let s = dom::parse_serialized(value).map_err(|e| HandlerError(e.kind()))?;
+        // 周回の後はイベントループを回していないため、URL は答えと同じ文書のもの。長さを確かめてから文字列にする。
+        let url = page
+            .webview
+            .url()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .ok_or(HandlerError(ErrorKind::InvalidState))?;
+        if url.as_str().len() > MAX_URL_BYTES {
             return Err(HandlerError(ErrorKind::TooLarge));
         }
+        let url = String::from(url);
         self.snapshot_seq = self.snapshot_seq.saturating_add(1);
         let id = format!("s{}", self.snapshot_seq);
         let element_count = s.element_ids.len() as u64;
@@ -1023,6 +1088,234 @@ mod tests {
         assert_eq!(PageError::Script.kind(), ErrorKind::Internal);
         assert_eq!(PageError::DocumentGone.kind(), ErrorKind::NotLoaded);
         assert_eq!(PageError::WebdriverUnset.kind(), ErrorKind::Unsupported);
+        assert_eq!(PageError::InvalidState.kind(), ErrorKind::InvalidState);
+    }
+
+    /// SEC-5・#1724: 取得の式は確認の定数で始まり、通れば直列化、通らなければ遷移の途中かを返す。定数は変えない。
+    #[test]
+    fn sec5_snapshot_script_starts_with_the_check() {
+        assert_eq!(WEBDRIVER_CHECK_SCRIPT, "navigator.webdriver===true");
+        assert_eq!(
+            snapshot_script(),
+            format!(
+                "navigator.webdriver===true?{}:(document.readyState==='loading'||document.documentElement===null)",
+                dom::serialize_script()
+            )
+        );
+    }
+
+    /// RENDER-11: 関所は 停止 > 期限 > URL が対象外 の順。
+    #[test]
+    fn checkpoint_order() {
+        assert_eq!(
+            checkpoint(true, true, || unreachable!()),
+            Err(PageError::Crashed)
+        );
+        assert_eq!(
+            checkpoint(true, false, || unreachable!()),
+            Err(PageError::Crashed)
+        );
+        assert_eq!(
+            checkpoint(false, true, || unreachable!()),
+            Err(PageError::Timeout)
+        );
+        assert_eq!(
+            checkpoint(false, false, || false),
+            Err(PageError::InvalidState)
+        );
+        assert_eq!(checkpoint(false, false, || true), Ok(()));
+    }
+
+    /// 評価 1 回分の答え（試験用）。
+    #[derive(Clone, Copy, Debug)]
+    enum A {
+        Pass,
+        Loading,
+        Fail,
+        Gone,
+        Script,
+        Crash,
+        Late,
+    }
+
+    /// 1 周の筋書き: 答えと、評価の間に起きること（文書番号が進む・期限が過ぎる・停止の旗）。
+    #[derive(Clone, Copy, Debug)]
+    struct Round(A, bool, bool, bool);
+
+    /// 筋書きどおりに [`snapshot_rounds`] を回す。筋書きが尽きたら時間切れ。戻り値は (結果, 評価の回数)。
+    fn run(rounds: &[Round]) -> (Result<(JSValue, u64), PageError>, usize) {
+        run_with(rounds, |_| true)
+    }
+
+    /// [`run`] の、文書番号ごとの URL が http / https かを `http` で与える形。
+    fn run_with(
+        rounds: &[Round],
+        http: impl Fn(u64) -> bool,
+    ) -> (Result<(JSValue, u64), PageError>, usize) {
+        let (seq, crashed, expired, n) = (
+            Cell::new(0),
+            Cell::new(false),
+            Cell::new(false),
+            Cell::new(0),
+        );
+        let r = snapshot_rounds(
+            || (crashed.get(), expired.get()),
+            || http(seq.get()),
+            || seq.get(),
+            || {
+                assert!(
+                    !expired.get() && !crashed.get(),
+                    "evaluated after a stop: {rounds:?}"
+                );
+                let i = n.get();
+                n.set(i + 1);
+                let Some(&Round(a, advance, expire, crash)) = rounds.get(i) else {
+                    expired.set(true);
+                    return Err(PageError::Timeout);
+                };
+                seq.set(seq.get() + u64::from(advance));
+                expired.set(expire);
+                crashed.set(crash);
+                match a {
+                    A::Pass => Ok(JSValue::Number(i as f64)),
+                    A::Loading => Ok(JSValue::Boolean(true)),
+                    A::Fail => Ok(JSValue::Boolean(false)),
+                    A::Gone => Err(PageError::DocumentGone),
+                    A::Script => Err(PageError::Script),
+                    A::Crash => {
+                        crashed.set(true);
+                        Err(PageError::Crashed)
+                    }
+                    A::Late => {
+                        expired.set(true);
+                        Err(PageError::Timeout)
+                    }
+                }
+            },
+        );
+        (r, n.get().min(rounds.len()))
+    }
+
+    /// RENDER-11・SEC-5・#1724: 長さ 3 までの全部の筋書きで、成功は「最後の答えが通る・番号が同じ」ときだけで値は
+    /// その答えのもの、「通らない・番号が同じ」は `WebdriverUnset`、停止は何と重なっても `Crashed`、期限の後は評価しない。
+    #[test]
+    fn sec5_snapshot_rounds_exhaustive() {
+        use A::*;
+        let one: Vec<Round> = [Pass, Loading, Fail, Gone, Script, Crash, Late]
+            .into_iter()
+            .flat_map(|a| (0..8u8).map(move |b| Round(a, b & 1 != 0, b & 2 != 0, b & 4 != 0)))
+            .collect();
+        let one = &one;
+        let seqs = (0..=3u32).flat_map(|len| {
+            (0..one.len().pow(len)).map(move |code| {
+                let digit = |i: u32| one[code / one.len().pow(i) % one.len()];
+                (0..len).map(digit).collect::<Vec<_>>()
+            })
+        });
+        for s in seqs {
+            let (r, n) = run(&s);
+            let stopped = s[..n].iter().any(|r| r.3 || matches!(r.0, Crash));
+            assert_eq!(stopped, r == Err(PageError::Crashed), "{s:?} {r:?}");
+            let last = n.checked_sub(1).and_then(|i| s.get(i));
+            match (r, last) {
+                (Ok((v, seq)), Some(&Round(Pass, false, false, false))) => {
+                    assert_eq!(v, JSValue::Number((n - 1) as f64), "{s:?}");
+                    assert_eq!(seq, s[..n].iter().filter(|r| r.1).count() as u64, "{s:?}");
+                }
+                (Ok(_), _) => panic!("success without a clean pass: {s:?}"),
+                (r, Some(&Round(Fail, false, false, false))) => {
+                    assert_eq!(r, Err(PageError::WebdriverUnset), "{s:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// RENDER-11・SEC-5: 表の各行（1 周目の答えと、取り直した場合の 2 周目）。
+    #[test]
+    fn snapshot_rounds_table() {
+        use A::*;
+        let r = |a, advance| Round(a, advance, false, false);
+        assert_eq!(run(&[r(Pass, false)]), (Ok((JSValue::Number(0.0), 0)), 1));
+        assert_eq!(run(&[r(Fail, false)]).0, Err(PageError::WebdriverUnset));
+        assert_eq!(
+            run(&[r(Pass, true), r(Pass, false)]),
+            (Ok((JSValue::Number(1.0), 1)), 2)
+        );
+        assert_eq!(
+            run(&[r(Fail, true), r(Pass, false)]),
+            (Ok((JSValue::Number(1.0), 1)), 2)
+        );
+        assert_eq!(run(&[r(Loading, false)]).0, Err(PageError::WebdriverUnset));
+        assert_eq!(run(&[r(Loading, true)]).0, Err(PageError::WebdriverUnset));
+        assert_eq!(run(&[r(Gone, false)]).0, Err(PageError::DocumentGone));
+        assert_eq!(run(&[r(Script, false)]).0, Err(PageError::Script));
+        // 評価のエラーは文書番号が進んでも取り直さない（期限内・URL は有効で、2 周目なら通る筋書きでも 1 回で返す）。
+        assert_eq!(
+            run(&[r(Gone, true), r(Pass, false)]),
+            (Err(PageError::DocumentGone), 1)
+        );
+        assert_eq!(
+            run(&[r(Script, true), r(Pass, false)]),
+            (Err(PageError::Script), 1)
+        );
+        assert_eq!(run(&[r(Crash, false)]).0, Err(PageError::Crashed));
+        assert_eq!(run(&[r(Late, false)]).0, Err(PageError::Timeout));
+        assert_eq!(
+            run(&[Round(Pass, false, true, false)]).0,
+            Err(PageError::Timeout)
+        );
+        assert_eq!(
+            run(&[Round(Pass, false, true, true)]).0,
+            Err(PageError::Crashed)
+        );
+        assert_eq!(run(&[r(Pass, true)]), (Err(PageError::Timeout), 1));
+        // 期限は答えより先（ページは持つ）。
+        for a in [Fail, Loading, Gone] {
+            assert_eq!(
+                run(&[Round(a, false, true, false)]).0,
+                Err(PageError::Timeout),
+                "{a:?}"
+            );
+        }
+        // 入口で停止を検出していれば評価を出さない。
+        let entry = snapshot_rounds(|| (true, false), || true, || 0, || unreachable!());
+        assert_eq!(entry, Err(PageError::Crashed));
+    }
+
+    /// RENDER-11: URL が http / https でなければ invalid_state（評価を出さない）。評価の間に文書番号が進んだら見直す。
+    #[test]
+    fn snapshot_rounds_rechecks_url_when_doc_seq_advances() {
+        let r = |a, advance| Round(a, advance, false, false);
+        assert_eq!(run_with(&[], |_| false), (Err(PageError::InvalidState), 0));
+        for first in [A::Pass, A::Fail, A::Gone] {
+            let (res, _) = run_with(&[r(first, true)], |seq| seq == 0);
+            assert_eq!(res, Err(PageError::InvalidState), "{first:?}");
+        }
+    }
+
+    /// RENDER-11: 文書番号が同じ間は URL を見直さない（`WebView::url()` は呼ぶたびに URL を複製する）。
+    #[test]
+    fn snapshot_rounds_checks_url_once_per_doc_seq() {
+        let looked = Cell::new(0);
+        let count = |_| {
+            looked.set(looked.get() + 1);
+            true
+        };
+        let ok = run_with(&[Round(A::Pass, false, false, false)], count);
+        assert_eq!((ok, looked.get()), ((Ok((JSValue::Number(0.0), 0)), 1), 1));
+        looked.set(0);
+        let retried = run_with(
+            &[
+                Round(A::Pass, true, false, false),
+                Round(A::Pass, false, false, false),
+            ],
+            count,
+        );
+        assert_eq!(
+            (retried.0, looked.get()),
+            (Ok((JSValue::Number(1.0), 1)), 2)
+        );
     }
 
     /// RENDER-4: 来ないフレーム・コールバックを待ち続けず、期限で Timeout を返す。

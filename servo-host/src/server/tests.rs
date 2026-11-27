@@ -87,6 +87,9 @@ impl Handler for FakeHandler {
             redacted: 1,
         })
     }
+    fn discard_snapshot(&mut self) {
+        self.calls.borrow_mut().push("discard_snapshot");
+    }
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         self.record("act")?;
         Ok(ActResult {
@@ -784,10 +787,10 @@ fn interactive_host_serves_dom_snapshot() {
 }
 
 /// RENDER-11: 符号化した後のフレーム長が 12 MiB を超える dom_snapshot は、切り詰めずに too_large。
-/// 次の要求は続けて処理する。
+/// ハンドラの取得は取り消し（返していない取得の要素を操作させない。`SEC-5`・#1726）、次の要求は続けて処理する。
 #[test]
 fn dom_snapshot_over_frame_limit_is_too_large() {
-    let (mut h, _calls) = interactive();
+    let (mut h, calls) = interactive();
     // `"` は JSON で 2 バイトに増えるため、HTML の上限（8 MiB）内でもフレームは 12 MiB を超える。
     h.html = "\"".repeat(7 * 1024 * 1024);
     let input = [
@@ -801,6 +804,10 @@ fn dom_snapshot_over_frame_limit_is_too_large() {
         json!({"v":1,"id":1,"error":{"kind":"too_large","message":"Result exceeds the size limit."}})
     );
     assert_eq!(r.frames[2]["result"]["visible"], true);
+    assert_eq!(
+        *calls.borrow(),
+        vec!["dom_snapshot", "discard_snapshot", "visibility"]
+    );
 }
 
 /// `RENDER-10`・`RENDER-11`・`AISNAP-18`・TASK-121・TASK-122・TASK-126・MS-10・MS-11: 操作モードの契約 fixture（`interactive/` の dom_snapshot・act・wait の要求）を

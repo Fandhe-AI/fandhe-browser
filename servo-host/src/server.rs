@@ -271,6 +271,9 @@ pub(crate) trait Handler {
     fn dom_snapshot(&mut self) -> Result<DomSnapshotResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
+    /// 直前の `dom_snapshot` の成功を取り消す（応答が上限を超えて `too_large` に差し替えたときに
+    /// サーバーが呼ぶ。返していない取得の要素を `act` で操作させない。設計 §14.3）。既定は何もしない。
+    fn discard_snapshot(&mut self) {}
     /// 操作（操作モードだけ。設計 §14.4）。既定は `unsupported`。
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
@@ -611,6 +614,7 @@ fn serve_inner<R: Read, W: Write, H: Handler>(
             // 他は想定外の超過として internal。
             log_line(log, format_args!("response exceeded size limit"));
             let replaced = if parsed.label == Method::DomSnapshot.as_str() {
+                h.discard_snapshot();
                 ErrorKind::TooLarge
             } else {
                 ErrorKind::Internal
