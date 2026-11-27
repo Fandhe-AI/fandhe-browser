@@ -1216,7 +1216,7 @@ impl AppState {
     /// [`Self::dom_snapshot_at`] の待たない入口（#1709・`AISNAP-18`・TASK-129・MS-11）。先行する描画処理がゲートを持って
     /// いれば、待たずにホストへ送らずに [`RenderError::Busy`]。取れたら [`Self::dom_snapshot_at`] と同じ道を通る。期限は
     /// 呼び出し側が持ち、`Busy` の後に取り直すかを決める（ai の `operation_lock().try_write()` と同じ型）。
-    /// 呼び出し元は ai の `/ai/wait` のセレクタの条件の取り直し（`try_sync_interactive_now_at`。#1652）。
+    /// 呼び出し元は ai の `/ai/wait` のセレクタ・テキストの条件の取り直し（`try_sync_interactive_now_at`。#1652）。
     pub fn try_dom_snapshot_at(
         &self,
         generation: NavigationGeneration,
@@ -1277,7 +1277,7 @@ impl AppState {
     /// 最新の確定結果が `generation` の操作モードでないか、要求のページ識別子が確定結果の文書のものでなければ、ホストへ
     /// 送らずに [`RenderError::Stale`]。呼び出し元は
     /// ai の `POST /ai/wait` になる予定（操作の排他を取り、DOM を取り直さずに、確定結果に保存した文書の識別子で呼ぶ。
-    /// ホストは文書番号を下限として受ける）。スタブ: ai は `load_complete` をまだ受け付けず、これを呼ばない（#1653）。セレクタの条件はこれを使わず、ai が取り直して判定する（#1652）。
+    /// ホストは文書番号を下限として受ける）。スタブ: ai は `load_complete` をまだ受け付けず、これを呼ばない（#1653）。セレクタ・テキストの条件はこれを使わず、ai が取り直して判定する（#1652）。
     pub fn wait(
         &self,
         generation: NavigationGeneration,

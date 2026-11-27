@@ -4,12 +4,13 @@
 //! 待機の前提（操作の排他・確定結果と世代の照合）の確認を行う。ブロッキングしうるため、呼び出し元はスレッドへ移して
 //! 呼ぶ（[`crate::blocking`]）。
 //!
-//! # セレクタの条件（#1652 の 1 本目）
+//! # セレクタ・テキストの条件（#1652）
 //!
-//! `selector_present`・`selector_absent` は、ページの JS の外で判定する（ページの JS で評価すると、ページが判定を差し替えて
+//! `selector_present`・`selector_absent`・`text_present` は、ページの JS の外で判定する（ページの JS で評価すると、ページが判定を差し替えて
 //! 伏せる対象の値や条件の文字列に触れうるため。TASK-130（MS-11）の指摘 S-8）。[`WAIT_POLL_INTERVAL`] ごとに
 //! [`try_sync_interactive_now_at`] で `dom_snapshot`（params なし）を取り直し、伏せた写し（`/ai/snapshot`・`/ai/act` と同じ）に
-//! core の `query_selector_all` を当て、ホストの番号を持つ要素だけを数える。条件の文字列はホストにもページにも渡さない。
+//! core の `query_selector_all` を当て、ホストの番号を持つ要素だけを数える。`text_present` は同じ写しの本文テキスト
+//! （[`body_text`]。フォームの値を含めない）に部分一致するかで判定する。条件の文字列はホストにもページにも渡さない。
 //!
 //! - `stale` は世代（新しい navigate）だけで決め、取り直しと照合の後に確かめ直してから答えを返す。同じ世代の中の
 //!   文書の入れ替わり（クリックの遷移・`pushState` 等）では判定を続ける。`selector_absent` は「その時点の写しに一致する要素が無い」だけを意味し、遷移で消えた場合も成功にする
@@ -22,16 +23,16 @@
 //! - `load_complete` は本文と前提の検査を通っても `invalid_params`（400）で断り、ホストへ `wait` を送らない（ホストも
 //!   `wait` を capabilities に載せない）。クリックの遷移で前の文書の完了と取り違えうるため（Servo は URL の変更を読み込みの
 //!   開始より先に届ける）、遷移の応答を egress の中継で観測する形で戻す（#1653）
-//! - `text_present`（本文テキストの部分一致）は 2 本目（#1652）。いまは未知の条件と同じく `invalid_params`
 //! - 照合は一致をすべて集めてから数える。番号付きの一致が見つかった時点で打ち切るのは #1710
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
 //!
 //! - 本文は `{"generation": <整数>, "condition": <条件>, "timeout_ms": <整数>}`。条件は `/ai/act` の `action` と同じく
-//!   `type` で選び、`{"type": "selector_present" | "selector_absent", "selector": <1〜1,024 バイト>}` か
+//!   `type` で選び、`{"type": "selector_present" | "selector_absent", "selector": <1〜1,024 バイト>}`・
+//!   `{"type": "text_present", "text": <1〜1,024 バイト>}`（大文字小文字・空白を区別する部分一致）か
 //!   `{"type": "load_complete"}`（いまは断る）。セレクタの構文の誤りは排他を取る前に `invalid_params`
 //! - 成功応答は `{"ok": true, "generation"}`。上限時間までに成立しなければ `timeout`（409。ホストは保つ）、ホストへの
-//!   待機の失敗は `wait_failed`（502）。セレクタの条件では照合・取り直しの失敗も `wait_failed`
+//!   待機の失敗は `wait_failed`（502）。セレクタ・テキストの条件では照合・取り直しの失敗も `wait_failed`
 //!
 //! # `busy`
 //!
@@ -42,7 +43,8 @@ use std::fmt;
 use std::sync::TryLockError;
 use std::time::{Duration, Instant};
 
-use fandhe_browser_core::interactive::InteractiveDocument;
+use fandhe_browser_core::NodeData;
+use fandhe_browser_core::interactive::{InteractiveDocument, MAX_INTERACTIVE_HTML_BYTES};
 use fandhe_browser_core::render::{MAX_WAIT_TIMEOUT_MS, RenderError, WaitCondition, WaitRequest};
 use fandhe_browser_core::selector::{SelectorList, parse_selector_list};
 use fandhe_browser_core::{NavigationGeneration, query_selector_all};
@@ -55,7 +57,7 @@ use crate::plugin_api::AiState;
 /// 本文の上限（バイト）。1,024 バイトの条件を最も長く符号化（1 バイトごとに `\uXXXX`）しても収まる（#1652）。
 pub const MAX_WAIT_BODY_BYTES: usize = 8 * 1024;
 
-/// セレクタの条件の取り直しの間隔（前の取得の終わりから次の取得まで。#1652。実測は設計 `servo-host-design.md` §14.6）。
+/// セレクタ・テキストの条件の取り直しの間隔（前の取得の終わりから次の取得まで。#1652。実測は設計 `servo-host-design.md` §14.6）。
 pub const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 待機の成功結果。
@@ -190,6 +192,21 @@ enum Condition {
         selectors: SelectorList,
         len: usize,
     },
+    /// `text_present`（本文テキストの部分一致）。
+    Text(String),
+}
+
+impl Condition {
+    /// 伏せた写しで条件が成立するか（`LoadComplete` は呼ばれない。呼ばれたら不成立）。
+    fn met(&self, doc: &InteractiveDocument) -> Result<bool, WaitError> {
+        match self {
+            Self::LoadComplete => Ok(false),
+            Self::Selector {
+                present, selectors, ..
+            } => selector_found(doc, selectors).map(|found| found == *present),
+            Self::Text(text) => body_text(doc).map(|body| body.contains(text.as_str())),
+        }
+    }
 }
 
 /// 条件の文字列を出さない（長さだけ。ログ・エラーへ漏らさない。#1652）。
@@ -201,6 +218,10 @@ impl fmt::Debug for Condition {
                 .debug_struct("Selector")
                 .field("present", present)
                 .field("len", len)
+                .finish_non_exhaustive(),
+            Self::Text(text) => f
+                .debug_struct("Text")
+                .field("len", &text.len())
                 .finish_non_exhaustive(),
         }
     }
@@ -246,6 +267,15 @@ fn parse(body: &[u8]) -> Result<Request, WaitError> {
                 len: s.len(),
             }
         }
+        Some("text_present") => {
+            only_keys(c, &["type", "text"])?;
+            let s = c
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| (1..=MAX_TARGET_BYTES).contains(&s.len()))
+                .ok_or(WaitError::InvalidParams)?;
+            Condition::Text(s.to_owned())
+        }
         _ => return Err(WaitError::InvalidParams),
     };
     Ok(Request {
@@ -275,10 +305,7 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
     let app = state.app();
     let nav = app.navigation();
     let generation = check_current(state, request.generation)?;
-    let Condition::Selector {
-        present, selectors, ..
-    } = &request.condition
-    else {
+    if request.condition == Condition::LoadComplete {
         let (g, latest) = nav.latest_with_generation().ok_or(WaitError::Stale)?;
         if g != generation {
             return Err(WaitError::Stale);
@@ -294,15 +321,15 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
         // スタブ: `load_complete` はまだ受け付けない（#1653）。ホストへは送らないため、確定結果と描画の取り直しの印
         // （`crate::interactive`）はそのまま。
         return Err(WaitError::InvalidParams);
-    };
+    }
     let deadline = Instant::now() + Duration::from_millis(u64::from(request.timeout_ms));
     loop {
         // この回の答え（成立したか・失敗）をいったん持ち、世代を確かめ直してから返す。
         let met = match try_sync_interactive_now_at(app, state.sync_tracker(), generation) {
             Ok(()) => match nav.latest_with_generation() {
-                Some((g, latest)) if g == generation => latest
-                    .interactive()
-                    .map(|doc| selector_found(doc, selectors).map(|found| found == *present)),
+                Some((g, latest)) if g == generation => {
+                    latest.interactive().map(|doc| request.condition.met(doc))
+                }
                 _ => None,
             },
             Err(SyncFailure::Busy) => Some(Ok(false)),
@@ -334,6 +361,37 @@ fn selector_found(doc: &InteractiveDocument, selectors: &SelectorList) -> Result
         .map_err(|_| WaitError::Failed)?
         .into_iter()
         .any(|n| doc.host_number(n).is_some()))
+}
+
+/// テキストの条件で見ない要素（直下のテキストを本文に含めない。名前空間は問わない）。`textarea` の中身はフォームの値
+/// （伏せる対象でなくても含めない。#1652）、ほかは描画されない生テキストの中身。
+const NON_BODY_TEXT_PARENTS: [&str; 9] = [
+    "textarea", "script", "style", "noscript", "template", "title", "iframe", "noembed", "noframes",
+];
+
+/// 伏せた写しの本文テキスト（テキストノードを文書順に区切りなしで連結。`textContent` と同じく要素の境目に空白を足さない）。
+/// 入力欄の値は属性のため入らず、伏せた値は写しに無い。長さは写しの HTML の上限（[`MAX_INTERACTIVE_HTML_BYTES`]）までで、
+/// 超えたら `wait_failed`（パーサーが NUL を U+FFFD に置き換えるため、HTML より長くなりうる）。
+fn body_text(doc: &InteractiveDocument) -> Result<String, WaitError> {
+    let document = doc.document();
+    let mut out = String::new();
+    for n in document.descendants(document.root()) {
+        let Some(NodeData::Text { contents }) = document.node_data(n) else {
+            continue;
+        };
+        if document
+            .parent(n)
+            .and_then(|p| document.local_name(p))
+            .is_some_and(|name| NON_BODY_TEXT_PARENTS.contains(&name))
+        {
+            continue;
+        }
+        if out.len().saturating_add(contents.len()) > MAX_INTERACTIVE_HTML_BYTES {
+            return Err(WaitError::Failed);
+        }
+        out.push_str(contents);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -394,7 +452,7 @@ mod tests {
     }
 
     /// `AISNAP-18`・TASK-129・MS-11・#1652: 照合の間に新しい navigate が始まったら、条件の成立（ok）・期限切れ
-    /// （timeout）によらず `stale`（世代だけで決める。`/ai/act` と同じ）。
+    /// （timeout）によらず、セレクタでもテキストでも `stale`（世代だけで決める。`/ai/act` と同じ）。
     #[test]
     fn aisnap18_selector_wait_is_stale_when_navigate_starts_during_match() {
         let dir = fandhe_browser_profile::test_base_dir()
@@ -402,7 +460,12 @@ mod tests {
         let profile = Arc::new(Profile::open(&dir).expect("profile"));
         let app = AppState::new(profile, Arc::new(Host)).allow_interactive_for_tests();
         let state = AiState::new(Arc::new(app));
-        for (sel, ms) in [("#go", 30_000), ("#nope", 1)] {
+        for (condition, ms) in [
+            (r##"{"type":"selector_present","selector":"#go"}"##, 30_000),
+            (r##"{"type":"selector_present","selector":"#nope"}"##, 1),
+            (r#"{"type":"text_present","text":"Go"}"#, 30_000),
+            (r#"{"type":"text_present","text":"nope"}"#, 1),
+        ] {
             crate::navigate::navigate(
                 state.app(),
                 state.sync_tracker(),
@@ -416,13 +479,34 @@ mod tests {
                     app.navigation().begin_navigation().unwrap();
                 }))
             });
-            let body = format!(
-                r#"{{"generation":{g},"condition":{{"type":"selector_present","selector":"{sel}"}},"timeout_ms":{ms}}}"#
-            );
+            let body = format!(r#"{{"generation":{g},"condition":{condition},"timeout_ms":{ms}}}"#);
             let got = wait(&state, body.as_bytes()).map_err(|e| e.status_and_code());
-            assert_eq!(got, Err((409, "stale")), "{sel}");
+            assert_eq!(got, Err((409, "stale")), "{condition}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `AISNAP-18`・TASK-129・MS-11・#1652: 本文テキストは要素をまたいで区切りなしに連結し、除外する要素の直下
+    /// （伏せない `textarea`・SVG の中の `textarea`・`style`・`noscript` 等）を含めず、`option` のラベルは含める。
+    #[test]
+    fn aisnap18_body_text_excludes_form_values_and_raw_text() {
+        let html = concat!(
+            r#"<html data-fandhe-n="0"><head data-fandhe-n="1"><style data-fandhe-n="2">s1</style></head>"#,
+            r#"<body data-fandhe-n="3">a<b data-fandhe-n="4">b</b><textarea data-fandhe-n="5">t1</textarea>"#,
+            r#"<noscript data-fandhe-n="6">n1</noscript><noframes data-fandhe-n="7">f1</noframes>"#,
+            r#"<svg data-fandhe-n="8"><textarea data-fandhe-n="9">t2</textarea></svg>"#,
+            r#"<select data-fandhe-n="10"><option data-fandhe-n="11" selected>o1</option></select>c</body></html>"#,
+        );
+        let snap = HostDomSnapshot::new(
+            InteractivePageId::new("s1", 1).unwrap(),
+            "https://a.example/",
+            html.to_owned(),
+            12,
+            "snap",
+        )
+        .unwrap();
+        let sync = fandhe_browser_core::interactive::build_interactive_document(snap).unwrap();
+        assert_eq!(body_text(sync.document()), Ok("abo1c".to_owned()));
     }
 
     /// `AISNAP-18`・TASK-129・MS-11: 本文の検査。条件は `type` で選び、上限時間は 1〜60,000 ms で必須。
@@ -449,8 +533,11 @@ mod tests {
             r#"{"condition":{"type":"load_complete"},"timeout_ms":1}"#,
             r#"{"generation":-1,"condition":{"type":"load_complete"},"timeout_ms":1}"#,
             r#"{"generation":1,"condition":{"type":"load_complete","selector":"a"},"timeout_ms":1}"#,
-            // テキストの条件は 2 本目（いまは未知の条件と同じく断る）。
-            r#"{"generation":1,"condition":{"type":"text_present","text":"a"},"timeout_ms":1}"#,
+            // テキストは 1〜1,024 バイトの文字列で、ほかのキーを持たない。
+            r#"{"generation":1,"condition":{"type":"text_present","text":""},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"text_present","text":1},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"text_present"},"timeout_ms":1}"#,
+            r#"{"generation":1,"condition":{"type":"text_present","selector":"a"},"timeout_ms":1}"#,
             // セレクタは 1〜1,024 バイトの文字列で、構文の誤り・未対応の構文は受け付け時に断る。
             r#"{"generation":1,"condition":{"type":"selector_present","selector":""},"timeout_ms":1}"#,
             r#"{"generation":1,"condition":{"type":"selector_absent","selector":1},"timeout_ms":1}"#,
@@ -486,6 +573,18 @@ mod tests {
             sel(&"a".repeat(MAX_TARGET_BYTES + 1)),
             Err(WaitError::InvalidParams)
         );
+        let text = |s: &str| {
+            p(&format!(
+                r#"{{"generation":1,"condition":{{"type":"text_present","text":{}}},"timeout_ms":1}}"#,
+                serde_json::to_string(s).unwrap()
+            ))
+            .map(|r| r.condition)
+        };
+        assert_eq!(text(&max), Ok(Condition::Text(max.clone())));
+        assert_eq!(
+            text(&"a".repeat(MAX_TARGET_BYTES + 1)),
+            Err(WaitError::InvalidParams)
+        );
         // 1,024 バイトの条件を最も長く符号化しても本文の上限に収まる。
         let escaped = format!(
             r#"{{"generation":1,"condition":{{"type":"selector_present","selector":"{}"}},"timeout_ms":60000}}"#,
@@ -505,6 +604,13 @@ mod tests {
         let shown = format!("{r:?}");
         assert!(!shown.contains("secret-token"), "{shown}");
         assert!(shown.contains("len: 18"), "{shown}");
+        let r = parse(
+            br#"{"generation":1,"condition":{"type":"text_present","text":"secret-token"},"timeout_ms":1}"#,
+        )
+        .unwrap();
+        let shown = format!("{r:?}");
+        assert!(!shown.contains("secret-token"), "{shown}");
+        assert!(shown.contains("len: 12"), "{shown}");
     }
 
     /// `AISNAP-18`・`AISNAP-21`・TASK-129・MS-11: 写像の表（`timeout`・状態は 409、`invalid_params` 400、失敗は 502）。

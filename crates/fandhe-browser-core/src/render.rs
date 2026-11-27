@@ -106,7 +106,7 @@ pub const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
 /// スタブ: 型はいまは `load_complete` だけで、ai はまだ受け付けず、ホストは `wait` を実装しない（入口だけ）。
 /// セレクタ・テキストの条件（`AISNAP-18`（TASK-129・MS-11））はこの型に足さない。ai が `dom_snapshot` を取り直し、伏せた写しに対して
 /// 判定する（条件の文字列をホスト・ページへ渡さない。ページの JS で評価すると、ページが判定を差し替えて伏せる対象の値や条件の文字列に
-/// 触れうるため。#1652。セレクタは ai の `wait` に入れた。テキストは 2 本目）。
+/// 触れうるため。#1652。どちらも ai の `wait` に入れた）。
 /// `load_complete` は遷移の応答を egress の中継で観測する形で戻す（#1653）。`ref` での待機も後続。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
