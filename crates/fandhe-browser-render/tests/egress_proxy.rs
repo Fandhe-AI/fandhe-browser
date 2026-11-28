@@ -21,7 +21,7 @@ mod unix_tests {
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -397,23 +397,54 @@ mod unix_tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    /// RENDER-3: 到達しない上流への接続待機中でも停止（Drop 相当）で短時間に中断される。
-    /// 環境によっては即座に接続失敗（502）になるため、503 か 502 のいずれかで、
-    /// connect_timeout（10 s）を待たず 3 s 未満で終わることを確認する。
+    /// accept しない待ち受けの backlog を埋め、以後の接続が終わらない口を作る（外の網に依らない）。
+    ///
+    /// accept キューが満杯の待ち受けへの SYN は、Linux（`tcp_abort_on_overflow` 既定 0）も
+    /// macOS（XNU）も応答せず捨てるため、相手の connect は SYN の再送を続けて期限まで終わらない。
+    /// 満杯になったことは、短い期限の接続が成功せず期限切れになることで確かめる。返す接続を
+    /// 保持している間だけ満杯が続く。
+    fn pending_connect_listener() -> (TcpListener, Vec<TcpStream>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut held = Vec::new();
+        // std の backlog は 128（somaxconn で頭打ち）。上限は満杯にならない環境で止めるため。
+        for _ in 0..1024 {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+                Ok(s) => held.push(s),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return (l, held),
+                Err(e) => panic!("unexpected connect error while filling backlog: {e}"),
+            }
+        }
+        panic!("backlog never filled after {} connections", held.len());
+    }
+
+    /// 呼ばれたことを知らせて全 IP を許す判定。プロキシは判定の直後に接続スレッドを起こし、
+    /// 停止フラグを見る接続待ちへ入る（その間に停止フラグを見る箇所は無い）。
+    struct NotifyPolicy(mpsc::Sender<()>);
+    impl EgressAddressPolicy for NotifyPolicy {
+        fn is_allowed(&self, _ip: IpAddr) -> bool {
+            let _ = self.0.send(());
+            true
+        }
+    }
+
+    /// RENDER-3: 終わらない上流への接続待機中でも停止（Drop 相当）で短時間に中断される。
+    /// 宛先判定を通った後に停止し、503 で connect_timeout（10 s）を待たず 3 s 未満で終わる。
     #[test]
     fn render_3_shutdown_interrupts_pending_upstream_connect() {
-        let p = EgressProxy::start(EgressEndpoint::LoopbackTcp, allow_private()).unwrap();
+        let (l, _held) = pending_connect_listener();
+        let (tx, rx) = mpsc::channel();
+        let cfg = EgressProxyConfig::default().with_address_policy(Arc::new(NotifyPolicy(tx)));
+        let p = EgressProxy::start(EgressEndpoint::LoopbackTcp, cfg).unwrap();
         let mut c = open(p.endpoint());
-        c.write_all(connect_req("10.255.255.1", 443).as_bytes())
+        let port = l.local_addr().unwrap().port();
+        c.write_all(connect_req("127.0.0.1", port).as_bytes())
             .unwrap();
-        thread::sleep(Duration::from_millis(300));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let started = Instant::now();
         p.shutdown();
         let head = read_head(&mut *c);
-        assert!(
-            head.starts_with("HTTP/1.1 503 ") || head.starts_with("HTTP/1.1 502 "),
-            "unexpected head: {head}"
-        );
+        assert!(head.starts_with("HTTP/1.1 503 "), "unexpected head: {head}");
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
