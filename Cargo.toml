@@ -192,12 +192,16 @@ serde_json = { version = "=1.0.151", features = ["unbounded_depth"] }
 # stdio に必要な feature に絞ること・reqwest 系（auth / reqwest*）を入れないことが
 # 承認済み。feature の具体列挙（server / macros / transport-io）は #368 での解釈で、
 # PR レビューで確認する。`base64` と reqwest・oauth2 系は無効。推移依存は
-# rmcp-macros・schemars・chrono・futures・tokio-util・uuid・darling 等（いずれも
+# rmcp-macros・schemars・futures・tokio-util・uuid・darling 等（いずれも
 # MIT / Apache-2.0 系・純 Rust で C/C++ ビルドなし）。
 # 3.4.1 → 3.9.0 は RUSTSEC-2026-0457・0461・0462（いずれも本リポで無効の auth・Streamable HTTP
 # の feature 内）の解消のため（ユーザー承認 2026-11-16）。3.9.0 で必須の推移依存に sha2・libc（unix）
 # が加わり、`transport-io` が tokio の `net`（mio・socket2）を有効にする。rmcp-macros も 3.9.0 に揃える。
-rmcp = { version = "=3.9.0", default-features = false, features = [
+# 3.9.0 → 3.12.0 は RUSTSEC-2026-0543（chrono unmaintained）の解消のため（#1577）。3.12.0 で chrono が
+# default feature の `chrono` に限る optional になり、本リポは default を無効にしているため入らない。
+# 代わりに必須の推移依存として jiff（jiff-core・jiff-static・portable-atomic-util）と
+# unicode-normalization（tinyvec）・unicode-general-category が加わる。rmcp-macros も 3.12.0 に揃う。
+rmcp = { version = "=3.12.0", default-features = false, features = [
     "server",
     "macros",
     "transport-io",
