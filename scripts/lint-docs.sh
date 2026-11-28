@@ -114,7 +114,7 @@ FAKE
   expect() {
     local want="$1" title="$2" npx_rc="$3"
     rc=0
-    PATH="${fake}:${PATH}" PR_TITLE="${title}" FAKE_NPX_RC="${npx_rc}" bash "${BASH_SOURCE[0]}" pr-title >/dev/null 2>&1 || rc=$?
+    PATH="${fake}:${PATH}" PR_TITLE="${title}" FAKE_NPX_RC="${npx_rc}" bash "${DIR}/lint-docs.sh" pr-title >/dev/null 2>&1 || rc=$?
     if [ "${rc}" -ne "${want}" ]; then
       echo "NG(self-test): title=$(printf '%q' "${title}") npx=${npx_rc} -> exit ${rc} (want ${want})" >&2
       fails=$((fails + 1))
@@ -130,13 +130,13 @@ FAKE
   expect 1 'ci: ok' 127                        # npx が無い
   # 実物の commitlint で --strict の終了コードの前提を確かめる
   rc=0
-  PR_TITLE='update stuff' bash "${BASH_SOURCE[0]}" pr-title >/dev/null 2>&1 || rc=$?
+  PR_TITLE='update stuff' bash "${DIR}/lint-docs.sh" pr-title >/dev/null 2>&1 || rc=$?
   if [ "${rc}" -ne "${PR_TITLE_INVALID}" ]; then
     echo "NG(self-test): real commitlint 'update stuff' -> exit ${rc} (want ${PR_TITLE_INVALID})" >&2
     fails=$((fails + 1))
   fi
   rc=0
-  PR_TITLE='ci: ok' bash "${BASH_SOURCE[0]}" pr-title >/dev/null 2>&1 || rc=$?
+  PR_TITLE='ci: ok' bash "${DIR}/lint-docs.sh" pr-title >/dev/null 2>&1 || rc=$?
   if [ "${rc}" -ne 0 ]; then
     echo "NG(self-test): real commitlint 'ci: ok' -> exit ${rc} (want 0)" >&2
     fails=$((fails + 1))
