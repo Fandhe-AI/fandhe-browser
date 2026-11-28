@@ -36,7 +36,8 @@
 //! `clearDeviceMetricsOverride`（1280x800 へ戻す）・`setTouchEmulationEnabled`（`enabled:false` だけ。何もしない）を足す。
 //! 大きさは描画層（Servo ホスト）へ渡し、ホストが無ければ `-32601`（決定記録 `docs/decisions/2026-11-25-device-metrics-exception.md`）。接続スコープの状態と寿命は [`crate::conn_state`]。方針は `docs/design/playwright-compat.md`。
 //! TASK-135（#1625・`CDP-8`・`RENDER-9`・MS-12）で `Page.captureScreenshot`（表示範囲と Puppeteer の `fullPage`。PNG のみ）と
-//! `Page.getLayoutMetrics`（表示範囲の大きさ）を足す。受ける引数は実測の形だけで、画像を変える値は黙って無視せず断る。
+//! `Page.getLayoutMetrics`（位置 0・倍率 1 の定数。受理した大きさは写さない）を足す。受ける引数は実測の形だけで、
+//! 画像を変える値は黙って無視せず断る。
 
 use std::sync::Arc;
 
@@ -1349,13 +1350,13 @@ impl CommandHandler for PageCaptureScreenshot {
     }
 }
 
-/// `Page.getLayoutMetrics`: 引数なし（`{}`）だけ受け、表示範囲の大きさを返す（TASK-135・`CDP-8`。Playwright が撮影の前に
-/// `visualViewport` の `pageX`・`pageY`・`scale` を読む）。
+/// `Page.getLayoutMetrics`: 引数なし（`{}`）だけ受け、表示範囲の位置 0・倍率 1 の定数を返す（TASK-135・`CDP-8`。
+/// Playwright が表示範囲の撮影の前に `visualViewport` の `pageX`・`pageY`・`scale` を読む）。
 ///
-/// 簡易実装（`REPAIR-3`）: 位置は 0・倍率は 1 固定（ホストからスクロール位置を読めない）。ページの大きさ
-/// （`contentSize`・`cssContentSize`）は知らないため返さない。大きさは描画層の今の値（[`Renderer::viewport`]）。
-///
-/// [`Renderer::viewport`]: fandhe_browser_core::render::Renderer::viewport
+/// 簡易実装（`REPAIR-3`）: 静的モードではページの位置が動かない前提で、位置は 0・倍率は 1 固定（ホストから
+/// スクロール位置を読めない）。`Emulation.setDeviceMetricsOverride` で受理した大きさは応答へ写さないため、
+/// `clientWidth`・`clientHeight` とページの大きさ（`contentSize`・`cssContentSize`）は返さない（`SEC-2`・`CDP-6`。
+/// AGENTS.md「CDP の stealth 系メソッド登録」）。
 pub(crate) struct PageGetLayoutMetrics;
 
 impl CommandHandler for PageGetLayoutMetrics {
@@ -1369,15 +1370,9 @@ impl CommandHandler for PageGetLayoutMetrics {
             if !params.as_object().is_some_and(serde_json::Map::is_empty) {
                 return Err(CdpError::UNSUPPORTED_PARAMS);
             }
-            let (w, h) = ctx
-                .state
-                .app_state()
-                .renderer()
-                .viewport()
-                .ok_or(CdpError::SERVER_ERROR)?;
-            let layout = json!({"pageX": 0, "pageY": 0, "clientWidth": w, "clientHeight": h});
+            let layout = json!({"pageX": 0, "pageY": 0});
             let visual = json!({"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0,
-                "clientWidth": w, "clientHeight": h, "scale": 1, "zoom": 1});
+                "scale": 1, "zoom": 1});
             Ok(HandlerOutput::result(json!({
                 "layoutViewport": layout, "visualViewport": visual,
                 "cssLayoutViewport": layout, "cssVisualViewport": visual,
@@ -5165,7 +5160,6 @@ mod tests {
 
         /// `CDP-8`・`RENDER-9`・`RENDER-8`・`SEC-2`: 実測の 3 つの形と `{}` を受け、PNG を base64 で返す。Puppeteer の
         /// `fullPage` はページ全体で撮り、大きさは変えない（撮影の前後で `set_viewport` を呼ばず、1280x720 のまま）。
-        /// `getLayoutMetrics` は今の大きさを返す。
         #[tokio::test]
         async fn cdp8_capture_screenshot_accepts_client_shapes_and_keeps_viewport() {
             let dir = TempDir::new();
@@ -5181,15 +5175,34 @@ mod tests {
             assert_eq!(*r.shots.lock().unwrap(), [false, false, true, false]);
             assert_eq!(r.sets.load(Ordering::SeqCst), 1);
             assert_eq!(r.viewport(), Some((1280, 720)));
+        }
 
-            let layout = json!({"pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 720});
+        /// `CDP-8`・`SEC-2`・`CDP-6`: `getLayoutMetrics` は位置 0・倍率 1 の定数だけを返し、
+        /// `Emulation.setDeviceMetricsOverride` で受理した大きさ（1280x720・800x600）を応答へ写さない
+        /// （AGENTS.md「CDP の stealth 系メソッド登録」）。静的モードではページの位置が動かない前提の簡易実装（`REPAIR-3`）。
+        #[tokio::test]
+        async fn cdp8_layout_metrics_returns_constants_without_accepted_viewport() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let layout = json!({"pageX": 0, "pageY": 0});
             let visual = json!({"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0,
-                "clientWidth": 1280, "clientHeight": 720, "scale": 1, "zoom": 1});
-            assert_eq!(
-                call(&st, Some(c), &sreq(20, "Page.getLayoutMetrics", &sid, "{}")).await,
-                [json!({"id": 20, "sessionId": sid, "result": {
+                "scale": 1, "zoom": 1});
+            let expected = |id: i64| {
+                [json!({"id": id, "sessionId": sid, "result": {
                     "layoutViewport": layout, "visualViewport": visual,
                     "cssLayoutViewport": layout, "cssVisualViewport": visual}})]
+            };
+            let m = "Page.getLayoutMetrics";
+            assert_eq!(
+                call(&st, Some(c), &sreq(20, m, &sid, "{}")).await,
+                expected(20)
+            );
+            let set = "Emulation.setDeviceMetricsOverride";
+            call(&st, Some(c), &sreq(21, set, &sid, PPTR_METRICS)).await;
+            assert_eq!(r.viewport(), Some((800, 600)));
+            assert_eq!(
+                call(&st, Some(c), &sreq(22, m, &sid, "{}")).await,
+                expected(22)
             );
         }
 
