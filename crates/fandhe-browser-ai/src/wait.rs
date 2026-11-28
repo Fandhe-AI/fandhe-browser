@@ -9,7 +9,7 @@
 //! `selector_present`・`selector_absent`・`text_present` は、ページの JS の外で判定する（ページの JS で評価すると、ページが判定を差し替えて
 //! 伏せる対象の値や条件の文字列に触れうるため。TASK-130（MS-11）の指摘 S-8）。[`WAIT_POLL_INTERVAL`] ごとに
 //! [`try_sync_interactive_now_at`] で `dom_snapshot`（params なし）を取り直し、伏せた写し（`/ai/snapshot`・`/ai/act` と同じ）に
-//! core の `query_selector_all` を当て、ホストの番号を持つ要素だけを数える。`text_present` は同じ写しの本文テキスト
+//! core の `query_selector_where` を当て、ホストの番号を持つ一致が見つかった時点で照合を打ち切る（#1710）。`text_present` は同じ写しの本文テキスト
 //! （[`body_text`]。フォームの値を含めない）に部分一致するかで判定する。条件の文字列はホストにもページにも渡さない。
 //!
 //! - `stale` は世代（新しい navigate）だけで決め、取り直しと照合の後に確かめ直してから答えを返す。同じ世代の中の
@@ -23,7 +23,6 @@
 //! - `load_complete` は本文と前提の検査を通っても `invalid_params`（400）で断り、ホストへ `wait` を送らない（ホストも
 //!   `wait` を capabilities に載せない）。クリックの遷移で前の文書の完了と取り違えうるため（Servo は URL の変更を読み込みの
 //!   開始より先に届け、取り消し〔`204` 等〕は届けない）、入れないと決めた（#1653。理由と代わりの待ち方は設計 §14.5）
-//! - 照合は一致をすべて集めてから数える。番号付きの一致が見つかった時点で打ち切るのは #1710
 //!
 //! # spec に未記載の挙動（spec へは後追いで足す）
 //!
@@ -47,7 +46,7 @@ use fandhe_browser_core::NodeData;
 use fandhe_browser_core::interactive::{InteractiveDocument, MAX_INTERACTIVE_HTML_BYTES};
 use fandhe_browser_core::render::{MAX_WAIT_TIMEOUT_MS, RenderError, WaitCondition, WaitRequest};
 use fandhe_browser_core::selector::{SelectorList, parse_selector_list};
-use fandhe_browser_core::{NavigationGeneration, query_selector_all};
+use fandhe_browser_core::{NavigationGeneration, query_selector_where};
 use serde_json::{Map, Value};
 
 use crate::act::{ActError, check_current};
@@ -354,13 +353,15 @@ pub fn wait(state: &AiState, body: &[u8]) -> Result<WaitOk, WaitError> {
 }
 
 /// 伏せた写しに、ホストの番号を持つ要素で `selectors` に一致するものがあるか（番号の無い要素は再パースで補われたもので
-/// 数えない。`/ai/act` の解決と同じ）。照合の上限（`MatchCacheLimitExceeded`）は `wait_failed`。
+/// 数えない。`/ai/act` の解決と同じ）。最初の番号付きの一致で照合を打ち切り、それより前に照合の上限
+/// （`MatchCacheLimitExceeded`）に達したときだけ `wait_failed`（#1710）。
 fn selector_found(doc: &InteractiveDocument, selectors: &SelectorList) -> Result<bool, WaitError> {
     let document = doc.document();
-    Ok(query_selector_all(document, document.root(), selectors)
-        .map_err(|_| WaitError::Failed)?
-        .into_iter()
-        .any(|n| doc.host_number(n).is_some()))
+    query_selector_where(document, document.root(), selectors, |n| {
+        doc.host_number(n).is_some()
+    })
+    .map(|found| found.is_some())
+    .map_err(|_| WaitError::Failed)
 }
 
 /// テキストの条件で見ない要素（直下のテキストを本文に含めない。名前空間は問わない）。`textarea` の中身はフォームの値
@@ -420,8 +421,11 @@ mod tests {
         }
     }
 
-    /// `dom_snapshot` で `#go` のある文書を返すだけの偽ホスト。
-    struct Host;
+    /// `#go` だけを持つ文書（番号は 0〜3）。
+    const GO_HTML: &str = r#"<html data-fandhe-n="0"><head data-fandhe-n="1"></head><body data-fandhe-n="2"><button id="go" data-fandhe-n="3">Go</button></body></html>"#;
+
+    /// `dom_snapshot` で決まった文書（番号は 0〜3）を返すだけの偽ホスト。
+    struct Host(String);
 
     impl Renderer for Host {
         fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
@@ -443,7 +447,7 @@ mod tests {
             HostDomSnapshot::new(
                 InteractivePageId::new("s1", 1).unwrap(),
                 "https://a.example/",
-                r#"<html data-fandhe-n="0"><head data-fandhe-n="1"></head><body data-fandhe-n="2"><button id="go" data-fandhe-n="3">Go</button></body></html>"#.to_owned(),
+                self.0.clone(),
                 4,
                 "snap",
             )
@@ -455,11 +459,7 @@ mod tests {
     /// （timeout）によらず、セレクタでもテキストでも `stale`（世代だけで決める。`/ai/act` と同じ）。
     #[test]
     fn aisnap18_selector_wait_is_stale_when_navigate_starts_during_match() {
-        let dir = fandhe_browser_profile::test_base_dir()
-            .join(format!("fandhe-ai-wait-unit-{}", std::process::id()));
-        let profile = Arc::new(Profile::open(&dir).expect("profile"));
-        let app = AppState::new(profile, Arc::new(Host)).allow_interactive_for_tests();
-        let state = AiState::new(Arc::new(app));
+        let (state, dir) = state_with("stale", GO_HTML.to_owned());
         for (condition, ms) in [
             (r##"{"type":"selector_present","selector":"#go"}"##, 30_000),
             (r##"{"type":"selector_present","selector":"#nope"}"##, 1),
@@ -483,6 +483,57 @@ mod tests {
             let got = wait(&state, body.as_bytes()).map_err(|e| e.status_and_code());
             assert_eq!(got, Err((409, "stale")), "{condition}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 偽ホストで `html` を返す状態と、そのプロファイルの置き場（試験の終わりに消す）。
+    fn state_with(name: &str, html: String) -> (AiState, std::path::PathBuf) {
+        let dir = fandhe_browser_profile::test_base_dir()
+            .join(format!("fandhe-ai-wait-unit-{name}-{}", std::process::id()));
+        let profile = Arc::new(Profile::open(&dir).expect("profile"));
+        let app = AppState::new(profile, Arc::new(Host(html))).allow_interactive_for_tests();
+        (AiState::new(Arc::new(app)), dir)
+    }
+
+    /// navigate してから `condition` で待つ（照合の間に navigate は始めない）。成功ならその世代を返したことを確かめる。
+    fn wait_once(state: &AiState, condition: &str, ms: u32) -> Result<(), (u16, &'static str)> {
+        crate::navigate::navigate_interactive(
+            state.app(),
+            state.sync_tracker(),
+            "https://a.example/",
+        )
+        .expect("navigate");
+        let g = state.app().navigation().current_generation().get();
+        let body = format!(r#"{{"generation":{g},"condition":{condition},"timeout_ms":{ms}}}"#);
+        wait(state, body.as_bytes())
+            .map(|ok| assert_eq!(ok.generation().get(), g))
+            .map_err(|e| e.status_and_code())
+    }
+
+    /// `AISNAP-18`・TASK-129・MS-11・#1710: 番号付きの `#go` の後ろに、照合の上限（`MatchCacheLimitExceeded`）を
+    /// 超える要素を置いた文書では、`#go` の一致で照合を打ち切る。`selector_present` は成立し、`selector_absent` は
+    /// 不成立のまま期限まで取り直して `timeout`（`wait_failed` にしない）。一致の前に上限に当たる文書では、
+    /// どちらも `wait_failed`。
+    #[test]
+    fn aisnap18_selector_wait_stops_at_numbered_match_before_match_cache_limit() {
+        // `#go` 以外の 63 個（`x i`）は各 `<i>` でキャッシュに 2 件ずつ足し、`#go` も 1 件足すため、
+        // `<i>` 1 個で 127 件。10,000 個で上限（100 万件）を超える。
+        let selector = format!("#go{}", ",x i".repeat(63));
+        let filler = "<i></i>".repeat(10_000);
+        let go = r#"<button id="go" data-fandhe-n="3">Go</button>"#;
+        let head =
+            r#"<html data-fandhe-n="0"><head data-fandhe-n="1"></head><body data-fandhe-n="2">"#;
+        let present = format!(r#"{{"type":"selector_present","selector":"{selector}"}}"#);
+        let absent = format!(r#"{{"type":"selector_absent","selector":"{selector}"}}"#);
+
+        let (state, dir) = state_with("after", format!("{head}{go}{filler}</body></html>"));
+        assert_eq!(wait_once(&state, &present, 1), Ok(()));
+        assert_eq!(wait_once(&state, &absent, 1), Err((409, "timeout")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (state, dir) = state_with("before", format!("{head}{filler}{go}</body></html>"));
+        assert_eq!(wait_once(&state, &present, 1), Err((502, "wait_failed")));
+        assert_eq!(wait_once(&state, &absent, 1), Err((502, "wait_failed")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

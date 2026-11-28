@@ -657,10 +657,41 @@ fn query_selector_inner(
     scope: NodeId,
     selectors: &SelectorList,
 ) -> Result<Option<NodeId>> {
+    query_selector_where_inner(document, scope, selectors, |_| true)
+}
+
+/// [`query_selector`] と同じ走査で、`selectors` に一致し `accept` が真を返す最初の要素（文書順）を返す。
+/// そこで走査を打ち切るため、後ろの要素の照合で上限に当たらない。`accept` は一致した要素にだけ呼ぶ。
+///
+/// ai の `/ai/wait`（`selector_present`・`selector_absent`。`AISNAP-18`・#1710）が、ホストの番号を持つ一致の
+/// 有無だけを知るために使う。計装は [`query_selector`] と同じく 1 回 1 件。
+///
+/// # エラー
+///
+/// 該当する要素が見つかる前に照合メモ化キャッシュが [`MAX_MATCH_CACHE_ENTRIES`] を超えた場合、
+/// [`Error::MatchCacheLimitExceeded`] を返す。
+pub fn query_selector_where(
+    document: &Document,
+    scope: NodeId,
+    selectors: &SelectorList,
+    accept: impl FnMut(NodeId) -> bool,
+) -> Result<Option<NodeId>> {
+    instrumented(document, || {
+        query_selector_where_inner(document, scope, selectors, accept)
+    })
+}
+
+fn query_selector_where_inner(
+    document: &Document,
+    scope: NodeId,
+    selectors: &SelectorList,
+    mut accept: impl FnMut(NodeId) -> bool,
+) -> Result<Option<NodeId>> {
     let mut cache = MatchCache::new();
     for candidate in document.descendants(scope) {
         if document.is_element(candidate)
             && list_matches(document, candidate, selectors, &mut cache)?
+            && accept(candidate)
         {
             return Ok(Some(candidate));
         }
@@ -1489,6 +1520,28 @@ mod tests {
         // セレクタの記述順は `p, h1` だが、文書順で先に現れるのは `h1`。
         let first = query_first(&doc, root, &selectors("p, h1")).expect("一致するはず");
         assert_eq!(doc.attribute(first, "id"), Some("heading"));
+    }
+
+    /// CORE-1・`AISNAP-18`・#1710: `query_selector_where` は、一致しても `accept` が偽を返す要素を飛ばし、
+    /// 一致して `accept` が真を返す最初の要素を返す。`accept` は一致した要素にだけ呼ぶ。
+    #[test]
+    fn core_1_query_selector_where_skips_rejected_matches() {
+        let doc =
+            parse(r#"<!DOCTYPE html><p id="a">a</p><div></div><p id="b">b</p><p id="c">c</p>"#);
+        let root = doc.root();
+        let mut seen = Vec::new();
+        let found = query_selector_where(&doc, root, &selectors("p"), |n| {
+            seen.push(doc.attribute(n, "id").map(str::to_owned));
+            doc.attribute(n, "id") != Some("a")
+        })
+        .unwrap()
+        .expect("一致するはず");
+        assert_eq!(doc.attribute(found, "id"), Some("b"));
+        assert_eq!(seen, [Some("a".to_owned()), Some("b".to_owned())]);
+        assert_eq!(
+            query_selector_where(&doc, root, &selectors("p"), |_| false).unwrap(),
+            None
+        );
     }
 
     /// CORE-1: `element_matches` はセレクタの種類ごとに true / false の両方
