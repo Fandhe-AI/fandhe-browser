@@ -22,14 +22,18 @@
     （依存最小方針・Cargo.toml には触れない）。
 
 保存済みページモード（`--saved-pages`。Issue #1281・#55 のオーナー判断 2026-10-27）:
+    本ハーネスは Servo を cli `screenshot` で撮る。このように本体（`fandhe-browser`）経由で起動した
     現行の `fandhe-browser-servo-host`（servo 0.8.0）は、proxy 系の Preferences を
     本体の egress 隔離が渡す出口（`--egress-proxy-port` のループバックのプロキシか、
     Linux の bwrap 隔離で `--egress-relay-uds` を受けてホストが名前空間内に立てる
     ループバックの中継）にしか向けず、任意の検証プロキシを指定する手段（`--proxy` 対応の差分を当てた
     `servo-embed` にあった指定）を持たない。
     そのため、検証プロキシ経由で実サイトを撮る従来経路は Servo では成り立たない。
-    代わりに、オフラインで保存したページを `docker run --network none` のコンテナ内
-    loopback HTTP サーバー（`serve_pages.py`）から配り、Servo（cli `screenshot`）と
+    ホストを単体で起動した場合は `--egress-proxy-port` に 1〜65535 の任意のポートを渡せ、
+    Servo の proxy はそのポートのループバック（`127.0.0.1:<port>`）に向くが
+    （`servo-host/src/args.rs`・`servo-host/src/main.rs`）、本ハーネスはホストを単体で起動しない。
+    本ハーネスでは、オフラインで保存したページを `docker run --network none` のコンテナ内で
+    隔離撮影する運用とする。コンテナ内の loopback HTTP サーバー（`serve_pages.py`）から配り、Servo（cli `screenshot`）と
     Chromium の両方に同じ `http://pages.test:<port>/...` を渡して撮る。
     隔離は撮影直前に `isolation_check.py` をプロセス内で実行して確かめ、不合格なら
     エンジンを 1 つも起動しない（fail-closed。外部レポートファイルは信用しない）。
