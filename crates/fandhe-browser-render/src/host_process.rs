@@ -64,7 +64,9 @@
 //!   待ち、過ぎたらホストを破棄して `SessionLost`（`timeout` は返さない）。ホストが `dom_snapshot`・`act` に
 //!   `timeout` を返したときも破棄する。`wait` の `timeout` はホストを保ったまま返す（`AISNAP-18`）
 //! - 応答の `page` の照合: `act`・`wait` の成功の応答の `page` が要求と別のセッション・要求より古い文書番号なら、
-//!   ホストを破棄して `SessionLost`（ページを確かめられないホストへ後続の要求を送らない。#1663）
+//!   ホストを破棄して `SessionLost`（ページを確かめられないホストへ後続の要求を送らない。#1663）。いまは `wait` を送らない
+//!   （`call_interactive` が送る前に `MethodUnsupported` で断る）ため、効くのは `act` だけ。`wait` の照合は送信を再開した
+//!   とき（`load_complete` を入れるとき。#1653）の契約（#1700）
 //! - 応答フレームの上限: `dom_snapshot` は 12 MiB（ホストの申告との小さい方）、`act`・`wait` は 1 MiB
 //!
 //! # 描画の大きさ（RENDER-8・TASK-133・MS-12）
@@ -967,7 +969,8 @@ impl HostProcess {
     /// `SessionLost` にする（`timeout` は返さない。`AISNAP-17`）。ホストが `dom_snapshot`・`act` に
     /// `timeout` を返したときも同じく破棄する。読み取りだけの描画要求の `timeout` は、ホストが応答できているため破棄しない。
     /// `act`・`wait` の成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）ときも、ページを
-    /// 確かめられないホストへ後続の要求を送らないよう破棄して `SessionLost` にする（#1663）。
+    /// 確かめられないホストへ後続の要求を送らないよう破棄して `SessionLost` にする（#1663）。`wait` は上のとおり送らないため、
+    /// いま照合が効くのは `act` だけ（`wait` の照合は送信を再開したときの契約。#1700）。
     pub fn call_interactive(&mut self, request: Request) -> Result<MethodResult, HostProcessError> {
         if !self.config.interactive {
             return Err(HostProcessError::NotInteractive);
