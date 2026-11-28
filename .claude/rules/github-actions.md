@@ -35,10 +35,11 @@ lefthook との重複回避は [git-hooks](./git-hooks.md) を参照する。本
 - draft PR のスキップは現状行っていない。導入する場合は `ready_for_review` も `pull_request.types` に含め、required の `changes` が skipped にならないかを確認する
 - `xos-measure.yml` は `workflow_dispatch` のみ（人間担当の計測 TASK-49・TASK-59 を 3 OS の GitHub ホステッドランナーで実行する手動専用。required に含めず、PR・push・schedule では動かさない。非 required の補助ジョブを `ci.yml` に足せないための別 workflow。詳細は [ci](./ci.md)「手動計測 workflow」）
 - schedule: `update-external.yml` は毎日 1 回（約 2 分）、`bench-competitor.yml` は毎週月曜 1 回（3 OS）。頻度を上げない。`ci.yml` に `schedule` を足さない（全ジョブが cron で走る）
+- `main-red-notify.yml` は `workflow_run`（`CI` の `completed`・`branches: [main]`）のみ。ジョブの `if` で `ci.yml` の workflow ID・`push`・`main`・同じリポジトリに限り、main の CI の最新の push の run が success 以外なら Issue を起票し、success で close する（Fandhe-AI/actions の `main-red-issue`）。`workflow_run` は既定ブランチの定義で動き check-run も PR の HEAD に付かないため、required に含めず ruleset の更新も要らない。`concurrency` は付けない（完了通知を取りこぼすため）。`ci.yml` の `name:` や workflow ID が変わったら `workflows:`・`if`・`workflow-id`・`workflow-name` を同時に直す（詳細は [ci](./ci.md)「main の CI の失敗通知」）
 
 ## 新規ジョブ・ワークフロー追加チェックリスト
 
-1. 既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。ただし required 化が要るため ruleset 更新が前提
+1. 既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。ただし required 化が要るため ruleset 更新が前提。required にしない用途（手動計測の `xos-measure.yml`・失敗通知の `main-red-notify.yml`）は、`ci.yml` に非 required の補助ジョブを足さないため別 workflow にする
 2. 不要な `needs` を作らない。`changes` への依存のみとし、直列チェーンにしない。クリティカルパスは `rust-features-ubuntu`（PR で約 12 分）
 3. 各ステップは `if: ${{ !cancelled() }}` で独立に走らせ、1 回の実行で全指摘を得る（既存方針）
 4. 検査コマンドは `make <target>` か `scripts/*.sh` を呼ぶ。CI 独自にロジックを書かない（ツール版は `scripts/versions.sh`）
@@ -143,6 +144,7 @@ gh api repos/Fandhe-AI/fandhe-browser/actions/runs/<run-id>/jobs --paginate   # 
 | `ci.yml`（main push） | push | 中央値 22.6 分・最大 30.9 分（6 件） | 3 OS 実行。`servo-host-ubuntu` は release ビルド（毎回コールドで約 15 分）を含み、cache ありで 17〜22 分（run 38794320825・38805174165）、cache なしで 49 分（run 38779636655。timeout 75 分の根拠。#1029）。分割前は Windows の `rust-features-windows` が最長（main push で cache なし 31.8 分、cache ありで 16.1 分・17.2 分、`workflow_dispatch` で 15.2 分）。オーナー判断（2026-10-12）で 15 分以内にするため `rust-features-windows-{default,engines,boa}` の 3 ジョブへ分割した（cache だけでは 15〜17 分で、cache が外れると約 32 分に戻るため）。分割の根拠は cache 導入前の試作での計測（cache なしで 7.9 分・8.5 分・6.9 分。run 38158384892）。分割後の cache ありの所要時間は、main push の 2 件で `default` 6.6 分・8.7 分、`engines` 5.3 分・4.3 分、`boa` 4.1 分・3.2 分（run 38201432465・38246355255。2026-10-12）で、15 分以内に収まった |
 | `ci.yml`（`servo-host-{macos,windows}`） | push（main）・dispatch | macOS 10〜12.5 分・Windows 34 分（`workflow_dispatch`・各 1〜2 件。run 38842938258・38847207875） | cache なしのコールドビルド。Windows は ANGLE（`no-wgl`）の C++ ビルドを含み、dev ビルドだけで約 24 分。dev の `timeout-minutes` は実測 × 約 1.5 で macOS 20 分・Windows 55 分（#999）。#1279 で release ビルドを足し、ジョブ全体の `workflow_dispatch` 実測（macOS 35.3 分・Windows 57.6 分。run 40396545036）× 約 1.5 で macOS 55 分・Windows 90 分に変更。2026-11-04 に main push の実測（26〜48 分・1 件 timeout。run 41711653563）を受けて macOS を 75 分に上げた |
 | `ai-review.yml` | pull_request | 約 1〜2 分 | |
+| `main-red-notify.yml` | workflow_run（`CI` の main への push の完了） | 未計測（導入後に記入） | `ci.yml` の main への push の run ごとに 1 回・ubuntu・`timeout-minutes: 5`・required に含めない |
 | `update-external.yml` | schedule・dispatch | 約 2 分 | 日次 |
 | `bench-competitor.yml` | schedule・dispatch | 約 2〜3 分 | 週次・3 OS。対象バイナリ未配線のため skipped が多い |
 | `xos-measure.yml` | workflow_dispatch | 未計測（初回実行後に記入） | 手動のみ・3 OS・cache なし。timeout は cli-conformance が ubuntu 75・macOS 80・Windows 90 分、egress-isolation（#1387）が macOS 55・Windows 90 分、egress-host（#1437）が ubuntu 75（ubuntu・ubuntu-noaa の両エントリ）・macOS 60 分、compat-practical が 150 分（`repeat` 最大 5 回 × run_core.sh の全体期限 1200 秒）。実測で見直す |
