@@ -16,8 +16,8 @@ SSIM 0.90 以上・主要レイアウト要素の境界ボックスの 80% 以�
   `capture-result.json`（下記スキーマ）を入力として読み、サイトごとの SSIM 値と
   境界ボックス一致率を算出する（下記「`measure_ssim.py`: SSIM・境界ボックス比較」参照）
 - Linux 実機での測定と合否判定: #55（TASK-37.h1。人間が担当。手順は [RUNBOOK.md](RUNBOOK.md)）
-- 保存済みページの隔離撮影（`--saved-pages`。Issue #1281）: 現行の Servo ホスト（servo 0.8.0）は
-  検証プロキシ経由の撮影に対応しないため、`--network none` のコンテナ内で保存済みページを配って
+- 保存済みページの隔離撮影（`--saved-pages`。Issue #1281）: 本体（`fandhe-browser`）経由で起動した
+  現行の Servo ホスト（servo 0.8.0）は検証プロキシ経由の撮影に対応しないため、`--network none` のコンテナ内で保存済みページを配って
   撮る測定モードを持つ（下記「保存済みページの隔離撮影」）
 
 ### spec パスからの読み替え
@@ -331,13 +331,17 @@ servoshell 系（TASK-36 で確定したオプション名に合わせて読み�
 
 ## 保存済みページの隔離撮影（`--saved-pages`。Issue #1281・TASK-37・`RENDER-5`）
 
-Issue #55 のオーナー判断（2026-10-27）に基づく測定モード。現行の `fandhe-browser-servo-host`
-（servo 0.8.0）は proxy 系の Preferences を、本体の egress 隔離が渡す出口（`--egress-proxy-port` の
-ループバックのプロキシか、Linux の bwrap 隔離で `--egress-relay-uds` を受けてホストが名前空間内に立てる
-ループバックの中継）にしか向けず、任意の検証プロキシを指定する手段（`--proxy` 対応の差分を
-当てた `servo-embed` にあった指定）を持たない。そのため、検証プロキシ経由で実サイトを撮る従来経路は
-Servo では成り立たない。そこで、オフラインで保存したページを
-`docker run --network none` のコンテナ内の loopback HTTP サーバーから配り、Servo（cli
+Issue #55 のオーナー判断（2026-10-27）に基づく測定モード。本ハーネスは Servo を cli `screenshot` で撮る。
+このように本体（`fandhe-browser`）経由で起動した現行の `fandhe-browser-servo-host`（servo 0.8.0）は、
+proxy 系の Preferences を本体の egress 隔離が渡す出口（`--egress-proxy-port` のループバックのプロキシか、
+Linux の bwrap 隔離で `--egress-relay-uds` を受けてホストが名前空間内に立てるループバックの中継）にしか向けず、
+任意の検証プロキシを指定する手段（`--proxy` 対応の差分を当てた `servo-embed` にあった指定）を持たない。
+そのため、検証プロキシ経由で実サイトを撮る従来経路は Servo では成り立たない。
+なお、ホストを単体で起動した場合は `--egress-proxy-port` に 1〜65535 の任意のポートを渡せ、Servo の proxy は
+そのポートのループバック（`127.0.0.1:<port>`）に向く（`servo-host/src/args.rs`・`servo-host/src/main.rs`）。
+本ハーネスはホストを単体で起動せず、この経路を使わない。
+本ハーネスでは、オフラインで保存したページを `docker run --network none` のコンテナ内で隔離撮影する運用とする。
+コンテナ内の loopback HTTP サーバーからページを配り、Servo（cli
 `screenshot`）と Chromium の両方に同じ `http://pages.test:<port>/...` を渡して撮る。
 手順は [RUNBOOK.md](RUNBOOK.md)。
 
