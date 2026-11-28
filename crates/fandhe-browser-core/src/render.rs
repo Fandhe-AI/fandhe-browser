@@ -111,6 +111,12 @@ pub trait Renderer: Send + Sync {
     fn supports_viewport(&self) -> bool {
         false
     }
+
+    /// 次の描画の大きさ（CSS px の幅・高さ。[`Self::set_viewport`] の値か実装の既定）。cdp の `Page.captureScreenshot` の
+    /// `clip` の照合と `Page.getLayoutMetrics` が読む（TASK-135・`CDP-8`・`RENDER-8`）。既定実装は `None`（大きさを持たない）。
+    fn viewport(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// 待機の上限時間の最大（ミリ秒。ホストの `wait_timeout_max_ms` と同じ。`AISNAP-18`・TASK-129・MS-11）。
