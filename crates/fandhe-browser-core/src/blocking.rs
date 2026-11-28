@@ -1,9 +1,9 @@
-//! ブロッキングする処理を専用のスレッドで動かし、async のハンドラから待つ（TASK-127）。
+//! ブロッキングする処理を専用のスレッドで動かし、async のハンドラから待つ（TASK-127。ai から移した。cdp の撮影も使う・TASK-135）。
 //!
 //! 操作モードの読み込み（最大 60 秒）とホストの DOM の取得（最大 35 秒）は同期の呼び出しで、cli のサーバーは
 //! current_thread のランタイムで動く。ハンドラの中で直接呼ぶと、その間サーバー全体（CDP を含む）が止まる。
 //! そこで `/ai/navigate`・`/ai/snapshot` は [`run_blocking`] でスレッドへ移し、完了を future で待つ。
-//! ランタイムの依存（`tokio::task::spawn_blocking` 等）を ai に足さないため、標準ライブラリだけで作る。
+//! ランタイムの依存（`tokio::task::spawn_blocking` 等）を core・ai・cdp に足さないため、標準ライブラリだけで作る。
 //!
 //! # 上限（`ponytail:`）
 //!
@@ -38,7 +38,7 @@ impl<T> Drop for Finish<T> {
 }
 
 /// [`run_blocking`] の完了を待つ future。スレッドを作れなかった・処理が panic した場合は `None`。
-pub(crate) struct Blocking<T> {
+pub struct Blocking<T> {
     shared: Shared<T>,
 }
 
@@ -59,7 +59,7 @@ impl<T> Future for Blocking<T> {
 }
 
 /// `f` を新しいスレッドで動かし、結果を返す future を返す。
-pub(crate) fn run_blocking<T, F>(f: F) -> Blocking<T>
+pub fn run_blocking<T, F>(f: F) -> Blocking<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -71,7 +71,7 @@ where
     }));
     let inner = Arc::clone(&shared);
     let spawned = std::thread::Builder::new()
-        .name("fandhe-ai-blocking".to_owned())
+        .name("fandhe-blocking".to_owned())
         .spawn(move || {
             let finish = Finish(Arc::clone(&inner));
             let v = f();
