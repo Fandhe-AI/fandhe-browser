@@ -211,6 +211,12 @@ pub fn fake_host() -> ! {
     {
         caps.retain(|c| c != "screenshot.element");
     }
+    // 撮影の前の検査（`inspect_dom`。#1757）は `ins-*` だけが載せる。他は載せない旧ホストを装う。
+    if !scenario.starts_with("ins-")
+        && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
+    {
+        caps.retain(|c| c != "inspect_dom");
+    }
     // 操作モード（`--stdio --interactive`。TASK-123）。`int-no-caps` は版の古いホストを装い、載せない。
     let interactive = std::env::args().any(|a| a == "--interactive");
     if interactive && scenario != "int-no-caps" {
@@ -255,10 +261,15 @@ pub fn fake_host() -> ! {
         let params = &v["params"];
         let logged = match method.as_str() {
             "load" => format!("load {}", params["url"].as_str().unwrap_or("")),
-            "screenshot" => match params["selector"].as_str() {
-                Some(sel) => format!("screenshot selector={sel}"),
-                None => format!("screenshot full_page={}", params["full_page"]),
-            },
+            "screenshot" => {
+                let seq = params["doc_seq"]
+                    .as_u64()
+                    .map_or(String::new(), |n| format!(" doc_seq={n}"));
+                match params["selector"].as_str() {
+                    Some(sel) => format!("screenshot selector={sel}{seq}"),
+                    None => format!("screenshot full_page={}{seq}", params["full_page"]),
+                }
+            }
             "set_viewport" => format!("set_viewport {}x{}", params["width"], params["height"]),
             "visibility" | "bounding_box" => {
                 format!("{method} {}", params["selector"].as_str().unwrap_or(""))
@@ -274,6 +285,15 @@ pub fn fake_host() -> ! {
         match (scenario, method.as_str()) {
             ("crash-after-hello", _) => std::process::exit(1),
             ("crash-on-screenshot", "screenshot") => std::process::exit(1),
+            // 検査の応答を返した直後に落ちる（検査と撮影の間のクラッシュ。#1757）。
+            ("ins-crash", "inspect_dom") => {
+                send(
+                    &mut stdout,
+                    id,
+                    json!({"doc_seq": 7, "html": "<html></html>", "excluded": {"iframes": 0, "shadow_roots": 0}, "redacted": 0}),
+                );
+                std::process::exit(1);
+            }
             ("hang-load", "load")
             | ("hang-query", "screenshot" | "visibility" | "bounding_box") => {
                 std::thread::sleep(Duration::from_secs(60));
@@ -464,6 +484,16 @@ pub fn fake_host() -> ! {
                 id,
                 json!({"page": page_of(count(&root, "loads")), "navigated": false}),
             ),
+            "inspect_dom" => send(
+                &mut stdout,
+                id,
+                json!({
+                    "doc_seq": 7,
+                    "html": "<html data-fandhe-n=\"0\"><iframe data-fandhe-n=\"1\"></iframe></html>",
+                    "excluded": {"iframes": 1, "shadow_roots": 2},
+                    "redacted": 3
+                }),
+            ),
             "wait" => send(
                 &mut stdout,
                 id,
@@ -488,6 +518,8 @@ pub fn fake_host() -> ! {
                     Some("#none") => Some("not_found"),
                     Some("#zero") => Some("not_actionable"),
                     Some("#huge") => Some("too_large"),
+                    // 検査の後に文書が変わったホストを装う（#1757）。
+                    _ if scenario == "ins-stale" && params["doc_seq"].is_u64() => Some("stale"),
                     _ => None,
                 };
                 if let Some(kind) = kind {

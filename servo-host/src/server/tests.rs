@@ -64,6 +64,7 @@ impl Handler for FakeHandler {
                 Method::Act,
                 Method::Wait,
                 Method::Shutdown,
+                Method::InspectDom,
             ]
         } else {
             &[
@@ -73,6 +74,7 @@ impl Handler for FakeHandler {
                 Method::BoundingBox,
                 Method::SetViewport,
                 Method::Shutdown,
+                Method::InspectDom,
             ]
         }
     }
@@ -92,6 +94,16 @@ impl Handler for FakeHandler {
             html: self.html.clone(),
             element_count: 1,
             snapshot: "s1".to_owned(),
+            iframes: 2,
+            shadow_roots: 0,
+            redacted: 1,
+        })
+    }
+    fn inspect_dom(&mut self) -> Result<InspectDomResult, HandlerError> {
+        self.record("inspect_dom")?;
+        Ok(InspectDomResult {
+            doc_seq: 3,
+            html: self.html.clone(),
             iframes: 2,
             shadow_roots: 0,
             redacted: 1,
@@ -779,7 +791,7 @@ fn interactive() -> (FakeHandler, Rc<RefCell<Vec<&'static str>>>) {
 }
 
 /// RENDER-11・TASK-122: `--interactive` でないホストは dom_snapshot を unsupported で返し、ハンドラを呼ばない。
-/// hello に操作モードの上限も載せない（設計 §14.1）。
+/// 直列化の上限は、撮影の前の検査（`inspect_dom`。#1757）を載せるため申告する。
 #[test]
 fn dom_snapshot_is_unsupported_without_interactive() {
     let (r, calls) = run(jframe(&json!({"v":1,"id":5,"method":"dom_snapshot"})));
@@ -790,11 +802,46 @@ fn dom_snapshot_is_unsupported_without_interactive() {
     assert!(calls.is_empty());
     let caps = r.frames[0]["data"]["capabilities"].as_array().unwrap();
     assert!(!caps.contains(&json!("dom_snapshot")));
-    assert!(
-        r.frames[0]["data"]["limits"]
-            .get("dom_snapshot_html_bytes")
-            .is_none()
+    assert_eq!(
+        r.frames[0]["data"]["limits"]["dom_snapshot_html_bytes"],
+        8_388_608
     );
+}
+
+/// #1757・RENDER-9: 静的モードのホストも撮影の前の検査を返す（page・url・snapshot を持たない）。params は持たない。
+/// 12 MiB を超える結果は too_large で、取得の取り消し（`discard_snapshot`）は呼ばない（act の対象を作らないため）。
+#[test]
+fn static_host_serves_inspect_dom() {
+    let (mut h, calls) = FakeHandler::new();
+    let input = [
+        jframe(&json!({"v":1,"id":1,"method":"inspect_dom","params":{}})),
+        jframe(&json!({"v":1,"id":2,"method":"inspect_dom","params":{"x":1}})),
+    ]
+    .concat();
+    let r = run_with(&mut h, input);
+    assert_eq!(
+        r.frames[1]["result"],
+        json!({
+            "doc_seq": 3,
+            "html": "<html data-fandhe-n=\"0\"></html>",
+            "excluded": {"iframes": 2, "shadow_roots": 0},
+            "redacted": 1
+        })
+    );
+    assert_eq!(r.frames[2]["error"]["kind"], "invalid_params");
+    assert_eq!(calls.borrow().clone(), vec!["inspect_dom"]);
+
+    let (mut h, calls) = FakeHandler::new();
+    h.html = "\"".repeat(7 * 1024 * 1024);
+    let r = run_with(
+        &mut h,
+        jframe(&json!({"v":1,"id":3,"method":"inspect_dom"})),
+    );
+    assert_eq!(
+        r.frames[1],
+        json!({"v":1,"id":3,"error":{"kind":"too_large","message":"Result exceeds the size limit."}})
+    );
+    assert_eq!(calls.borrow().clone(), vec!["inspect_dom"]);
 }
 
 /// RENDER-10・AISNAP-18・TASK-126: `--interactive` でないホストは act・wait を unsupported で返し、ハンドラを呼ばず、

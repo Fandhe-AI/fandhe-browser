@@ -21,6 +21,7 @@
         "shutdown",
         "dom_snapshot",
         "act",
+        "inspect_dom",
         "screenshot.full_page",
         "screenshot.element"
       ],

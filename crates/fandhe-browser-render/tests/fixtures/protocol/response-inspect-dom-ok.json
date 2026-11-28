@@ -1,0 +1,20 @@
+{
+  "case": "inspect-dom-ok",
+  "direction": "response",
+  "method": "inspect_dom",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "result": {
+      "doc_seq": 3,
+      "html": "<html data-fandhe-n=\"0\"><body data-fandhe-n=\"1\"><iframe data-fandhe-n=\"2\"></iframe></body></html>",
+      "excluded": {
+        "iframes": 1,
+        "shadow_roots": 0
+      },
+      "redacted": 0
+    }
+  },
+  "note": "dom_snapshot と同じ直列化。page・url・snapshot を持たない（act の対象を変えない）"
+}

@@ -144,7 +144,7 @@
         "screenshot_timeout_ms": { "type": "integer", "minimum": 1, "default": 20000 },
         "query_timeout_ms": { "type": "integer", "minimum": 1, "default": 5000 },
         "shutdown_grace_ms": { "type": "integer", "minimum": 1, "default": 3000 },
-        "dom_snapshot_html_bytes": { "description": "操作モード（--interactive のホストだけが申告する。設計 §14.6）。以下同じ。", "type": "integer", "minimum": 1, "default": 8388608 },
+        "dom_snapshot_html_bytes": { "description": "dom_snapshot か inspect_dom を載せるホストだけが申告する（設計 §14.6・#1757）。以下同じ。", "type": "integer", "minimum": 1, "default": 8388608 },
         "dom_snapshot_frame_bytes": { "type": "integer", "minimum": 1, "default": 12582912 },
         "dom_snapshot_timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 },
         "act_timeout_ms": { "type": "integer", "minimum": 1, "default": 10000 },
@@ -193,6 +193,12 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 1024
+        },
+        "doc_seq": {
+          "description": "撮影の前の検査（inspect_dom）が返した文書番号。撮影の前と後で現在の文書番号と比べ、違えば stale（検査した文書と別の文書を撮らない。#1757）。inspect_dom を載せるホストだけが受ける。",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "not": {
@@ -321,6 +327,36 @@
           }
         },
         "redacted": { "description": "値を伏せた要素の数。", "type": "integer", "minimum": 0 }
+      }
+    },
+    "InspectDomParams": {
+      "description": "撮影の前の文書の検査（両モード。RENDER-11・RENDER-9・#1757）。params を持たない。dom_snapshot と同じ周回・直列化で主フレームの文書を返すが、操作モードの条件の確認（SEC-5）をせず、最新の dom_snapshot の対応（act の対象）を変えない。旧ホストは capabilities に載せず、本体は送らずに断る。",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "InspectDomResult": {
+      "description": "html・excluded・redacted は DomSnapshotResult と同じ意味と上限（応答フレーム 12 MiB。超えれば too_large）。検査に使うため redacted も必須。",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["doc_seq", "html", "excluded", "redacted"],
+      "properties": {
+        "doc_seq": {
+          "description": "直列化した文書の番号。撮影の doc_seq に渡す。",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "html": { "type": "string", "maxLength": 8388608 },
+        "excluded": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["iframes", "shadow_roots"],
+          "properties": {
+            "iframes": { "type": "integer", "minimum": 0 },
+            "shadow_roots": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "redacted": { "type": "integer", "minimum": 0 }
       }
     },
     "ActParams": {

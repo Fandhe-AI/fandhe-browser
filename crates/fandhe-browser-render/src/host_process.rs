@@ -696,6 +696,7 @@ fn request_within_limits(
         | Request::SetViewport(_)
         | Request::Shutdown
         | Request::DomSnapshot
+        | Request::InspectDom
         | Request::Act(_)
         | Request::Wait(_) => true,
     };
@@ -952,6 +953,8 @@ impl HostProcess {
                 self.advertises_name(SCREENSHOT_ELEMENT)
             }
             Request::Screenshot(p) if p.full_page() => self.advertises_name(SCREENSHOT_FULL_PAGE),
+            // 静的モードは基本のメソッドを申告で確かめないため、新しいメソッドはここで見る（旧ホストへは送らない。#1757）。
+            Request::InspectDom => self.advertises(Method::InspectDom),
             _ => true,
         }
     }
@@ -978,6 +981,7 @@ impl HostProcess {
             Method::DomSnapshot
                 | Method::Act
                 | Method::Wait
+                | Method::InspectDom
                 | Method::Screenshot
                 | Method::Visibility
                 | Method::BoundingBox
@@ -1106,7 +1110,8 @@ impl HostProcess {
                 TimeoutPhase::Load,
             ),
             Request::Shutdown => (t.shutdown_grace, TimeoutPhase::Shutdown),
-            Request::DomSnapshot => (
+            // `inspect_dom` はホストで `dom_snapshot` と同じ期限（30 s）で取る。
+            Request::DomSnapshot | Request::InspectDom => (
                 t.dom_snapshot.saturating_add(t.interactive_grace),
                 TimeoutPhase::DomSnapshot,
             ),
@@ -1175,7 +1180,7 @@ impl HostProcess {
             let declared = r.hello.as_ref().and_then(|h| match method {
                 Method::Screenshot => Some(h.limits.screenshot_frame_bytes),
                 // 申告が無ければ固定上限（12 MiB）だけで判定する。
-                Method::DomSnapshot => h.limits.dom_snapshot_frame_bytes,
+                Method::DomSnapshot | Method::InspectDom => h.limits.dom_snapshot_frame_bytes,
                 _ => Some(h.limits.response_frame_bytes),
             });
             let limit = effective_limit(response_frame_limit(method), declared);

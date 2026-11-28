@@ -44,6 +44,7 @@ pub fn variant(e: &RenderError) -> &'static str {
         RenderError::TooLarge => "TooLarge",
         RenderError::InvalidParams => "InvalidParams",
         RenderError::Unsupported => "Unsupported",
+        RenderError::Stale => "Stale",
         _ => "Other",
     }
 }
@@ -296,6 +297,74 @@ fn t_api_element_screenshot() {
     assert_eq!(count(&old_root.0, "spawns"), 1, "old host is kept");
 }
 
+/// RENDER-9・RENDER-11・#1757: 検査つきの撮影は `inspect_dom` → 検査 → `screenshot` の順に送り、検査が断れば撮らない。
+/// `inspect_dom` を載せない旧ホストへは送らず `Unsupported`（ホストは保つ）。検査と撮影の間にホストが落ちたら、
+/// 読み直した別の文書を撮らずに `HostUnavailable`（次の呼び出しは読み直して検査からやり直す）。
+#[cfg(unix)]
+fn t_api_inspected_screenshot() {
+    let opts = ScreenshotOptions::new();
+    let (root, r) = loaded("b-insp", "ins-ok", base_timeouts());
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let mut seen = None;
+    let s = r
+        .capture_screenshot_inspected(&opts, &mut |d| {
+            seen = Some((
+                d.html().to_owned(),
+                d.iframes(),
+                d.shadow_roots(),
+                d.redacted(),
+            ));
+            Ok(())
+        })
+        .expect("inspected");
+    assert_eq!((s.width, s.height, s.data), (1280, 800, PNG_SIG.to_vec()));
+    let html = "<html data-fandhe-n=\"0\"><iframe data-fandhe-n=\"1\"></iframe></html>";
+    assert_eq!(seen, Some((html.to_owned(), 1, 2, 3)));
+    let e = r
+        .capture_screenshot_inspected(&opts, &mut |_| Err(RenderError::InvalidParams))
+        .expect_err("refused");
+    assert_eq!(variant(&e), "InvalidParams");
+    assert_eq!(
+        log(&root),
+        format!("load {URL_A}\ninspect_dom\nscreenshot full_page=false doc_seq=7\ninspect_dom\n")
+    );
+    // 撮影の前後で文書が変わったとホストが答えたら、撮った画像を返さず `Stale`。
+    let (_st_root, st) = loaded("b-insp-stale", "ins-stale", base_timeouts());
+    st.load(&PageRef::new(URL_A)).expect("load");
+    let e = st
+        .capture_screenshot_inspected(&opts, &mut |_| Ok(()))
+        .expect_err("stale");
+    assert_eq!(variant(&e), "Stale");
+
+    let (old_root, old) = loaded("b-insp-old", "ok", base_timeouts());
+    old.load(&PageRef::new(URL_A)).expect("load");
+    let e = old
+        .capture_screenshot_inspected(&opts, &mut |_| Ok(()))
+        .expect_err("old host");
+    assert_eq!(variant(&e), "Unsupported");
+    assert_eq!(log(&old_root), format!("load {URL_A}\n"));
+    assert_eq!(count(&old_root.0, "spawns"), 1, "old host is kept");
+
+    let (crash_root, c) = loaded("b-insp-crash", "ins-crash\nins-ok", short_timeouts());
+    c.load(&PageRef::new(URL_A)).expect("load");
+    let e = c
+        .capture_screenshot_inspected(&opts, &mut |_| Ok(()))
+        .expect_err("crashed between");
+    assert_eq!(variant(&e), "HostUnavailable");
+    assert!(
+        !log(&crash_root).contains("screenshot"),
+        "{}",
+        log(&crash_root)
+    );
+    c.capture_screenshot_inspected(&opts, &mut |_| Ok(()))
+        .expect("again");
+    assert!(
+        log(&crash_root).ends_with("inspect_dom\nscreenshot full_page=false doc_seq=7\n"),
+        "{}",
+        log(&crash_root)
+    );
+}
+
 /// `Arc<dyn Renderer>` を複数スレッドから使える（Send + Sync。同時 in-flight 1 に直列化）。
 #[cfg(unix)]
 fn t_api_shared_across_threads() {
@@ -493,6 +562,7 @@ fn main() {
         ("renderer_final_url", t_renderer_final_url_rechecked),
         ("api_roundtrip_concrete", t_api_roundtrip_concrete),
         ("api_element_screenshot", t_api_element_screenshot),
+        ("api_inspected_screenshot", t_api_inspected_screenshot),
         ("api_shared_across_threads", t_api_shared_across_threads),
         ("api_timeouts", t_api_timeouts),
         ("api_protocol_violations", t_api_protocol_violations),

@@ -123,6 +123,66 @@ impl HostDomSnapshot {
     }
 }
 
+/// 撮影の前に検査する文書（render の `HostRenderer` が `inspect_dom` の応答から作り、
+/// [`crate::render::Renderer::capture_screenshot_inspected`] の検査へ渡す。`RENDER-11`・`RENDER-9`・#1757）。
+/// HTML は `dom_snapshot` と同じ番号つきの直列化。数は中身を含めなかった iframe・shadow root と、値を伏せた要素。
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostDomInspection {
+    html: String,
+    iframes: u64,
+    shadow_roots: u64,
+    redacted: u64,
+}
+
+impl fmt::Debug for HostDomInspection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // HTML はページの内容（入力値を含みうる）なので長さだけを出す。
+        f.debug_struct("HostDomInspection")
+            .field("html_len", &self.html.len())
+            .field("iframes", &self.iframes)
+            .field("shadow_roots", &self.shadow_roots)
+            .field("redacted", &self.redacted)
+            .finish()
+    }
+}
+
+impl HostDomInspection {
+    /// 作る。HTML は 8 MiB 以下（ホストの応答は untrusted）。
+    pub fn new(
+        html: String,
+        iframes: u64,
+        shadow_roots: u64,
+        redacted: u64,
+    ) -> Result<Self, SyncError> {
+        if html.len() > MAX_INTERACTIVE_HTML_BYTES {
+            return Err(SyncError::TooLarge);
+        }
+        Ok(Self {
+            html,
+            iframes,
+            shadow_roots,
+            redacted,
+        })
+    }
+    /// 番号つきの HTML。
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+    /// 中身を含めなかった iframe の数。
+    pub fn iframes(&self) -> u64 {
+        self.iframes
+    }
+    /// 中身を含めなかった shadow root の数。
+    pub fn shadow_roots(&self) -> u64 {
+        self.shadow_roots
+    }
+    /// 値を伏せた要素の数。
+    pub fn redacted(&self) -> u64 {
+        self.redacted
+    }
+}
+
 /// 同期の失敗（`AISNAP-20`「同期に失敗したら古い内容を返さずエラー」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

@@ -51,7 +51,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fandhe_browser_core::check_network_target_url;
-use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
+use fandhe_browser_core::interactive::{HostDomInspection, HostDomSnapshot, InteractivePageId};
 use fandhe_browser_core::render::{
     ActAction, ActOutcome, ActRequest, BoundingBox, ElementRef, ElementVisibility, ImageFormat,
     InteractivePageLoad, PageLoad, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
@@ -186,6 +186,18 @@ impl HostRenderer {
     /// 不許可なら描画要求を送らず、現在のページを無効化する（以降は `PageNotLoaded`）。
     fn call(&self, request: Request) -> Result<MethodResult, RenderError> {
         let mut inner = self.lock()?;
+        self.call_in(&mut inner, request, true)
+    }
+
+    /// [`Self::call`] の本体。ロックを持ったまま続けて送れるよう `inner` を受け取る。`reload` が偽なら、静的モードの
+    /// ホストがクラッシュ等で読み直したとき、要求を送らずに `HostUnavailable` で断る（検査した文書と別の文書を撮らない。
+    /// #1757）。読み直しは `call_on_page_checked` の中で済んでおり、その記録は捨てて次の呼び出しで読み直させる。
+    fn call_in(
+        &self,
+        inner: &mut Inner,
+        request: Request,
+        reload: bool,
+    ) -> Result<MethodResult, RenderError> {
         // 操作モードで読んだページはホストが保っており、core の `RenderGate` は読み直さない。
         // 同じホストへ送る（読み直すと入力・遷移の状態が失われる。TASK-127）。
         if inner.interactive_loaded {
@@ -199,11 +211,15 @@ impl HostRenderer {
             nav_generation,
             current,
             ..
-        } = &mut *inner;
+        } = inner;
         let page = current.as_ref().ok_or(RenderError::PageNotLoaded)?;
         let allow = self.allow_private_network_access;
-        let mut rejected = false;
+        let (mut rejected, mut reloaded) = (false, false);
         let result = process.call_on_page_checked(page, *nav_generation, request, |loaded| {
+            if !reload {
+                reloaded = true;
+                return Err(HostProcessError::InvalidRequest);
+            }
             if validate_final_url(loaded.final_url(), allow).is_err() {
                 rejected = true;
                 // 送信中止の目印。呼び出し側は `rejected` を見て写像する。
@@ -211,6 +227,9 @@ impl HostRenderer {
             }
             Ok(())
         });
+        if reloaded {
+            return Err(RenderError::HostUnavailable);
+        }
         if rejected {
             *current = None;
             return Err(internal("final url rejected"));
@@ -306,6 +325,36 @@ fn map_host_error(err: HostProcessError) -> RenderError {
     }
 }
 
+/// 撮影の範囲を要求の引数にする。範囲は 1 つだけ（RENDER-9・TASK-134）。不正な指定はホストへ送らずに断る。
+/// `screenshot.element` を載せない旧ホストへは `HostProcess` が送らずに `MethodUnsupported`（→ `Unsupported`）にする。
+fn screenshot_params(options: &ScreenshotOptions) -> Result<ScreenshotParams, RenderError> {
+    match (&options.selector, options.full_page) {
+        (Some(_), true) => Err(RenderError::InvalidParams),
+        (Some(selector), false) => {
+            ScreenshotParams::element(selector).map_err(|_| RenderError::InvalidParams)
+        }
+        (None, full_page) => Ok(ScreenshotParams::new(full_page)),
+    }
+}
+
+/// `screenshot` の結果を PNG として検査して返す（ホストの応答は untrusted）。
+fn decode_screenshot(result: MethodResult) -> Result<Screenshot, RenderError> {
+    let MethodResult::Screenshot(shot) = result else {
+        return Err(RenderError::ProtocolMismatch);
+    };
+    let data = base64::decode(shot.data_base64(), base64::MAX_DECODED_BYTES)
+        .map_err(|_| RenderError::ProtocolMismatch)?;
+    if !data.starts_with(&PNG_SIGNATURE) {
+        return Err(RenderError::ProtocolMismatch);
+    }
+    Ok(Screenshot::new(
+        ImageFormat::Png,
+        shot.width(),
+        shot.height(),
+        data,
+    ))
+}
+
 /// 要素参照をセレクタ文字列にする。未知の参照種別は成功にせずエラーにする。
 fn selector_of(element: &ElementRef) -> Result<&str, RenderError> {
     match element {
@@ -349,30 +398,34 @@ impl Renderer for HostRenderer {
     }
 
     fn capture_screenshot(&self, options: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
-        // 範囲は 1 つだけ（RENDER-9・TASK-134）。不正な指定はホストへ送らずに断る。`screenshot.element` を載せない
-        // 旧ホストへは `HostProcess` が送らずに `MethodUnsupported`（→ `Unsupported`）にする。
-        let params = match (&options.selector, options.full_page) {
-            (Some(_), true) => return Err(RenderError::InvalidParams),
-            (Some(selector), false) => {
-                ScreenshotParams::element(selector).map_err(|_| RenderError::InvalidParams)?
-            }
-            (None, full_page) => ScreenshotParams::new(full_page),
-        };
-        let result = self.call(Request::Screenshot(params))?;
-        let MethodResult::Screenshot(shot) = result else {
+        let params = screenshot_params(options)?;
+        decode_screenshot(self.call(Request::Screenshot(params))?)
+    }
+
+    /// 同じロックの中で `inspect_dom` → `inspect` → `screenshot` の順に送る（#1757）。`inspect_dom` を載せない旧ホストへは
+    /// 送らずに `Unsupported`。撮影には検査の文書番号を付け、間に文書が変わればホストの `stale` で断る（`Stale`）。
+    /// 検査と撮影の間に静的モードのホストが読み直しを要したら撮らずに `HostUnavailable`。
+    fn capture_screenshot_inspected(
+        &self,
+        options: &ScreenshotOptions,
+        inspect: &mut dyn FnMut(&HostDomInspection) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
+        let params = screenshot_params(options)?;
+        let mut inner = self.lock()?;
+        let MethodResult::InspectDom(d) = self.call_in(&mut inner, Request::InspectDom, true)?
+        else {
             return Err(RenderError::ProtocolMismatch);
         };
-        let data = base64::decode(shot.data_base64(), base64::MAX_DECODED_BYTES)
-            .map_err(|_| RenderError::ProtocolMismatch)?;
-        if !data.starts_with(&PNG_SIGNATURE) {
-            return Err(RenderError::ProtocolMismatch);
-        }
-        Ok(Screenshot::new(
-            ImageFormat::Png,
-            shot.width(),
-            shot.height(),
-            data,
-        ))
+        let inspection = HostDomInspection::new(
+            d.html().to_owned(),
+            d.iframes(),
+            d.shadow_roots(),
+            d.redacted(),
+        )
+        .map_err(|_| RenderError::ProtocolMismatch)?;
+        inspect(&inspection)?;
+        let params = params.with_doc_seq(d.doc_seq());
+        decode_screenshot(self.call_in(&mut inner, Request::Screenshot(params), false)?)
     }
 
     fn element_visibility(&self, element: &ElementRef) -> Result<ElementVisibility, RenderError> {

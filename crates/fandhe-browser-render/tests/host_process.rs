@@ -1537,6 +1537,43 @@ fn t_renderer_viewport_across_modes() {
     assert_eq!(size(&r), (1280, 720));
 }
 
+/// #1757・`RENDER-9`: 操作モードのページでも検査つき撮影は同じホストで検査 → 撮影を送る（読み直さない）。
+/// `inspect_dom` を載せないホストへは送らず `Unsupported`、検査の後に落ちたホストは撮らずに `SessionLost`。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_renderer_interactive_inspected_screenshot() {
+    use fandhe_browser_core::render::{PageRef, RenderError, Renderer, ScreenshotOptions};
+    let opts = ScreenshotOptions::new();
+    let run = |tag: &str, scenario: &str| {
+        let (root, r) = interactive_renderer(tag, scenario)?;
+        r.load_interactive(&PageRef::new("https://example.com/a"))
+            .expect("load_interactive");
+        let mut seen = None;
+        let out = r.capture_screenshot_inspected(&opts, &mut |d| {
+            seen = Some((d.iframes(), d.shadow_roots(), d.redacted()));
+            Ok(())
+        });
+        Some((root, r, out, seen))
+    };
+    let Some((_root, r, out, seen)) = run("rint-ins", "ins-ok") else {
+        return;
+    };
+    let shot = out.expect("inspected on interactive page");
+    assert_eq!((shot.width, shot.height), (1280, 800));
+    assert_eq!(seen, Some((1, 2, 3)));
+    // 読み直していない（同じページのまま次の取得ができる）。
+    let snap = r.dom_snapshot().expect("dom_snapshot");
+    let doc = fandhe_browser_core::interactive::build_interactive_document(snap).expect("doc");
+    assert_eq!(doc.page().doc_seq(), 1);
+
+    let (_root, _r, out, seen) = run("rint-noins", "ok").expect("isolation is available");
+    assert!(matches!(out, Err(RenderError::Unsupported)), "{out:?}");
+    assert_eq!(seen, None);
+
+    let (_root, _r, out, seen) = run("rint-inscr", "ins-crash").expect("isolation is available");
+    assert!(matches!(out, Err(RenderError::SessionLost)), "{out:?}");
+    assert_eq!(seen, Some((0, 0, 0)));
+}
+
 /// TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638: 止める（`stop`）前に落ちていたホストは失敗に数える。応答の直後に
 /// 落ちるホストを止めることを繰り返すと、サーキットブレーカーが開いて次の起動を断る。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1986,6 +2023,10 @@ fn main() {
         tests.push((
             "renderer_viewport_across_modes",
             t_renderer_viewport_across_modes,
+        ));
+        tests.push((
+            "renderer_interactive_inspected_screenshot",
+            t_renderer_interactive_inspected_screenshot,
         ));
         tests.push(("stop_counts_crashed_host", t_stop_counts_crashed_host));
         tests.push(("renderer_interactive_act", t_renderer_interactive_act));

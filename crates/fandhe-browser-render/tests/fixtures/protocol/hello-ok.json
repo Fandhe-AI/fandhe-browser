@@ -18,6 +18,7 @@
         "visibility",
         "bounding_box",
         "set_viewport",
+        "inspect_dom",
         "shutdown",
         "screenshot.full_page",
         "screenshot.element"
@@ -36,7 +37,10 @@
         "load_timeout_max_ms": 60000,
         "screenshot_timeout_ms": 20000,
         "query_timeout_ms": 5000,
-        "shutdown_grace_ms": 3000
+        "shutdown_grace_ms": 3000,
+        "dom_snapshot_html_bytes": 8388608,
+        "dom_snapshot_frame_bytes": 12582912,
+        "dom_snapshot_timeout_ms": 30000
       }
     }
   }

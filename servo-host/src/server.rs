@@ -106,6 +106,8 @@ pub(crate) enum Method {
     Act,
     /// 操作モードだけ（設計 §14.5。TASK-126）。
     Wait,
+    /// 撮影の前の文書の検査（両モード。`RENDER-11`・`RENDER-9`・#1757）。
+    InspectDom,
     Shutdown,
 }
 
@@ -120,6 +122,7 @@ impl Method {
             Self::DomSnapshot => "dom_snapshot",
             Self::Act => "act",
             Self::Wait => "wait",
+            Self::InspectDom => "inspect_dom",
             Self::Shutdown => "shutdown",
         }
     }
@@ -135,6 +138,7 @@ impl Method {
             Self::DomSnapshot,
             Self::Act,
             Self::Wait,
+            Self::InspectDom,
             Self::Shutdown,
         ]
         .into_iter()
@@ -246,6 +250,17 @@ pub(crate) struct DomSnapshotResult {
     pub redacted: u64,
 }
 
+/// `inspect_dom` の結果（`RENDER-11`・`RENDER-9`・#1757）。`dom_snapshot` と同じ直列化で、取得の識別子・要素の対応を
+/// 持たない（`act` の対象を変えない）。`html` は番号つきで 8 MiB 以下に検証済み。
+pub(crate) struct InspectDomResult {
+    /// 直列化した文書の番号（撮影の `doc_seq` に渡させ、撮った文書が同じかを確かめる）。
+    pub doc_seq: u64,
+    pub html: String,
+    pub iframes: u64,
+    pub shadow_roots: u64,
+    pub redacted: u64,
+}
+
 /// `act` の結果（設計 §14.4）。`page` は処理の後の値、`navigated` は文書が変わったか。
 pub(crate) struct ActResult {
     pub page: PageInfo,
@@ -303,6 +318,11 @@ pub(crate) trait Handler {
     /// 主フレームの DOM の取得（操作モードだけ。設計 §14.3）。`capabilities` に載せない
     /// ハンドラへはサーバーが渡さないため、既定は `unsupported`。
     fn dom_snapshot(&mut self) -> Result<DomSnapshotResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
+    /// 撮影の前に、主フレームの文書を `dom_snapshot` と同じ規則で直列化して返す（両モード。`RENDER-11`・`RENDER-9`・#1757）。
+    /// 読み取りだけで、操作モードの条件の確認（SEC-5）をせず、最新の `dom_snapshot` の対応を変えない。既定は `unsupported`。
+    fn inspect_dom(&mut self) -> Result<InspectDomResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
     /// 直前の `dom_snapshot` の成功を取り消す（応答が上限を超えて `too_large` に差し替えたときに
@@ -458,7 +478,7 @@ fn io_outcome(e: FrameError) -> ServeOutcome {
 fn hello_message(caps: &[Method], features: &[&str]) -> Value {
     let mut msg = hello_base(caps, features);
     // 操作モードの上限は、そのメソッドを載せるホストだけが申告する（設計 §14.1・§14.6）。
-    if caps.contains(&Method::DomSnapshot)
+    if (caps.contains(&Method::DomSnapshot) || caps.contains(&Method::InspectDom))
         && let Some(limits) = msg
             .pointer_mut("/data/limits")
             .and_then(Value::as_object_mut)
@@ -573,6 +593,14 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
                 "redacted": r.redacted,
             })
         }),
+        Request::InspectDom => h.inspect_dom().map(|r| {
+            json!({
+                "doc_seq": r.doc_seq,
+                "html": r.html,
+                "excluded": { "iframes": r.iframes, "shadow_roots": r.shadow_roots },
+                "redacted": r.redacted,
+            })
+        }),
         Request::Act(p) => h
             .act(p)
             .map(|r| json!({ "page": r.page.to_json(), "navigated": r.navigated })),
@@ -674,7 +702,7 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
             Ok(req) => {
                 let limit = match req {
                     Request::Screenshot(_) => MAX_SCREENSHOT_FRAME_BYTES,
-                    Request::DomSnapshot => MAX_DOM_SNAPSHOT_FRAME_BYTES,
+                    Request::DomSnapshot | Request::InspectDom => MAX_DOM_SNAPSHOT_FRAME_BYTES,
                     _ => MAX_RESPONSE_FRAME_BYTES,
                 };
                 let (resp, kind) = dispatch(h, parsed.id, req);
@@ -687,12 +715,14 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
         };
         let mut kind = kind;
         if body.len() > limit {
-            // 上限超過の応答は書かず、同じ id のエラーに差し替えてループを続ける。dom_snapshot は
+            // 上限超過の応答は書かず、同じ id のエラーに差し替えてループを続ける。dom_snapshot・inspect_dom は
             // 符号化した後のフレーム長で判定する契約のため too_large（切り詰めない。`RENDER-11`）、
             // 他は想定外の超過として internal。
             log_line(log, format_args!("response exceeded size limit"));
             let replaced = if parsed.label == Method::DomSnapshot.as_str() {
                 h.discard_snapshot();
+                ErrorKind::TooLarge
+            } else if parsed.label == Method::InspectDom.as_str() {
                 ErrorKind::TooLarge
             } else {
                 ErrorKind::Internal

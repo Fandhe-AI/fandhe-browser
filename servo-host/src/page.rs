@@ -47,9 +47,9 @@ use crate::layout;
 use crate::screenshot::{self, SCREENSHOT_TIMEOUT};
 use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
-    DomSnapshotResult, ErrorKind, Handler, HandlerError, LoadParams, LoadResult, MAX_URL_BYTES,
-    Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams, ViewportParams,
-    VisibilityResult, is_valid_url,
+    DomSnapshotResult, ErrorKind, Handler, HandlerError, InspectDomResult, LoadParams, LoadResult,
+    MAX_URL_BYTES, Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams,
+    ViewportParams, VisibilityResult, is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -526,6 +526,15 @@ fn snapshot_script() -> String {
     )
 }
 
+/// `inspect_dom` で評価する式。[`snapshot_script`] から操作モードの条件の確認を外したもの（撮影の前の検査は両モード。
+/// #1757）。答えは、遷移の途中なら `true`、そうでなければ直列化の結果（`false` は返らない）。
+fn inspect_script() -> String {
+    format!(
+        "(document.readyState==='loading'||document.documentElement===null)||{}",
+        dom::serialize_script()
+    )
+}
+
 /// 取得の関所。評価の前と後で同じものを呼び、停止 > 期限 > URL が対象外 の順で最初の 1 つを返す（設計 §14.3）。
 /// `http` は停止・期限に当たらなかったときだけ呼ぶ。
 fn checkpoint(crashed: bool, expired: bool, http: impl FnOnce() -> bool) -> Result<(), PageError> {
@@ -701,6 +710,7 @@ impl Handler for ServoHandler {
                 Method::SetViewport,
                 Method::DomSnapshot,
                 Method::Act,
+                Method::InspectDom,
             ]
         } else {
             &[
@@ -709,6 +719,7 @@ impl Handler for ServoHandler {
                 Method::Visibility,
                 Method::BoundingBox,
                 Method::SetViewport,
+                Method::InspectDom,
             ]
         }
     }
@@ -815,6 +826,44 @@ impl Handler for ServoHandler {
         })
     }
 
+    /// 撮影の前に、いまの主フレームの文書を `dom_snapshot` と同じ周回・直列化で返す（両モード。`RENDER-11`・#1757）。
+    /// 確認（SEC-5）をせず、最新の `dom_snapshot` の対応（`act` の対象）を変えない。URL が http / https でなければ
+    /// `invalid_state`。
+    fn inspect_dom(&mut self) -> Result<InspectDomResult, HandlerError> {
+        let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
+            return Err(HandlerError(ErrorKind::NotLoaded));
+        };
+        let http = || {
+            page.webview
+                .url()
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+        };
+        let deadline = Instant::now() + Duration::from_millis(DOM_SNAPSHOT_TIMEOUT_MS);
+        let rounds = snapshot_rounds(
+            || (page.delegate.crashed.get(), Instant::now() >= deadline),
+            http,
+            || self.doc_seq.get(),
+            || page.evaluate(engine, inspect_script(), deadline),
+        );
+        let (value, doc_seq) = match rounds {
+            Ok(r) => r,
+            Err(e) => {
+                if e == PageError::Crashed {
+                    self.page = None;
+                }
+                return Err(HandlerError(e.kind()));
+            }
+        };
+        let s = dom::parse_serialized(value).map_err(|e| HandlerError(e.kind()))?;
+        Ok(InspectDomResult {
+            doc_seq,
+            html: s.html,
+            iframes: s.iframes,
+            shadow_roots: s.shadow_roots,
+            redacted: s.redacted,
+        })
+    }
+
     /// 要素を操作する（`RENDER-10`・TASK-126。設計 §14.4）。
     ///
     /// 検査の順: キーの解釈（`invalid_params`）→ 現在の URL（`invalid_state`）→ `page`・`snapshot`・番号（`stale`）
@@ -862,6 +911,8 @@ impl Handler for ServoHandler {
     /// `full_page` ならページ全体（幅はビューポートのまま。[`CurrentPage::capture_full_page`]。`RENDER-9`・TASK-134）、
     /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）。セレクタの検証を最初に行うため、未ロードでも
     /// 不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
+    /// `doc_seq`（撮影の前の検査の文書番号。#1757）があれば、撮影の前と後で現在の番号と比べ、違えば `stale`
+    /// （待つ間に確定した遷移の先の文書を、検査を通ったものとして返さない）。
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
         let script = p
             .selector
@@ -872,6 +923,11 @@ impl Handler for ServoHandler {
         let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
+        let seq = Rc::clone(&self.doc_seq);
+        let same_doc = || p.doc_seq.is_none_or(|n| n == seq.get());
+        if !same_doc() {
+            return Err(HandlerError(ErrorKind::Stale));
+        }
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
         let captured = match script {
             Some(script) => page.capture_element(engine, self.viewport, script, deadline),
@@ -888,6 +944,9 @@ impl Handler for ServoHandler {
                 return Err(HandlerError(e.kind()));
             }
         };
+        if !same_doc() {
+            return Err(HandlerError(ErrorKind::Stale));
+        }
         screenshot::build_result(image.width(), image.height(), image.as_raw())
             .map_err(|e| HandlerError(e.kind()))
     }
@@ -1572,6 +1631,7 @@ mod tests {
             h.screenshot(&ScreenshotParams {
                 full_page,
                 selector: selector.map(str::to_owned),
+                doc_seq: None,
             })
             .err()
             .expect("must fail")
@@ -1601,8 +1661,30 @@ mod tests {
                 Method::Visibility,
                 Method::BoundingBox,
                 Method::SetViewport,
+                Method::InspectDom,
             ]
         );
+    }
+
+    /// #1757: 撮影の前の検査は両モードのハンドラが載せる。未ロードは not_loaded。
+    #[test]
+    fn both_modes_advertise_inspect_dom() {
+        for interactive in [false, true] {
+            let mut h = ServoHandler::new(None, interactive);
+            assert!(h.capabilities().contains(&Method::InspectDom));
+            assert_eq!(
+                h.inspect_dom().err(),
+                Some(HandlerError(ErrorKind::NotLoaded))
+            );
+        }
+    }
+
+    /// #1757: 検査の式は確認（SEC-5）を含まず、遷移の途中は `true`、それ以外は直列化の結果を返す。
+    #[test]
+    fn inspect_script_skips_webdriver_check() {
+        let script = inspect_script();
+        assert!(!script.contains(WEBDRIVER_CHECK_SCRIPT));
+        assert!(script.ends_with(&dom::serialize_script()));
     }
 
     /// RENDER-11・TASK-122: 操作モードのハンドラだけが dom_snapshot を載せる。未ロードは not_loaded。

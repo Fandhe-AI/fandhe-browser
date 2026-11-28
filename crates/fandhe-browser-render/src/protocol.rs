@@ -23,10 +23,10 @@ use std::fmt;
 use serde_json::{Map, Value, json};
 
 pub use interactive::{
-    ActExpect, ActParams, ActResult, Action, DomSnapshotResult, MAX_DOM_SNAPSHOT_HTML_BYTES,
-    MAX_EXPECT_ATTR_BYTES, MAX_EXPECT_TAG_BYTES, MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_NODE,
-    MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SESSION_BYTES, MAX_WAIT_TIMEOUT_MS, PageInfo,
-    WaitCondition, WaitParams, WaitResult,
+    ActExpect, ActParams, ActResult, Action, DomSnapshotResult, InspectDomResult,
+    MAX_DOM_SNAPSHOT_HTML_BYTES, MAX_EXPECT_ATTR_BYTES, MAX_EXPECT_TAG_BYTES, MAX_FILL_TEXT_BYTES,
+    MAX_KEY_BYTES, MAX_NODE, MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SESSION_BYTES,
+    MAX_WAIT_TIMEOUT_MS, PageInfo, WaitCondition, WaitParams, WaitResult,
 };
 
 /// 本クライアントが話すプロトコル版（`v`）。
@@ -158,6 +158,8 @@ pub enum Method {
     Act,
     /// 条件の成立を待つ（操作モード。AISNAP-18）。
     Wait,
+    /// 撮影の前の文書の検査（両モード。RENDER-11・#1757）。
+    InspectDom,
     /// ホストの終了。
     Shutdown,
 }
@@ -174,6 +176,7 @@ impl Method {
             Self::DomSnapshot => "dom_snapshot",
             Self::Act => "act",
             Self::Wait => "wait",
+            Self::InspectDom => "inspect_dom",
             Self::Shutdown => "shutdown",
         }
     }
@@ -288,6 +291,7 @@ pub const SCREENSHOT_ELEMENT: &str = "screenshot.element";
 pub struct ScreenshotParams {
     full_page: bool,
     selector: Option<String>,
+    doc_seq: Option<u64>,
 }
 
 impl ScreenshotParams {
@@ -296,6 +300,7 @@ impl ScreenshotParams {
         Self {
             full_page,
             selector: None,
+            doc_seq: None,
         }
     }
 
@@ -305,7 +310,15 @@ impl ScreenshotParams {
         Ok(Self {
             full_page: false,
             selector: Some(selector.to_owned()),
+            doc_seq: None,
         })
+    }
+
+    /// 撮影の前の検査（`inspect_dom`）が返した文書番号を付ける（#1757）。ホストは撮影の前後で現在の番号と比べ、
+    /// 違えば `stale` を返す。`inspect_dom` を載せるホストにだけ送る（載せない旧ホストは未知キーで断る）。
+    pub fn with_doc_seq(mut self, doc_seq: u64) -> Self {
+        self.doc_seq = Some(doc_seq);
+        self
     }
 
     /// 全ページ撮影か。
@@ -431,6 +444,8 @@ pub enum Request {
     Act(ActParams),
     /// 条件の成立を待つ。
     Wait(WaitParams),
+    /// 撮影の前の文書の検査（params なし。`act` の対象を変えない）。
+    InspectDom,
     /// ホスト終了（params なし）。
     Shutdown,
 }
@@ -447,6 +462,7 @@ impl Request {
             Self::DomSnapshot => Method::DomSnapshot,
             Self::Act(_) => Method::Act,
             Self::Wait(_) => Method::Wait,
+            Self::InspectDom => Method::InspectDom,
             Self::Shutdown => Method::Shutdown,
         }
     }
@@ -468,10 +484,13 @@ impl Request {
                 obj.insert("params".into(), Value::Object(params));
             }
             Self::Screenshot(p) => {
-                let params = match &p.selector {
+                let mut params = match &p.selector {
                     Some(selector) => json!({ "selector": selector }),
                     None => json!({ "full_page": p.full_page }),
                 };
+                if let (Some(n), Some(m)) = (p.doc_seq, params.as_object_mut()) {
+                    m.insert("doc_seq".into(), json!(n));
+                }
                 obj.insert("params".into(), params);
             }
             Self::Visibility(p) => {
@@ -486,7 +505,7 @@ impl Request {
                     json!({ "width": p.width, "height": p.height }),
                 );
             }
-            Self::DomSnapshot => {
+            Self::DomSnapshot | Self::InspectDom => {
                 obj.insert("params".into(), json!({}));
             }
             Self::Act(p) => {
@@ -649,6 +668,8 @@ pub enum MethodResult {
     Act(ActResult),
     /// `wait` の結果。
     Wait(WaitResult),
+    /// `inspect_dom` の結果。
+    InspectDom(InspectDomResult),
     /// `shutdown` の結果。
     Shutdown(ShutdownResult),
 }
@@ -950,6 +971,9 @@ fn parse_result(v: &Value, method: Method) -> Result<MethodResult, ProtocolError
         )?)),
         Method::Act => Ok(MethodResult::Act(interactive::parse_act(obj)?)),
         Method::Wait => Ok(MethodResult::Wait(interactive::parse_wait(obj)?)),
+        Method::InspectDom => Ok(MethodResult::InspectDom(interactive::parse_inspect_dom(
+            obj,
+        )?)),
         Method::SetViewport => Ok(MethodResult::SetViewport(SetViewportResult {})),
         Method::Shutdown => Ok(MethodResult::Shutdown(ShutdownResult {})),
     }

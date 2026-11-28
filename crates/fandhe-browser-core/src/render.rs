@@ -19,7 +19,7 @@
 //!   格納自体は [`crate::state::AppState`] で実装済み（TASK-41.1・#169）
 //! - `fandhe-browser-render`（Servo）側の本実装（`RENDER-1`、`TASK-33` 本体・`TASK-38`、`MS-1`/`MS-4`）
 
-use crate::interactive::{HostDomSnapshot, InteractivePageId};
+use crate::interactive::{HostDomInspection, HostDomSnapshot, InteractivePageId};
 
 /// 描画機能（スクリーンショット・可視性判定・境界ボックス取得）への唯一の境界となるトレイト
 /// （RENDER-1）。
@@ -48,6 +48,21 @@ pub trait Renderer: Send + Sync {
 
     /// 現在の描画内容のスクリーンショットを取得する（RENDER-1）。
     fn capture_screenshot(&self, options: &ScreenshotOptions) -> Result<Screenshot, RenderError>;
+
+    /// 撮る文書を `inspect` に検査させ、`Ok` のときだけ同じ文書を撮る（`RENDER-9`・`RENDER-11`・#1757）。
+    ///
+    /// 実装は検査と撮影の間に別の要求を挟まず、ページを読み直さない（読み直しを要したら撮らずに断る）。撮るまでに
+    /// 文書が入れ替わったら（遷移の確定など）[`RenderError::Stale`] で断る。`inspect` の `Err` はそのまま返す。
+    /// 既定実装は [`RenderError::Unsupported`]（検査できない撮影を通さない）。`inspect` から同じ `Renderer` を
+    /// 呼ばない（実装はロックを持ったまま呼ぶ）。同じ文書の中のページ自身のスクリプトによる書き換えは防がない。
+    fn capture_screenshot_inspected(
+        &self,
+        options: &ScreenshotOptions,
+        inspect: &mut dyn FnMut(&HostDomInspection) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
+        let _ = (options, inspect);
+        Err(RenderError::Unsupported)
+    }
 
     /// 指定した要素の可視性を判定する（RENDER-1）。
     fn element_visibility(&self, element: &ElementRef) -> Result<ElementVisibility, RenderError>;
@@ -444,6 +459,14 @@ impl Renderer for DisabledRenderer {
     }
 
     fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
+        Err(RenderError::RenderingDisabled)
+    }
+
+    fn capture_screenshot_inspected(
+        &self,
+        _options: &ScreenshotOptions,
+        _inspect: &mut dyn FnMut(&HostDomInspection) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
         Err(RenderError::RenderingDisabled)
     }
 }
@@ -919,6 +942,30 @@ mod tests {
     #[test]
     fn screenshot_options_new_matches_default() {
         assert_eq!(ScreenshotOptions::new(), ScreenshotOptions::default());
+    }
+
+    /// #1757: 検査つき撮影の既定実装は検査を呼ばずに `Unsupported`、無効の実装は `RenderingDisabled`（fail closed）。
+    #[test]
+    fn inspected_screenshot_defaults_refuse_without_inspecting() {
+        let mock = MockRenderer {
+            screenshot_ok: true,
+            visible: true,
+            bounding_box_ok: true,
+        };
+        let disabled = DisabledRenderer::new();
+        let cases: [(&dyn Renderer, &str); 2] =
+            [(&mock, "Unsupported"), (&disabled, "RenderingDisabled")];
+        for (r, want) in cases {
+            let mut called = false;
+            let err = r
+                .capture_screenshot_inspected(&ScreenshotOptions::default(), &mut |_| {
+                    called = true;
+                    Ok(())
+                })
+                .expect_err("must refuse");
+            assert_eq!(format!("{err:?}"), want);
+            assert!(!called, "{want}: inspect must not run");
+        }
     }
 
     /// RENDER-1: `capture_screenshot` が成功時に具体的な値を返すことを確認する。

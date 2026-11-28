@@ -18,13 +18,14 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 const SCHEMA_TEXT: &str = include_str!("../../../docs/design/render-host-protocol.schema.json");
-const METHODS: [&str; 6] = [
+const METHODS: [&str; 7] = [
     "load",
     "screenshot",
     "visibility",
     "bounding_box",
     "set_viewport",
     "shutdown",
+    "inspect_dom",
 ];
 /// 操作モードのメソッド（設計 §14。fixture は `interactive/`）。
 const INTERACTIVE_METHODS: [&str; 3] = ["dom_snapshot", "act", "wait"];
@@ -116,7 +117,7 @@ fn frame_limit(direction: &str, method: Option<&str>) -> usize {
     match (direction, method) {
         ("request", _) => 65536,
         ("response", Some("screenshot")) => 25_165_824,
-        ("response", Some("dom_snapshot")) => 12_582_912,
+        ("response", Some("dom_snapshot" | "inspect_dom")) => 12_582_912,
         ("response", _) => 1_048_576,
         ("hello", _) => 16384,
         other => panic!("direction {other:?}"),

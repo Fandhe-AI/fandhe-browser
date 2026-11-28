@@ -152,6 +152,7 @@ fn hello_then_unsupported_then_shutdown() {
             "visibility",
             "bounding_box",
             "set_viewport",
+            "inspect_dom",
             "shutdown",
             "screenshot.full_page",
             "screenshot.element"
@@ -934,6 +935,77 @@ fn bounding_box_reports_known_layout_after_load() {
         "{stderr}"
     );
 
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+const INSPECT_BODY: &str = "<html><head><title>ins</title></head><body>\
+<input id=pw type=password value=pw-secret><iframe srcdoc=\"<p>x</p>\"></iframe></body></html>";
+
+/// #1757・RENDER-9: 静的モードのホストも撮影の前の検査（`inspect_dom`）を返す。dom_snapshot と同じ直列化で、
+/// 伏せた数・iframe の数を数え、伏せた値を html に含めない。未ロードは not_loaded。撮影は検査の文書番号を照合する。
+#[test]
+fn static_host_inspects_dom_before_screenshot() {
+    let (port, srv, stop) = serve_http_with(INSPECT_BODY, false);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    h.send(r#"{"v":1,"id":1,"method":"inspect_dom","params":{}}"#);
+    assert_eq!(
+        h.recv(),
+        r#"{"v":1,"id":1,"error":{"kind":"not_loaded","message":"No page is loaded."}}"#
+    );
+    h.send(&load_req(
+        2,
+        &format!("http://127.0.0.1:{port}/ins"),
+        20_000,
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(r["result"].is_object(), "{r}");
+    h.send(r#"{"v":1,"id":3,"method":"inspect_dom","params":{}}"#);
+    let v: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    let res = &v["result"];
+    assert_eq!(
+        res["excluded"],
+        serde_json::json!({"iframes": 1, "shadow_roots": 0}),
+        "{v}"
+    );
+    assert_eq!(res["redacted"], 1, "{v}");
+    let html = res["html"].as_str().expect("html");
+    assert!(
+        html.contains("<iframe") && !html.contains("pw-secret"),
+        "{html}"
+    );
+    assert!(
+        res.get("snapshot").is_none() && res.get("page").is_none(),
+        "{v}"
+    );
+
+    // 検査の文書番号を渡した撮影は、同じ文書なら撮り、文書が変わっていれば stale（別の文書を返さない）。
+    let seq = res["doc_seq"].as_u64().expect("doc_seq");
+    let shot = |id: u64, seq: u64| {
+        format!(r#"{{"v":1,"id":{id},"method":"screenshot","params":{{"doc_seq":{seq}}}}}"#)
+    };
+    h.send(&shot(4, seq));
+    let v: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert_eq!(v["result"]["format"], "png", "{v}");
+    h.send(&load_req(
+        5,
+        &format!("http://127.0.0.1:{port}/ins2"),
+        20_000,
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(r["result"].is_object(), "{r}");
+    h.send(&shot(6, seq));
+    assert_eq!(
+        h.recv(),
+        r#"{"v":1,"id":6,"error":{"kind":"stale","message":"The page or element is stale."}}"#
+    );
+
+    h.send(r#"{"v":1,"id":7,"method":"shutdown"}"#);
+    assert_eq!(h.recv(), r#"{"v":1,"id":7,"result":{}}"#);
+    let (code, _, stderr) = h.finish();
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(!stderr.contains("pw-secret"), "{stderr}");
     let _ = stop.send(());
     let _ = srv.join();
 }
@@ -2754,6 +2826,7 @@ fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
             "shutdown",
             "dom_snapshot",
             "act",
+            "inspect_dom",
             "screenshot.full_page",
             "screenshot.element"
         ]

@@ -39,6 +39,7 @@ fn fixture(name: &str) -> (Option<Method>, Vec<u8>, Value) {
         Some("bounding_box") => Some(Method::BoundingBox),
         Some("set_viewport") => Some(Method::SetViewport),
         Some("shutdown") => Some(Method::Shutdown),
+        Some("inspect_dom") => Some(Method::InspectDom),
         _ => None,
     };
     let message = env.get("message").cloned().unwrap_or(Value::Null);
@@ -68,7 +69,8 @@ fn render3_hello_fixtures() {
     assert_eq!(hello.limits.request_frame_bytes, 65536);
     assert_eq!(hello.limits.screenshot_frame_bytes, 25_165_824);
     assert_eq!(hello.limits.max_in_flight, 1);
-    assert_eq!(hello.capabilities.len(), 8);
+    assert_eq!(hello.capabilities.len(), 9);
+    assert!(hello.capabilities.iter().any(|c| c == "inspect_dom"));
     assert!(hello.capabilities.iter().any(|c| c == SCREENSHOT_FULL_PAGE));
     assert!(hello.capabilities.iter().any(|c| c == SCREENSHOT_ELEMENT));
 
@@ -156,6 +158,20 @@ fn render3_response_fixtures_with_method() {
             .outcome,
         Ok(MethodResult::SetViewport(_))
     ));
+
+    // 撮影の前の検査（#1757）。redacted を欠けば受けない（検査に使うため）。
+    let (m, b, _) = fixture("response-inspect-dom-ok");
+    let Ok(MethodResult::InspectDom(d)) = decode_response(&b, m.expect("m")).expect("i").outcome
+    else {
+        panic!("inspect_dom result expected")
+    };
+    assert_eq!(
+        (d.doc_seq(), d.iframes(), d.shadow_roots(), d.redacted()),
+        (3, 1, 0, 0)
+    );
+    assert!(d.html().starts_with("<html data-fandhe-n=\"0\">"));
+    let (m, b, _) = fixture("response-inspect-dom-no-redacted");
+    assert!(decode_response(&b, m.expect("m")).is_err());
 
     let (m, b, _) = fixture("response-shutdown-ok");
     assert!(matches!(
@@ -299,6 +315,11 @@ fn render3_request_fixtures_encode_and_reject() {
         &Request::BoundingBox(BoundingBoxParams::new("a.link").expect("p")),
     );
     assert_encodes_to("request-shutdown-ok", &Request::Shutdown);
+    assert_encodes_to("request-inspect-dom-ok", &Request::InspectDom);
+    assert_encodes_to(
+        "request-screenshot-doc-seq",
+        &Request::Screenshot(ScreenshotParams::new(false).with_doc_seq(3)),
+    );
 
     for name in [
         "request-load-file-scheme",
@@ -362,6 +383,7 @@ const HOST_SIDE_ONLY: &[&str] = &[
     // params の欠落・型違い・未知キー。型付きコンストラクタが必須項目を要求し、
     // 未知キー（user_agent・viewport 等 SEC-2）のフィールドは存在しない。
     "request-load-missing-url",
+    "request-inspect-dom-with-params",
     "request-load-no-params",
     "request-load-timeout-float-notation",
     "request-load-timeout-fractional",
@@ -415,6 +437,10 @@ fn render3_every_fixture_is_classified() {
         "response-visibility-hidden",
         "response-bounding-box-ok",
         "response-shutdown-ok",
+        "request-inspect-dom-ok",
+        "request-screenshot-doc-seq",
+        "response-inspect-dom-ok",
+        "response-inspect-dom-no-redacted",
         "response-load-no-status",
         "response-load-status-out-of-range",
         "response-screenshot-jpeg",
@@ -464,7 +490,7 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .collect()
     };
     let id = RequestId::new(1).expect("id");
-    let cases: [(Request, &str); 6] = [
+    let cases: [(Request, &str); 7] = [
         (
             Request::Load(LoadParams::new("https://example.com/", Some(1000)).expect("p")),
             "LoadParams",
@@ -475,6 +501,10 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         ),
         (
             Request::Screenshot(ScreenshotParams::element("#a").expect("p")),
+            "ScreenshotParams",
+        ),
+        (
+            Request::Screenshot(ScreenshotParams::new(false).with_doc_seq(3)),
             "ScreenshotParams",
         ),
         (

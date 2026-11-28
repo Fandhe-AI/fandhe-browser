@@ -32,6 +32,8 @@ pub(crate) struct ScreenshotParams {
     pub full_page: bool,
     /// 撮る要素のセレクタ（長さだけ検証した値。文字種は `layout` が検証する）。
     pub selector: Option<String>,
+    /// 撮影の前の検査（`inspect_dom`）で返した文書番号。撮影の前後で現在の番号と違えば `stale`（#1757）。
+    pub doc_seq: Option<u64>,
 }
 
 /// `set_viewport` のパラメータ（検証済み。`RENDER-8`・TASK-133・MS-12）。
@@ -98,6 +100,8 @@ pub(crate) enum Request {
     DomSnapshot,
     Act(ActParams),
     Wait(WaitParams),
+    /// params を持たない（`RENDER-11`・`RENDER-9`・#1757）。
+    InspectDom,
     Shutdown,
 }
 
@@ -172,7 +176,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
             }))
         }
         Method::Screenshot => {
-            if !has_only_keys(p, &["full_page", "selector"]) {
+            if !has_only_keys(p, &["full_page", "selector", "doc_seq"]) {
                 return Err(invalid);
             }
             let full_page = match p.get("full_page") {
@@ -191,9 +195,14 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
             if full_page && selector.is_some() {
                 return Err(invalid);
             }
+            let doc_seq = match p.get("doc_seq") {
+                None => None,
+                Some(v) => Some(as_uint(v, MAX_REQUEST_ID).ok_or(invalid)?),
+            };
             Ok(Request::Screenshot(ScreenshotParams {
                 full_page,
                 selector,
+                doc_seq,
             }))
         }
         Method::Visibility | Method::BoundingBox => {
@@ -216,14 +225,14 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
         Method::SetViewport => parse_viewport(p).map(Request::SetViewport).ok_or(invalid),
         Method::Act => parse_act(p).map(Request::Act).ok_or(invalid),
         Method::Wait => parse_wait(p).map(Request::Wait).ok_or(invalid),
-        Method::DomSnapshot | Method::Shutdown => {
+        Method::DomSnapshot | Method::InspectDom | Method::Shutdown => {
             if !p.is_empty() {
                 return Err(invalid);
             }
-            Ok(if method == Method::DomSnapshot {
-                Request::DomSnapshot
-            } else {
-                Request::Shutdown
+            Ok(match method {
+                Method::DomSnapshot => Request::DomSnapshot,
+                Method::InspectDom => Request::InspectDom,
+                _ => Request::Shutdown,
             })
         }
     }

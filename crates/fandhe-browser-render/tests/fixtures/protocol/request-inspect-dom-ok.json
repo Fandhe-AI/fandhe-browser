@@ -1,0 +1,13 @@
+{
+  "case": "inspect-dom-ok",
+  "direction": "request",
+  "method": "inspect_dom",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "inspect_dom",
+    "params": {}
+  },
+  "note": "撮影の前の文書の検査（両モード。#1757）。params は空"
+}

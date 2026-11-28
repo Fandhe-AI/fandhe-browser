@@ -1,0 +1,19 @@
+{
+  "case": "inspect-dom-no-redacted",
+  "direction": "response",
+  "method": "inspect_dom",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "result": {
+      "doc_seq": 3,
+      "html": "<html data-fandhe-n=\"0\"></html>",
+      "excluded": {
+        "iframes": 0,
+        "shadow_roots": 0
+      }
+    }
+  },
+  "note": "検査に使うため redacted は必須（欠けたら断る）"
+}

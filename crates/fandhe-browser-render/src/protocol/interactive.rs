@@ -156,6 +156,54 @@ impl DomSnapshotResult {
     }
 }
 
+/// `inspect_dom` の結果（RENDER-11・#1757）。撮影の前に文書を検査するための、番号つきの HTML と含めなかった数。
+/// 取得の識別子・ページ識別子を持たない（`act` の対象を変えない）。
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InspectDomResult {
+    doc_seq: u64,
+    html: String,
+    iframes: u64,
+    shadow_roots: u64,
+    redacted: u64,
+}
+
+impl fmt::Debug for InspectDomResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // HTML はページの内容（入力値を含みうる）なので、長さだけを出す。
+        f.debug_struct("InspectDomResult")
+            .field("doc_seq", &self.doc_seq)
+            .field("html_len", &self.html.len())
+            .field("iframes", &self.iframes)
+            .field("shadow_roots", &self.shadow_roots)
+            .field("redacted", &self.redacted)
+            .finish()
+    }
+}
+
+impl InspectDomResult {
+    /// 直列化した文書の番号（撮影の [`super::ScreenshotParams::with_doc_seq`] に渡す）。
+    pub fn doc_seq(&self) -> u64 {
+        self.doc_seq
+    }
+    /// 番号つきの HTML（8 MiB 以下に検証済み）。
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+    /// 中身を含めなかった iframe の数。
+    pub fn iframes(&self) -> u64 {
+        self.iframes
+    }
+    /// 中身を含めなかった shadow root の数。
+    pub fn shadow_roots(&self) -> u64 {
+        self.shadow_roots
+    }
+    /// 値を伏せた要素の数。
+    pub fn redacted(&self) -> u64 {
+        self.redacted
+    }
+}
+
 /// 照合値（§14.4）。`tag` は必須、`id`・`name`・`type` は送ったものだけをホストが照合する。
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -531,6 +579,28 @@ pub(super) fn parse_dom_snapshot(
         iframes: count_field(excluded, "iframes")?,
         shadow_roots: count_field(excluded, "shadow_roots")?,
         redacted,
+    })
+}
+
+/// `inspect_dom` の応答。検査に使うため、`dom_snapshot` と違い `redacted` も必須にする（欠けたら断る）。
+pub(super) fn parse_inspect_dom(
+    obj: &Map<String, Value>,
+) -> Result<InspectDomResult, ProtocolError> {
+    let doc_seq = uint_field(obj, "doc_seq", "invalid doc_seq")?;
+    if doc_seq > MAX_REQUEST_ID {
+        return Err(bad("invalid doc_seq"));
+    }
+    let html = str_field(obj, "html", MAX_DOM_SNAPSHOT_HTML_BYTES, "invalid html")?;
+    let excluded = obj
+        .get("excluded")
+        .and_then(Value::as_object)
+        .ok_or(bad("excluded missing"))?;
+    Ok(InspectDomResult {
+        doc_seq,
+        html: html.to_owned(),
+        iframes: count_field(excluded, "iframes")?,
+        shadow_roots: count_field(excluded, "shadow_roots")?,
+        redacted: count_field(obj, "redacted")?,
     })
 }
 

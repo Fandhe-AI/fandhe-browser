@@ -84,18 +84,19 @@ servo-host/
 - 要求: `{"v":1,"id":<u64>,"method":"...","params":{...}}`
 - 応答: `{"v":1,"id":...,"result":{...}}` または `{"v":1,"id":...,"error":{"kind":"...","message":"..."}}`
 - 要求の `id` が有効な `RequestId`（0 以上 2^53-1 以下の整数）として取り出せない場合（欠落・負数・文字列・範囲外）と、JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（対応付けできない無関係な `id` の応答は返さない。fixture `request-id-*`・`request-truncated-json`）。`id` が有効なら、`v` 不一致・未知フィールド等も `invalid_request` を同じ `id` で返す
-- `params` を省略した要求は空オブジェクトとして各 `Params` に照合する（必須項目を持つ `load`・`visibility`・`bounding_box`・`set_viewport` は `invalid_params`、`screenshot`・`shutdown` は許可）
+- `params` を省略した要求は空オブジェクトとして各 `Params` に照合する（必須項目を持つ `load`・`visibility`・`bounding_box`・`set_viewport` は `invalid_params`、`screenshot`・`inspect_dom`・`shutdown` は許可）
 - 応答は `result` か `error` のどちらか一方だけで、反対側のキーは `null` でも持たない
 - 起動直後にホストが `hello` イベントを最初に送る。内容は `host_version`・`servo_version`・`protocol{min,max}`・`capabilities[]`・`limits{...}`。`capabilities` はメソッド名の後に、メソッドの拡張を `<method>.<feature>` の形で載せる（`screenshot.full_page`・`screenshot.element`。§2.3）。クライアントは `protocol` の互換性を検証し、不一致は接続を閉じて `ProtocolMismatch` 相当のエラーにする。
 
 | メソッド | params | result |
 | -------- | ------ | ------ |
 | `load` | `url`, `timeout_ms` | `final_url`, `status?`（Servo 0.6.0・0.7.0 では省略） |
-| `screenshot` | `full_page`（`true` は capabilities に `screenshot.full_page` が載るホストだけ）・`selector`（capabilities に `screenshot.element` が載るホストだけ。`full_page: true` と同時には受けない。§2.3） | `format:"png"`, `width`, `height`, `data_base64` |
+| `screenshot` | `full_page`（`true` は capabilities に `screenshot.full_page` が載るホストだけ）・`selector`（capabilities に `screenshot.element` が載るホストだけ。`full_page: true` と同時には受けない。§2.3）・`doc_seq`（任意。§14.3 の `inspect_dom`） | `format:"png"`, `width`, `height`, `data_base64` |
 | `visibility` | `selector` | `visible`, `reason?` |
 | `bounding_box` | `selector` | `x`, `y`, `width`, `height` |
 | `set_viewport` | `width`, `height` | なし（§2.3。capabilities に載るホストだけ） |
 | `shutdown` | なし | なし |
+| `inspect_dom` | なし | `doc_seq`, `html`, `excluded`, `redacted`（§14.3。両モード。capabilities に載るホストだけ） |
 | `dom_snapshot`・`act`・`wait` | §14 | §14（操作モード。`--interactive` のホストだけ。TASK-121 で設計を確定し、実装は TASK-122・TASK-126） |
 
 - 戻り値は将来拡張できる構造型（`#[non_exhaustive]`。`REPAIR-4`）。未知メソッドは `unsupported` エラー、応答側の未知フィールドはクライアントが無視する。
@@ -126,6 +127,7 @@ servo-host/
 | `load` | 既定 30 秒・最大 60 秒（post-load フレーム待機にも上限を付ける。`RENDER-4`） |
 | `screenshot` | 20 秒（本体は符号化の分 2 秒を足して待つ） |
 | 要素クエリ | 5 秒 |
+| `inspect_dom` | 30 秒（`dom_snapshot` と同じ。§14.6） |
 | `shutdown` | 3 秒の猶予後に kill |
 
 - 操作モードのメソッドの上限・時間切れは §14.6。
@@ -505,8 +507,9 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 - 判断: 番号を HTML の外の表だけで渡す案は、本体の再パースで要素の並びが変わる場合（試作 (5)。DOM 操作で作った形の 9 試料中 5 件）に対応づけができないため採らない。属性で渡して本体が外す方式なら、並びが変わっても番号は要素に付いて移る
 - 現在値: `input` の `value`・`checked`、`option` の `selected`、`textarea` の内容は、DOM の属性ではなく現在値を書く。伏せる対象（`type=password`、`autocomplete` が `current-password`・`new-password`・`one-time-code`・`cc-*` で始まる値）の値は書かない（第 1 層）。本体は保存の前に同じ条件で値を消す（第 2 層。TASK-125・2026-11-19 のオーナー判断。`input` の `value`・`checked`、`textarea` の中身、`select` 配下の `option` の `selected`。`autocomplete` の区切りは JS の `/\s+/` と同じく ASCII 以外の空白も認める。`autocomplete` が 1024 バイトを超えて判定できないときは、すべての `input`・`textarea`・`select` の値を消す。保存する文書と HTML の両方から消すため、要約・CDP の `DOM.*`・要素の指定は同じ結果を見る）
 - iframe・shadow root の中身は含めず、数を `excluded` で返す（`REPAIR-3`）。`data:`・`blob:` の iframe も同じく中身を含めない（#1581 の引き継ぎ）
-- 上限: ホストは HTML の UTF-8 の長さが 8 MiB を超えるとき、または応答を符号化した後のフレーム長が 12 MiB を超えるとき、切り詰めずに `too_large` を返す（確定条件 5）。本体はパースの時に要素数（200,000）と深さ（512）を数え、HTML の長さと `url` の長さ（2048）・scheme（http / https）も自分で検査する（確定条件 4）。応答フレームの上限は `dom_snapshot` だけ 12 MiB で、他のメソッドは従来の 1 MiB
+- 上限: ホストは HTML の UTF-8 の長さが 8 MiB を超えるとき、または応答を符号化した後のフレーム長が 12 MiB を超えるとき、切り詰めずに `too_large` を返す（確定条件 5）。本体はパースの時に要素数（200,000）と深さ（512）を数え、HTML の長さと `url` の長さ（2048）・scheme（http / https）も自分で検査する（確定条件 4）。応答フレームの上限は `dom_snapshot`・`inspect_dom` だけ 12 MiB で、他のメソッドは従来の 1 MiB
 - 直列化のスクリプトは固定の関数式で、ページのグローバルへ書き込まない。ページは prototype を書き換えて出力を変えられるため、取得した DOM は自己申告として扱う（本体の検査が前提）
+- 撮影の前の検査（`inspect_dom`。両モード。`RENDER-9`・#1757）: 撮影の前に、伏せる対象・iframe を本体が検査するための取得。params なし。結果は `doc_seq`・`html`・`excluded`・`redacted` だけで、`page`・`url`・`snapshot` を持たない。直列化・周回・上限（HTML 8 MiB・応答フレーム 12 MiB・30 秒）は `dom_snapshot` と同じだが、操作モードの条件の確認（SEC-5）をせず、最新の `dom_snapshot` の対応（`act` の対象）を変えない（`too_large` でも取得の取り消しをしない）。載せるホストは hello で `dom_snapshot_*` の上限も申告する。本体（`HostRenderer::capture_screenshot_inspected`）は、1 つのロックの中で検査 → 撮影を続けて送り、間にホストが落ちて読み直しが要るときは撮らずに断る。撮影には検査で得た `doc_seq` を `screenshot` の params に付け、ホストは撮影の前後で今の文書の番号と比べ、違えば `stale` を返す（撮影の間に別の文書へ移ったときに撮らない）。検査と撮影の間のページのスクリプトによる書き換えは防がない。旧ホスト（`inspect_dom` を載せない）には送らず `Unsupported` で断る
 
 ### 14.4 操作（`act`。確定条件 2・8・`RENDER-10`）
 
