@@ -1829,22 +1829,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (tx, rx) = mpsc::channel();
-        // 破棄が停止を通知した（監視スレッドの終了を待つ直前に来た）ことを同期点で受けてから、戻らないことを確かめる
-        // （スレッドの起動・実行の遅れで、下の待ちが破棄の前に終わらないように。#1641 の Codex の指摘 wesE・xCXn・#1650）。
-        let (stopped_tx, stopped_rx) = mpsc::channel();
-        monitor.notify_stop_to(stopped_tx);
+        // 破棄が監視スレッドの終了待ちに入ることを、待ちと一体の合図で受けてからプローブを再開する。待ちを外すと
+        // 合図が届かず落ち、待っていれば戻った時点で印が立っている。時間で「戻らない」を判定しない（#1650・#1680）。
+        let (join_tx, join_rx) = mpsc::channel();
+        monitor.notify_join_to(join_tx);
         let flag = Arc::clone(&exceeded);
         std::thread::spawn(move || {
             drop(monitor);
             // 破棄が戻った時点の印を送る。
             let _ = tx.send(flag.load(Ordering::SeqCst));
         });
-        stopped_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("drop notified the stop");
-        let early = rx.recv_timeout(Duration::from_millis(200));
+        let entered = join_rx.recv_timeout(Duration::from_secs(10));
         GATED_PROBE_RESUME.store(true, Ordering::SeqCst);
-        assert!(early.is_err(), "drop must wait for the in-flight probe");
+        entered.expect("drop must wait for the monitor thread");
         let at_return = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("drop must not deadlock");
