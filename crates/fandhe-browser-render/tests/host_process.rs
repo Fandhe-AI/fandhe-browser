@@ -14,6 +14,8 @@ mod support;
 
 #[cfg(unix)]
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io::Read;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -1428,7 +1430,7 @@ fn interactive_renderer(
 fn t_renderer_interactive_roundtrip() {
     use fandhe_browser_core::render::{PageRef, RenderError, Renderer, ScreenshotOptions};
     // `int-linger`: 標準入力が閉じても自発的に終わらないホスト（停止の伝播を EOF での終了と区別する。#1648）。
-    let Some((_root, r)) = interactive_renderer("rint-ok", "int-linger") else {
+    let Some((root, r)) = interactive_renderer("rint-ok", "int-linger") else {
         return;
     };
     assert!(matches!(r.dom_snapshot(), Err(RenderError::NotInteractive)));
@@ -1478,6 +1480,20 @@ fn t_renderer_interactive_roundtrip() {
     #[cfg(target_os = "macos")]
     assert_eq!(host_pid, pid, "monitored pid is the direct child");
     assert!(workdir.exists());
+    // 止める要求（`shutdown`）を送らないことも確かめる。送ると偽ホストは応じて自発的に終わり、停止の伝播と
+    // 区別できない（#1682）。偽ホストは受けた要求を `requests` に追記する。隔離下（Linux）の記録は WorkDir の中で
+    // 止めると消えるため、止める前に開いておき、ここまでの記録を読み進めておく（macOS は Root 直下）。
+    let log_path = [workdir.join("requests"), root.0.join("requests")]
+        .into_iter()
+        .find(|p| p.exists())
+        .expect("request log");
+    let mut log = std::fs::File::open(&log_path).expect("open request log");
+    let mut before = String::new();
+    log.read_to_string(&mut before).expect("read request log");
+    assert!(
+        before.contains("dom_snapshot"),
+        "log of this host: {before:?}"
+    );
     r.release_interactive();
     // 次の要求を送らなくても、止めた子とホスト本体は回収され（ゾンビも残らない）、作業ディレクトリは消える
     // （上限つきで待つ）。
@@ -1491,6 +1507,13 @@ fn t_renderer_interactive_roundtrip() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // ホスト本体は回収済みで、以後の追記は無い。
+    let mut after = String::new();
+    log.read_to_string(&mut after).expect("read request log");
+    assert!(
+        !after.lines().any(|l| l == "shutdown"),
+        "release_interactive must not send shutdown: {after:?}"
+    );
     assert!(r.interactive_host_for_tests().is_none());
     assert!(matches!(r.dom_snapshot(), Err(RenderError::NotInteractive)));
     // 止めた後も、次の操作モードの読み込みはできる（新しいホストを起動する）。
