@@ -53,7 +53,7 @@ lefthook との重複回避は [git-hooks](./git-hooks.md) を参照する。本
 7. action はコミット SHA で固定し（`# vX.Y.Z` コメント付き）、新規 action は安易に追加しない（cache は `actions/cache`〔`/restore`・`/save` を含む〕、toolchain は `dtolnay/rust-toolchain` のみ）。`permissions` は最小権限で明示し、`timeout-minutes` を必ず設定する
 8. `run:` に `${{ }}` を直接埋め込まず `env:` 経由で渡す。secrets を PR ログへ出さない
 9. lefthook と同じ検査を CI に足さない／CI にある検査をフックに足さない（[git-hooks](./git-hooks.md)）
-10. 所要時間の目安: PR の `ci.yml` 全体は約 12 分以内（2026-11-21〜28 の実測は中央値 15.1 分・成功 224 件。`rust-features-ubuntu` の 3 分割で `rust-test-ubuntu` の約 8〜12 分まで縮める）、`lint-docs`・`changes`・`rust-lint` は 30 秒前後。超える見込みなら PR 本文に理由を書く
+10. 所要時間の目安: PR の `ci.yml` 全体は約 11 分以内、`lint-docs`・`changes`・`rust-lint` は 30 秒未満。超える見込みなら PR 本文に理由を書く
 
 ## キャッシュ方針
 
