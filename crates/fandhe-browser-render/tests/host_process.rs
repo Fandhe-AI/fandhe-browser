@@ -1514,7 +1514,7 @@ fn t_renderer_viewport_across_modes() {
             .expect("shot");
         (s.width, s.height)
     };
-    // 既定は 1280x800。範囲外の指定は値を変えない（cdp の `Page.captureScreenshot`・`getLayoutMetrics` が読む。TASK-135）。
+    // 既定は 1280x800。範囲外の指定は値を変えない（cdp の `Page.captureScreenshot` が `clip` の照合に読む。TASK-135）。
     assert_eq!(r.viewport(), Some((1280, 800)));
     assert!(matches!(
         r.set_viewport(0, 600),
