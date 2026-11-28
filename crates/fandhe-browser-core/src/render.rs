@@ -112,6 +112,12 @@ pub trait Renderer: Send + Sync {
         false
     }
 
+    /// 次の描画の大きさ（CSS px の幅・高さ。[`Self::set_viewport`] の値か実装の既定）。cdp の `Page.captureScreenshot` の
+    /// `clip` の照合と `Page.getLayoutMetrics` が読む（TASK-135・`CDP-8`・`RENDER-8`）。既定実装は `None`（大きさを持たない）。
+    fn viewport(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// 本体の確定文書の写しを、スクリプトを走らせずに描いて撮る（TASK-135・`CDP-8`・#1625。設計
     /// `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 5〜9）。
     ///

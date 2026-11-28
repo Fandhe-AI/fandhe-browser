@@ -170,12 +170,7 @@ impl HostRenderer {
             .inner
             .lock()
             .map_err(|_| RenderError::Internal("renderer state poisoned".to_owned()))?;
-        let v = self.viewport.load(Ordering::Acquire);
-        let viewport = u32::try_from(v >> 32)
-            .ok()
-            .zip(u32::try_from(v & u64::from(u32::MAX)).ok())
-            .and_then(|(w, h)| ViewportParams::new(w, h).ok())
-            .unwrap_or(ViewportParams::DEFAULT);
+        let viewport = unpack(self.viewport.load(Ordering::Acquire));
         inner.process.set_viewport(viewport);
         inner.interactive.set_viewport(viewport);
         Ok(inner)
@@ -256,6 +251,15 @@ impl fmt::Debug for HostRenderer {
 /// 大きさを 1 つの `u64` にする（上位 32 ビットが幅）。
 fn pack(v: ViewportParams) -> u64 {
     (u64::from(v.width()) << 32) | u64::from(v.height())
+}
+
+/// [`pack`] の逆。壊れた値は既定の大きさにする。
+fn unpack(v: u64) -> ViewportParams {
+    u32::try_from(v >> 32)
+        .ok()
+        .zip(u32::try_from(v & u64::from(u32::MAX)).ok())
+        .and_then(|(w, h)| ViewportParams::new(w, h).ok())
+        .unwrap_or(ViewportParams::DEFAULT)
 }
 
 fn internal(reason: &'static str) -> RenderError {
@@ -453,6 +457,11 @@ impl Renderer for HostRenderer {
 
     fn supports_viewport(&self) -> bool {
         true
+    }
+
+    fn viewport(&self) -> Option<(u32, u32)> {
+        let v = unpack(self.viewport.load(Ordering::Acquire));
+        Some((v.width(), v.height()))
     }
 
     /// 操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。core の描画ゲートが、確定結果が操作モードで
