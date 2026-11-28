@@ -30,15 +30,16 @@ lefthook との重複回避は [git-hooks](./git-hooks.md) を参照する。本
 ## 発火条件
 
 - `ci.yml` は `pull_request` と `push`（`main` のみ）と `workflow_dispatch`。push を default ブランチに限り、同一コミットの二重実行を避ける
-- `concurrency` は PR 単位で `cancel-in-progress: true`（`ci.yml`・`ai-review.yml`）。release・定期実行・update-external のように途中キャンセルが危険なものは `false`
+- `concurrency` は PR 単位で `cancel-in-progress: true`（`ci.yml`・`ai-review.yml`）。`ci.yml` は main への push も 1 つの group（`ci-CI-refs/heads/main`）で古い run を取り消し、`workflow_dispatch` は run ごとに一意の group で取り消さない（push と同じ group にすると、手動実行と main の push の run が互いに取り消し合う。詳細は [ci](./ci.md)「3 OS CI」）。release・定期実行・update-external のように途中キャンセルが危険なものは `false`
 - **required check を含む workflow に workflow 単位の `paths` / `paths-ignore` を付けない**（フィルタで起動しないと check が pending のままマージ不能になる）。変更検知はジョブ内（`changes` ジョブ + `scripts/ci-changes.sh`）で行い、下流ジョブの skipped は required を満たす
 - draft PR のスキップは現状行っていない。導入する場合は `ready_for_review` も `pull_request.types` に含め、required の `changes` が skipped にならないかを確認する
 - `xos-measure.yml` は `workflow_dispatch` のみ（人間担当の計測 TASK-49・TASK-59 を 3 OS の GitHub ホステッドランナーで実行する手動専用。required に含めず、PR・push・schedule では動かさない。非 required の補助ジョブを `ci.yml` に足せないための別 workflow。詳細は [ci](./ci.md)「手動計測 workflow」）
 - schedule: `update-external.yml` は毎日 1 回（約 2 分）、`bench-competitor.yml` は毎週月曜 1 回（3 OS）。頻度を上げない。`ci.yml` に `schedule` を足さない（全ジョブが cron で走る）
+- `main-red-notify.yml` は `workflow_run`（`CI` の `completed`・`branches: [main]`）のみ。ジョブの `if` で `ci.yml` の workflow ID・`push`・`main`・同じリポジトリに限り、main の CI の最新の push の run が success 以外なら Issue を起票し、success で close する（Fandhe-AI/actions の `main-red-issue`）。`workflow_run` は既定ブランチの定義で動き check-run も PR の HEAD に付かないため、required に含めず ruleset の更新も要らない。`concurrency` は付けない（完了通知を取りこぼすため）。`ci.yml` の `name:` や workflow ID が変わったら `workflows:`・`if`・`workflow-id`・`workflow-name` を同時に直す（詳細は [ci](./ci.md)「main の CI の失敗通知」）
 
 ## 新規ジョブ・ワークフロー追加チェックリスト
 
-1. 既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。ただし required 化が要るため ruleset 更新が前提
+1. 既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。ただし required 化が要るため ruleset 更新が前提。required にしない用途（手動計測の `xos-measure.yml`・失敗通知の `main-red-notify.yml`）は、`ci.yml` に非 required の補助ジョブを足さないため別 workflow にする
 2. 不要な `needs` を作らない。`changes` への依存のみとし、直列チェーンにしない。クリティカルパスは `rust-features-ubuntu`（PR で約 12 分）
 3. 各ステップは `if: ${{ !cancelled() }}` で独立に走らせ、1 回の実行で全指摘を得る（既存方針）
 4. 検査コマンドは `make <target>` か `scripts/*.sh` を呼ぶ。CI 独自にロジックを書かない（ツール版は `scripts/versions.sh`）
@@ -73,7 +74,7 @@ GitHub Actions の cache はリポジトリ単位で上限があり、超える�
 - 復元は `actions/cache/restore`（全イベント）、保存は `actions/cache/save` を `if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}` で行う。`actions/cache`（post で自動保存）を Rust の大きな cache に使わない
 - PR が保存した cache はその PR（`refs/pull/<n>/merge`）からしか読めず、main の cache と同内容の重複になって main の cache を追い出す。PR は main の cache を読むだけにする
 - トレードオフ: `Cargo.lock` を変える PR は、2 回目以降の push でも main の旧 lock の cache から部分復元し、変わった依存だけ毎回ビルドし直す（2026-10-11 の実測では依存が同じ PR の部分復元と exact hit で依存の再コンパイルは 0 件・所要時間差は誤差の範囲）
-- `ci.yml` の concurrency は main でも `cancel-in-progress: true` のため、取り消された main の run は保存しない。新しい key の cache は、その後最初に完走した main の run が保存する
+- `ci.yml` の concurrency は main への push でも `cancel-in-progress: true` のため、取り消された main の run は保存しない。新しい key の cache は、その後最初に完走した main の run が保存する
 - 例外: Servo ホストの cache（`servo-host-ubuntu`。種別 `servohost`）だけは、別 workspace のため `hashFiles('servo-host/Cargo.lock')`（単一ファイルで glob の問題は無い）で hash し、path は `servo-host/target`。ubuntu のみ（`servo-host-macos`・`servo-host-windows` は cache なし）・保存は main のみ・保存前に `scripts/ci-prune-target.sh --workspace-root servo-host` を呼ぶ。release の成果物は `RUNNER_TEMP` に出して cache しない。圧縮後サイズは 3,112,680,683 B（約 3.1GB。run 38779636655・2026-10-15）。servohost を足した後の 1 世代の合計は 14 件・10,202,200,444 B（約 10.2GB。2026-10-15 に cache 一覧 API で確認）で、上限 10GB にほぼ達している（足す前は約 7.1GB）。同日の時点で現行の key 種別 14 件はすべてそろい、追い出しによる miss は見つかっていない。ただし余裕が無く、cache 種別の追加や key 切り替えで追い出しが始まりうるため、対策（servohost を registry のみにする・`servo-host/target` をさらに prune する等）はオーナー判断の事項とする（#1029）
 - 例外: `rust-lint` の cargo-deny 導入 cache（約 5MB・版のみの key で作り直しが起きない）は `actions/cache` のままでよい
 
@@ -143,6 +144,7 @@ gh api repos/Fandhe-AI/fandhe-browser/actions/runs/<run-id>/jobs --paginate   # 
 | `ci.yml`（main push） | push | 中央値 22.6 分・最大 30.9 分（6 件） | 3 OS 実行。`servo-host-ubuntu` は release ビルド（毎回コールドで約 15 分）を含み、cache ありで 17〜22 分（run 38794320825・38805174165）、cache なしで 49 分（run 38779636655。timeout 75 分の根拠。#1029）。分割前は Windows の `rust-features-windows` が最長（main push で cache なし 31.8 分、cache ありで 16.1 分・17.2 分、`workflow_dispatch` で 15.2 分）。オーナー判断（2026-10-12）で 15 分以内にするため `rust-features-windows-{default,engines,boa}` の 3 ジョブへ分割した（cache だけでは 15〜17 分で、cache が外れると約 32 分に戻るため）。分割の根拠は cache 導入前の試作での計測（cache なしで 7.9 分・8.5 分・6.9 分。run 38158384892）。分割後の cache ありの所要時間は、main push の 2 件で `default` 6.6 分・8.7 分、`engines` 5.3 分・4.3 分、`boa` 4.1 分・3.2 分（run 38201432465・38246355255。2026-10-12）で、15 分以内に収まった |
 | `ci.yml`（`servo-host-{macos,windows}`） | push（main）・dispatch | macOS 10〜12.5 分・Windows 34 分（`workflow_dispatch`・各 1〜2 件。run 38842938258・38847207875） | cache なしのコールドビルド。Windows は ANGLE（`no-wgl`）の C++ ビルドを含み、dev ビルドだけで約 24 分。dev の `timeout-minutes` は実測 × 約 1.5 で macOS 20 分・Windows 55 分（#999）。#1279 で release ビルドを足し、ジョブ全体の `workflow_dispatch` 実測（macOS 35.3 分・Windows 57.6 分。run 40396545036）× 約 1.5 で macOS 55 分・Windows 90 分に変更。2026-11-04 に main push の実測（26〜48 分・1 件 timeout。run 41711653563）を受けて macOS を 75 分に上げた |
 | `ai-review.yml` | pull_request | 約 1〜2 分 | |
+| `main-red-notify.yml` | workflow_run（`CI` の main への push の完了） | 未計測（導入後に記入） | `ci.yml` の main への push の run ごとに 1 回・ubuntu・`timeout-minutes: 5`・required に含めない |
 | `update-external.yml` | schedule・dispatch | 約 2 分 | 日次 |
 | `bench-competitor.yml` | schedule・dispatch | 約 2〜3 分 | 週次・3 OS。対象バイナリ未配線のため skipped が多い |
 | `xos-measure.yml` | workflow_dispatch | 未計測（初回実行後に記入） | 手動のみ・3 OS・cache なし。timeout は cli-conformance が ubuntu 75・macOS 80・Windows 90 分、egress-isolation（#1387）が macOS 55・Windows 90 分、egress-host（#1437）が ubuntu 75（ubuntu・ubuntu-noaa の両エントリ）・macOS 60 分、compat-practical が 150 分（`repeat` 最大 5 回 × run_core.sh の全体期限 1200 秒）。実測で見直す |

@@ -64,16 +64,26 @@ on:
 permissions:
   contents: read
 
-# 同じ PR・同じ ref（main への push を含む）の新しい run が始まったら、実行中の古い run は
-# 中止して最新のコミットだけを検証する（main へ続けてマージされても 3 OS の run は 1 本に保つ）。
-# push（main）では group が `CI-refs/heads/main` になり、main への新しい push は実行中の古い
-# main の CI（macOS・Windows のネイティブ実行を含む 3 OS）を取り消す。取り消された commit の
-# macOS・Windows の結果は残らず、OS 固有の実行時の誤りは後続 commit の main の CI（最新 commit を
-# 含む 3 OS 実行）で検出する（オーナー承認の挙動。ci.md「3 OS CI」）。workflow_dispatch を main へ
-# 向けて起動した場合も同じ group になる
+# 同じ PR・main への push の新しい run が始まったら、実行中の古い run は中止して最新のコミット
+# だけを検証する（main へ続けてマージされても 3 OS の run は 1 本に保つ）。
+# - pull_request: group は `ci-CI-pr-<PR 番号>`。同じ PR の新しい push が古い run を取り消す
+# - push（main）: group は `ci-CI-refs/heads/main`。main への新しい push は実行中の古い main の CI
+#   （macOS・Windows のネイティブ実行を含む 3 OS）を取り消す。取り消された commit の macOS・Windows の
+#   結果は残らず、OS 固有の実行時の誤りは後続 commit の main の CI（最新 commit を含む 3 OS 実行）で
+#   検出する（オーナー承認の挙動。ci.md「3 OS CI」）。最新の push の run が赤なら main-red-notify.yml が
+#   Issue で知らせる
+# - workflow_dispatch: group は run ごとに一意（`ci-CI-run-<run_id>`）で、取り消さず・取り消されない。
+#   release 前の 3 OS の手動実行（`gh workflow run ci.yml --ref <ref>`）を main への push が取り消さず、
+#   手動実行が main の push の run を取り消して、main の最新の push の結果が残らなくなることも防ぐ
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # 折り返しは `>-`（同じ字下げの行は空白 1 つで連結され、1 行の式になる。yamllint の 120 桁のため）
+  group: >-
+    ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
+    format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref ||
+    format('run-{0}', github.run_id) }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   # --------------------------------------------------
