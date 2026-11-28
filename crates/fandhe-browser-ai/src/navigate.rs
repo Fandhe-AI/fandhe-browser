@@ -8,7 +8,7 @@
 //!   （`Fetcher` は tokio を前提とし、ai は tokio に依存しないため専用のスレッドへは移さない）。操作モードのホストの
 //!   停止は core が別のスレッドで行い、待たない（#1750）
 //! - 操作モード（`mode: "interactive"`）: [`navigate_interactive`]。core の [`AppState::load_interactive`] → 検査 →
-//!   [`AppState::commit_interactive`]。ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ（[`crate::blocking`]）
+//!   [`AppState::commit_interactive`]。ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ（[`fandhe_browser_core::blocking`]）
 //!
 //! # 2026-11-19 のオーナー判断（TASK-127・#1616）
 //!
