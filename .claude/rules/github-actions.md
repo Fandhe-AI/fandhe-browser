@@ -22,10 +22,15 @@ lefthook との重複回避は [git-hooks](./git-hooks.md) を参照する。本
 
 ## 必須チェックとジョブ名
 
-- ruleset `main-protection` の required status checks（2026-10-11 時点）: `changes`・`lint-docs`・`rust-lint`・`rust-test-{ubuntu,macos,windows}`・`rust-features-{ubuntu,macos}`・`rust-features-windows-{default,engines,boa}`・`harness-{ubuntu,macos,windows}`・`windows-servo-prereqs`・`servo-host-{ubuntu,macos,windows}`・`cross-target-check`・`codex / preflight`・`codex / review`・`codex / post_feedback`・`Cursor Bugbot`。計 23 件（`{...}` は展開して数える。うち `ci.yml` が 19 件）。`servo-host-ubuntu`（#995）と `servo-host-macos`・`servo-host-windows`（#999。main・`workflow_dispatch` のみで PR は skipped）の ruleset への登録は各ジョブのマージ時にオーナーが行う（登録まで自動マージが止まるのは想定内）。`rust-features-windows` の 3 分割（2026-10-12）で 1 件 → 3 件に差し替える。branch protection（旧方式）は未設定
-- 集約ジョブ（`ci-complete` 等）は無い。出る check-run をすべて required にする構成のため、**ジョブ名・`name:` を変える／ジョブを足す／消すときは ruleset の required checks を同時に更新する**（ユーザー判断事項。Claude は ruleset を変更しない）
+- ruleset `main-protection` の required status checks（2026-10-11 時点）: `changes`・`lint-docs`・`rust-lint`・`rust-test-{ubuntu,macos,windows}`・`rust-features-{ubuntu,macos}`・`rust-features-windows-{default,engines,boa}`・`harness-{ubuntu,macos,windows}`・`windows-servo-prereqs`・`servo-host-{ubuntu,macos,windows}`・`cross-target-check`・`codex / preflight`・`codex / review`・`codex / post_feedback`・`Cursor Bugbot`。計 23 件（`{...}` は展開して数える。うち `ci.yml` が 19 件）。`servo-host-ubuntu`（#995）と `servo-host-macos`・`servo-host-windows`（#999。main・`workflow_dispatch` のみで PR は skipped）の ruleset への登録は各ジョブのマージ時にオーナーが行う（登録まで自動マージが止まるのは想定内）。`rust-features-windows` の 3 分割（2026-10-12）で 1 件 → 3 件に差し替える。`rust-features-ubuntu` の 3 分割（下記の例外。オーナー判断 2026-11-28）で `rust-features-ubuntu-engines`・`rust-features-ubuntu-boa` の 2 件を足す（追加後に計 25 件・うち `ci.yml` が 21 件。追加前は上記の 23 件・うち `ci.yml` が 19 件。`rust-features-ubuntu` は既存の名前のまま残す）。branch protection（旧方式）は未設定
+- 集約ジョブ（`ci-complete` 等）は無い。出る check-run をすべて required にする構成のため、**ジョブ名・`name:` を変える／ジョブを足す／消すときは ruleset の required checks を同時に更新する**（ユーザー判断事項。Claude は ruleset を変更しない。例外は次の 1 件だけ）
+  - 例外（オーナー判断 2026-11-28。組織の CI 方針 Fandhe-AI/actions#227）: `ci.yml` の `rust-features-ubuntu` を Windows と同じ feature 構成の組で 3 ジョブ（`rust-features-ubuntu`〔既存の名前のまま〕・`rust-features-ubuntu-engines`・`rust-features-ubuntu-boa`）に分ける変更に限り、足した 2 つの context `rust-features-ubuntu-engines`・`rust-features-ubuntu-boa` は、その変更のマージ直後にエージェント（Claude）が ruleset `main-protection` の required status checks に追加する。追加は既存の `ci.yml` の context と同じ `integration_id`（GitHub Actions・15368）で行い、追加だけにとどめる（ほかの context の削除・改名、strict・bypass など ruleset のほかの設定は変えない）。この 2 件以外の required checks の変更・この 2 件以外のジョブの追加と改名は、従来どおりユーザー判断事項で、Claude は ruleset を変更しない。追加の手順:
+    1. 更新前に、現行の ruleset（`gh api repos/Fandhe-AI/fandhe-browser/rulesets/<id>` の応答）をファイルに保存する
+    2. 追加の前に、分割のマージ commit の main への push の CI で、check-run 名が 2 件の context 名と一致し、その結果が success であることを確かめる
+    3. 更新後に、保存した ruleset との差分が 2 件の追加だけであること（required が 25 件、strict・bypass は変わらない）を確かめる
+    4. 想定外の差分が出たら、保存した ruleset に戻してユーザーへ報告する。追加できなかったときも、すぐユーザーへ報告する
 - required にするジョブでは matrix・reusable workflow 呼び出し（`caller / callee` 形式の名前）を使わない（skipped の matrix は展開されず check 名が変わる）
-- 非 required の補助ジョブを `ci.yml` に足さない
+- 非 required の補助ジョブを `ci.yml` に足さない。上記の例外の 2 ジョブ（`rust-features-ubuntu-engines`・`rust-features-ubuntu-boa`）は補助ジョブではなく required にするジョブで、分割の変更の PR からマージ直後の ruleset への追加までの間だけ一時的に非 required になる（その間は自動マージが止まるため、分割の PR は手動でマージする）。手動でマージする前に、PR の head SHA で `rust-features-ubuntu-engines`・`rust-features-ubuntu-boa` の 2 ジョブが success であることを確かめる。マージから追加までの間は、ほかの PR を手動でもマージせず、追加はマージの直後に行う。この 2 ジョブ以外で非 required のジョブを `ci.yml` に足す変更は、従来どおり指摘の対象
 
 ## 発火条件
 
@@ -39,7 +44,7 @@ lefthook との重複回避は [git-hooks](./git-hooks.md) を参照する。本
 
 ## 新規ジョブ・ワークフロー追加チェックリスト
 
-1. 既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。ただし required 化が要るため ruleset 更新が前提。required にしない用途（手動計測の `xos-measure.yml`・失敗通知の `main-red-notify.yml`）は、`ci.yml` に非 required の補助ジョブを足さないため別 workflow にする
+1. 既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。ただし required 化が要るため ruleset 更新が前提（更新はユーザー判断事項。`rust-features-ubuntu` の 3 分割で足す 2 件だけは、上記「必須チェックとジョブ名」の例外に従い、マージ直後にエージェントが追加する。先に登録すると、そのジョブを持たない open PR で required が pending のまま残るため、追加はマージの後に行い、open PR は main を取り込んだ push で新しいジョブを報告する）。required にしない用途（手動計測の `xos-measure.yml`・失敗通知の `main-red-notify.yml`）は、`ci.yml` に非 required の補助ジョブを足さないため別 workflow にする
 2. 不要な `needs` を作らない。`changes` への依存のみとし、直列チェーンにしない。クリティカルパスは `rust-features-ubuntu`（PR で約 12 分）
 3. 各ステップは `if: ${{ !cancelled() }}` で独立に走らせ、1 回の実行で全指摘を得る（既存方針）
 4. 検査コマンドは `make <target>` か `scripts/*.sh` を呼ぶ。CI 独自にロジックを書かない（ツール版は `scripts/versions.sh`）
@@ -150,4 +155,4 @@ gh api repos/Fandhe-AI/fandhe-browser/actions/runs/<run-id>/jobs --paginate   # 
 | `xos-measure.yml` | workflow_dispatch | 未計測（初回実行後に記入） | 手動のみ・3 OS・cache なし。timeout は cli-conformance が ubuntu 75・macOS 80・Windows 90 分、egress-isolation（#1387）が macOS 55・Windows 90 分、egress-host（#1437）が ubuntu 75（ubuntu・ubuntu-noaa の両エントリ）・macOS 60 分、compat-practical が 150 分（`repeat` 最大 5 回 × run_core.sh の全体期限 1200 秒）。実測で見直す |
 | `release.yml` | workflow_dispatch | 8 crate の dry-run + 公開（run 42331194122）は verify 約 2 分・verify-macos 約 2.6 分・publish 約 26 分・smoke-macos 約 2.4 分。ホスト追加後は未計測 | 手動のみ・required に含めない。crates.io 公開（8 crate と Servo ホストの 9 件。#1543）。`timeout-minutes`: `verify`（ubuntu）90 分（ホストの dev コールドビルド約 30 分〔`servo-host-ubuntu` cache なし 29 分 53 秒〕＋本体 dry-run 約 2 分の約 1.5 倍）・`verify-macos` 90 分（ホスト dev 約 11 分＋本体約 3 分）・`publish` 180 分（新規 crate 公開のレート制限 burst 5・以後 10 分に 1 件の待ちを含む）・`smoke-macos` 120 分（ホストの release ビルド約 24 分で、遅延により 55 分で timeout した前例がある〔run 41711653563〕）・`smoke-ubuntu` 75 分（`egress-host-ubuntu` と同じ）。詳細は [ci](./ci.md)「公開」
 
-短縮余地は残るが、`rust-features-ubuntu` を複数ジョブに分割すると required checks の追加（ruleset 更新）が要るため、実施する場合はユーザー判断とする。
+`rust-features-ubuntu` を複数ジョブに分割すると required checks の追加（ruleset 更新）が要るため、ユーザー判断としていた。2026-11-28 にオーナーが、Windows と同じ feature 構成の組（既定の組 / エンジン / boa）での 3 分割と、足す 2 件の required への追加を決めた（オーナー判断 2026-11-28。組織の CI 方針 Fandhe-AI/actions#227。手順は「必須チェックとジョブ名」の例外）。既定の組は既存の名前 `rust-features-ubuntu` のまま残し、ステップ（名前・コマンド・`if`）は分割前と同じものを 3 ジョブへ配分するだけで、検査の範囲と起動条件は変えない。ubuntu の features の cache は容量の上限に近いため 3 ジョブで 1 個の key を共有し、保存は `rust-features-ubuntu` だけが行う。これ以外のジョブの分割（servo-host の各ジョブ・`rust-features-macos` など）は、従来どおりユーザー判断とする。

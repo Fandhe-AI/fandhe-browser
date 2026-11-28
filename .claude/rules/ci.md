@@ -14,7 +14,7 @@ cargo test --workspace
 
 ## ジョブ構成と required checks
 
-`ci.yml` は matrix・reusable workflow 呼び出しを使わない OS ごとの明示ジョブで構成する。job-level `if` でスキップされた matrix ジョブは展開されず check 名が変わり、required を満たせなくなるため。`ci.yml` が出す check-run はすべて required にする（自動マージは required でない check-run が 1 件でもあるとマージしない）。非 required の補助ジョブを追加しない。
+`ci.yml` は matrix・reusable workflow 呼び出しを使わない OS ごとの明示ジョブで構成する。job-level `if` でスキップされた matrix ジョブは展開されず check 名が変わり、required を満たせなくなるため。`ci.yml` が出す check-run はすべて required にする（自動マージは required でない check-run が 1 件でもあるとマージしない）。非 required の補助ジョブを追加しない（`rust-features-ubuntu` の 3 分割で足す `rust-features-ubuntu-engines`・`rust-features-ubuntu-boa` が、マージ直後の ruleset への追加までの間だけ一時的に非 required になるのは、[github-actions](./github-actions.md)「必須チェックとジョブ名」の例外。オーナー判断 2026-11-28）。
 
 | ジョブ | OS | 実行条件 | 内容 |
 | ------ | -- | -------- | ---- |
@@ -31,7 +31,7 @@ cargo test --workspace
 | `servo-host-windows` | windows（PR は skipped） | servo（main・`workflow_dispatch` のみ） | 上と同じ検査に加え、前提検証（SDK・MSVC v143 の選択〔`vcvarsall -vcvars_ver`〕・ATL・libclang・Python・uv・MozTools 4.0〔zip を sha256 固定で取得し `MOZTOOLS_PATH` を設定〕）を内包。短い `--target-dir`・長パス有効化。ルート `.cargo/config.toml` の `+crt-static`（本体向け。#917）は動的 CRT 前提の mozjs_sys とリンクできないため、ジョブの `CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=-crt-static` で打ち消す（`--manifest-path` で呼ぶため `servo-host/.cargo/config.toml` は読まれない）。Windows は `no-wgl`（ANGLE）で動くため、ビルド後に mozangle の `OUT_DIR` から `libEGL.dll`・`libGLESv2.dll` を exe とテストバイナリの隣（`debug`・`debug\deps`）へ置く（該当 `OUT_DIR` が 1 件でなければ fail。`--selftest`・テストの前）。末尾に macOS と同じ `[servo-host-release]`（出力先は `D:\sr`。C: の空きが約 33.5GB で dev〔`C:\st`〕と 2 本のフルビルドが収まらないおそれがあるため。`-crt-static` はジョブの env が release にも効く。ANGLE の DLL は実行しないため配置しない）。cache なし。`timeout-minutes` は 90（release を含むジョブ全体の `workflow_dispatch` 実測 57.6 分〔ANGLE のビルドを含む dev 21.1 分・release 27.9 分。run 40396545036〕× 約 1.5。#1279） |
 | `cross-target-check` | ubuntu | rust（PR でも実行） | macOS・Windows 向けのクロス型検査（`aarch64-apple-darwin`・`x86_64-pc-windows-msvc`。後述の範囲に限る） |
 
-- required checks は上表のジョブ名 19 件（`{...}` は展開して数える）に加え、`ai-review.yml` の `codex / review`・`codex / preflight`・`codex / post_feedback` と `Cursor Bugbot`。ジョブの追加・改名時は GitHub の ruleset の required checks を同時に更新する
+- required checks は上表のジョブ名 19 件（`{...}` は展開して数える）に加え、`ai-review.yml` の `codex / review`・`codex / preflight`・`codex / post_feedback` と `Cursor Bugbot`。ジョブの追加・改名時は GitHub の ruleset の required checks を同時に更新する（更新はユーザー判断事項。`rust-features-ubuntu` の 3 分割で足す 2 件だけは、マージ直後にエージェントが追加する。[github-actions](./github-actions.md)「必須チェックとジョブ名」の例外）
 - macOS・Windows のジョブは `pull_request` では `if:` により skipped になる（skipped は required を満たす）。例外は `rust-test-macos`・`rust-test-windows` で、`native=true`（後述）のときは PR でも実行する。push（main）・`workflow_dispatch` では実行される
 - 旧ジョブ名との対応: `rust-ci`（fmt・deny は `rust-lint`、clippy・test は `rust-test-*`）、`rust-ci-default-features`・`rust-ci-js-boa`・`rust-ci-js-v8` は `rust-features-*`（Windows は `rust-features-windows-*`）、`render-isolation`・`js-engine-isolation`・`compat-regression`・`puppeteer-connect-selftest`・`bench-record-selftest`・`mcp-envelope-smoke`・`binary-size` は `harness-*` のステップ（ステップ名の `[...]` 接頭辞が旧ジョブ名）、`deny-license-reject` は `rust-lint` のステップ。`servo-host-ubuntu` は新規ジョブ（#995）、`servo-host-macos`・`servo-host-windows` は新規ジョブ（#999）。いずれも ruleset への登録はオーナーが行い、登録されるまで自動マージが止まるのは想定内
 
@@ -115,6 +115,6 @@ cargo test --workspace
 
 - GitHub Actions のサードパーティ action はコミット SHA で固定し、新しい action を安易に追加しない（cache は `actions/cache`〔`/restore`・`/save` を含む〕、toolchain は `dtolnay/rust-toolchain` のみ）
 - `permissions` は最小権限で明示する
-- 出る check-run の名前を変える変更（ジョブ・`name:` の追加 / 改名）は ruleset の required checks との同時更新が必要。reusable workflow 呼び出し（`caller / callee` 形式の名前）や matrix は required にするジョブでは使わない
+- 出る check-run の名前を変える変更（ジョブ・`name:` の追加 / 改名）は ruleset の required checks との同時更新が必要（`rust-features-ubuntu` の 3 分割だけは、足す 2 件をマージ直後に追加する。[github-actions](./github-actions.md)「必須チェックとジョブ名」の例外）。reusable workflow 呼び出し（`caller / callee` 形式の名前）や matrix は required にするジョブでは使わない
 - secrets を `pull_request` イベントのログへ出力しない
 - CI 設定の変更は infra-builder が担当し、reviewer / security-auditor のレビューを経る
