@@ -30,7 +30,7 @@ lefthook との重複回避は [git-hooks](./git-hooks.md) を参照する。本
 ## 発火条件
 
 - `ci.yml` は `pull_request` と `push`（`main` のみ）と `workflow_dispatch`。push を default ブランチに限り、同一コミットの二重実行を避ける
-- `concurrency` は PR 単位で `cancel-in-progress: true`（`ci.yml`・`ai-review.yml`）。release・定期実行・update-external のように途中キャンセルが危険なものは `false`
+- `concurrency` は PR 単位で `cancel-in-progress: true`（`ci.yml`・`ai-review.yml`）。`ci.yml` は main への push も 1 つの group（`ci-CI-refs/heads/main`）で古い run を取り消し、`workflow_dispatch` は run ごとに一意の group で取り消さない（push と同じ group にすると、手動実行と main の push の run が互いに取り消し合う。詳細は [ci](./ci.md)「3 OS CI」）。release・定期実行・update-external のように途中キャンセルが危険なものは `false`
 - **required check を含む workflow に workflow 単位の `paths` / `paths-ignore` を付けない**（フィルタで起動しないと check が pending のままマージ不能になる）。変更検知はジョブ内（`changes` ジョブ + `scripts/ci-changes.sh`）で行い、下流ジョブの skipped は required を満たす
 - draft PR のスキップは現状行っていない。導入する場合は `ready_for_review` も `pull_request.types` に含め、required の `changes` が skipped にならないかを確認する
 - `xos-measure.yml` は `workflow_dispatch` のみ（人間担当の計測 TASK-49・TASK-59 を 3 OS の GitHub ホステッドランナーで実行する手動専用。required に含めず、PR・push・schedule では動かさない。非 required の補助ジョブを `ci.yml` に足せないための別 workflow。詳細は [ci](./ci.md)「手動計測 workflow」）
@@ -74,7 +74,7 @@ GitHub Actions の cache はリポジトリ単位で上限があり、超える�
 - 復元は `actions/cache/restore`（全イベント）、保存は `actions/cache/save` を `if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}` で行う。`actions/cache`（post で自動保存）を Rust の大きな cache に使わない
 - PR が保存した cache はその PR（`refs/pull/<n>/merge`）からしか読めず、main の cache と同内容の重複になって main の cache を追い出す。PR は main の cache を読むだけにする
 - トレードオフ: `Cargo.lock` を変える PR は、2 回目以降の push でも main の旧 lock の cache から部分復元し、変わった依存だけ毎回ビルドし直す（2026-10-11 の実測では依存が同じ PR の部分復元と exact hit で依存の再コンパイルは 0 件・所要時間差は誤差の範囲）
-- `ci.yml` の concurrency は main でも `cancel-in-progress: true` のため、取り消された main の run は保存しない。新しい key の cache は、その後最初に完走した main の run が保存する
+- `ci.yml` の concurrency は main への push でも `cancel-in-progress: true` のため、取り消された main の run は保存しない。新しい key の cache は、その後最初に完走した main の run が保存する
 - 例外: Servo ホストの cache（`servo-host-ubuntu`。種別 `servohost`）だけは、別 workspace のため `hashFiles('servo-host/Cargo.lock')`（単一ファイルで glob の問題は無い）で hash し、path は `servo-host/target`。ubuntu のみ（`servo-host-macos`・`servo-host-windows` は cache なし）・保存は main のみ・保存前に `scripts/ci-prune-target.sh --workspace-root servo-host` を呼ぶ。release の成果物は `RUNNER_TEMP` に出して cache しない。圧縮後サイズは 3,112,680,683 B（約 3.1GB。run 38779636655・2026-10-15）。servohost を足した後の 1 世代の合計は 14 件・10,202,200,444 B（約 10.2GB。2026-10-15 に cache 一覧 API で確認）で、上限 10GB にほぼ達している（足す前は約 7.1GB）。同日の時点で現行の key 種別 14 件はすべてそろい、追い出しによる miss は見つかっていない。ただし余裕が無く、cache 種別の追加や key 切り替えで追い出しが始まりうるため、対策（servohost を registry のみにする・`servo-host/target` をさらに prune する等）はオーナー判断の事項とする（#1029）
 - 例外: `rust-lint` の cargo-deny 導入 cache（約 5MB・版のみの key で作り直しが起きない）は `actions/cache` のままでよい
 
