@@ -11,21 +11,38 @@
 // （#1623・TASK-133・RENDER-8。docs/decisions/2026-11-25-device-metrics-exception.md）。
 // goto 段階は waitUntil: "domcontentloaded" で遷移し、続けて waitForLoadState("load") を待つ。
 // DOMContentLoaded の lifecycleEvent を cdp が送ること（#1322・CDP-2・CDP-4）の実クライアントでの確認。
+// screenshot 段階は表示範囲の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が、既定の大きさ（1280x720）の
+// PNG を返すことを IHDR の幅・高さで確かめる。fullPage・要素の撮影は cdp が未対応のため試さない。
 
 const MAX_LEN = 500;
-export const STAGE_NAMES = ["connect", "newContext", "newPage", "goto", "selector"];
+export const STAGE_NAMES = ["connect", "newContext", "newPage", "goto", "selector", "screenshot"];
 
 // fixture ページ（crates/fandhe-browser-cdp/tests/playwright_flow.rs の FIXTURE_HTML）と対応する期待値。
 export const FIXTURE_EXPECT = {
   selector: "#target",
   text: "Hello fixture",
   attribute: { name: "data-role", value: "greeting" },
+  viewport: { width: 1280, height: 720 },
 };
 
 function stageError(name, message) {
   const e = new Error(message);
   e.name = name;
   return e;
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+// PNG の署名と IHDR の幅・高さを確かめる（画素は見ない）。不一致は ScreenshotMismatch の段階失敗。
+export function checkPng(bytes, { width, height }) {
+  const b = Buffer.from(bytes ?? []);
+  if (b.length < 24 || PNG_SIGNATURE.some((v, i) => b[i] !== v) || b.toString("latin1", 12, 16) !== "IHDR") {
+    throw stageError("ScreenshotMismatch", `not a PNG (${b.length} bytes)`);
+  }
+  const got = `${b.readUInt32BE(16)}x${b.readUInt32BE(20)}`;
+  if (got !== `${width}x${height}`) {
+    throw stageError("ScreenshotMismatch", `expected ${width}x${height} got ${got}`);
+  }
 }
 
 export function toError(err) {
@@ -102,6 +119,9 @@ export async function runStages({
       if (attr !== value) {
         throw stageError("SelectorMismatch", `expected attribute ${name} "${value}" got "${attr}"`);
       }
+    },
+    async () => {
+      checkPng(await page.screenshot({ timeout: stageTimeoutMs }), expect.viewport);
     },
   ];
   for (let i = 0; i < steps.length; i++) {

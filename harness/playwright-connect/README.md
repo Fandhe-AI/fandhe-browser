@@ -1,7 +1,7 @@
 # playwright-connect
 
 Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビア `CDP-2`・MS-4）。
-`chromium.connectOverCDP` → `newContext` → `newPage` → `goto` → セレクタ取得の一連フローを、実クライアントで
+`chromium.connectOverCDP` → `newContext` → `newPage` → `goto` → セレクタ取得 → 撮影の一連フローを、実クライアントで
 試すための土台。共有基盤 `crates/fandhe-browser-cdp/tests/script_harness/`（TASK-45.1）を再利用する。
 
 ## 役割分担
@@ -20,7 +20,7 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 | ファイル | 内容 |
 | -------- | ---- |
 | `connect.mjs` | `playwright-core` で段階実行し、結果を 1 行で報告するスクリプト |
-| `stages.mjs` | 段階実行の純粋ロジック（クライアント注入可）。connect → newContext → newPage → goto → selector。期待値 `FIXTURE_EXPECT`（`#target` のテキスト・`data-role` 属性） |
+| `stages.mjs` | 段階実行の純粋ロジック（クライアント注入可）。connect → newContext → newPage → goto → selector → screenshot。期待値 `FIXTURE_EXPECT`（`#target` のテキスト・`data-role` 属性） |
 | `contract-sample.mjs` | Rust 側パーサーとの契約テスト用に `stages.mjs` の出力を再現する |
 | `self-test.mjs` / `self-test.sh` | オフライン自己テスト（`make check-playwright-connect`。要 node。Playwright・ネットワーク不要） |
 | `run.sh` | 実 Playwright 実行の入口（`make test-playwright-connect`。手動・要ネットワーク・CI 対象外） |
@@ -35,9 +35,11 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
     （名前は共有基盤のまま。Playwright の `connectOverCDP` は HTTP を受け取る。ループバック IP リテラル以外は拒否）
   - `FANDHE_PLAYWRIGHT_MODULE_DIR`: `node_modules/playwright-core` を持つ導入先
   - `FANDHE_FIXTURE_URL`: `goto` 先の fixture ページ URL（必須。ループバック IP リテラルの `http://` 以外は、Playwright 読み込み前に `goto` 段階の結果行つきで拒否）
-- 結果行・`stages` の形式は `harness/puppeteer-connect/README.md` と同じ。段階は `connect` / `newContext` / `newPage` / `goto` / `selector`。
+- 結果行・`stages` の形式は `harness/puppeteer-connect/README.md` と同じ。段階は `connect` / `newContext` / `newPage` / `goto` / `selector` / `screenshot`。
   `goto` 段階は `waitUntil: "domcontentloaded"` で遷移し、同じ段階内で続けて `waitForLoadState("load")` を待つ（`Page.lifecycleEvent` の `DOMContentLoaded` と `load` の送出確認。#1322・`CDP-2`・`CDP-4`）。
-  セレクタ段階は `FIXTURE_EXPECT` と比べ、不一致は `SelectorMismatch`（期待値と実測値をメッセージに含む）、要素なしは `SelectorNotFound` で失敗する
+  セレクタ段階は `FIXTURE_EXPECT` と比べ、不一致は `SelectorMismatch`（期待値と実測値をメッセージに含む）、要素なしは `SelectorNotFound` で失敗する。
+  撮影段階は表示範囲の `page.screenshot()`（`Page.captureScreenshot`。TASK-135・`CDP-8`）が PNG を返し、IHDR の大きさが既定のビューポート（1280x720）と一致することを確かめる。
+  不一致・PNG でないものは `ScreenshotMismatch`。`fullPage`・要素の撮影は cdp が未対応のため試さない（#1625 の残り）
 - 既知の回避策: `connectOverCDP(url, { noDefaults: true })`・`newContext({ acceptDownloads: false })`
   （`harness/playwright-trace/README.md`）。ビューポートは既定（1280x720）のまま（#1623・`RENDER-8`）。UA・フィンガープリントは変更しない（SEC-2）
 
@@ -73,7 +75,7 @@ skip せず、理由と導入手順（`PLAYWRIGHT_INSTALL_HINT`）つきの `Har
   テストサーバーへ渡す。`run.sh` は `--features test-support,js-v8` で実行し、評価器が無効なら（feature の付け忘れ）
   起動前に panic する。成功は完了マーカー行 `playwright_flow: real playwright case passed (1 case)` がちょうど 1 件のときだけ。
 - セレクタ段階: 実行コンテキストは成立し `StageTimeout` は解消した。core が `*` に対応した（#1237）ため `locator.count` は通り、js_shim に `CustomEvent` と要素の
-  `dispatchEvent`（#1242）、`Element.attributes`（#1245。`previewNode` が読む）を補ったため `locator.textContent` も通り、5 段階すべてに到達する。
+  `dispatchEvent`（#1242）、`Element.attributes`（#1245。`previewNode` が読む）を補ったため `locator.textContent` も通り、5 段階すべてに到達する（撮影段階は #1625 で足した。実 Playwright 1.63.0 と偽の描画層〔IHDR だけの PNG を返す〕での到達は 2026-11-28 に確認）。
   結果は `docs/design/playwright-compat.md` の「再実測（#1245）」を参照。
 
 `Profile::open` は Windows でも `%LOCALAPPDATA%` 配下なら成功するため、`playwright_flow.rs` は 3 OS 共通（#955）。
