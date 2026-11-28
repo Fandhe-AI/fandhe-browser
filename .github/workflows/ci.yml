@@ -257,17 +257,29 @@ jobs:
             --from "$BASE_SHA" \
             --to "$HEAD_SHA" \
             --verbose
-      # PR 題名の検査（#1655。題名は先頭の「PR 題名の取得」ステップで取得済み）
+      # 題名の検査の終了コードの判別（形式違反とツールの失敗）の自己テスト（#1702）
+      - name: "lint-docs.sh の自己テスト（PR 題名の判別）"
+        if: ${{ !cancelled() }}
+        run: bash scripts/lint-docs.sh self-test
+      # PR 題名の検査（#1655。題名は先頭の「PR 題名の取得」ステップで取得済み）。
+      # 終了コード 3 だけが題名の形式違反で、それ以外の失敗（題名の取得失敗・npm の取得失敗など）は
+      # 題名を直しても通らないため、再実行を案内する（#1702）
       - name: "commitlint（pull_request のみ・PR 題名）"
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           PR_TITLE: ${{ steps.pr-title.outputs.title }}
         run: |
-          scripts/lint-docs.sh pr-title || {
+          rc=0
+          scripts/lint-docs.sh pr-title || rc=$?
+          if [ "$rc" -eq 3 ]; then
             echo "::error::PR title must follow Conventional Commits."
             echo "::error::Fix the title, then re-run lint-docs (editing the title alone does not trigger CI)."
             exit 1
-          }
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error::The PR title check tool failed to run (exit=$rc). This is not a title format violation."
+            echo "::error::Re-run lint-docs. If the PR title fetch step failed, check that step's log first."
+            exit 1
+          fi
 
   # --------------------------------------------------
   # rust-lint（OS 非依存の静的検査。ubuntu のみ）
