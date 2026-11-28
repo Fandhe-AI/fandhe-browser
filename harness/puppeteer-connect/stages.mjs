@@ -1,12 +1,32 @@
 // Puppeteer 基本操作の段階実行ロジック（TASK-45.2・#481、ビヘイビア CDP-3・MS-4）。
 //
-// 役割: connect.mjs から呼ばれ、接続 → newPage → goto → セレクタ取得を順に実行して
+// 役割: connect.mjs から呼ばれ、接続 → newPage → goto → セレクタ取得 → 撮影を順に実行して
 // 段階別の到達結果（stages）を返す純粋ロジック。puppeteer を注入できるため、
 // self-test.mjs が偽クライアントでオフライン検証する。最初の失敗で止め、残りは not_reached。
 // UA・フィンガープリントを変えるオプションは渡さない（SEC-2）。
+// screenshot 段階は表示範囲と fullPage の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が PNG を返し、
+// 表示範囲は既定の大きさ（800x600）、fullPage は幅が同じことを IHDR で確かめる。要素の撮影は cdp が未対応のため試さない。
 
 const MAX_LEN = 500;
-export const STAGE_NAMES = ["connect", "newPage", "goto", "selector", "disconnect"];
+export const STAGE_NAMES = ["connect", "newPage", "goto", "selector", "screenshot", "disconnect"];
+export const VIEWPORT = { width: 800, height: 600 };
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+// PNG の署名と IHDR の幅・高さを読む（画素は見ない）。PNG でなければ ScreenshotMismatch。
+export function pngSize(bytes) {
+  const b = Buffer.from(bytes ?? []);
+  if (b.length < 24 || PNG_SIGNATURE.some((v, i) => b[i] !== v) || b.toString("latin1", 12, 16) !== "IHDR") {
+    throw mismatch(`not a PNG (${b.length} bytes)`);
+  }
+  return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+}
+
+function mismatch(message) {
+  const e = new Error(message);
+  e.name = "ScreenshotMismatch";
+  return e;
+}
 
 export function toError(err) {
   return {
@@ -62,6 +82,16 @@ export async function runStages({ puppeteer, endpoint, stageTimeoutMs = 10000, o
         const e = new Error("selector `body` matched no element");
         e.name = "SelectorNotFound";
         throw e;
+      }
+    },
+    async () => {
+      const view = pngSize(await page.screenshot());
+      if (view.width !== VIEWPORT.width || view.height !== VIEWPORT.height) {
+        throw mismatch(`expected ${VIEWPORT.width}x${VIEWPORT.height} got ${view.width}x${view.height}`);
+      }
+      const full = pngSize(await page.screenshot({ fullPage: true }));
+      if (full.width !== VIEWPORT.width) {
+        throw mismatch(`expected fullPage width ${VIEWPORT.width} got ${full.width}`);
       }
     },
   ];

@@ -289,10 +289,10 @@ fn cdp2_preflight_returns_command_when_version_matches() {
 }
 
 /// CDP-2・TASK-44.3: 実 Playwright で connectOverCDP → newContext → newPage → goto → セレクタ取得
-/// （テキスト・属性が具体値と一致）まで全段階成功する。fixture はループバックのため、
-/// ループバック取得を許す `test-support` の入口でサーバーを起動する（本番の `endpoints()` は拒否）。
+/// （テキスト・属性が具体値と一致）→ 表示範囲の撮影（1280x720 の PNG。TASK-135・`CDP-8`）まで全段階成功する。
+/// fixture はループバックのため、ループバック取得を許す `test-support` の入口でサーバーを起動する（本番の `endpoints()` は拒否）。
 /// 既知の回避オプション（noDefaults / acceptDownloads:false。`stages.mjs`）前提。ビューポートは既定（1280x720）で、
-/// サーバーの描画層は大きさの指定だけを受ける（#1623・`RENDER-8`）。
+/// サーバーの描画層は大きさの指定を覚え、撮影には PNG の先頭だけを返す（#1623・`RENDER-8`）。
 /// 導入が必要なため `make test-playwright-connect`（`run.sh`）がケース名を引数で渡して明示実行し、
 /// 完了マーカー行 [`REAL_CASE_MARKER`] がちょうど 1 件のときだけ成功とする（独自 `main`）。
 #[cfg(feature = "test-support")]
@@ -322,7 +322,7 @@ fn cdp2_real_playwright_goto_and_selector() {
         out,
         ScriptOutcome::Completed {
             ok: true,
-            step: "selector".into(),
+            step: "screenshot".into(),
             error: None,
             stages: vec![
                 stage("connect", StageStatus::Ok, None),
@@ -330,9 +330,10 @@ fn cdp2_real_playwright_goto_and_selector() {
                 stage("newPage", StageStatus::Ok, None),
                 stage("goto", StageStatus::Ok, None),
                 stage("selector", StageStatus::Ok, None),
+                stage("screenshot", StageStatus::Ok, None),
             ],
         },
-        "selector stage was not reached: {out:?}"
+        "screenshot stage was not reached: {out:?}"
     );
     // goto が fixture まで実際に届いた証拠。
     assert!(

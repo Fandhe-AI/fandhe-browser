@@ -44,11 +44,18 @@ fn cdp2_stages_mjs_result_line_satisfies_rust_contract() {
         run_script(&cmd("ok"), "http://127.0.0.1:1", D),
         ScriptOutcome::Completed {
             ok: true,
-            step: "selector".into(),
+            step: "screenshot".into(),
             error: None,
-            stages: ["connect", "newContext", "newPage", "goto", "selector"]
-                .map(|n| stage(n, StageStatus::Ok, None))
-                .to_vec(),
+            stages: [
+                "connect",
+                "newContext",
+                "newPage",
+                "goto",
+                "selector",
+                "screenshot"
+            ]
+            .map(|n| stage(n, StageStatus::Ok, None))
+            .to_vec(),
         }
     );
     let err = ("Error", "context boom");
@@ -67,6 +74,7 @@ fn cdp2_stages_mjs_result_line_satisfies_rust_contract() {
                 stage("newPage", StageStatus::NotReached, None),
                 stage("goto", StageStatus::NotReached, None),
                 stage("selector", StageStatus::NotReached, None),
+                stage("screenshot", StageStatus::NotReached, None),
             ],
         }
     );
@@ -89,6 +97,7 @@ fn cdp2_stages_mjs_result_line_satisfies_rust_contract() {
                 stage("newPage", StageStatus::Ok, None),
                 stage("goto", StageStatus::Ok, None),
                 stage("selector", StageStatus::Failed, Some(mm)),
+                stage("screenshot", StageStatus::NotReached, None),
             ],
         }
     );

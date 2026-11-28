@@ -17,7 +17,7 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 | ファイル | 内容 |
 | -------- | ---- |
 | `connect.mjs` | `puppeteer-core` で段階実行し、結果を 1 行で報告するスクリプト |
-| `stages.mjs` | 段階実行の純粋ロジック（クライアント注入可）。connect → newPage → goto → selector → disconnect |
+| `stages.mjs` | 段階実行の純粋ロジック（クライアント注入可）。connect → newPage → goto → selector → screenshot → disconnect |
 | `contract-sample.mjs` | Rust 側パーサーとの契約テスト用に `stages.mjs` の出力を再現する（`tests/puppeteer_contract.rs` から実行。要 node） |
 | `self-test.mjs` / `self-test.sh` | `stages.mjs` と `connect.mjs` のオフライン自己テスト（`make check-puppeteer-connect`。要 node） |
 | `crates/fandhe-browser-cdp/tests/script_harness/` | 共有基盤。`runner.rs`（子プロセス実行・結果解析。契約テストも単独で取り込む）・`server.rs`（サーバー起動）・`preflight.rs`（導入確認） |
@@ -33,9 +33,10 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
   無ければ空配列（後方互換）。件数は 16、名前は 64 バイトが上限。`failed` は `error` 必須、
   `ok` / `not_reached` は `error` null、`failed` / `not_reached` の後ろに `ok` は置けず、
   トップレベル `ok: true` と矛盾する報告は `Malformed`（偽陽性防止）
-- 段階は `connect` → `newPage` → `goto` → `selector` → `disconnect`。最初の失敗で止め、残りは `not_reached`（先行段階が失敗済みの切断は後始末のみで結果を上書きしない）。
+- 段階は `connect` → `newPage` → `goto` → `selector` → `screenshot` → `disconnect`。最初の失敗で止め、残りは `not_reached`（先行段階が失敗済みの切断は後始末のみで結果を上書きしない）。
   各段階は期限（既定 10 秒）付き。`goto` は `about:blank` 固定（ネットワーク取得なしで確定遷移として
-  扱われ、SSRF 防御を緩めずに到達可否だけを測るため）
+  扱われ、SSRF 防御を緩めずに到達可否だけを測るため）。`screenshot` は表示範囲（800x600）と `fullPage`（幅 800）の
+  `page.screenshot()` が PNG を返すことを IHDR で確かめる（`Page.captureScreenshot`。TASK-135・`CDP-8`・#1625）。不一致は `ScreenshotMismatch`
 - 回収結果は `ScriptOutcome`（`Completed`〈`stages` を含む〉 / `NoResult` / `ExitedAbnormally` /
   `TimedOut` / `SpawnFailed` / `Malformed`）で表す
 - 呼び出し側が `run_script` に渡す締め切り（既定値なし）で kill し、stdout / stderr は各 1MiB、結果行は 64KiB を上限とする
@@ -67,7 +68,8 @@ TASK-46・#252。`mktemp -d` へ導入して削除し、版は `scripts/versions
 - 実試験ターゲット（実測した段階別 status・失敗段階のエラー・`CdpState::received_methods()` を
   具体値で固定する。TASK-45.2 の受入基準の完全達成はこの実行で満たされる）と `make test-puppeteer-connect`。
   `connect` から `disconnect` までの 5 段階は、一時導入での手動実測（2026-10-31・#1358）で
-  すべて ok だった（結果は `docs/design/puppeteer-compat.md`）。実試験ターゲットとしての固定は承認待ち
+  すべて ok だった。`screenshot` を足した 6 段階も、`puppeteer-core` 25.12.0 の一時導入と偽の描画層で
+  すべて ok を確かめた（2026-11-28・#1625。Servo ホストでの実測は未実施）（結果は `docs/design/puppeteer-compat.md`）。実試験ターゲットとしての固定は承認待ち
 
 - `package.json`（`puppeteer-core` を完全固定）と `package-lock.json`、`.gitignore` の `node_modules/`
 - 導入済み版の照合（`preflight_puppeteer`）
