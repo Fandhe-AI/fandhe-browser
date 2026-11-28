@@ -525,6 +525,10 @@ impl std::fmt::Debug for PageLoad {
 pub struct ScreenshotOptions {
     /// ビューポート外を含むページ全体を取得するかどうか。
     pub full_page: bool,
+    /// 撮る要素の CSS セレクタ（最初の一致。`RENDER-9`・TASK-134・#1624）。`None` は表示範囲かページ全体。
+    /// untrusted の値で、長さ（1〜1024 バイト）は描画実装が送る前に検証する。`full_page` との同時指定は
+    /// 描画実装が [`RenderError::InvalidParams`] で断る（どちらかを黙って選ばない）。
+    pub selector: Option<String>,
 }
 
 impl ScreenshotOptions {
@@ -544,6 +548,12 @@ impl ScreenshotOptions {
     /// する経路（`ScreenshotOptions::new().with_full_page(true)`）。
     pub fn with_full_page(mut self, full_page: bool) -> Self {
         self.full_page = full_page;
+        self
+    }
+
+    /// 最初の一致要素だけを撮るよう指定する（`RENDER-9`・TASK-134）。cli の `screenshot --selector` から使う。
+    pub fn with_selector(mut self, selector: impl Into<String>) -> Self {
+        self.selector = Some(selector.into());
         self
     }
 }
@@ -891,7 +901,18 @@ mod tests {
     #[test]
     fn screenshot_options_with_full_page_sets_expected_value() {
         let options = ScreenshotOptions::new().with_full_page(true);
-        assert_eq!(options, ScreenshotOptions { full_page: true });
+        assert_eq!(
+            options,
+            ScreenshotOptions {
+                full_page: true,
+                selector: None
+            }
+        );
+        let element = ScreenshotOptions::new().with_selector("#a");
+        assert_eq!(
+            (element.full_page, element.selector.as_deref()),
+            (false, Some("#a"))
+        );
     }
 
     /// RENDER-1: `ScreenshotOptions::new()` が既定値（ビューポートのみ）と等しいことを確認する。
