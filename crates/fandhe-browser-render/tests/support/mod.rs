@@ -483,6 +483,17 @@ pub fn fake_host() -> ! {
                 }
             }
             "screenshot" => {
+                // 要素の撮影の誤り（RENDER-9・TASK-134）。決まったセレクタでホストの kind を返す。
+                let kind = match params["selector"].as_str() {
+                    Some("#none") => Some("not_found"),
+                    Some("#zero") => Some("not_actionable"),
+                    Some("#huge") => Some("too_large"),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    send_error(&mut stdout, id, kind);
+                    continue;
+                }
                 // 要素の撮影は 120x18（`bounding_box` の答えを丸めた大きさ）。
                 let (width, height) = if params["selector"].is_string() {
                     (120, 18)

@@ -40,6 +40,10 @@ pub fn variant(e: &RenderError) -> &'static str {
         RenderError::ProtocolMismatch => "ProtocolMismatch",
         RenderError::PageNotLoaded => "PageNotLoaded",
         RenderError::Internal(_) => "Internal",
+        RenderError::NotActionable => "NotActionable",
+        RenderError::TooLarge => "TooLarge",
+        RenderError::InvalidParams => "InvalidParams",
+        RenderError::Unsupported => "Unsupported",
         _ => "Other",
     }
 }
@@ -253,6 +257,45 @@ fn t_api_roundtrip_concrete() {
     assert_eq!(count(&root.0, "loads"), 1);
 }
 
+/// RENDER-9・TASK-134・#1624: 要素の撮影は `selector` だけを送る。ホストの kind は利用者向けの誤りへ写し、
+/// 不正な指定（全ページとの同時・長さの範囲外）はホストへ送らずに `InvalidParams`。旧ホストへは送らず `Unsupported`。
+#[cfg(unix)]
+fn t_api_element_screenshot() {
+    let (root, r) = loaded("b-element", "ok", base_timeouts());
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let shot = |s: &str| ScreenshotOptions::new().with_selector(s);
+    let s = r.capture_screenshot(&shot("#a")).expect("element");
+    assert_eq!((s.width, s.height, s.data), (120, 18, PNG_SIG.to_vec()));
+    for (selector, expected) in [
+        ("#none", "ElementNotFound"),
+        ("#zero", "NotActionable"),
+        ("#huge", "TooLarge"),
+    ] {
+        let e = r.capture_screenshot(&shot(selector)).expect_err(selector);
+        assert_eq!(variant(&e), expected, "{selector}");
+    }
+    let too_long = "a".repeat(1025);
+    for bad in [shot("#a").with_full_page(true), shot(""), shot(&too_long)] {
+        let e = r.capture_screenshot(&bad).expect_err("invalid");
+        assert_eq!(variant(&e), "InvalidParams");
+    }
+    // 1024 バイトちょうどは送る。
+    let max = "a".repeat(1024);
+    r.capture_screenshot(&shot(&max)).expect("max");
+    assert_eq!(
+        log(&root),
+        format!(
+            "load {URL_A}\nscreenshot selector=#a\nscreenshot selector=#none\nscreenshot selector=#zero\nscreenshot selector=#huge\nscreenshot selector={max}\n"
+        )
+    );
+    let (old_root, old) = loaded("b-element-old", "no-element", base_timeouts());
+    old.load(&PageRef::new(URL_A)).expect("load");
+    let e = old.capture_screenshot(&shot("#a")).expect_err("old host");
+    assert_eq!(variant(&e), "Unsupported");
+    assert_eq!(log(&old_root), format!("load {URL_A}\n"));
+    assert_eq!(count(&old_root.0, "spawns"), 1, "old host is kept");
+}
+
 /// `Arc<dyn Renderer>` を複数スレッドから使える（Send + Sync。同時 in-flight 1 に直列化）。
 #[cfg(unix)]
 fn t_api_shared_across_threads() {
@@ -449,6 +492,7 @@ fn main() {
         ("renderer_untrusted", t_renderer_untrusted_responses),
         ("renderer_final_url", t_renderer_final_url_rechecked),
         ("api_roundtrip_concrete", t_api_roundtrip_concrete),
+        ("api_element_screenshot", t_api_element_screenshot),
         ("api_shared_across_threads", t_api_shared_across_threads),
         ("api_timeouts", t_api_timeouts),
         ("api_protocol_violations", t_api_protocol_violations),

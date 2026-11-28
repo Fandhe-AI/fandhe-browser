@@ -107,6 +107,7 @@ fn variant(e: &RenderError) -> &'static str {
         RenderError::PageNotLoaded => "PageNotLoaded",
         RenderError::Internal(_) => "Internal",
         RenderError::Unsupported => "Unsupported",
+        RenderError::NotActionable => "NotActionable",
         _ => "Other",
     }
 }
@@ -637,6 +638,15 @@ fn render3_real_host_roundtrip() {
     ] {
         let b = r.bounding_box(&sel(s)).expect(s);
         assert_eq!((b.x, b.y, b.width, b.height), exp, "{s}");
+    }
+    // 要素の撮影（RENDER-9・TASK-134・#1624）: HostRenderer から境界ボックスの大きさで撮れ、誤りを分けて返す。
+    // 切り出しの画素・下へはみ出す要素はホスト側の `render9_element_screenshot_clips_and_restores` が見る。
+    let element = |s: &str| ScreenshotOptions::new().with_selector(s);
+    let shot = r.capture_screenshot(&element("#abs")).expect("element");
+    assert_eq!((shot.width, shot.height), (30, 40));
+    for (s, expected) in [("#missing", "ElementNotFound"), ("#none", "NotActionable")] {
+        let e = r.capture_screenshot(&element(s)).expect_err(s);
+        assert_eq!(variant(&e), expected, "{s}");
     }
 
     // 接続拒否の load は失敗し、その後は前のページを返さない。

@@ -457,6 +457,31 @@ fn cli1_screenshot_valid_timeout_reaches_host_resolution() {
 }
 
 #[test]
+fn render9_screenshot_selector_with_full_page_is_rejected_before_host_resolution() {
+    // `--selector` と `--full-page`（RENDER-9・#1624）は排他。usage エラー（終了コード 2）で、ホストを解決せずファイルを作らない。
+    let dir = OutDir::new("selector-full");
+    let target = dir.file("out.png");
+    let out = run(
+        "shot-selector-full",
+        &[
+            "screenshot",
+            "--full-page",
+            "--selector",
+            "#a",
+            "https://a.example/",
+            &target,
+        ],
+    );
+    assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stderr.trim(),
+        "error: options '--full-page' and '--selector' cannot be used together; run 'fandhe-browser --help' for usage"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!std::path::Path::new(&target).exists());
+}
+
+#[test]
 fn cli1_screenshot_full_page_reaches_host_resolution() {
     // `--full-page`（RENDER-9・#1624）は引数解析を通り、ホスト未設定の環境では描画不可で失敗する。
     let dir = OutDir::new("fullpage-ok");

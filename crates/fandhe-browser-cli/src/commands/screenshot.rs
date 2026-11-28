@@ -1,6 +1,6 @@
 //! スクリーンショット取得コマンド `screenshot`（TASK-47.5・Issue #286・`CLI-1`・MS-5）。
 //!
-//! `screenshot [--full-page] [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
+//! `screenshot [--full-page | --selector <CSS>] [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
 //! `HostRenderer`）へ URL を 1 回読み込ませ、PNG を `OUTPUT` に書いて 1 行を stdout へ出し終了する
 //! （one-shot）。実行中の `launch` インスタンスや直前の `navigate` で開いたページは参照できない
 //! （navigate.rs と同じ理由。ai に `/ai/navigate` が無く、CDP クライアントには新規依存が要るため）。
@@ -29,7 +29,11 @@
 //!   上限（高さ 16384・総画素数 33,554,432）を超える文書は切り詰めず失敗する。`hello` に `screenshot.full_page` を
 //!   載せない旧ホストではビューポートで代わりに撮らず失敗する。one-shot は常に静的モードのため、出力行に
 //!   モードを載せない（`RENDER-9` のモードの表示は撮影の HTTP の口で扱う）
-//! - 要素の撮影（`RENDER-9`）は未対応（TASK-134 の後続）
+//! - `--selector <CSS>`（`RENDER-9`・TASK-134・MS-12・#1624）: 最初の一致要素の境界ボックスだけを撮る。`--full-page` とは
+//!   同時に使えない（usage エラー）。セレクタは untrusted で、長さ 1〜1024 バイトを解析時に確かめ、表示に含めない。
+//!   `-` で始まる値は他のオプションと同じく値の欠落として断る。左・右・上へはみ出した部分は写らない（ホストが
+//!   スクロールしない。設計 `servo-host-design.md` §2.3）。誤りは一致なし・写る部分なし・上限超えを分けて表示する。
+//!   `hello` に `screenshot.element` を載せない旧ホストではページ全体などで代わりに撮らず失敗する
 //! - `--timeout` は `load` のみ。スクリーンショット段階・ホスト起動の上限は固定のまま（設定化は未定）。
 //!   `--timeout=<N>` 形式は未対応（`--profile-dir`・`--port` と同じく別引数の値だけ受け付ける）
 //! - 上書きオプション・stdout への出力（`-`）・クリップやスケールの指定は未対応
@@ -46,7 +50,7 @@ use fandhe_browser_core::check_network_target_url;
 use fandhe_browser_core::render::{
     ImageFormat, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
 };
-use fandhe_browser_render::protocol::{MAX_LOAD_TIMEOUT_MS, MAX_URL_BYTES};
+use fandhe_browser_render::protocol::{MAX_LOAD_TIMEOUT_MS, MAX_URL_BYTES, ScreenshotParams};
 
 use super::navigate::NavigateError;
 use super::profile::{self, ProfileSelection};
@@ -75,6 +79,39 @@ pub(crate) struct ScreenshotCommandOptions {
     pub(crate) load_timeout_ms: Option<u32>,
     /// ページ全体を撮る（`--full-page`。`RENDER-9`）。`false` はビューポートだけ。
     pub(crate) full_page: bool,
+    /// 撮る要素のセレクタ（`--selector`。`RENDER-9`）。長さは解析時に検証済み。`full_page` とは排他。
+    pub(crate) selector: Option<String>,
+}
+
+/// `--selector` のオプション名。
+const SELECTOR_OPTION: &str = "--selector";
+/// `--full-page` のオプション名。
+const FULL_PAGE_OPTION: &str = "--full-page";
+
+/// `--selector <CSS>` を 1 つ消費する。該当しなければ `Ok(false)`。重複・値の欠落・長さの範囲外（1〜1024 バイト。
+/// render の `ScreenshotParams::element` と同じ検査）は拒否する。値は表示しない（untrusted）。
+fn take_selector<'a>(
+    arg: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    current: &mut Option<String>,
+) -> Result<bool, UsageError> {
+    if arg != SELECTOR_OPTION {
+        return Ok(false);
+    }
+    if current.is_some() {
+        return Err(UsageError::UnexpectedArgument(arg.to_string()));
+    }
+    let value = iter.next().ok_or(UsageError::MissingArgument("CSS"))?;
+    if value.starts_with('-') {
+        return Err(UsageError::MissingArgument("CSS"));
+    }
+    if ScreenshotParams::element(value).is_err() {
+        return Err(UsageError::InvalidOptionValue {
+            option: SELECTOR_OPTION,
+        });
+    }
+    *current = Some(value.clone());
+    Ok(true)
 }
 
 /// `--timeout` のオプション名。
@@ -138,6 +175,7 @@ pub(crate) fn parse_screenshot_args(
     let mut profile = ProfileSelection::OsDefault;
     let mut load_timeout_ms = None;
     let mut full_page = false;
+    let mut selector = None;
     let mut iter = args.as_slice().iter();
     while let Some(arg) = iter.next() {
         if only_positionals || !arg.starts_with('-') {
@@ -150,11 +188,28 @@ pub(crate) fn parse_screenshot_args(
         if take_timeout(arg, &mut iter, &mut load_timeout_ms)? {
             continue;
         }
+        if take_selector(arg, &mut iter, &mut selector)? {
+            if full_page {
+                return Err(UsageError::ConflictingOptions {
+                    first: FULL_PAGE_OPTION,
+                    second: SELECTOR_OPTION,
+                });
+            }
+            continue;
+        }
         match arg.as_str() {
             "--" => only_positionals = true,
             // 重複指定は他のオプションと揃えて拒否する。
-            "--full-page" if full_page => return Err(UsageError::UnexpectedArgument(arg.clone())),
-            "--full-page" => full_page = true,
+            FULL_PAGE_OPTION if full_page => {
+                return Err(UsageError::UnexpectedArgument(arg.clone()));
+            }
+            FULL_PAGE_OPTION if selector.is_some() => {
+                return Err(UsageError::ConflictingOptions {
+                    first: SELECTOR_OPTION,
+                    second: FULL_PAGE_OPTION,
+                });
+            }
+            FULL_PAGE_OPTION => full_page = true,
             _ => return Err(UsageError::UnknownOption(arg.clone())),
         }
     }
@@ -170,6 +225,7 @@ pub(crate) fn parse_screenshot_args(
         profile,
         load_timeout_ms,
         full_page,
+        selector,
     })
 }
 
@@ -270,6 +326,8 @@ pub(crate) enum ScreenshotError {
     /// `--full-page` を、全ページの撮影を `hello` に載せないホスト（旧版）に求めた（`RENDER-9`）。
     /// ビューポートで代わりに撮らない。
     FullPageUnsupported,
+    /// `--selector` を、要素の撮影を `hello` に載せないホスト（旧版）に求めた（`RENDER-9`）。代わりに撮らない。
+    ElementUnsupported,
     /// PNG 以外の形式が返った。
     UnsupportedFormat,
     /// ファイル書き込みの失敗。
@@ -294,6 +352,9 @@ const RENDER_HOST_EXITED_BEFORE_HELLO_MESSAGE: &str = concat!(
 /// 版が同じで全ページの撮影を持たない古いビルドだけ。版は案内せず、ホストの入れ直しを促す。
 const FULL_PAGE_UNSUPPORTED_MESSAGE: &str =
     "render host does not support full-page screenshots; reinstall or rebuild the render host";
+/// 旧ホストに `--selector` を求めたときの表示（`RENDER-9`）。理由は [`FULL_PAGE_UNSUPPORTED_MESSAGE`] と同じ。
+const ELEMENT_UNSUPPORTED_MESSAGE: &str =
+    "render host does not support element screenshots; reinstall or rebuild the render host";
 
 impl fmt::Display for ScreenshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -315,9 +376,13 @@ impl fmt::Display for ScreenshotError {
                 RenderError::TooLarge => {
                     "screenshot exceeds the size limit (the image is not truncated)"
                 }
+                // 要素の撮影（`--selector`。`RENDER-9`）。セレクタの値は出さない。
+                RenderError::ElementNotFound => "no element matches the selector",
+                RenderError::NotActionable => "the element has no visible area to capture",
                 _ => "rendering failed",
             }),
             Self::FullPageUnsupported => f.write_str(FULL_PAGE_UNSUPPORTED_MESSAGE),
+            Self::ElementUnsupported => f.write_str(ELEMENT_UNSUPPORTED_MESSAGE),
             Self::UnsupportedFormat => f.write_str("unsupported screenshot image format"),
             Self::Write(_) => f.write_str("failed to write screenshot file"),
         }
@@ -334,7 +399,8 @@ impl std::error::Error for ScreenshotError {
             Self::NoDocument
             | Self::UserinfoNotAllowed
             | Self::UnsupportedFormat
-            | Self::FullPageUnsupported => None,
+            | Self::FullPageUnsupported
+            | Self::ElementUnsupported => None,
         }
     }
 }
@@ -404,12 +470,19 @@ pub(crate) fn capture_with(
     let load = renderer
         .load(&PageRef::new(options.url.clone()))
         .map_err(ScreenshotError::Render)?;
+    let mut shot_options = ScreenshotOptions::new().with_full_page(options.full_page);
+    if let Some(selector) = &options.selector {
+        shot_options = shot_options.with_selector(selector.clone());
+    }
     let shot = renderer
-        .capture_screenshot(&ScreenshotOptions::new().with_full_page(options.full_page))
+        .capture_screenshot(&shot_options)
         .map_err(|e| match e {
-            // 静的モードの撮影で `Unsupported` になるのは、`hello` に全ページを載せないホストへ送らずに断った
-            // ときだけ（render の `MethodUnsupported`）。
+            // 静的モードの撮影で `Unsupported` になるのは、`hello` に全ページ・要素の撮影を載せないホストへ送らずに
+            // 断ったときだけ（render の `MethodUnsupported`）。
             RenderError::Unsupported if options.full_page => ScreenshotError::FullPageUnsupported,
+            RenderError::Unsupported if options.selector.is_some() => {
+                ScreenshotError::ElementUnsupported
+            }
             e => ScreenshotError::Render(e),
         })?;
     match shot.format {
@@ -497,6 +570,7 @@ mod tests {
             profile: ProfileSelection::OsDefault,
             load_timeout_ms: None,
             full_page: false,
+            selector: None,
         }
     }
 
@@ -509,6 +583,7 @@ mod tests {
         shot_result: ShotFn,
         loads: Mutex<Vec<String>>,
         full_pages: Mutex<Vec<bool>>,
+        selectors: Mutex<Vec<Option<String>>>,
     }
 
     impl Mock {
@@ -528,6 +603,7 @@ mod tests {
                 },
                 loads: Mutex::new(Vec::new()),
                 full_pages: Mutex::new(Vec::new()),
+                selectors: Mutex::new(Vec::new()),
             }
         }
     }
@@ -539,6 +615,7 @@ mod tests {
         }
         fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
             self.full_pages.lock().unwrap().push(o.full_page);
+            self.selectors.lock().unwrap().push(o.selector.clone());
             (self.shot_result)()
         }
         fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
@@ -579,6 +656,7 @@ mod tests {
             profile: ProfileSelection::OsDefault,
             load_timeout_ms: None,
             full_page: false,
+            selector: None,
         };
         assert_eq!(
             parse_screenshot_args(&args(&["https://a.example/", "o.png"])).unwrap(),
@@ -633,6 +711,63 @@ mod tests {
         let o = parse_screenshot_args(&args(&["--", "--full-page", "o"])).expect("ok");
         assert_eq!(o.url, "--full-page");
         assert!(!o.full_page);
+    }
+
+    /// `CLI-1`・`RENDER-9`: `--selector` は値を 1 つ取り、長さ 1〜1024 バイトだけ受ける。重複・値の欠落・
+    /// `--full-page` との同時指定（順序によらない）は usage エラー。
+    #[test]
+    fn render9_screenshot_parse_selector() {
+        let selector_of = |v: &[&str]| parse_screenshot_args(&args(v)).map(|o| o.selector);
+        let max = "a".repeat(1024);
+        assert_eq!(selector_of(&["u", "o"]), Ok(None));
+        assert_eq!(
+            selector_of(&["--selector", "#a b", "u", "o"]),
+            Ok(Some("#a b".to_owned()))
+        );
+        assert_eq!(
+            selector_of(&["u", "o", "--selector", &max]),
+            Ok(Some(max.clone()))
+        );
+        let invalid = UsageError::InvalidOptionValue {
+            option: "--selector",
+        };
+        assert_eq!(
+            selector_of(&["--selector", "", "u", "o"]),
+            Err(invalid.clone())
+        );
+        let too_long = "a".repeat(1025);
+        assert_eq!(
+            selector_of(&["--selector", &too_long, "u", "o"]),
+            Err(invalid)
+        );
+        for v in [
+            &["u", "o", "--selector"][..],
+            &["--selector", "--full-page", "u", "o"],
+        ] {
+            assert_eq!(
+                selector_of(v),
+                Err(UsageError::MissingArgument("CSS")),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            selector_of(&["--selector", "#a", "u", "--selector", "#b", "o"]),
+            Err(UsageError::UnexpectedArgument("--selector".into()))
+        );
+        assert_eq!(
+            selector_of(&["--full-page", "--selector", "#a", "u", "o"]),
+            Err(UsageError::ConflictingOptions {
+                first: "--full-page",
+                second: "--selector"
+            })
+        );
+        assert_eq!(
+            selector_of(&["--selector", "#a", "u", "o", "--full-page"]),
+            Err(UsageError::ConflictingOptions {
+                first: "--selector",
+                second: "--full-page"
+            })
+        );
     }
 
     fn timeout_of(v: &[&str]) -> Result<Option<u32>, UsageError> {
@@ -824,6 +959,20 @@ mod tests {
         };
         capture_with(&mock, &o).unwrap();
         assert_eq!(*mock.full_pages.lock().unwrap(), vec![true]);
+        assert_eq!(*mock.selectors.lock().unwrap(), vec![None]);
+    }
+
+    /// `CLI-1`・`RENDER-9`: `--selector` はホストへ要素の撮影だけを求める（全ページは求めない）。
+    #[test]
+    fn render9_screenshot_capture_with_requests_element() {
+        let mock = Mock::ok();
+        let o = ScreenshotCommandOptions {
+            selector: Some("#a".to_owned()),
+            ..opts("https://a.example/")
+        };
+        capture_with(&mock, &o).unwrap();
+        assert_eq!(*mock.full_pages.lock().unwrap(), vec![false]);
+        assert_eq!(*mock.selectors.lock().unwrap(), vec![Some("#a".to_owned())]);
     }
 
     /// `RENDER-9`: 撮影の失敗の表示。旧ホストへの `--full-page` は代わりに撮らず版の案内を出し、
@@ -835,10 +984,28 @@ mod tests {
             ..opts("https://a.example/")
         };
         let viewport = opts("https://a.example/");
+        let element = ScreenshotCommandOptions {
+            selector: Some("#secret-token".to_owned()),
+            ..opts("https://a.example/")
+        };
         let unsupported = || Err(RenderError::Unsupported);
         let too_large = || Err(RenderError::TooLarge);
-        let cases: [(&ScreenshotCommandOptions, ShotFn, &str); 4] = [
+        let not_found = || Err(RenderError::ElementNotFound);
+        let not_actionable = || Err(RenderError::NotActionable);
+        let cases: [(&ScreenshotCommandOptions, ShotFn, &str); 8] = [
             (&full, unsupported, FULL_PAGE_UNSUPPORTED_MESSAGE),
+            (&element, unsupported, ELEMENT_UNSUPPORTED_MESSAGE),
+            (&element, not_found, "no element matches the selector"),
+            (
+                &element,
+                not_actionable,
+                "the element has no visible area to capture",
+            ),
+            (
+                &element,
+                too_large,
+                "screenshot exceeds the size limit (the image is not truncated)",
+            ),
             (&viewport, unsupported, "rendering failed"),
             (
                 &full,
@@ -858,6 +1025,12 @@ mod tests {
             };
             let err = capture_with(&mock, o).unwrap_err();
             assert_eq!(err.to_string(), expected, "full_page={}", o.full_page);
+            // 終了コードは usage（2）でなく 1。セレクタの値は表示に出さない。
+            assert_eq!(
+                format!("{:?}", CommandError::from(err).exit_code()),
+                format!("{:?}", std::process::ExitCode::FAILURE)
+            );
+            assert!(!expected.contains("secret-token"));
         }
     }
 
