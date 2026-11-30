@@ -123,16 +123,18 @@ pub use version_run::{
 };
 
 use crate::codec::{
-    MAX_HELLO_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES, decode_hello, decode_response, effective_limit,
-    encode_request, read_frame, response_frame_limit, write_frame,
+    MAX_HELLO_FRAME_BYTES, MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES,
+    decode_hello, decode_response, effective_limit, encode_request, read_frame,
+    response_frame_limit, write_frame,
 };
 use crate::egress_proxy::{
     BoundEndpoint, EgressEndpoint, EgressProxy, EgressProxyConfig, EgressProxyError,
 };
 use crate::protocol::{
-    Hello, HelloLimits, HostError, HostErrorKind, LoadParams, LoadResult, MAX_LOAD_TIMEOUT_MS,
-    MAX_SELECTOR_BYTES, MAX_URL_BYTES, Method, MethodResult, PROTOCOL_VERSION, ProtocolError,
-    Request, RequestId, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE, ViewportParams,
+    Hello, HelloLimits, HostError, HostErrorKind, InspectDomResult, LoadFrozenParams, LoadParams,
+    LoadResult, MAX_LOAD_FROZEN_HTML_BYTES, MAX_LOAD_TIMEOUT_MS, MAX_SELECTOR_BYTES, MAX_URL_BYTES,
+    Method, MethodResult, PROTOCOL_VERSION, ProtocolError, Request, RequestId, SCREENSHOT_ELEMENT,
+    SCREENSHOT_FULL_PAGE, ScreenshotParams, ScreenshotResult, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -675,6 +677,11 @@ impl fmt::Debug for HostProcess {
     }
 }
 
+/// `doc_seq` つきの撮影か。写しの撮影は [`HostProcess::capture_frozen`] だけが送り、単独では送らない（TASK-135）。
+fn is_frozen_screenshot(request: &Request) -> bool {
+    matches!(request, Request::Screenshot(p) if p.doc_seq().is_some())
+}
+
 /// 要求フレーム長と URL・セレクタ長が、固定上限とホスト申告値の小さい方（実効上限）に
 /// 収まるか。`limits` が無い（hello 前）場合は固定上限だけで判定する。
 fn request_within_limits(
@@ -682,16 +689,31 @@ fn request_within_limits(
     request: &Request,
     frame_len: usize,
 ) -> bool {
-    let frame_max = effective_limit(
-        MAX_REQUEST_FRAME_BYTES,
-        limits.map(|l| l.request_frame_bytes),
-    );
+    let frame_max = match request {
+        // `load_frozen` だけは要求フレームの上限が別（HTML の base64 の分。TASK-135・`CDP-8`）。
+        Request::LoadFrozen(_) => effective_limit(
+            MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES,
+            limits.and_then(|l| l.load_frozen_frame_bytes),
+        ),
+        _ => effective_limit(
+            MAX_REQUEST_FRAME_BYTES,
+            limits.map(|l| l.request_frame_bytes),
+        ),
+    };
     let url_max = effective_limit(MAX_URL_BYTES, limits.map(|l| l.url_bytes));
     let selector_max = effective_limit(MAX_SELECTOR_BYTES, limits.map(|l| l.selector_bytes));
     let param_ok = match request {
         Request::Load(p) => p.url().len() <= url_max,
         Request::Visibility(p) => p.selector().len() <= selector_max,
         Request::BoundingBox(p) => p.selector().len() <= selector_max,
+        Request::LoadFrozen(p) => {
+            p.url().len() <= url_max
+                && p.html_bytes()
+                    <= effective_limit(
+                        MAX_LOAD_FROZEN_HTML_BYTES,
+                        limits.and_then(|l| l.load_frozen_html_bytes),
+                    )
+        }
         // 操作モードの要求と `set_viewport` は、各コンストラクタが上限（設計 §14.6・RENDER-8・TASK-133・MS-12）を検証済み。
         // フレーム長だけを見る（`wait` は送らない）。
         Request::Screenshot(_)
@@ -699,7 +721,8 @@ fn request_within_limits(
         | Request::Shutdown
         | Request::DomSnapshot
         | Request::Act(_)
-        | Request::Wait(_) => true,
+        | Request::Wait(_)
+        | Request::InspectDom => true,
     };
     param_ok && frame_len <= frame_max
 }
@@ -879,7 +902,12 @@ impl HostProcess {
                 | Request::DomSnapshot
                 | Request::Act(_)
                 | Request::Wait(_)
+                | Request::LoadFrozen(_)
+                | Request::InspectDom
         ) {
+            return Err(HostProcessError::InvalidRequest);
+        }
+        if is_frozen_screenshot(&request) {
             return Err(HostProcessError::InvalidRequest);
         }
         if self.config.interactive {
@@ -935,6 +963,79 @@ impl HostProcess {
         self.exchange(&request, wait, phase)
     }
 
+    /// 本体の写しをスクリプトなしで描いて撮る（静的モード。TASK-135・`CDP-8`・#1625。設計
+    /// `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 5〜9）。
+    ///
+    /// `load_frozen` → `inspect_dom` → `check` → `screenshot { doc_seq }` を続けて送り、間に他の要求を挟まない
+    /// （呼び出し側が `&mut self` を持つ間に完結する）。`check` が `Err` なら撮らずに `Ok(Err(_))` を返す。
+    /// `hello` の `capabilities` に `load_frozen` と `inspect_dom` の両方（全ページなら `screenshot.full_page` も）を
+    /// 載せないホストには何も送らず [`HostProcessError::MethodUnsupported`]。
+    ///
+    /// `load_frozen` を送った時点でホストは今のページを閉じるため、送った後はどう終わっても読み込み済みの記録を
+    /// 捨てる（次の [`Self::call_on_page`] が読み直す）。写しのページは撮影の後にホストが閉じ、撮らずに終わったときは
+    /// 次の要求の処理の前に閉じる（ホストの契約。スクリプトの走らない文書が残るだけで、次の要求には答えない）。
+    /// `inspect_dom` の `doc_seq` が `load_frozen` の結果と違うのはホストの契約違反として、ホストを破棄する。
+    pub fn capture_frozen<E>(
+        &mut self,
+        page: LoadFrozenParams,
+        full_page: bool,
+        check: impl FnOnce(InspectDomResult) -> Result<(), E>,
+    ) -> Result<Result<ScreenshotResult, E>, HostProcessError> {
+        if self.config.interactive {
+            return Err(HostProcessError::InvalidRequest);
+        }
+        if self.viewport_stale() {
+            self.stop();
+        }
+        self.ensure_running()?;
+        if !self.advertises(Method::LoadFrozen)
+            || !self.advertises(Method::InspectDom)
+            || (full_page && !self.advertises_name(SCREENSHOT_FULL_PAGE))
+        {
+            return Err(HostProcessError::MethodUnsupported);
+        }
+        let request = Request::LoadFrozen(page);
+        let (wait, phase) = self.wait_for(&request);
+        let previous = self.loaded.take();
+        let loaded = self.exchange(&request, wait, phase);
+        // 送る前に断った要求（InvalidRequest）ではホストの状態が変わらない（`load_inner` と同じ）。
+        if matches!(loaded, Err(HostProcessError::InvalidRequest)) {
+            self.loaded = previous;
+        }
+        let doc_seq = match loaded? {
+            MethodResult::LoadFrozen(l) => l.doc_seq(),
+            _ => return Err(self.unexpected_result()),
+        };
+        let request = Request::InspectDom;
+        let (wait, phase) = self.wait_for(&request);
+        let dom = match self.exchange(&request, wait, phase)? {
+            MethodResult::InspectDom(d) if d.doc_seq() == doc_seq => d,
+            MethodResult::InspectDom(_) => {
+                return Err(self.discard(HostProcessError::ProtocolViolation(
+                    ProtocolError::InvalidMessage("inspect_dom doc_seq mismatch"),
+                )));
+            }
+            _ => return Err(self.unexpected_result()),
+        };
+        if let Err(e) = check(dom) {
+            return Ok(Err(e));
+        }
+        let shot = ScreenshotParams::frozen(doc_seq, full_page)
+            .map_err(|_| HostProcessError::InvalidRequest)?;
+        let request = Request::Screenshot(shot);
+        let (wait, phase) = self.wait_for(&request);
+        match self.exchange(&request, wait, phase)? {
+            MethodResult::Screenshot(s) => Ok(Ok(s)),
+            _ => Err(self.unexpected_result()),
+        }
+    }
+
+    fn unexpected_result(&mut self) -> HostProcessError {
+        self.discard(HostProcessError::ProtocolViolation(
+            ProtocolError::InvalidMessage("unexpected result type"),
+        ))
+    }
+
     /// ホストが `hello` の `capabilities` に `method` を載せているか（操作モードで送る前の検査。`call_interactive`・
     /// `call_on_page` が共有する。TASK-129・MS-11）。
     fn advertises(&self, method: Method) -> bool {
@@ -984,7 +1085,8 @@ impl HostProcess {
                 | Method::Screenshot
                 | Method::Visibility
                 | Method::BoundingBox
-        ) {
+        ) || is_frozen_screenshot(&request)
+        {
             return Err(HostProcessError::InvalidRequest);
         }
         self.ensure_loaded_session()?;
@@ -1109,7 +1211,13 @@ impl HostProcess {
                 TimeoutPhase::Load,
             ),
             Request::Shutdown => (t.shutdown_grace, TimeoutPhase::Shutdown),
-            Request::DomSnapshot => (
+            // ホストの `load_frozen` の期限は `load` の既定（30 s）と同じ。
+            Request::LoadFrozen(_) => (
+                t.load_default.saturating_add(t.load_grace),
+                TimeoutPhase::Load,
+            ),
+            // ホストの `inspect_dom` の期限（30 s）は `dom_snapshot` と同じ。
+            Request::DomSnapshot | Request::InspectDom => (
                 t.dom_snapshot.saturating_add(t.interactive_grace),
                 TimeoutPhase::DomSnapshot,
             ),
@@ -1179,6 +1287,7 @@ impl HostProcess {
                 Method::Screenshot => Some(h.limits.screenshot_frame_bytes),
                 // 申告が無ければ固定上限（12 MiB）だけで判定する。
                 Method::DomSnapshot => h.limits.dom_snapshot_frame_bytes,
+                Method::InspectDom => h.limits.inspect_dom_frame_bytes,
                 _ => Some(h.limits.response_frame_bytes),
             });
             let limit = effective_limit(response_frame_limit(method), declared);
@@ -1560,7 +1669,9 @@ impl HostProcess {
                 .name("render-host-writer".into())
                 .spawn(move || {
                     for payload in write_rx {
-                        let r = write_frame(&mut stdin, &payload, MAX_REQUEST_FRAME_BYTES);
+                        // 要求は `encode_request` がメソッド別の上限で作り済み。ここは最大（`load_frozen`）で受ける。
+                        let r =
+                            write_frame(&mut stdin, &payload, MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES);
                         let failed = r.is_err();
                         if ack_tx.send(r).is_err() || failed {
                             break;
@@ -2198,6 +2309,10 @@ mod tests {
             max_in_flight: 1,
             dom_snapshot_frame_bytes: None,
             wait_timeout_max_ms: None,
+            load_frozen_html_bytes: None,
+            load_frozen_frame_bytes: None,
+            inspect_dom_frame_bytes: None,
+            inspect_dom_timeout_ms: None,
         }
     }
 
@@ -2247,6 +2362,51 @@ mod tests {
             11
         ));
         assert!(request_within_limits(None, &Request::Shutdown, 11));
+    }
+
+    /// TASK-135・`CDP-8`: `load_frozen` は要求フレームの上限が別（`request_frame_bytes` でなく
+    /// `load_frozen_frame_bytes`）で、HTML のバイト数を `load_frozen_html_bytes` と比べる。申告は固定上限を引き上げない。
+    #[test]
+    fn cdp8_load_frozen_request_limits() {
+        let req =
+            Request::LoadFrozen(LoadFrozenParams::new("https://e.com/", "0123456789").unwrap());
+        let declared = |html: Option<u64>, frame: Option<u64>| HelloLimits {
+            load_frozen_html_bytes: html,
+            load_frozen_frame_bytes: frame,
+            ..limits(16, 2048, 1024)
+        };
+        // `request_frame_bytes`（16）を超えても `load_frozen` には効かない。
+        assert!(request_within_limits(
+            Some(&declared(None, None)),
+            &req,
+            1 << 20
+        ));
+        assert!(request_within_limits(
+            Some(&declared(Some(10), Some(100))),
+            &req,
+            100
+        ));
+        assert!(!request_within_limits(
+            Some(&declared(Some(9), None)),
+            &req,
+            100
+        ));
+        assert!(!request_within_limits(
+            Some(&declared(None, Some(99))),
+            &req,
+            100
+        ));
+        assert!(!request_within_limits(
+            Some(&declared(None, Some(u64::MAX))),
+            &req,
+            MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES + 1
+        ));
+        // ほかの要求は従来の 64 KiB の上限のまま。
+        assert!(!request_within_limits(
+            None,
+            &Request::InspectDom,
+            MAX_REQUEST_FRAME_BYTES + 1
+        ));
     }
 
     /// RENDER-3・#1498・#1502: コールバックが無いとき、tmpfs の上限なしの警告は理由ごとの固定文言を

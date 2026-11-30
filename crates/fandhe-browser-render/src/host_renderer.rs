@@ -53,16 +53,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fandhe_browser_core::check_network_target_url;
 use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
 use fandhe_browser_core::render::{
-    ActAction, ActOutcome, ActRequest, BoundingBox, ElementRef, ElementVisibility, ImageFormat,
-    InteractivePageLoad, PageLoad, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
-    WaitCondition as CoreWaitCondition, WaitOutcome, WaitRequest,
+    ActAction, ActOutcome, ActRequest, BoundingBox, ElementRef, ElementVisibility, FrozenCapture,
+    FrozenDom, FrozenElement, ImageFormat, InteractivePageLoad, PageLoad, PageRef, RenderError,
+    Renderer, Screenshot, ScreenshotOptions, WaitCondition as CoreWaitCondition, WaitOutcome,
+    WaitRequest,
 };
 
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
-    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadParams, MethodResult,
-    PageInfo, Request, ScreenshotParams, ViewportParams, VisibilityParams, WaitCondition,
-    WaitParams,
+    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadFrozenParams, LoadParams,
+    MAX_LOAD_FROZEN_HTML_BYTES, MethodResult, PageInfo, Request, ScreenshotParams,
+    ScreenshotResult, ViewportParams, VisibilityParams, WaitCondition, WaitParams,
 };
 
 /// PNG ファイルの先頭 8 バイト。
@@ -306,6 +307,21 @@ fn map_host_error(err: HostProcessError) -> RenderError {
     }
 }
 
+/// ホストの撮影結果を PNG として検査して core の型にする（ホストの応答は untrusted）。
+fn decode_png(shot: &ScreenshotResult) -> Result<Screenshot, RenderError> {
+    let data = base64::decode(shot.data_base64(), base64::MAX_DECODED_BYTES)
+        .map_err(|_| RenderError::ProtocolMismatch)?;
+    if !data.starts_with(&PNG_SIGNATURE) {
+        return Err(RenderError::ProtocolMismatch);
+    }
+    Ok(Screenshot::new(
+        ImageFormat::Png,
+        shot.width(),
+        shot.height(),
+        data,
+    ))
+}
+
 /// 要素参照をセレクタ文字列にする。未知の参照種別は成功にせずエラーにする。
 fn selector_of(element: &ElementRef) -> Result<&str, RenderError> {
     match element {
@@ -362,17 +378,49 @@ impl Renderer for HostRenderer {
         let MethodResult::Screenshot(shot) = result else {
             return Err(RenderError::ProtocolMismatch);
         };
-        let data = base64::decode(shot.data_base64(), base64::MAX_DECODED_BYTES)
-            .map_err(|_| RenderError::ProtocolMismatch)?;
-        if !data.starts_with(&PNG_SIGNATURE) {
-            return Err(RenderError::ProtocolMismatch);
+        decode_png(&shot)
+    }
+
+    /// 写しをスクリプトなしで描いて撮る（TASK-135・`CDP-8`・#1625。設計 `cdp-screenshot-frozen-render.md`
+    /// 「撮る流れ」の 5〜9）。`load_frozen` から撮影までを 1 つのロックの中で続け、間に他の描画系の要求を挟ませない。
+    ///
+    /// `check` はホストが作った DOM の並び（`inspect_dom`）を受け、`Err` なら撮らずにそれを返す（木 A との比較は core。
+    /// PR 4）。`load_frozen` と `inspect_dom` を載せない旧ホストには何も送らず `Unsupported`。操作モードのページがある間は
+    /// 断る（`InvalidState`。操作モードの文書は撮らない）。`current` は変えず、ホストの読み込み済みの記録を捨てるため、
+    /// 次の描画系の要求は `current` を読み直す。
+    fn capture_frozen_screenshot(
+        &self,
+        capture: &FrozenCapture,
+        check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
+        let mut inner = self.lock()?;
+        if inner.interactive_loaded {
+            return Err(RenderError::InvalidState);
         }
-        Ok(Screenshot::new(
-            ImageFormat::Png,
-            shot.width(),
-            shot.height(),
-            data,
-        ))
+        // 読み込みに失敗した操作モードのホストが残っていれば止める（同時に動かすホストは 1 つ。`load` と同じ）。
+        inner.interactive.stop();
+        // 主フレームの文書は写しに差し替えるが、CSS・画像などはホストが取得するため `load` と同じ到達先の検査をする。
+        let url = check_network_target_url(&capture.url, self.allow_private_network_access)
+            .map_err(|_| internal("url rejected"))?;
+        if capture.html.len() > MAX_LOAD_FROZEN_HTML_BYTES {
+            return Err(RenderError::TooLarge);
+        }
+        let params =
+            LoadFrozenParams::new(&url, &capture.html).map_err(|_| RenderError::InvalidParams)?;
+        let shot = inner
+            .process
+            .capture_frozen(params, capture.full_page, |dom| {
+                let frames = dom.frames();
+                let shadow_roots = dom.shadow_roots();
+                let elements = dom
+                    .into_elements()
+                    .into_iter()
+                    .map(|e| FrozenElement::new(e.ns, e.name, e.attrs))
+                    .collect();
+                check(&FrozenDom::new(elements, frames, shadow_roots))
+            })
+            .map_err(map_host_error)??;
+        decode_png(&shot)
     }
 
     fn element_visibility(&self, element: &ElementRef) -> Result<ElementVisibility, RenderError> {

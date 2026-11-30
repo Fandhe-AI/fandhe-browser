@@ -16,12 +16,17 @@
 //! serde（derive）はルート Cargo.toml の配置方針で core 限定のため使わず、`Value` から
 //! 手作業で解釈する。フレームの読み書きは [`crate::codec`] が担当する。
 
+mod frozen;
 mod interactive;
 
 use std::fmt;
 
 use serde_json::{Map, Value, json};
 
+pub use frozen::{
+    InspectDomResult, InspectedElement, LoadFrozenParams, LoadFrozenResult,
+    MAX_INSPECT_DOM_ELEMENTS, MAX_LOAD_FROZEN_HTML_BYTES,
+};
 pub use interactive::{
     ActExpect, ActParams, ActResult, Action, DomSnapshotResult, MAX_DOM_SNAPSHOT_HTML_BYTES,
     MAX_EXPECT_ATTR_BYTES, MAX_EXPECT_TAG_BYTES, MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_NODE,
@@ -158,6 +163,10 @@ pub enum Method {
     Act,
     /// 条件の成立を待つ（操作モード。AISNAP-18）。
     Wait,
+    /// 本体の写しをスクリプトなしで描く（TASK-135・`CDP-8`）。
+    LoadFrozen,
+    /// `load_frozen` で描いた文書の要素の並び（TASK-135・`CDP-8`）。
+    InspectDom,
     /// ホストの終了。
     Shutdown,
 }
@@ -174,6 +183,8 @@ impl Method {
             Self::DomSnapshot => "dom_snapshot",
             Self::Act => "act",
             Self::Wait => "wait",
+            Self::LoadFrozen => "load_frozen",
+            Self::InspectDom => "inspect_dom",
             Self::Shutdown => "shutdown",
         }
     }
@@ -288,6 +299,7 @@ pub const SCREENSHOT_ELEMENT: &str = "screenshot.element";
 pub struct ScreenshotParams {
     full_page: bool,
     selector: Option<String>,
+    doc_seq: Option<u64>,
 }
 
 impl ScreenshotParams {
@@ -296,7 +308,21 @@ impl ScreenshotParams {
         Self {
             full_page,
             selector: None,
+            doc_seq: None,
         }
+    }
+
+    /// `load_frozen` で描いた文書（番号 `doc_seq`）を撮る（TASK-135・`CDP-8`）。ホストは撮る前と後に今の文書の番号と
+    /// 比べ、違えば `stale`。要素の撮影とは組み合わせない（設計の範囲は表示範囲とページ全体）。
+    pub fn frozen(doc_seq: u64, full_page: bool) -> Result<Self, ProtocolError> {
+        if doc_seq > MAX_REQUEST_ID {
+            return Err(ProtocolError::InvalidParams("doc_seq out of range"));
+        }
+        Ok(Self {
+            full_page,
+            selector: None,
+            doc_seq: Some(doc_seq),
+        })
     }
 
     /// 最初の一致要素を撮る（セレクタは 1..=1024 バイトを検証する。JS 評価文字列へ連結しない）。
@@ -305,6 +331,7 @@ impl ScreenshotParams {
         Ok(Self {
             full_page: false,
             selector: Some(selector.to_owned()),
+            doc_seq: None,
         })
     }
 
@@ -316,6 +343,11 @@ impl ScreenshotParams {
     /// 要素の撮影のセレクタ（表示範囲・全ページなら `None`）。
     pub fn selector(&self) -> Option<&str> {
         self.selector.as_deref()
+    }
+
+    /// 撮る文書の番号（`load_frozen` のページの撮影だけ。他は `None`）。
+    pub fn doc_seq(&self) -> Option<u64> {
+        self.doc_seq
     }
 }
 
@@ -431,6 +463,10 @@ pub enum Request {
     Act(ActParams),
     /// 条件の成立を待つ。
     Wait(WaitParams),
+    /// 本体の写しをスクリプトなしで描く。
+    LoadFrozen(LoadFrozenParams),
+    /// `load_frozen` で描いた文書の要素の並び（params なし）。
+    InspectDom,
     /// ホスト終了（params なし）。
     Shutdown,
 }
@@ -447,6 +483,8 @@ impl Request {
             Self::DomSnapshot => Method::DomSnapshot,
             Self::Act(_) => Method::Act,
             Self::Wait(_) => Method::Wait,
+            Self::LoadFrozen(_) => Method::LoadFrozen,
+            Self::InspectDom => Method::InspectDom,
             Self::Shutdown => Method::Shutdown,
         }
     }
@@ -468,9 +506,14 @@ impl Request {
                 obj.insert("params".into(), Value::Object(params));
             }
             Self::Screenshot(p) => {
-                let params = match &p.selector {
-                    Some(selector) => json!({ "selector": selector }),
-                    None => json!({ "full_page": p.full_page }),
+                let params = match (&p.selector, p.doc_seq) {
+                    (Some(selector), _) => json!({ "selector": selector }),
+                    // `load_frozen` のページの撮影は `full_page` を真のときだけ出す（fixture `frozen/` の形）。
+                    (None, Some(doc_seq)) if p.full_page => {
+                        json!({ "doc_seq": doc_seq, "full_page": true })
+                    }
+                    (None, Some(doc_seq)) => json!({ "doc_seq": doc_seq }),
+                    (None, None) => json!({ "full_page": p.full_page }),
                 };
                 obj.insert("params".into(), params);
             }
@@ -495,7 +538,14 @@ impl Request {
             Self::Wait(p) => {
                 obj.insert("params".into(), p.to_json());
             }
-            Self::Shutdown => {}
+            Self::LoadFrozen(p) => {
+                obj.insert(
+                    "params".into(),
+                    json!({ "url": p.url, "html": p.html_base64 }),
+                );
+            }
+            // `params` を省く（fixture `frozen/request-inspect-dom-ok` の形）。
+            Self::InspectDom | Self::Shutdown => {}
         }
         Value::Object(obj)
     }
@@ -649,6 +699,10 @@ pub enum MethodResult {
     Act(ActResult),
     /// `wait` の結果。
     Wait(WaitResult),
+    /// `load_frozen` の結果。
+    LoadFrozen(LoadFrozenResult),
+    /// `inspect_dom` の結果。
+    InspectDom(InspectDomResult),
     /// `shutdown` の結果。
     Shutdown(ShutdownResult),
 }
@@ -750,6 +804,14 @@ pub struct HelloLimits {
     pub dom_snapshot_frame_bytes: Option<u64>,
     /// `wait` の上限時間の最大（ミリ秒。`--interactive` のホストだけが申告する。設計 §14.5・`AISNAP-18`・TASK-129・MS-11）。
     pub wait_timeout_max_ms: Option<u64>,
+    /// `load_frozen` の HTML の上限（復号後のバイト。`load_frozen` を載せるホストだけが申告する。TASK-135・`CDP-8`）。
+    pub load_frozen_html_bytes: Option<u64>,
+    /// `load_frozen` の要求フレームだけの上限（同上）。
+    pub load_frozen_frame_bytes: Option<u64>,
+    /// `inspect_dom` の応答フレーム上限（同上）。
+    pub inspect_dom_frame_bytes: Option<u64>,
+    /// `inspect_dom` の時間の上限（ミリ秒。同上）。
+    pub inspect_dom_timeout_ms: Option<u64>,
 }
 
 /// 起動直後にホストが送る `hello`。
@@ -950,6 +1012,8 @@ fn parse_result(v: &Value, method: Method) -> Result<MethodResult, ProtocolError
         )?)),
         Method::Act => Ok(MethodResult::Act(interactive::parse_act(obj)?)),
         Method::Wait => Ok(MethodResult::Wait(interactive::parse_wait(obj)?)),
+        Method::LoadFrozen => Ok(MethodResult::LoadFrozen(frozen::parse_load_frozen(obj)?)),
+        Method::InspectDom => Ok(MethodResult::InspectDom(frozen::parse_inspect_dom(obj)?)),
         Method::SetViewport => Ok(MethodResult::SetViewport(SetViewportResult {})),
         Method::Shutdown => Ok(MethodResult::Shutdown(ShutdownResult {})),
     }
@@ -1020,6 +1084,13 @@ impl Hello {
                 n => Ok(n),
             }
         };
+        let opt = |key: &str| -> Result<Option<u64>, ProtocolError> {
+            if lim.contains_key(key) {
+                Some(req(key)).transpose()
+            } else {
+                Ok(None)
+            }
+        };
         let limits = HelloLimits {
             request_frame_bytes: req("request_frame_bytes")?,
             response_frame_bytes: req("response_frame_bytes")?,
@@ -1038,11 +1109,11 @@ impl Hello {
             } else {
                 None
             },
-            wait_timeout_max_ms: if lim.contains_key("wait_timeout_max_ms") {
-                Some(req("wait_timeout_max_ms")?)
-            } else {
-                None
-            },
+            wait_timeout_max_ms: opt("wait_timeout_max_ms")?,
+            load_frozen_html_bytes: opt("load_frozen_html_bytes")?,
+            load_frozen_frame_bytes: opt("load_frozen_frame_bytes")?,
+            inspect_dom_frame_bytes: opt("inspect_dom_frame_bytes")?,
+            inspect_dom_timeout_ms: opt("inspect_dom_timeout_ms")?,
         };
         Ok(Self {
             host_version: host_version.to_owned(),

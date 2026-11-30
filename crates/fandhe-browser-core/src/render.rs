@@ -111,6 +111,132 @@ pub trait Renderer: Send + Sync {
     fn supports_viewport(&self) -> bool {
         false
     }
+
+    /// 本体の確定文書の写しを、スクリプトを走らせずに描いて撮る（TASK-135・`CDP-8`・#1625。設計
+    /// `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 5〜9）。
+    ///
+    /// 実装は写しを描かせた後、描画層が実際に作った DOM の並びを `check` に渡し、`check` が `Ok` のときだけ撮る。
+    /// `check` が `Err` ならそのエラーを返し、撮らない。描画層で文書が変わった・読んだ文書と違う文書を撮りかけたら
+    /// [`RenderError::Stale`]（画像なし）。失敗のとき、スクリプトが動く撮影（[`Self::capture_screenshot`]）へ落とさない。
+    /// 成否に関わらず、それまで読み込んでいたページは失われる（呼び出し元は読み込み済みの世代を無効にする）。
+    /// 写しの検査と木の比較（`check` の中身）は呼び出し元（[`crate::state::AppState`] の撮影の口。#1625 の PR 4）が持つ。
+    ///
+    /// 既定実装は [`RenderError::Unsupported`]（写しを描けない描画層。成功を装わない。REPAIR-3）。
+    fn capture_frozen_screenshot(
+        &self,
+        capture: &FrozenCapture,
+        check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
+        let _ = (capture, check);
+        Err(RenderError::Unsupported)
+    }
+}
+
+/// [`Renderer::capture_frozen_screenshot`] の要求（TASK-135・`CDP-8`）。`html` は本体の確定文書の写し（UTF-8）で、
+/// 大きさの上限（8 MiB。`RENDER-11`）は描画実装が送る前に検証する。`Debug` に HTML を出さない（ページの内容をログへ出さない）。
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq)]
+pub struct FrozenCapture {
+    /// 写しの URL（描画層はこの URL で読み込み、主フレームの文書を写しに差し替える）。
+    pub url: String,
+    /// 写しの HTML。
+    pub html: String,
+    /// ページ全体を撮るか（`false` は表示範囲）。
+    pub full_page: bool,
+}
+
+impl FrozenCapture {
+    /// [`FrozenCapture`] を構築する（TASK-135）。
+    pub fn new(url: impl Into<String>, html: impl Into<String>, full_page: bool) -> Self {
+        Self {
+            url: url.into(),
+            html: html.into(),
+            full_page,
+        }
+    }
+}
+
+impl std::fmt::Debug for FrozenCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrozenCapture")
+            .field("url", &self.url)
+            .field("html_bytes", &self.html.len())
+            .field("full_page", &self.full_page)
+            .finish()
+    }
+}
+
+/// 描画層が写しから作った DOM の要素 1 つ（TASK-135・`CDP-8`。ホストの `inspect_dom` の 1 件）。
+/// `Debug` は属性の値を出さない（ページの内容をログへ出さない）。
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq)]
+pub struct FrozenElement {
+    /// 名前空間 URI（無ければ `None`）。
+    pub namespace: Option<String>,
+    /// localName。
+    pub local_name: String,
+    /// 属性の `(名前, 値)` を文書の順に並べたもの。
+    pub attrs: Vec<(String, String)>,
+}
+
+impl FrozenElement {
+    /// [`FrozenElement`] を構築する（TASK-135）。
+    pub fn new(
+        namespace: Option<String>,
+        local_name: impl Into<String>,
+        attrs: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            namespace,
+            local_name: local_name.into(),
+            attrs,
+        }
+    }
+}
+
+/// 描画層が写しから作った DOM（TASK-135・`CDP-8`。設計「撮る流れ」の 6）。[`Renderer::capture_frozen_screenshot`] の
+/// `check` に渡る。`elements` は主フレームの文書の要素の前順（`template` の中身・shadow root の中身を含まない）。
+/// `Debug` は要素の数だけを出す。
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq)]
+pub struct FrozenDom {
+    /// 要素の並び。
+    pub elements: Vec<FrozenElement>,
+    /// 別の文書（iframe など）の数。
+    pub frames: u64,
+    /// 描画層から見える shadow root の数（closed は数えられない）。
+    pub shadow_roots: u64,
+}
+
+impl std::fmt::Debug for FrozenElement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrozenElement")
+            .field("namespace", &self.namespace)
+            .field("local_name", &self.local_name)
+            .field("attrs", &self.attrs.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for FrozenDom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrozenDom")
+            .field("elements", &self.elements.len())
+            .field("frames", &self.frames)
+            .field("shadow_roots", &self.shadow_roots)
+            .finish()
+    }
+}
+
+impl FrozenDom {
+    /// [`FrozenDom`] を構築する（TASK-135）。
+    pub fn new(elements: Vec<FrozenElement>, frames: u64, shadow_roots: u64) -> Self {
+        Self {
+            elements,
+            frames,
+            shadow_roots,
+        }
+    }
 }
 
 /// 待機の上限時間の最大（ミリ秒。ホストの `wait_timeout_max_ms` と同じ。`AISNAP-18`・TASK-129・MS-11）。
@@ -444,6 +570,14 @@ impl Renderer for DisabledRenderer {
     }
 
     fn dom_snapshot(&self) -> Result<HostDomSnapshot, RenderError> {
+        Err(RenderError::RenderingDisabled)
+    }
+
+    fn capture_frozen_screenshot(
+        &self,
+        _capture: &FrozenCapture,
+        _check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
         Err(RenderError::RenderingDisabled)
     }
 }
@@ -1280,6 +1414,37 @@ mod tests {
             .capture_screenshot(&ScreenshotOptions::default())
             .expect_err("rendering is disabled, so this must fail");
         assert!(matches!(err, RenderError::RenderingDisabled));
+    }
+
+    /// TASK-135・`CDP-8`: 写しの撮影は、既定実装（写しを描けない描画層）が `Unsupported`、`DisabledRenderer` が
+    /// `RenderingDisabled` で、どちらも `check` を呼ばない。
+    #[test]
+    fn cdp8_capture_frozen_screenshot_defaults_do_not_call_check() {
+        let capture = FrozenCapture::new("https://example.com/", "<p>x</p>", false);
+        let mut called = 0;
+        let mut check = |_: &FrozenDom| -> Result<(), RenderError> {
+            called += 1;
+            Ok(())
+        };
+        let mock = MockRenderer {
+            screenshot_ok: true,
+            visible: true,
+            bounding_box_ok: true,
+        };
+        let err = mock
+            .capture_frozen_screenshot(&capture, &mut check)
+            .unwrap_err();
+        assert!(matches!(err, RenderError::Unsupported), "{err:?}");
+        let err = DisabledRenderer::new()
+            .capture_frozen_screenshot(&capture, &mut check)
+            .unwrap_err();
+        assert!(matches!(err, RenderError::RenderingDisabled), "{err:?}");
+        assert_eq!(called, 0);
+        // HTML は Debug に出さない。
+        assert_eq!(
+            format!("{capture:?}"),
+            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, full_page: false }"#
+        );
     }
 
     /// RENDER-1: `DisabledRenderer::element_visibility` が入力によらず常に
