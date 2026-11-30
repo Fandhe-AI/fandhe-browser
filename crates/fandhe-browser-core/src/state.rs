@@ -883,6 +883,7 @@ impl RenderGate {
         &self,
         nav: &NavigationState,
         full_page: bool,
+        viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
         let r = {
             let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
@@ -907,7 +908,8 @@ impl RenderGate {
                     // ここから先は描画層が今のページを閉じうる。どう終わっても、次の描画系の呼び出しで読み直させる
                     // （検査で断ったときも、写しのページはホストが次の要求の前に閉じる）。
                     *loaded = None;
-                    let capture = FrozenCapture::new(latest.url(), latest.html(), full_page);
+                    let capture = FrozenCapture::new(latest.url(), latest.html(), full_page)
+                        .with_viewport(viewport);
                     renderer
                         .capture_frozen_screenshot(&capture, &mut |dom| {
                             crate::frozen::compare(&tree_a, dom)
@@ -1330,12 +1332,16 @@ impl AppState {
     /// [`RenderError::TooLarge`]）、描画層が作った DOM が写しの木と食い違えば撮らない（`NotCapturable`）。描画層の
     /// 失敗（`Stale` など）はそのまま返し、スクリプトが動く撮影（[`Self::capture_screenshot`]）へ落とさない。描画層へ
     /// 送った後はどう終わっても読み込み済みの世代を無効にし、次の描画系の呼び出しで今のページを読み直す。
+    /// `viewport` が `Some` なら、描画層が撮影に使う大きさがそれと違うとき [`RenderError::ViewportMismatch`] で撮らない
+    /// （呼び出し元が照合した大きさと撮った画像の大きさを揃える。[`FrozenCapture::viewport`]）。
     /// 同期でブロックしうるため、async の呼び出し元は `spawn_blocking` 等で呼ぶこと。
     pub fn capture_frozen_screenshot(
         &self,
         full_page: bool,
+        viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
-        self.render.capture_frozen(&self.navigation, full_page)
+        self.render
+            .capture_frozen(&self.navigation, full_page, viewport)
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
@@ -1970,7 +1976,7 @@ mod tests {
         assert_eq!(r.loads(), 1);
         let renders = r.renders();
 
-        let shot = app.capture_frozen_screenshot(true).unwrap();
+        let shot = app.capture_frozen_screenshot(true, None).unwrap();
         assert_eq!((shot.generation, shot.mode), (g, PageMode::Static));
         assert_eq!(shot.screenshot.data, vec![7]);
         assert_eq!(r.frozen(), [("https://c.example/#top".to_owned(), true)]);
@@ -1995,8 +2001,12 @@ mod tests {
     fn cdp8_frozen_capture_refusals_send_nothing() {
         let r = CountingRenderer::new();
         let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-refuse");
-        let err =
-            |app: &AppState| format!("{:?}", app.capture_frozen_screenshot(false).unwrap_err());
+        let err = |app: &AppState| {
+            format!(
+                "{:?}",
+                app.capture_frozen_screenshot(false, None).unwrap_err()
+            )
+        };
         assert_eq!(err(&app), "PageNotLoaded");
 
         commit_static_page(&app, "<form><input type=password></form>");
@@ -2062,7 +2072,7 @@ mod tests {
             let renders = r.renders();
             *r.frozen_dom.lock().unwrap() = dom;
             *r.frozen_error.lock().unwrap() = error;
-            let got = app.capture_frozen_screenshot(false).unwrap_err();
+            let got = app.capture_frozen_screenshot(false, None).unwrap_err();
             assert_eq!(format!("{got:?}"), want);
             assert_eq!(r.frozen().len(), 1);
             assert_eq!(

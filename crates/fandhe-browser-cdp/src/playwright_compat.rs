@@ -1323,8 +1323,9 @@ fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
 /// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。対象はプロファイルの今の
 /// ページで、セッションのターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。`RENDER-8`）。
 /// ページが無ければ `no document loaded`。断った・失敗したとき（`NotCapturable`・`Redacted`・`TooLarge`・`Stale`・
-/// `Unsupported`〔写しを描けない旧ホスト〕・`Internal` など）は、理由を分けずに固定文の `server error`（`-32000`）で、
-/// 画像を返さない（AGENTS.md「撮影の守りの範囲」）。
+/// `Unsupported`〔写しを描けない旧ホスト〕・`ViewportMismatch`〔照合の後に大きさが変わった〕・`Internal`〔http・https
+/// 以外の URL（`about:blank` を含む）など〕）は、理由を分けずに固定文の `server error`（`-32000`）で、画像を返さない
+/// （AGENTS.md「撮影の守りの範囲」）。
 pub(crate) struct PageCaptureScreenshot;
 
 impl CommandHandler for PageCaptureScreenshot {
@@ -1339,9 +1340,12 @@ impl CommandHandler for PageCaptureScreenshot {
             let viewport = app.renderer().viewport().ok_or(CdpError::SERVER_ERROR)?;
             let full_page =
                 screenshot_full_page(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
-            let shot = run_blocking(move || app.capture_frozen_screenshot(full_page))
-                .await
-                .ok_or(CdpError::SERVER_ERROR)?;
+            // 照合した大きさを渡し、描画層が撮影に使う大きさと同じロックの中で比べさせる（違えば撮らない。
+            // 別の接続の `Emulation.setDeviceMetricsOverride` が間に挟まっても `clip` と違う画像を返さない）。
+            let shot =
+                run_blocking(move || app.capture_frozen_screenshot(full_page, Some(viewport)))
+                    .await
+                    .ok_or(CdpError::SERVER_ERROR)?;
             match shot {
                 Ok(c) => {
                     let data = base64::encode(&c.screenshot.data).ok_or(CdpError::SERVER_ERROR)?;
@@ -5106,6 +5110,8 @@ mod tests {
             size: std::sync::Mutex<(u32, u32)>,
             sets: AtomicUsize,
             shots: std::sync::Mutex<Vec<bool>>,
+            /// 撮影の要求に載った、照合した大きさ。
+            shot_viewports: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
             script_shots: AtomicUsize,
             frozen_dom: std::sync::Mutex<Option<FrozenDom>>,
             frozen_error: std::sync::Mutex<Option<RenderError>>,
@@ -5117,6 +5123,7 @@ mod tests {
                     size: std::sync::Mutex::new((1280, 800)),
                     sets: AtomicUsize::new(0),
                     shots: std::sync::Mutex::new(Vec::new()),
+                    shot_viewports: std::sync::Mutex::new(Vec::new()),
                     script_shots: AtomicUsize::new(0),
                     frozen_dom: std::sync::Mutex::new(None),
                     frozen_error: std::sync::Mutex::new(None),
@@ -5138,6 +5145,11 @@ mod tests {
                 check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
             ) -> Result<Screenshot, RenderError> {
                 self.shots.lock().unwrap().push(capture.full_page);
+                self.shot_viewports.lock().unwrap().push(capture.viewport);
+                // HostRenderer と同じく、http・https 以外の URL は送る前に断る（到達先の検査。`RENDER-3`）。
+                if !capture.url.starts_with("http://") && !capture.url.starts_with("https://") {
+                    return Err(RenderError::Internal("url rejected".to_owned()));
+                }
                 if let Some(dom) = self.frozen_dom.lock().unwrap().take() {
                     check(&dom)?;
                 }
@@ -5180,7 +5192,8 @@ mod tests {
         const PPTR_SHOT: &str = r#"{"format":"png","optimizeForSpeed":false,"fromSurface":true,"captureBeyondViewport":false}"#;
         const PPTR_FULL: &str = r#"{"format":"png","optimizeForSpeed":false,"fromSurface":true,"captureBeyondViewport":true}"#;
 
-        /// 描画層つきの状態・セッションを作り、Playwright の既定の大きさ（1280x720）にしてページを開く。
+        /// 描画層つきの状態・セッションを作り、Playwright の既定の大きさ（1280x720）にして https のページを確定する
+        /// （`about:blank` は撮れない。`cdp8_capture_screenshot_refuses_about_blank`）。
         async fn shot_session(dir: &TempDir) -> (Arc<CdpState>, Arc<ShotRenderer>, ConnId, String) {
             let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
             let r = Arc::new(ShotRenderer::new());
@@ -5189,8 +5202,7 @@ mod tests {
             let sid = attached_session(&st, c).await;
             let m = "Emulation.setDeviceMetricsOverride";
             call(&st, Some(c), &sreq(2, m, &sid, PW_METRICS)).await;
-            let nav = r#"{"url":"about:blank"}"#;
-            call(&st, Some(c), &sreq(3, "Page.navigate", &sid, nav)).await;
+            commit_static(&st, "<p>a</p>");
             (st, r, c, sid)
         }
 
@@ -5209,9 +5221,32 @@ mod tests {
                 );
             }
             assert_eq!(*r.shots.lock().unwrap(), [false, false, true, false]);
+            // どの形も照合した大きさ（`clip` の無い形でも今の大きさ）を描画層へ渡す。
+            assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 4]);
             assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
             assert_eq!(r.sets.load(Ordering::SeqCst), 1);
             assert_eq!(r.viewport(), Some((1280, 720)));
+        }
+
+        /// `CDP-8`・`RENDER-3`・`SEC-2`: `about:blank` の写しは描画層が http・https 以外として断り（`HostRenderer` は
+        /// `basic_api` の `frozen_refused_before_sending` で確かめる）、`-32000` の固定文で画像を返さない。
+        /// `about:blank` 専用の描画経路は持たず、スクリプトが動く撮影へも落ちない。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_refuses_about_blank() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let nav = r#"{"url":"about:blank"}"#;
+            call(&st, Some(c), &sreq(9, "Page.navigate", &sid, nav)).await;
+            let m = "Page.captureScreenshot";
+            for (id, p) in [(10, PW_SHOT), (11, PPTR_SHOT), (12, PPTR_FULL)] {
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, p)).await,
+                    [serr(-32000, "server error", id, &sid)],
+                    "{p}"
+                );
+            }
+            assert_eq!(*r.shots.lock().unwrap(), [false, false, true]);
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
         }
 
         /// `CDP-8`・`SEC-2`・`CDP-6`: `getLayoutMetrics` は位置 0・倍率 1 の定数だけを返し、
@@ -5379,6 +5414,7 @@ mod tests {
                 RenderError::Stale,
                 RenderError::Unsupported,
                 RenderError::NotCapturable,
+                RenderError::ViewportMismatch,
                 RenderError::Internal("x".to_owned()),
             ];
             for (id, e) in (30..).zip(errors) {
@@ -5388,7 +5424,7 @@ mod tests {
                     refused(id)
                 );
             }
-            assert_eq!(r.shots.lock().unwrap().len(), 5);
+            assert_eq!(r.shots.lock().unwrap().len(), 6);
             assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
 
             // 断った後も、次の撮影は撮れる（断ったことを持ち越さない）。

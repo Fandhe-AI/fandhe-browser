@@ -46,6 +46,7 @@ pub fn variant(e: &RenderError) -> &'static str {
         RenderError::Unsupported => "Unsupported",
         RenderError::InvalidState => "InvalidState",
         RenderError::Stale => "Stale",
+        RenderError::ViewportMismatch => "ViewportMismatch",
         _ => "Other",
     }
 }
@@ -467,7 +468,9 @@ fn frozen(
             Ok(())
         }
     };
-    let shot = r.capture_frozen_screenshot(&FrozenCapture::new(url, html, full_page), &mut check);
+    // 照合した大きさは今の大きさ（cdp の `Page.captureScreenshot` と同じ渡し方）。
+    let capture = FrozenCapture::new(url, html, full_page).with_viewport(r.viewport());
+    let shot = r.capture_frozen_screenshot(&capture, &mut check);
     (shot, seen)
 }
 
@@ -552,6 +555,8 @@ fn t_frozen_refused_before_sending() {
     let too_big = "a".repeat(8 * 1024 * 1024 + 1);
     for (url, html, want) in [
         ("file:///etc/passwd", FROZEN_HTML, "Internal"),
+        // `about:blank` 専用の経路は持たない（Puppeteer の接続試験は http の fixture へ遷移してから撮る）。
+        ("about:blank", FROZEN_HTML, "Internal"),
         ("http://127.0.0.1/", FROZEN_HTML, "Internal"),
         (URL_A, too_big.as_str(), "TooLarge"),
         // ホストの申告（16 バイト）を超える。
@@ -562,6 +567,28 @@ fn t_frozen_refused_before_sending() {
         assert!(seen.is_empty());
     }
     assert_eq!(log(&root), "", "nothing sent");
+    // 照合した大きさ（cdp の `clip`）と、撮影に使う大きさ（ロックの中で読み直した値）が違えば送らない（照合と撮影の間に
+    // 別の接続が `set_viewport` した場合。TASK-135・`CDP-8`・`RENDER-8`）。同じなら撮る。
+    let resized = Root::new("b-frozen-resized", "frozen");
+    let rr = renderer(&resized, base_timeouts(), false);
+    rr.set_viewport(800, 600).expect("set viewport");
+    let mut check = |_: &FrozenDom| Ok(());
+    for (want, ok) in [((1280, 800), false), ((800, 600), true)] {
+        let capture = FrozenCapture::new(URL_A, FROZEN_HTML, false).with_viewport(Some(want));
+        let shot = rr.capture_frozen_screenshot(&capture, &mut check);
+        if ok {
+            let shot = shot.expect("same viewport");
+            assert_eq!((shot.width, shot.height), (800, 600));
+        } else {
+            assert_eq!(variant(&shot.expect_err("resized")), "ViewportMismatch");
+            assert_eq!(log(&resized), "", "nothing sent after resize");
+        }
+    }
+    assert!(
+        log(&resized).contains("\nload_frozen "),
+        "{}",
+        log(&resized)
+    );
     // 送る前に断ったときはホストのページを変えないため、読み込み済みの記録を保ち、読み直さない。
     r.load(&PageRef::new(URL_A)).expect("load");
     let (shot, _) = frozen(&r, URL_A, "<p>seventeen b</p>", false, false);

@@ -166,6 +166,13 @@ impl HostRenderer {
     /// 状態のロックを取る。poison 時は複数段階の状態（子プロセス・世代）が不整合でありうる
     /// ため回復せず、fail-closed でエラーにする。
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, RenderError> {
+        self.lock_with_viewport().map(|(inner, _)| inner)
+    }
+
+    /// [`Self::lock`] と同じで、両方のホストへ写した大きさ（このロックの間の描画に使う大きさ）も返す。
+    fn lock_with_viewport(
+        &self,
+    ) -> Result<(std::sync::MutexGuard<'_, Inner>, ViewportParams), RenderError> {
         let mut inner = self
             .inner
             .lock()
@@ -173,7 +180,7 @@ impl HostRenderer {
         let viewport = unpack(self.viewport.load(Ordering::Acquire));
         inner.process.set_viewport(viewport);
         inner.interactive.set_viewport(viewport);
-        Ok(inner)
+        Ok((inner, viewport))
     }
 
     /// 現在のページに対する描画系要求を送る共通経路。
@@ -391,13 +398,20 @@ impl Renderer for HostRenderer {
     /// `check` はホストが作った DOM の並び（`inspect_dom`）を受け、`Err` なら撮らずにそれを返す（木 A との比較は core。
     /// PR 4）。`load_frozen` と `inspect_dom` を載せない旧ホストには何も送らず `Unsupported`。操作モードのページがある間は
     /// 断る（`InvalidState`。操作モードの文書は撮らない）。`current` は変えず、ホストの読み込み済みの記録を捨てるため、
-    /// 次の描画系の要求は `current` を読み直す。
+    /// 次の描画系の要求は `current` を読み直す。`capture.viewport` が、このロックで写した大きさ（撮影に使う大きさ）と
+    /// 違えば何も送らず `ViewportMismatch`（照合の後に別の接続が大きさを変えた。ロックの後の変更は次の描画から効く）。
     fn capture_frozen_screenshot(
         &self,
         capture: &FrozenCapture,
         check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
     ) -> Result<Screenshot, RenderError> {
-        let mut inner = self.lock()?;
+        let (mut inner, viewport) = self.lock_with_viewport()?;
+        if capture
+            .viewport
+            .is_some_and(|v| v != (viewport.width(), viewport.height()))
+        {
+            return Err(RenderError::ViewportMismatch);
+        }
         if inner.interactive_loaded {
             return Err(RenderError::InvalidState);
         }
