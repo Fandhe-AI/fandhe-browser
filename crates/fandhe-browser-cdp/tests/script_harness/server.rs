@@ -16,8 +16,8 @@ use fandhe_backend_core::server::Server;
 use fandhe_browser_cdp::{CdpState, endpoints};
 #[cfg(feature = "test-support")]
 use fandhe_browser_core::render::{
-    BoundingBox, ElementRef, ElementVisibility, ImageFormat, PageLoad, PageRef, RenderError,
-    Screenshot, ScreenshotOptions,
+    BoundingBox, ElementRef, ElementVisibility, FrozenCapture, FrozenDom, ImageFormat, PageLoad,
+    PageRef, RenderError, Screenshot, ScreenshotOptions,
 };
 use fandhe_browser_core::render::{DisabledRenderer, Renderer};
 use fandhe_browser_core::{AppState, ScriptContextHandle};
@@ -180,7 +180,16 @@ impl Renderer for HeaderOnlyRenderer {
     fn load(&self, page: &PageRef) -> Result<PageLoad, RenderError> {
         Ok(PageLoad::new(page.url()))
     }
-    fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+    fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+        DisabledRenderer.capture_screenshot(o)
+    }
+    /// 写しの撮影（TASK-135）。偽の描画層は写しから DOM を作れないため、core の木 A との比較（`check`）は呼ばない
+    /// （比較は core の試験と render の `real_host` が見る）。core の写しの検査（流れ 4）は撮る前に通る。
+    fn capture_frozen_screenshot(
+        &self,
+        _: &FrozenCapture,
+        _: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
         let (w, h) = self.viewport().ok_or(RenderError::RenderingDisabled)?;
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
         png.extend_from_slice(b"IHDR");

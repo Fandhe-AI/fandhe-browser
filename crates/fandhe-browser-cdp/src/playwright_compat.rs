@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use fandhe_browser_core::base64;
 use fandhe_browser_core::blocking::run_blocking;
-use fandhe_browser_core::render::{RenderError, ScreenshotOptions};
+use fandhe_browser_core::render::RenderError;
 use serde_json::{Value, json};
 
 use crate::conn_state::{
@@ -1285,6 +1285,7 @@ fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
 
 /// `Page.captureScreenshot` の引数を撮り方に直す（TASK-135・`CDP-8`・`RENDER-8`・`RENDER-9`）。受けるのは
 /// Playwright 1.63.0・Puppeteer 25.12.0 の実測の形だけで、画像を変える値は `None`（呼び出し元が `UNSUPPORTED_PARAMS`）。
+/// 返すのはページ全体を撮るか（`true` は Puppeteer の `fullPage`）。
 ///
 /// - `format` は `"png"`、`optimizeForSpeed` は `false`、`fromSurface` は `true` だけ（どれも省略可。`quality` は受けない）
 /// - `clip` は今の表示範囲そのもの（`{x:0,y:0,width,height,scale:1}`）だけ。Playwright が表示範囲の撮影で送る
@@ -1292,7 +1293,7 @@ fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
 ///   （Playwright の `fullPage`・要素の撮影）は描画先の大きさが変わるため受けない
 ///
 /// 大きさは変えない（`set_viewport` を呼ばない。`SEC-2`）。
-fn screenshot_options(params: &Value, viewport: (u32, u32)) -> Option<ScreenshotOptions> {
+fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
     let mut beyond = false;
     let mut clip = None;
     for (k, v) in params.as_object()? {
@@ -1311,15 +1312,19 @@ fn screenshot_options(params: &Value, viewport: (u32, u32)) -> Option<Screenshot
             return None;
         }
     }
-    Some(ScreenshotOptions::new().with_full_page(beyond))
+    Some(beyond)
 }
 
-/// `Page.captureScreenshot`: 今のページを PNG で撮り `{data: <base64>}` を返す（TASK-135・`CDP-8`・`RENDER-9`）。
+/// `Page.captureScreenshot`: 今の確定文書を PNG で撮り `{data: <base64>}` を返す（TASK-135・`CDP-8`・`RENDER-9`。
+/// 設計 `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 1・10）。
 ///
-/// 撮影は core の [`fandhe_browser_core::state::AppState::capture_screenshot`]（ナビゲーション世代の判定・機密の世代の
-/// 拒否・ホストの大きさの上限を通る）を別スレッドで待つ。対象はプロファイルの今のページで、セッションのターゲットごとには
-/// 撮り分けない（大きさの指定と同じくプロファイル全体。`RENDER-8`）。ページが無ければ `no document loaded`、他の失敗は
-/// `server error`（中身は出さない）。
+/// 撮影は core の [`fandhe_browser_core::state::AppState::capture_frozen_screenshot`]（描画ゲートの 1 回の予約の中で、
+/// 伏せた世代・操作モード・伏せる対象の欄や別の文書を含む文書を断り、写しをページのスクリプトを走らせずに描いて撮る）を
+/// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。対象はプロファイルの今の
+/// ページで、セッションのターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。`RENDER-8`）。
+/// ページが無ければ `no document loaded`。断った・失敗したとき（`NotCapturable`・`Redacted`・`TooLarge`・`Stale`・
+/// `Unsupported`〔写しを描けない旧ホスト〕・`Internal` など）は、理由を分けずに固定文の `server error`（`-32000`）で、
+/// 画像を返さない（AGENTS.md「撮影の守りの範囲」）。
 pub(crate) struct PageCaptureScreenshot;
 
 impl CommandHandler for PageCaptureScreenshot {
@@ -1332,9 +1337,9 @@ impl CommandHandler for PageCaptureScreenshot {
             require_host_session(&ctx)?;
             let app = Arc::clone(ctx.state.app_state());
             let viewport = app.renderer().viewport().ok_or(CdpError::SERVER_ERROR)?;
-            let options =
-                screenshot_options(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
-            let shot = run_blocking(move || app.capture_screenshot(&options))
+            let full_page =
+                screenshot_full_page(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+            let shot = run_blocking(move || app.capture_frozen_screenshot(full_page))
                 .await
                 .ok_or(CdpError::SERVER_ERROR)?;
             match shot {
@@ -1730,7 +1735,7 @@ mod tests {
     use crate::target::BrowserId;
     use fandhe_browser_core::render::{
         BoundingBox, ElementRef, ElementVisibility, ImageFormat, PageLoad, PageRef, Renderer,
-        Screenshot,
+        Screenshot, ScreenshotOptions,
     };
 
     #[test]
@@ -1788,7 +1793,8 @@ mod tests {
     mod handlers {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use fandhe_browser_core::AppState;
+        use fandhe_browser_core::render::{FrozenCapture, FrozenDom};
+        use fandhe_browser_core::{AppState, NavigationResult};
         use fandhe_browser_profile::Profile;
 
         use super::*;
@@ -5091,19 +5097,53 @@ mod tests {
 
         // ---- Page.captureScreenshot・Page.getLayoutMetrics（TASK-135・#1625・`CDP-8`・`RENDER-9`） ----
 
-        /// 大きさを持ち、撮り方（`full_page`）と大きさの指定を記録し、PNG の署名 8 バイトを返す描画層。
+        /// 大きさを持ち、写しの撮影（`full_page`）と大きさの指定を記録し、PNG の署名 8 バイトを返す描画層。
+        ///
+        /// `frozen_dom` を置くと、それを描画層が作った DOM として core の検査（木 A との比較）へ渡す。置かなければ
+        /// 比較を呼ばない（偽の描画層は写しから DOM を作れない。比較そのものは core の S-6 と実ホストの試験が見る）。
+        /// `frozen_error` を置くと、比較の後にそのエラーで失敗する。スクリプトが動く撮影は数えるだけで撮らない。
         struct ShotRenderer {
             size: std::sync::Mutex<(u32, u32)>,
             sets: AtomicUsize,
             shots: std::sync::Mutex<Vec<bool>>,
+            script_shots: AtomicUsize,
+            frozen_dom: std::sync::Mutex<Option<FrozenDom>>,
+            frozen_error: std::sync::Mutex<Option<RenderError>>,
+        }
+
+        impl ShotRenderer {
+            fn new() -> Self {
+                Self {
+                    size: std::sync::Mutex::new((1280, 800)),
+                    sets: AtomicUsize::new(0),
+                    shots: std::sync::Mutex::new(Vec::new()),
+                    script_shots: AtomicUsize::new(0),
+                    frozen_dom: std::sync::Mutex::new(None),
+                    frozen_error: std::sync::Mutex::new(None),
+                }
+            }
         }
 
         impl Renderer for ShotRenderer {
             fn load(&self, page: &PageRef) -> Result<PageLoad, RenderError> {
                 Ok(PageLoad::new(page.url()))
             }
-            fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
-                self.shots.lock().unwrap().push(o.full_page);
+            fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+                self.script_shots.fetch_add(1, Ordering::SeqCst);
+                Err(RenderError::Internal("script-running capture".to_owned()))
+            }
+            fn capture_frozen_screenshot(
+                &self,
+                capture: &FrozenCapture,
+                check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+            ) -> Result<Screenshot, RenderError> {
+                self.shots.lock().unwrap().push(capture.full_page);
+                if let Some(dom) = self.frozen_dom.lock().unwrap().take() {
+                    check(&dom)?;
+                }
+                if let Some(e) = self.frozen_error.lock().unwrap().take() {
+                    return Err(e);
+                }
                 let (w, h) = *self.size.lock().unwrap();
                 Ok(Screenshot::new(
                     ImageFormat::Png,
@@ -5143,11 +5183,7 @@ mod tests {
         /// 描画層つきの状態・セッションを作り、Playwright の既定の大きさ（1280x720）にしてページを開く。
         async fn shot_session(dir: &TempDir) -> (Arc<CdpState>, Arc<ShotRenderer>, ConnId, String) {
             let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
-            let r = Arc::new(ShotRenderer {
-                size: std::sync::Mutex::new((1280, 800)),
-                sets: AtomicUsize::new(0),
-                shots: std::sync::Mutex::new(Vec::new()),
-            });
+            let r = Arc::new(ShotRenderer::new());
             let st = Arc::new(CdpState::new(Arc::new(AppState::new(profile, r.clone()))));
             let c = open_conn(&st, 1);
             let sid = attached_session(&st, c).await;
@@ -5173,6 +5209,7 @@ mod tests {
                 );
             }
             assert_eq!(*r.shots.lock().unwrap(), [false, false, true, false]);
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
             assert_eq!(r.sets.load(Ordering::SeqCst), 1);
             assert_eq!(r.viewport(), Some((1280, 720)));
         }
@@ -5280,11 +5317,7 @@ mod tests {
 
             let dir = TempDir::new();
             let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
-            let r = Arc::new(ShotRenderer {
-                size: std::sync::Mutex::new((1280, 800)),
-                sets: AtomicUsize::new(0),
-                shots: std::sync::Mutex::new(Vec::new()),
-            });
+            let r = Arc::new(ShotRenderer::new());
             let st = Arc::new(CdpState::new(Arc::new(AppState::new(profile, r.clone()))));
             let c = open_conn(&st, 1);
             let sid = attached_session(&st, c).await;
@@ -5298,6 +5331,71 @@ mod tests {
                 [serr(-32000, "no document loaded", 4, &sid)]
             );
             assert!(r.shots.lock().unwrap().is_empty());
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
+        }
+
+        /// 確定文書を `html` に置き換える（`Page.navigate` が保存する静的モードの確定結果と同じ形）。
+        fn commit_static(st: &CdpState, html: &str) {
+            let nav = st.app_state().navigation();
+            let g = nav.begin_navigation().unwrap();
+            nav.commit_navigation(g, NavigationResult::new("https://a.example/", html))
+                .unwrap();
+        }
+
+        /// `CDP-8`・`SEC-2`（AGENTS.md「撮影の守りの範囲」）: core が断る文書（伏せる対象の欄・iframe）は描画層へ届かず、
+        /// 描画層の DOM が木 A と食い違う・別の文書を数えた・`Stale`・旧ホストの `Unsupported`・`Internal` のときも、
+        /// 理由を分けない固定文の `-32000` で画像を返さない。どの場合もスクリプトが動く撮影へ落ちない。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_refusals_return_fixed_error_without_image() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let m = "Page.captureScreenshot";
+            let refused = |id: i64| [serr(-32000, "server error", id, &sid)];
+
+            // 描画層へ送る前に core が断る（流れ 4）。
+            for (id, html) in [
+                (10, r#"<input type="password">"#),
+                (11, r#"<input autocomplete="cc-number" value="4111">"#),
+                (12, r#"<iframe src="https://b.example/"></iframe>"#),
+            ] {
+                commit_static(&st, html);
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, PPTR_SHOT)).await,
+                    refused(id),
+                    "{html}"
+                );
+            }
+            assert!(r.shots.lock().unwrap().is_empty());
+
+            // 描画層まで届いて断る（流れ 7・8）。
+            commit_static(&st, "<p>a</p>");
+            // 要素の欠けた DOM（木 A と食い違う）。
+            *r.frozen_dom.lock().unwrap() = Some(FrozenDom::new(Vec::new(), 0, 0));
+            assert_eq!(
+                call(&st, Some(c), &sreq(20, m, &sid, PPTR_SHOT)).await,
+                refused(20)
+            );
+            let errors = [
+                RenderError::Stale,
+                RenderError::Unsupported,
+                RenderError::NotCapturable,
+                RenderError::Internal("x".to_owned()),
+            ];
+            for (id, e) in (30..).zip(errors) {
+                *r.frozen_error.lock().unwrap() = Some(e);
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, PPTR_SHOT)).await,
+                    refused(id)
+                );
+            }
+            assert_eq!(r.shots.lock().unwrap().len(), 5);
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
+
+            // 断った後も、次の撮影は撮れる（断ったことを持ち越さない）。
+            assert_eq!(
+                call(&st, Some(c), &sreq(40, m, &sid, PPTR_SHOT)).await,
+                [json!({"id": 40, "sessionId": sid, "result": {"data": PNG_SIGNATURE_B64}})]
+            );
         }
 
         /// `CDP-6`・`SEC-2`: 識別面・画面系のエミュレーションは受理しない（描画層が無い構成。描画層がある構成の
