@@ -34,6 +34,8 @@ pub(crate) use request::{
 };
 use request::{Request, parse_request};
 
+use crate::sensitive::SensitiveReport;
+
 /// 要求フレームの上限（バイト）。長さ接頭辞の段階で確保前に検証する。
 pub(crate) const MAX_REQUEST_FRAME_BYTES: usize = 65_536;
 /// 通常応答フレームの上限。
@@ -244,6 +246,8 @@ pub(crate) struct DomSnapshotResult {
     pub iframes: u64,
     pub shadow_roots: u64,
     pub redacted: u64,
+    /// `sensitive` の `fill` をした要素の、この取得での番号（`AISNAP-17`・#1631）。
+    pub sensitive: SensitiveReport,
 }
 
 /// `act` の結果（設計 §14.4）。`page` は処理の後の値、`navigated` は文書が変わったか。
@@ -571,6 +575,7 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
                 "snapshot": r.snapshot,
                 "excluded": { "iframes": r.iframes, "shadow_roots": r.shadow_roots },
                 "redacted": r.redacted,
+                "sensitive": { "remembered": r.sensitive.remembered, "nodes": r.sensitive.nodes },
             })
         }),
         Request::Act(p) => h

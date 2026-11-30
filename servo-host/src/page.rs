@@ -45,6 +45,7 @@ use crate::dom;
 use crate::engine::{Engine, LoopbackProxy};
 use crate::layout;
 use crate::screenshot::{self, SCREENSHOT_TIMEOUT};
+use crate::sensitive::SensitiveElements;
 use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
     DomSnapshotResult, ErrorKind, Handler, HandlerError, LoadParams, LoadResult, MAX_URL_BYTES,
@@ -489,6 +490,8 @@ pub(crate) struct ServoHandler {
     snapshot: Option<Snapshot>,
     /// 描画と撮影の大きさ（`set_viewport`。既定は [`VIEWPORT`]）。次の `load` からも使う（`RENDER-8`・TASK-133・MS-12）。
     viewport: (u32, u32),
+    /// `sensitive` の `fill` をした要素（`AISNAP-17`・#1631）。`load` で忘れ、ページから始まる遷移では忘れない。
+    sensitive: SensitiveElements,
 }
 
 /// `dom_snapshot` 1 回分の対応。ホストは最新の 1 件だけを持つ（設計 §14.4）。
@@ -607,6 +610,7 @@ impl ServoHandler {
             snapshot_seq: 0,
             snapshot: None,
             viewport: VIEWPORT,
+            sensitive: SensitiveElements::default(),
         }
     }
 
@@ -641,6 +645,7 @@ impl ServoHandler {
         // 文書番号を上げ、前の `dom_snapshot` の対応も捨てる（設計 §14.2）。
         self.page = None;
         self.snapshot = None;
+        self.sensitive.clear();
         self.doc_seq.set(self.doc_seq.get().saturating_add(1));
         // 入口（request.rs）に加えてホスト側でも再検証する（二重化。SSRF）。
         if !is_valid_url(&p.url) {
@@ -795,6 +800,7 @@ impl Handler for ServoHandler {
         self.snapshot_seq = self.snapshot_seq.saturating_add(1);
         let id = format!("s{}", self.snapshot_seq);
         let element_count = s.element_ids.len() as u64;
+        let sensitive = self.sensitive.report(&s.element_ids);
         self.snapshot = Some(Snapshot {
             id: id.clone(),
             doc_seq,
@@ -812,13 +818,14 @@ impl Handler for ServoHandler {
             iframes: s.iframes,
             shadow_roots: s.shadow_roots,
             redacted: s.redacted,
+            sensitive,
         })
     }
 
     /// 要素を操作する（`RENDER-10`・TASK-126。設計 §14.4）。
     ///
     /// 検査の順: キーの解釈（`invalid_params`）→ 現在の URL（`invalid_state`）→ `page`・`snapshot`・番号（`stale`）
-    /// → 照合値（`stale`）・`disabled`（`not_actionable`）→ 操作 → 入力の処理の完了。入力文字・キーはログ・エラー・
+    /// → `sensitive` の `fill` の要素を覚える → 照合値（`stale`）・`disabled`（`not_actionable`）→ 操作 → 入力の処理の完了。入力文字・キーはログ・エラー・
     /// 応答に出さない（応答は `page` と `navigated` だけ）。人の操作に見せる遅延・軌跡・乱数は入れない（`SEC-2`）。
     /// 期限（[`ACT_TIMEOUT_MS`]）を過ぎたら `timeout`（本体はホストを破棄して `session_lost` にする。§14.6）。
     fn act(&mut self, p: &ActParams) -> Result<ActResult, HandlerError> {
@@ -845,11 +852,26 @@ impl Handler for ServoHandler {
         let element = snapshot_element(self.snapshot.as_ref(), &p.snapshot, start, p.node)
             .ok_or(HandlerError(ErrorKind::Stale))?
             .clone();
+        // 入力の前に覚える（照合・操作の失敗や期限切れでも、途中まで入力されうるため。本体の印と同じ順）。
+        if let Action::Fill {
+            sensitive: true, ..
+        } = p.action
+        {
+            self.sensitive.remember(&element);
+        }
         let deadline = Instant::now() + Duration::from_millis(ACT_TIMEOUT_MS);
         let result = page.perform(engine, &element, p, key.as_ref(), deadline, start);
         if page.delegate.crashed.get() {
             self.page = None;
             return Err(HandlerError(ErrorKind::LoadFailed));
+        }
+        if result.is_err()
+            && let Action::Fill {
+                sensitive: true, ..
+            } = p.action
+        {
+            // フォーカスが移って入力が別の欄へこぼれうるため、どの欄か特定できない数として足す。
+            self.sensitive.count_unlocated();
         }
         result.map_err(HandlerError)?;
         Ok(ActResult {
@@ -1122,7 +1144,7 @@ impl CurrentPage {
         }
         match &p.action {
             Action::Click => self.click(engine, element, deadline)?,
-            Action::Fill { text } => {
+            Action::Fill { text, .. } => {
                 // 操作してよいかを確かめてから既存の値を消し（WebDriver の `ElementClear`。フォーカスが外れる）、
                 // クリックでフォーカスを移して 1 文字ずつキーの入力イベントで渡す（JS へ連結しない）。
                 self.check_clickable(engine, element, deadline)?;

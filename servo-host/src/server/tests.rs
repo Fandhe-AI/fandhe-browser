@@ -95,6 +95,10 @@ impl Handler for FakeHandler {
             iframes: 2,
             shadow_roots: 0,
             redacted: 1,
+            sensitive: SensitiveReport {
+                remembered: 1,
+                nodes: vec![0],
+            },
         })
     }
     fn discard_snapshot(&mut self) {
@@ -107,8 +111,13 @@ impl Handler for FakeHandler {
             let _ = tx.send(loads);
         }
     }
-    fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
-        self.record("act")?;
+    fn act(&mut self, p: &ActParams) -> Result<ActResult, HandlerError> {
+        self.record(match p.action {
+            Action::Fill {
+                sensitive: true, ..
+            } => "act_sensitive",
+            _ => "act",
+        })?;
         Ok(ActResult {
             page: page_info(),
             navigated: false,
@@ -898,7 +907,8 @@ fn interactive_host_serves_dom_snapshot() {
             "element_count": 1,
             "snapshot": "s1",
             "excluded": {"iframes": 2, "shadow_roots": 0},
-            "redacted": 1
+            "redacted": 1,
+            "sensitive": {"remembered": 1, "nodes": [0]}
         })
     );
     // params を持たない（page を照合しない。設計 §14.2）。
@@ -1125,4 +1135,31 @@ fn next_frame_idles_then_returns_frame_and_reports_reader_loss() {
         Err(FrameError::Io(IoErrorKind::Other))
     ));
     feeder.join().expect("feeder");
+}
+
+/// AISNAP-17・#1631: `fill` の `sensitive` は真偽値だけを受け、ハンドラへ渡す（省略は偽）。他の型は invalid_params で、
+/// ハンドラを呼ばない。
+#[test]
+fn interactive_fill_passes_sensitive_flag() {
+    let page = json!({"session":"s","doc_seq":1});
+    let act = |id: u64, action: Value| {
+        jframe(
+            &json!({"v":1,"id":id,"method":"act","params":{"page":page,"snapshot":"s1","node":0,"expect":{"tag":"input"},"action":action}}),
+        )
+    };
+    let (mut h, calls) = interactive();
+    let input = [
+        act(1, json!({"kind":"fill","text":"a","sensitive":true})),
+        act(2, json!({"kind":"fill","text":"a","sensitive":false})),
+        act(3, json!({"kind":"fill","text":"a"})),
+        act(4, json!({"kind":"fill","text":"a","sensitive":"yes"})),
+    ]
+    .concat();
+    let r = run_with(&mut h, input);
+    assert_eq!(
+        r.frames[4]["error"]["kind"], "invalid_params",
+        "{}",
+        r.frames[4]
+    );
+    assert_eq!(calls.borrow().clone(), vec!["act_sensitive", "act", "act"]);
 }

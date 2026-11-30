@@ -320,7 +320,17 @@
             "shadow_roots": { "type": "integer", "minimum": 0 }
           }
         },
-        "redacted": { "description": "値を伏せた要素の数。", "type": "integer", "minimum": 0 }
+        "redacted": { "description": "値を伏せた要素の数。", "type": "integer", "minimum": 0 },
+        "sensitive": {
+          "description": "sensitive の fill をした要素の番号（AISNAP-17・#1631。設計 §14.3）。ホストは fill（sensitive: true）の入力の前に要素そのものを覚え、load でだけ忘れる。remembered は覚えるよう求められた別々の要素の数、nodes はこの取得で見つかった番号（狭義の昇順・element_count 未満・数は remembered 以下。外れたら本体は応答ごと拒否）。番号との対応はページの JS の中の直列化（自己申告）で決まるため、本体は伏せる欄を広げる側にだけ使い、nodes の数が remembered に届かないとき（要素が消えた・遷移した・ホストの上限 256 件を超えた・fill が失敗した。失敗した fill は要素を覚えたうえで remembered だけをもう 1 つ足す）、remembered が 0 のとき、キーが無いとき（古いホスト）は要素ごとに絞らない。",
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["remembered", "nodes"],
+          "properties": {
+            "remembered": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "nodes": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 } }
+          }
+        }
       }
     },
     "ActParams": {
@@ -364,7 +374,7 @@
       }
     },
     "FillAction": {
-      "description": "text はログ・エラー・応答に出さない。sensitive は本体が伏せる対象に加えるための印で、ホストは値を記録しないことだけに使う。",
+      "description": "text はログ・エラー・応答に出さない。sensitive は本体が伏せる対象に加えるための印。ホストは値を記録せず、要素そのものを入力の前に覚えて dom_snapshot の sensitive で番号を返す（AISNAP-17・#1631。値は覚えない）。",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "text"],
