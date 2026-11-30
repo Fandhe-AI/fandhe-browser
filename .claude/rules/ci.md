@@ -14,7 +14,7 @@ cargo test --workspace
 
 ## ジョブ構成と required checks
 
-`ci.yml` は matrix・reusable workflow 呼び出しを使わない OS ごとの明示ジョブで構成する。job-level `if` でスキップされた matrix ジョブは展開されず check 名が変わり、required を満たせなくなるため。`ci.yml` が出す check-run はすべて required にする（自動マージは required でない check-run が 1 件でもあるとマージしない）。非 required の補助ジョブを追加しない（`rust-features-ubuntu` の 3 分割〔#1764〕で足した `rust-features-ubuntu-engines`・`rust-features-ubuntu-boa` は、マージ直後〔2026-11-28〕に ruleset の required へ追加済みで、ほかのジョブと同じく required。[github-actions](./github-actions.md)「必須チェックとジョブ名」の例外 1。オーナー判断 2026-11-28。`rust-test-ubuntu` の 2 分割で足す `rust-test-ubuntu-engines` も required にするジョブで、分割の PR のマージの後に ruleset の required へ追加する。同じく例外 3。オーナー判断 2026-11-30）。
+`ci.yml` は matrix・reusable workflow 呼び出しを使わない OS ごとの明示ジョブで構成する。job-level `if` でスキップされた matrix ジョブは展開されず check 名が変わり、required を満たせなくなるため。`ci.yml` が出す check-run はすべて required にする（自動マージは required でない check-run が 1 件でもあるとマージしない）。非 required の補助ジョブを追加しない（`rust-features-ubuntu` の 3 分割〔#1764〕で足した `rust-features-ubuntu-engines`・`rust-features-ubuntu-boa` は、マージ直後〔2026-11-28〕に ruleset の required へ追加済みで、ほかのジョブと同じく required。[github-actions](./github-actions.md)「必須チェックとジョブ名」の例外 1。オーナー判断 2026-11-28。`rust-test-ubuntu` の 2 分割で足す `rust-test-ubuntu-engines` も required にするジョブで、分割の PR のマージの後に ruleset の required へ追加する〔マージから追加までの間だけ非 required で、その間はほかの PR をマージしない〕。同じく例外 3。オーナー判断 2026-11-30）。
 
 | ジョブ | OS | 実行条件 | 内容 |
 | ------ | -- | -------- | ---- |
