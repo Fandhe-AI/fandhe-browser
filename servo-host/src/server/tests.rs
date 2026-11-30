@@ -1163,3 +1163,158 @@ fn interactive_fill_passes_sensitive_flag() {
     );
     assert_eq!(calls.borrow().clone(), vec!["act_sensitive", "act", "act"]);
 }
+
+/// `load_frozen` を載せる偽ハンドラ。受けた写しの長さと入口の呼び出し（検証を通った撮影か）を記録し、文書番号 7 を返す。
+#[derive(Default)]
+struct FrozenHandler {
+    html_lens: Vec<usize>,
+    begins: Vec<bool>,
+}
+
+impl Handler for FrozenHandler {
+    fn capabilities(&self) -> &'static [Method] {
+        &[Method::LoadFrozen]
+    }
+    fn load(&mut self, _p: &LoadParams) -> Result<LoadResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
+    fn screenshot(&mut self, _p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
+    fn visibility(&mut self, _p: &SelectorParams) -> Result<VisibilityResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
+    fn bounding_box(&mut self, _p: &SelectorParams) -> Result<BoundingBoxResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
+    fn load_frozen(&mut self, p: &LoadFrozenParams) -> Result<u64, HandlerError> {
+        self.html_lens.push(p.html.len());
+        Ok(7)
+    }
+    fn begin_request(&mut self, shot: bool) {
+        self.begins.push(shot);
+    }
+}
+
+/// TASK-135・`CDP-8`（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）: 入口はすべての要求で呼ばれ、
+/// 検証を通った `screenshot` だけが真。検証で断った撮影（空のセレクタ・`full_page` とセレクタの併用）は偽で、
+/// `load_frozen` のページはそこで閉じる。
+#[test]
+fn begin_request_marks_only_valid_screenshots() {
+    let shot = |id: u64, params: Value| {
+        jframe(&json!({"v":1,"id":id,"method":"screenshot","params":params}))
+    };
+    let input = [
+        shot(1, json!({})),
+        shot(2, json!({"selector": ""})),
+        shot(3, json!({"full_page": true, "selector": "#a"})),
+        jframe(&json!({"v":1,"id":4,"method":"visibility","params":{"selector":"#a"}})),
+    ]
+    .concat();
+    let mut h = FrozenHandler::default();
+    let r = run_with(&mut h, input);
+    assert_eq!(
+        r.frames[2]["error"]["kind"], "invalid_params",
+        "{}",
+        r.frames[2]
+    );
+    assert_eq!(
+        r.frames[3]["error"]["kind"], "invalid_params",
+        "{}",
+        r.frames[3]
+    );
+    assert_eq!(h.begins, vec![true, false, false, false]);
+}
+
+/// `html` を base64 にした `load_frozen` の要求。
+fn frozen_req(html_b64: &str) -> Value {
+    json!({"v":1,"id":1,"method":"load_frozen","params":{"url":"http://127.0.0.1:1/p","html":html_b64}})
+}
+
+/// base64 の符号化（試験の入力を作るためだけ）。
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in bytes.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+/// TASK-135・`CDP-8`: 要求フレームの上限は `load_frozen` を載せるホストの `load_frozen` だけ広がる（HTML 8 MiB の
+/// base64 に通常の上限を足した大きさ）。ほかの要求は 64 KiB のまま。長さは本体を読む前に検査する。
+#[test]
+fn load_frozen_widens_frame_limit_only_for_itself() {
+    assert_eq!(MAX_LOAD_FROZEN_HTML_BASE64_BYTES, 11_184_812);
+    assert_eq!(MAX_LOAD_FROZEN_FRAME_BYTES, 11_250_348);
+    // 8 MiB ちょうどの写しは受ける。
+    let html = vec![b'a'; MAX_LOAD_FROZEN_HTML_BYTES];
+    let mut h = FrozenHandler::default();
+    let r = run_with(&mut h, jframe(&frozen_req(&b64(&html))));
+    assert_eq!(r.frames[1], json!({"v":1,"id":1,"result":{"doc_seq":7}}));
+    assert_eq!(h.html_lens, vec![MAX_LOAD_FROZEN_HTML_BYTES]);
+    // 64 KiB を超えるほかの要求は違反（ハンドラを呼ばない）。
+    let pad = "a".repeat(MAX_REQUEST_FRAME_BYTES);
+    let big = json!({"v":1,"id":2,"method":"visibility","params":{"selector":pad}});
+    let r = run_with(&mut FrozenHandler::default(), jframe(&big));
+    assert_eq!(
+        r.outcome,
+        ServeOutcome::ProtocolViolation("frame length exceeds limit")
+    );
+    assert_eq!(r.frames.len(), 1);
+    // 上限を超える長さは本体を読む前に違反。
+    let over = u32::try_from(MAX_LOAD_FROZEN_FRAME_BYTES + 1).unwrap();
+    let r = run_with(&mut FrozenHandler::default(), over.to_le_bytes().to_vec());
+    assert_eq!(
+        r.outcome,
+        ServeOutcome::ProtocolViolation("frame length exceeds limit")
+    );
+    // 載せないホストでは 64 KiB を超える `load_frozen` も違反。
+    let r = run_with(
+        &mut UnimplementedHandler,
+        jframe(&frozen_req(&b64(&[b'a'; 70_000]))),
+    );
+    assert_eq!(
+        r.outcome,
+        ServeOutcome::ProtocolViolation("frame length exceeds limit")
+    );
+}
+
+/// TASK-135・`CDP-8`: `load_frozen` の params は `url`・`html` だけで、`html` は 8 MiB 以下の UTF-8 を厳密な base64 にしたもの。
+#[test]
+fn load_frozen_params_are_validated() {
+    let ok = |v: Value| {
+        let mut h = FrozenHandler::default();
+        let r = run_with(&mut h, jframe(&v));
+        (r.frames[1].clone(), h.html_lens)
+    };
+    let (resp, lens) = ok(frozen_req(&b64("<p>あ</p>".as_bytes())));
+    assert_eq!(resp["result"]["doc_seq"], 7);
+    assert_eq!(lens, vec!["<p>あ</p>".len()]);
+    let req = |params: Value| json!({"v":1,"id":1,"method":"load_frozen","params":params});
+    for bad in [
+        req(json!({"url":"http://127.0.0.1:1/p"})),
+        req(json!({"html":"PHA+"})),
+        req(json!({"url":"http://127.0.0.1:1/p","html":"PHA+","timeout_ms":1})),
+        req(json!({"url":"file:///p","html":"PHA+"})),
+        req(json!({"url":"http://127.0.0.1:1/p","html":"PHA"})),
+        req(json!({"url":"http://127.0.0.1:1/p","html":1})),
+        frozen_req(&b64(&[0xff, 0xfe])),
+        frozen_req(&b64(&vec![b'a'; MAX_LOAD_FROZEN_HTML_BYTES + 1])),
+    ] {
+        let (resp, lens) = ok(bad.clone());
+        let shown: String = bad.to_string().chars().take(120).collect();
+        assert_eq!(resp["error"]["kind"], "invalid_params", "{shown}");
+        assert!(lens.is_empty(), "{shown}");
+    }
+}

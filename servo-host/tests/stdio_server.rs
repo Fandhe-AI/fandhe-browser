@@ -152,6 +152,7 @@ fn hello_then_unsupported_then_shutdown() {
             "visibility",
             "bounding_box",
             "set_viewport",
+            "load_frozen",
             "shutdown",
             "screenshot.full_page",
             "screenshot.element"
@@ -3759,4 +3760,277 @@ var x=new XMLHttpRequest();x.open('GET','{to}/xhr');x.send()}},1000)\">fx</butto
     assert_eq!(r["result"]["navigated"], false, "{r}");
     wait_for_requests(&probe, &["/nav"]);
     finish_host(h, id);
+}
+
+/// S-1 の fixture（設計 `cdp-screenshot-frozen-render.md`「実機の確認の結果」と同じ形）。スクリプトの全形
+/// （パース中の classic・`document.write`・`body` の `onload`・画像の `onerror`・`setTimeout`・module）が、
+/// それぞれ印の要素を足す。`#static` だけがスクリプトなしで描かれる（緑の 100x100）。
+const FROZEN_BODY: &str = "<html><head><meta charset=\"shift_jis\"><title>frozen</title>\
+<script>document.write('<div id=\"ran_write\">w</div>');</script></head>\
+<body style=\"margin:0\" onload=\"var d=document.createElement('div');d.id='ran_onload';d.textContent='o';document.body.appendChild(d)\">\
+<div id=\"static\" style=\"width:100px;height:100px;background:#0f0\">s</div><div id=\"字\">字</div>\
+<noscript><div id=\"ns\">n</div></noscript>\
+<img src=\"/missing.png\" onerror=\"var d=document.createElement('div');d.id='ran_onerror';d.textContent='e';document.body.appendChild(d)\">\
+<script>var d=document.createElement('div');d.id='ran_inline';d.textContent='i';document.body.appendChild(d);\
+setTimeout(function(){var e=document.createElement('div');e.id='ran_timer';e.textContent='t';document.body.appendChild(e)},0);</script>\
+<script type=\"module\">var d=document.createElement('div');d.id='ran_module';d.textContent='m';document.body.appendChild(d);</script>\
+</body></html>";
+
+/// S-1 の印の要素。
+const FROZEN_MARKS: [&str; 6] = [
+    "ran_write",
+    "ran_inline",
+    "ran_module",
+    "ran_onload",
+    "ran_onerror",
+    "ran_timer",
+];
+
+/// 届いた要求のパスを記録するループバックサーバー。`/control` に [`FROZEN_BODY`]、それ以外は 404 を返す。
+fn serve_recording(
+    listener: TcpListener,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    mpsc::Sender<()>,
+) {
+    let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while stop_rx.try_recv().is_err() {
+            let Ok((mut conn, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let _ = conn.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split(' ').nth(1).unwrap_or("/").to_owned();
+                // 応答の前に記録する（ホストが応答を受けた時点で記録は済んでいる）。
+                seen.lock().unwrap().push(path.clone());
+                let (status, body) = if path == "/control" {
+                    ("200 OK", FROZEN_BODY)
+                } else {
+                    ("404 Not Found", "")
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.write_all(body.as_bytes());
+            });
+        }
+    });
+    (paths, stop_tx)
+}
+
+/// base64 の符号化（`load_frozen` の `html` を作るためだけ）。
+fn encode_b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in bytes.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+/// `visibility` の結果（成功の `result` か、エラーの `kind`）。
+fn visibility_of(h: &mut Host, id: &mut u64, id_attr: &str) -> serde_json::Value {
+    *id += 1;
+    h.send(&format!(
+        r##"{{"v":1,"id":{id},"method":"visibility","params":{{"selector":"#{id_attr}"}}}}"##
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    r.get("result")
+        .cloned()
+        .unwrap_or_else(|| r["error"]["kind"].clone())
+}
+
+/// `load_frozen` で `http://127.0.0.1:{port}/p#x` に [`FROZEN_BODY`] の写しを描く。
+fn load_frozen(h: &mut Host, id: &mut u64, port: u16) {
+    load_frozen_at(h, id, &format!("http://127.0.0.1:{port}/p#x"));
+}
+
+/// `load_frozen` で `url` に [`FROZEN_BODY`] の写しを描く。
+fn load_frozen_at(h: &mut Host, id: &mut u64, url: &str) {
+    *id += 1;
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"load_frozen","params":{{"url":"{url}","html":"{}"}}}}"#,
+        encode_b64(FROZEN_BODY.as_bytes())
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(r["result"]["doc_seq"].as_u64().is_some(), "{r}");
+}
+
+/// `params` を付けた要求の応答。
+fn request_with(
+    h: &mut Host,
+    id: &mut u64,
+    method: &str,
+    params: &serde_json::Value,
+) -> serde_json::Value {
+    *id += 1;
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"{method}","params":{params}}}"#
+    ));
+    serde_json::from_str(&h.recv()).unwrap()
+}
+
+/// TASK-135・`CDP-8`・S-1・S-2（設計 `cdp-screenshot-frozen-render.md`）: 同じ fixture を `load` で描いた対照では
+/// 6 つの印がすべて現れ、`load_frozen` で描くと 1 つも無い（CSP の `sandbox` が効く。Servo の版上げで効かなくなれば落ちる。
+/// T-11）。写しは要素を選んだ撮影（無い要素は not_found）と全体の撮影で確かめる。`load_frozen` の主フレームの文書はホストが
+/// 取りに行かず（ループバックに `/p` が届かない。差し替えが外れたら落ちる）、画像はホストが自分で取得する。
+/// `<meta charset>` が別の文字コードでも UTF-8 で読ませる（T-12）。撮った後はページを閉じる（以後は not_loaded）。
+#[test]
+fn s1_s2_load_frozen_stops_every_script_form() {
+    let (listener, port) = bind_loopback();
+    let (paths, stop) = serve_recording(listener);
+
+    // 対照: 印は後から現れうる（timer 等）ため、現れるまで待つ（現れることの確認だけを待つ）。
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    load_page(&mut h, &mut id, &format!("http://127.0.0.1:{port}/control"));
+    for mark in FROZEN_MARKS {
+        let start = Instant::now();
+        while visibility_of(&mut h, &mut id, mark) != serde_json::json!({"visible": true}) {
+            assert!(start.elapsed() < Duration::from_secs(10), "control: {mark}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    finish_host(h, id + 1);
+    let control_requests = paths.lock().unwrap().len();
+
+    // 写し: 新しいホストで、fragment 付きの URL に同じ fixture を描く。写しに答えるのは直後の撮影だけのため、
+    // 確かめるたびに描き直す（`load_frozen_page_answers_only_the_next_screenshot`）。
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    // 印も `noscript` の中身（設計「実機の確認の結果」。テキストのまま）も要素にならない。
+    let absent: Vec<String> = FROZEN_MARKS
+        .iter()
+        .chain(&["ns"])
+        .map(|m| format!("#{m}"))
+        .collect();
+    load_frozen(&mut h, &mut id, port);
+    let r = request_with(
+        &mut h,
+        &mut id,
+        "screenshot",
+        &serde_json::json!({"selector": absent.join(", ")}),
+    );
+    assert_eq!(r["error"]["kind"], "not_found", "frozen: {r}");
+    // `Content-Type` の charset が `<meta charset>` より先に採られ、UTF-8 のまま読まれる（T-12）。
+    load_frozen(&mut h, &mut id, port);
+    let r = request_with(
+        &mut h,
+        &mut id,
+        "screenshot",
+        &serde_json::json!({"selector": "#字"}),
+    );
+    assert!(r["result"]["data_base64"].is_string(), "{r}");
+    load_frozen(&mut h, &mut id, port);
+    let img = shoot(&mut h, &mut id);
+    assert!(
+        is_green(img.get_pixel(50, 50).0),
+        "{:?}",
+        img.get_pixel(50, 50)
+    );
+    assert_eq!(
+        visibility_of(&mut h, &mut id, "static"),
+        serde_json::json!("not_loaded")
+    );
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+
+    let frozen = paths.lock().unwrap().split_off(control_requests);
+    assert!(!frozen.iter().any(|p| p.starts_with("/p")), "{frozen:?}");
+    assert!(frozen.iter().any(|p| p == "/missing.png"), "{frozen:?}");
+}
+
+/// TASK-135・`CDP-8`（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）: `load_frozen` のページに答えるのは
+/// 直後の撮影だけ。要求の検証で断った撮影（空のセレクタ・`full_page` とセレクタの併用）・撮る前に断った撮影
+/// （不正なセレクタ）・撮影以外の要求（`visibility`。写しに答えず not_loaded）のどれでもページを閉じ、次の撮影は not_loaded。
+#[test]
+fn load_frozen_page_answers_only_the_next_screenshot() {
+    let (listener, port) = bind_loopback();
+    let (_paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    for (method, params, kind) in [
+        (
+            "screenshot",
+            serde_json::json!({"selector": ""}),
+            "invalid_params",
+        ),
+        (
+            "screenshot",
+            serde_json::json!({"full_page": true, "selector": "#static"}),
+            "invalid_params",
+        ),
+        (
+            "screenshot",
+            serde_json::json!({"selector": "#a\n"}),
+            "invalid_params",
+        ),
+        (
+            "visibility",
+            serde_json::json!({"selector": "#static"}),
+            "not_loaded",
+        ),
+    ] {
+        load_frozen(&mut h, &mut id, port);
+        let r = request_with(&mut h, &mut id, method, &params);
+        assert_eq!(r["error"]["kind"], kind, "{method} {params}: {r}");
+        let r = request_with(&mut h, &mut id, "screenshot", &serde_json::json!({}));
+        assert_eq!(
+            r["error"]["kind"], "not_loaded",
+            "after {method} {params}: {r}"
+        );
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+}
+
+/// TASK-135・`CDP-8`: `load_frozen` の写しは同じ Engine の後の `load` に残らない。写しを描いた URL を続けて
+/// `load` すると、ホストが本物の文書を取りに行き（ループバックに届く）、スクリプトが動く（印が現れる）。Servo 0.8.0 では
+/// 差し替えの応答は HTTP キャッシュに入らない（格納は `http_network_or_cache_fetch` だけで、差し替えはその手前の
+/// `main_fetch` で終わる）。版上げで写しがキャッシュから返るようになれば、要求が届かず印も現れないため落ちる。
+#[test]
+fn load_after_load_frozen_fetches_the_real_document() {
+    let (listener, port) = bind_loopback();
+    let (paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/control");
+    load_frozen_at(&mut h, &mut id, &url);
+    let img = shoot(&mut h, &mut id);
+    assert!(is_green(img.get_pixel(50, 50).0));
+    assert!(!paths.lock().unwrap().iter().any(|p| p == "/control"));
+    load_page(&mut h, &mut id, &url);
+    assert!(paths.lock().unwrap().iter().any(|p| p == "/control"));
+    let start = Instant::now();
+    while visibility_of(&mut h, &mut id, "ran_inline") != serde_json::json!({"visible": true}) {
+        assert!(start.elapsed() < Duration::from_secs(10), "ran_inline");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
 }
