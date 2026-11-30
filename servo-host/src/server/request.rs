@@ -57,9 +57,11 @@ pub(crate) struct ActExpect {
 /// `act` の操作。入力文字・キーはログ・エラー・応答に出さない（設計 §14.4）。
 pub(crate) enum Action {
     Click,
-    /// `sensitive` はホストでは使わない（第 1 層の伏せる対象は `dom_snapshot` が決める。本体が世代の間覚える）。
+    /// `sensitive` なら、ホストは対象の要素を入力の前に覚え、以後の `dom_snapshot` の `sensitive` で番号を返す
+    /// （`AISNAP-17`・#1631。`crate::sensitive`）。値は覚えない。
     Fill {
         text: String,
+        sensitive: bool,
     },
     Select {
         values: Vec<String>,
@@ -297,11 +299,14 @@ fn parse_act(p: &Map<String, Value>) -> Option<ActParams> {
     let action = match a.get("kind")?.as_str()? {
         "click" if has_only_keys(a, &["kind"]) => Action::Click,
         "fill" if has_only_keys(a, &["kind", "text", "sensitive"]) => {
-            if !matches!(a.get("sensitive"), None | Some(Value::Bool(_))) {
-                return None;
-            }
+            let sensitive = match a.get("sensitive") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return None,
+            };
             Action::Fill {
                 text: bytes_in(a.get("text"), 0, MAX_FILL_TEXT_BYTES)?.to_owned(),
+                sensitive,
             }
         }
         "select" if has_only_keys(a, &["kind", "values"]) => {

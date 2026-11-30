@@ -106,6 +106,30 @@ pub struct DomSnapshotResult {
     iframes: u64,
     shadow_roots: u64,
     redacted: u64,
+    sensitive: Option<SensitiveNodes>,
+}
+
+/// `dom_snapshot` の `sensitive`（§14.3・`AISNAP-17`・#1631）。`sensitive` の `fill` をした要素の番号をホストが返す。
+///
+/// 番号との対応はページの JS の中の直列化の結果（自己申告）で決まるため、伏せる欄を広げる側にだけ使う。
+/// `nodes` の数が `remembered` に届かない（要素が消えた・遷移した・ホストの上限を超えた・`fill` が失敗した）ときは、
+/// 要素ごとに絞らず全部伏せる前提で扱う。`remembered` が 0 のときも絞る根拠にしない（本体の印とホストの記憶がずれうる）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SensitiveNodes {
+    remembered: u64,
+    nodes: Vec<u64>,
+}
+
+impl SensitiveNodes {
+    /// ホストが覚えるよう求められた別々の要素の数（`load` の後から数える）。
+    pub fn remembered(&self) -> u64 {
+        self.remembered
+    }
+    /// この取得で見つかった、覚えた要素の番号（狭義の昇順・`element_count` 未満・数は `remembered` 以下に検証済み）。
+    pub fn nodes(&self) -> &[u64] {
+        &self.nodes
+    }
 }
 
 impl fmt::Debug for DomSnapshotResult {
@@ -153,6 +177,10 @@ impl DomSnapshotResult {
     /// 値を伏せた要素の数（キーが無ければ 0）。
     pub fn redacted(&self) -> u64 {
         self.redacted
+    }
+    /// `sensitive` の `fill` をした要素の番号。キーが無い（古いホスト）ときは `None`（要素ごとに絞らない）。
+    pub fn sensitive(&self) -> Option<&SensitiveNodes> {
+        self.sensitive.as_ref()
     }
 }
 
@@ -522,16 +550,45 @@ pub(super) fn parse_dom_snapshot(
     } else {
         0
     };
+    let element_count = count_field(obj, "element_count")?;
+    let sensitive = match obj.get("sensitive") {
+        None => None,
+        Some(v) => Some(parse_sensitive(v, element_count)?),
+    };
     Ok(DomSnapshotResult {
         page,
         url: url.to_owned(),
         html: html.to_owned(),
-        element_count: count_field(obj, "element_count")?,
+        element_count,
         snapshot: snapshot.to_owned(),
         iframes: count_field(excluded, "iframes")?,
         shadow_roots: count_field(excluded, "shadow_roots")?,
         redacted,
+        sensitive,
     })
+}
+
+/// `sensitive` を検証する。番号は狭義の昇順で `element_count` 未満、数は `remembered` 以下に限る（外れたら応答ごと拒否）。
+fn parse_sensitive(v: &Value, element_count: u64) -> Result<SensitiveNodes, ProtocolError> {
+    let obj = v.as_object().ok_or(bad("invalid sensitive"))?;
+    let remembered = count_field(obj, "remembered")?;
+    let arr = obj
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or(bad("invalid sensitive"))?;
+    let len = arr.len() as u64;
+    if len > remembered || len > element_count {
+        return Err(bad("invalid sensitive"));
+    }
+    let mut nodes = Vec::with_capacity(arr.len());
+    for n in arr {
+        let n = n.as_u64().ok_or(bad("invalid sensitive"))?;
+        if n >= element_count || nodes.last().is_some_and(|&prev| n <= prev) {
+            return Err(bad("invalid sensitive"));
+        }
+        nodes.push(n);
+    }
+    Ok(SensitiveNodes { remembered, nodes })
 }
 
 pub(super) fn parse_act(obj: &Map<String, Value>) -> Result<ActResult, ProtocolError> {
@@ -654,6 +711,48 @@ mod tests {
             let mut b = base.clone();
             b[k] = v;
             assert!(parse(&b).is_err(), "{k}");
+        }
+    }
+    /// AISNAP-17・#1631: `sensitive` は無ければ `None`（古いホスト）。番号は昇順・`element_count` 未満・数は `remembered` 以下。
+    #[test]
+    fn aisnap17_dom_snapshot_sensitive_validation() {
+        let base = json!({
+            "page": {"session": "s", "doc_seq": 1},
+            "url": "https://example.com/",
+            "html": "<html data-fandhe-n=\"0\"></html>",
+            "element_count": 4,
+            "snapshot": "s1",
+            "excluded": {"iframes": 0, "shadow_roots": 0}
+        });
+        let parse = |v: &Value| parse_dom_snapshot(v.as_object().unwrap());
+        assert_eq!(parse(&base).unwrap().sensitive(), None);
+        let with = |s: Value| {
+            let mut b = base.clone();
+            b["sensitive"] = s;
+            parse(&b)
+        };
+        let r = with(json!({"remembered": 2, "nodes": [1, 3]})).unwrap();
+        let s = r.sensitive().unwrap();
+        assert_eq!((s.remembered(), s.nodes()), (2, &[1, 3][..]));
+        // 覚えた要素が見つからない取得も受け取る（数の比べは使う側が行う）。
+        let r = with(json!({"remembered": 2, "nodes": [3]})).unwrap();
+        assert_eq!(r.sensitive().unwrap().nodes(), &[3]);
+        let r = with(json!({"remembered": 0, "nodes": []})).unwrap();
+        assert_eq!(r.sensitive().unwrap().nodes(), &[] as &[u64]);
+        for bad_v in [
+            json!(null),
+            json!([1]),
+            json!({"nodes": []}),
+            json!({"remembered": 1}),
+            json!({"remembered": -1, "nodes": []}),
+            json!({"remembered": 1, "nodes": [4]}),
+            json!({"remembered": 2, "nodes": [2, 2]}),
+            json!({"remembered": 2, "nodes": [3, 1]}),
+            json!({"remembered": 1, "nodes": [0, 1]}),
+            json!({"remembered": 1, "nodes": ["0"]}),
+            json!({"remembered": 1, "nodes": [-1]}),
+        ] {
+            assert!(with(bad_v.clone()).is_err(), "{bad_v}");
         }
     }
 }

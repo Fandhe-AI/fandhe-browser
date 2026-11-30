@@ -37,6 +37,7 @@ mod page;
 #[cfg(unix)]
 mod relay;
 mod screenshot;
+mod sensitive;
 mod server;
 
 use std::process::ExitCode;

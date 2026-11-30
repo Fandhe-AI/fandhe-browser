@@ -26,7 +26,7 @@ pub use interactive::{
     ActExpect, ActParams, ActResult, Action, DomSnapshotResult, MAX_DOM_SNAPSHOT_HTML_BYTES,
     MAX_EXPECT_ATTR_BYTES, MAX_EXPECT_TAG_BYTES, MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_NODE,
     MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SESSION_BYTES, MAX_WAIT_TIMEOUT_MS, PageInfo,
-    WaitCondition, WaitParams, WaitResult,
+    SensitiveNodes, WaitCondition, WaitParams, WaitResult,
 };
 
 /// 本クライアントが話すプロトコル版（`v`）。

@@ -3181,6 +3181,145 @@ fn interactive_act_operates_elements_and_rejects_unsafe_targets() {
     );
 }
 
+/// `sensitive` の要素の記憶を試すページ（`AISNAP-17`・#1631）。`add` は本文の先頭に要素を足して番号をずらし、
+/// `rm` は `pw` を消す。`pw` は伏せる対象（第 1 層）でない欄で、`sensitive` の印だけで覚える。
+const SENSITIVE_PAGE: &str = concat!(
+    "<!doctype html><html><head><title>s</title><style>body{margin:0}button,input{display:block;width:200px;height:30px}</style></head><body>",
+    "<button id=add onclick=\"document.body.prepend(document.createElement('p'))\">A</button>",
+    "<button id=rm onclick=\"document.getElementById('pw').remove()\">R</button>",
+    "<input id=q name=q>",
+    "<input id=pw name=pw>",
+    "<input id=dis name=dis disabled>",
+    "</body></html>"
+);
+
+/// AISNAP-17・#1631: `sensitive` の `fill` をした要素を覚え、`dom_snapshot` の `sensitive` でその取得の番号を返す
+/// （番号が振り直されても同じ要素）。`sensitive` でない `fill` は覚えない。要素が消えると番号の数が `remembered` より
+/// 少なくなり、`load` で忘れる。失敗した `sensitive` の `fill` は、要素を覚えたうえで数をもう 1 つ足す。
+#[test]
+fn interactive_dom_snapshot_reports_sensitive_elements() {
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "/s".to_owned(),
+        ("text/html", SENSITIVE_PAGE.as_bytes().to_vec()),
+    );
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let url = format!("http://127.0.0.1:{port}/s");
+    let (mut h, mut id, mut snap) = interactive_page(&url, proxy);
+    assert_eq!(
+        snap["sensitive"],
+        serde_json::json!({"remembered": 0, "nodes": []})
+    );
+    let ok = |r: &serde_json::Value| assert!(r["result"]["page"].is_object(), "{r}");
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "pw"),
+        r#"{"tag":"input","id":"pw"}"#,
+        r#"{"kind":"fill","text":"s3cret","sensitive":true}"#,
+    );
+    ok(&r);
+    id += 1;
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "q"),
+        r#"{"tag":"input","id":"q"}"#,
+        r#"{"kind":"fill","text":"x","sensitive":false}"#,
+    );
+    ok(&r);
+    id += 1;
+    snap = request(&mut h, id, "dom_snapshot")["result"].clone();
+    id += 1;
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let before = node_of(&html, "pw");
+    assert_eq!(
+        snap["sensitive"],
+        serde_json::json!({"remembered": 1, "nodes": [before]})
+    );
+
+    // 前に要素が足されて番号がずれても、同じ要素の番号を返す。
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "add"),
+        r#"{"tag":"button","id":"add"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    ok(&r);
+    id += 1;
+    snap = request(&mut h, id, "dom_snapshot")["result"].clone();
+    id += 1;
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let after = node_of(&html, "pw");
+    assert_eq!(after, before + 1, "{html}");
+    assert_eq!(
+        snap["sensitive"],
+        serde_json::json!({"remembered": 1, "nodes": [after]})
+    );
+
+    // 覚えた要素が消えた取得では、番号の数が remembered より少ない。
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        node_of(&html, "rm"),
+        r#"{"tag":"button","id":"rm"}"#,
+        r#"{"kind":"click"}"#,
+    );
+    ok(&r);
+    id += 1;
+    snap = request(&mut h, id, "dom_snapshot")["result"].clone();
+    id += 1;
+    assert!(
+        !snap["html"].as_str().unwrap().contains("id=\"pw\""),
+        "{snap}"
+    );
+    assert_eq!(
+        snap["sensitive"],
+        serde_json::json!({"remembered": 1, "nodes": []})
+    );
+
+    // load で忘れる。
+    h.send(&load_req(id, &url, 20_000));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(r["result"].is_object(), "{r}");
+    id += 1;
+    snap = request(&mut h, id, "dom_snapshot")["result"].clone();
+    id += 1;
+    assert_eq!(
+        snap["sensitive"],
+        serde_json::json!({"remembered": 0, "nodes": []})
+    );
+
+    // 失敗した fill（disabled で not_actionable）も要素を覚え、こぼれうる分の数を足す。
+    let html = snap["html"].as_str().unwrap().to_owned();
+    let dis = node_of(&html, "dis");
+    let r = act_req(
+        &mut h,
+        id,
+        &snap,
+        dis,
+        r#"{"tag":"input","id":"dis"}"#,
+        r#"{"kind":"fill","text":"s3cret","sensitive":true}"#,
+    );
+    assert_eq!(r["error"]["kind"], "not_actionable", "{r}");
+    id += 1;
+    snap = request(&mut h, id, "dom_snapshot")["result"].clone();
+    id += 1;
+    assert_eq!(
+        snap["sensitive"],
+        serde_json::json!({"remembered": 2, "nodes": [dis]})
+    );
+    finish_host(h, id);
+}
+
 /// `RENDER-10`・TASK-126: 操作モードで Cookie（永続の `max-age`）を作って操作しても、ホストの終了後にその値を含むファイルが
 /// ホームや一時ディレクトリに残らない（`temporary_storage`。操作モードでは永続 Cookie を使わない。
 /// `rendering-layer.md` の判断 5）。HOME・TMPDIR・XDG の各ディレクトリを空の場所へ向けて確かめる。
