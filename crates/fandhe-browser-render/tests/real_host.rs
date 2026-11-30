@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use fandhe_browser_core::EgressIsolationMode;
 use fandhe_browser_core::render::{
-    ElementRef, ImageFormat, PageRef, RenderError, Renderer, ScreenshotOptions,
+    ElementRef, FrozenCapture, ImageFormat, PageRef, RenderError, Renderer, ScreenshotOptions,
 };
 use fandhe_browser_render::host_process::{
     EgressIsolationStatus, EgressIsolationUnavailable, HOST_BINARY_ENV, HostProcess,
@@ -656,6 +656,42 @@ fn render3_real_host_roundtrip() {
         .capture_screenshot(&ScreenshotOptions::new())
         .expect_err("after failed load");
     assert_eq!(variant(&e), "PageNotLoaded");
+}
+
+/// 写しの撮影用の静的ページ（TASK-135）。SVG（`viewBox` の大文字・`xmlns:xlink`・`xlink:href` の修飾名）・`noscript`・
+/// `template`・`script` を含む。スクリプトが走れば背景が緑になる。
+const FROZEN_BODY: &str = "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>frozen</title>\
+<style>body{margin:0}</style></head><body>\
+<div id=\"top\" style=\"height:400px;background:#f00\"></div>\
+<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 10 10\" width=\"10\" height=\"10\">\
+<defs><rect id=\"r\" width=\"10\" height=\"10\"/></defs><use xlink:href=\"#r\" fill=\"#00f\"/></svg>\
+<noscript><p>no script</p></noscript><template><p>tpl</p></template>\
+<script>document.getElementById('top').style.background='#0f0'</script>\
+</body></html>";
+
+/// `CDP-8`・TASK-135（#1625）: core の木 A（`frozen::check_copy`）が、実 Servo の `inspect_dom` が写しから作る DOM と
+/// 同じ形になり、比較を通って撮れる。木 A の形（属性の修飾名・名前空間・`noscript` の中身）がホストとずれると、どの撮影も
+/// `NotCapturable` になり CI では気づけないため、ここで固める。画素は写しのまま（スクリプトが走っていない赤）で、
+/// 主フレームの文書の要求はサーバーへ届かない（差し替え）。
+#[test]
+fn cdp8_real_host_frozen_capture_matches_tree_a() {
+    let srv = Server::start(false);
+    let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
+    let r: &dyn Renderer = &concrete;
+    let capture = FrozenCapture::new(srv.url("/frozen"), FROZEN_BODY, false);
+    let mut checked = 0;
+    let shot = r
+        .capture_frozen_screenshot(&capture, &mut |dom| {
+            checked += 1;
+            fandhe_browser_core::frozen::check_copy(FROZEN_BODY, dom)
+        })
+        .expect("frozen capture");
+    assert_eq!(checked, 1);
+    assert_eq!(shot.format, ImageFormat::Png);
+    assert_eq!((shot.width, shot.height), (1280, 800));
+    let top = png_pixel(&shot.data, 640, 100);
+    assert!(top[0] > 200 && top[1] < 60 && top[2] < 60, "top {top:?}");
+    assert_eq!(srv.accepted(), 0);
 }
 
 /// RENDER-4: 応答しないサーバーへの load は Timeout で失敗し、同じホストで回復できる。
