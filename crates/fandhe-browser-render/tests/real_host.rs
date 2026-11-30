@@ -744,6 +744,7 @@ fn render3_real_host_process_layer() {
         caps,
         [
             "bounding_box",
+            "inspect_dom",
             "load",
             "load_frozen",
             "screenshot",
