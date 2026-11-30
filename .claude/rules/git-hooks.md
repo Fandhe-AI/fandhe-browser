@@ -32,7 +32,7 @@ description: >
 
 | 検査 | 担う CI ジョブ |
 | ---- | -------------- |
-| clippy・`cargo test`（全 feature） | `rust-test-{ubuntu,macos,windows}` |
+| clippy・`cargo test`（全 feature） | `rust-test-{ubuntu,macos,windows}`・`rust-test-ubuntu-engines` |
 | feature 構成別の clippy・test・build | `rust-features-ubuntu{,-engines,-boa}`・`rust-features-macos`・`rust-features-windows-{default,engines,boa}` |
 | `cargo fmt --all --check`（workspace 全体）・`cargo deny` | `rust-lint` |
 | markdownlint・yamllint・editorconfig-checker・commitlint | `lint-docs` |

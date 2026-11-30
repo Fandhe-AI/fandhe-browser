@@ -7,7 +7,7 @@
 #   check-compat-regression  対象サイト群の動作率回帰チェック（COMPAT-1・COMPAT-4。要 jq）
 #   bench-record             competitor_lightpanda ベンチを実行し結果を時系列で記録（要 jq）
 #   check-bench-record       record.sh の自己テスト（要 jq）
-#   check-ci-changes         CI の docs-only 判定スクリプトの自己テスト
+#   check-ci-changes         CI の docs-only 判定・cache prune・test の振り分けスクリプトの自己テスト
 #   check-binary-size        既定 feature のリリースバイナリサイズ検査（RENDER-2。要 jq）
 #   check-static-link        musl 配布バイナリ（既定・軽量）の動的リンクなし検査（PLUG-1・CTR-4・TASK-93.3。Linux のみ）
 #   check-dynamic-link-windows Windows 配布バイナリ（既定・軽量）のロード時依存 DLL を許可リストと照合（PLUG-1・TASK-93.5・#365。Windows のみ。既定は記録のみ・#363）
@@ -139,6 +139,7 @@ case "${name}" in
     bash scripts/ci-changes.sh --self-test
     require_cmd jq "required by ${name}"
     bash scripts/ci-prune-target.sh --self-test
+    bash scripts/ci-test-shard.sh --self-test
     ;;
   check-binary-size)
     # `make ci` には含めない（cargo build --release のコストが大きいため）。CI では ci.yml の
