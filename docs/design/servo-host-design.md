@@ -284,7 +284,7 @@ v1 はホストが自分で fetch する（URL のみ送る）。Cookie・セッ
 | 代替 2 | PR では `cargo check` のみ | 速いが、リンク・実行時の誤りを PR で検出できない |
 
 - 推奨案の内容: fmt、dev プロファイルでの clippy（`-D warnings`）と test、分離検証 C〜E、ホスト単体の契約テスト。release ビルド + サイズ検査は main と release 前のみ。
-- `windows-servo-prereqs` は、`servo-host-windows` が前提検証を内包するまで残す。
+- `windows-servo-prereqs` は、`servo-host-windows` が前提検証を内包するまで残す。内包した後、同じ 5 つのステップを持ち、PR では両方 skipped・main への push と `workflow_dispatch` では両方走るため廃止した（オーナー判断 2026-11-30。[ci](../../.claude/rules/ci.md)「ジョブ構成と required checks」）。
 - ジョブ追加時は ruleset の required checks 同時更新、SHA 固定 action、最小 `permissions`、`timeout-minutes` を実装 PR のチェックリストとする（[ci](../../.claude/rules/ci.md)・[github-actions](../../.claude/rules/github-actions.md)）。ruleset の更新は本設計・実装 Agent が行わず、要対応事項として報告する。
 
 ### 6.3 cache・所要時間
@@ -298,7 +298,7 @@ v1 はホストが自分で fetch する（URL のみ送る）。Cookie・セッ
 | 項目 | 方法 | 成功基準 | 失敗時 |
 | ---- | ---- | -------- | ------ |
 | macOS ビルド | `servo-host-macos`（main）・dispatch | `--locked` ビルドと `--selftest` が通る | 原因を報告し、対象外とするかをオーナーが判断 |
-| Windows ビルド | `servo-host-windows`（#229 条件 5）。前提は `windows-servo-prereqs` の範囲 | 同上 | 報告し、一級対応方針との整合を判断 |
+| Windows ビルド | `servo-host-windows`（#229 条件 5）。前提は旧 `windows-servo-prereqs` の範囲（同ジョブが内包。2026-11-30 に旧ジョブは廃止） | 同上 | 報告し、一級対応方針との整合を判断 |
 | 実ページのスクリーンショット | `harness/render-screenshot/` の runbook を流用し代表サイトで PNG 取得 | `paint()` で PNG 取得に成功（#50 の知見）。画質比較は `RENDER-5` の別タスク | 切り分けは `TASK-36` の知見を引き継ぐ |
 | musl 静的 / scratch 配布 | musl ターゲットでビルドし `ldd` / `check-static-link.sh` 相当で確認 | 動的リンク 0 | glibc 系ベースの別コンテナイメージを代替案とする。2026-10-29 に実測（§7.1）。静的強制は起動直後に SIGSEGV で不成立のため、glibc（Debian slim）系の別イメージを採用（#1001） |
 | FreeType の同梱 / system 判別 | `nm` / `ldd` / ビルドログでシンボル出所を確認 | 配布物で出所が一意 | `NOTICE` を配布形態別にする。2026-10-29 に実測（§7.1）。出所は一意で基準を満たしたため、配布形態別の分割は採らない（NOTICE は 1 本のまま注記で分ける。オーナー判断 2026-10-29・#1001） |

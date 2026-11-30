@@ -14,7 +14,7 @@
 //! 必須ヘッダー・ライブラリ・`cl.exe` の実体まで確認する。そのため既知の限界がある。Microsoft Store の App Execution Alias
 //! （`WindowsApps` 配下のスタブ）を実体と区別できず、Python・`uv` の版の下限も検査しない。
 //!
-//! 閾値の同期点: `.github/workflows/ci.yml` の `windows-servo-prereqs` ジョブと
+//! 閾値の同期点: `.github/workflows/ci.yml` の `servo-host-windows` ジョブ（前提検証のステップ）と
 //! `docs/setup/windows.md`。
 //!
 //! # スタブについて
