@@ -5,7 +5,8 @@
 # の rust-test-* / rust-features-* / harness-* が cache 保存直前に呼ぶ）。
 # 変更頻度の高い workspace 成果物を cache に入れると blob が肥大するため。
 # 実装は Fandhe-AI/actions の rust-base-ci.yml（@latest）の同名 prune ステップを、
-# ci.yml へインライン化する際にスクリプトとして切り出したもの（ロジックは同一）。
+# ci.yml へインライン化する際にスクリプトとして切り出したもの（Cargo 1.100 の build-dir の配置への
+# 追従で、deps/・.fingerprint/ の照合を外した。#1566）。
 # 削除対象は target/ 配下で、symlink・想定外の名前は fail-closed で中止する。
 # harness-* の binary-size が生成する release プロファイルも debug と同様に扱う
 # （元の rust-base-ci.yml は debug のみ。ci.yml 側の要件で release を追加）。
@@ -24,8 +25,8 @@
 # （jq の CRLF 出力自体は直接観測していない）。修正後に Windows の 3 ジョブで prune と save が
 # 通ることは workflow_dispatch で確認済み。
 # jq の出力を読む箇所はすべて `tr -d '\r'` で CR を落とし、CRLF でも LF でも同じ結果にする
-# （検証自体は緩めない）。併せて Windows の成果物名（`.exe`・`.pdb`・`.dll` 系、
-# `name_<hash>.pdb`）も削除対象の正規表現に含めた。`--self-test` は CRLF を出す jq と
+# （検証自体は緩めない）。併せて Windows の成果物名（`.exe`・`.pdb`・`.dll` 系）も
+# 削除対象の正規表現に含めた。`--self-test` は CRLF を出す jq と
 # Windows 風の成果物名を Linux 上で模擬して検証する（scripts/harness.sh 経由で make ci に含む）。
 set -euo pipefail
 
@@ -52,22 +53,15 @@ case "$*" in
     exit 0
     ;;
 esac
-echo '{"packages":[{"name":"fandhe-browser-ai","targets":[{"name":"fandhe_browser_ai","kind":["lib"]},{"name":"build-script-build","kind":["custom-build"]}]},{"name":"fandhe-browser-cli","targets":[{"name":"fandhe-browser","kind":["bin"]}]}]}'
+echo '{"packages":[{"name":"fandhe-browser-ai","targets":[{"name":"fandhe_browser_ai","kind":["lib"]},{"name":"api","kind":["test"]},{"name":"build-script-build","kind":["custom-build"]}]},{"name":"fandhe-browser-cli","targets":[{"name":"fandhe-browser","kind":["bin"]}]}]}'
 SHIM
   chmod +x "${tmp}/bin/jq" "${tmp}/bin/cargo"
   h="0123456789abcdef"
+  # Cargo 1.100 以降の build-dir の配置（build/<pkg>/<hash>/out。deps/・.fingerprint/ は作られない。#1566）。
+  # 依存 package `api` は、メンバーの target 名（tests/api.rs）と同名でも残ること
   for prof in debug release; do
     t="${tmp}/ws/target/${prof}"
-    mkdir -p "${t}/deps" "${t}/.fingerprint/fandhe-browser-ai-${h}" "${t}/.fingerprint/serde-${h}" "${t}/build/fandhe-browser-ai-${h}" \
-      "${t}/build/fandhe-browser-ai/${h}/out" "${t}/build/serde/${h}/out"
-    for f in "fandhe_browser_ai-${h}.pdb" "fandhe_browser_ai-${h}.d" "libfandhe_browser_ai-${h}.rlib" \
-      "libfandhe_browser_ai-${h}.rmeta" "fandhe_browser-${h}.exe" "fandhe_browser-${h}.pdb" "fandhe-browser-${h}.d" \
-      "fandhe_browser_ai-${h}.dll" "fandhe_browser_ai-${h}.dll.lib" "fandhe_browser_ai-${h}.dll.exp"; do
-      : > "${t}/deps/${f}"
-    done
-    for f in "serde-${h}.pdb" "libserde-${h}.rlib" "serde_json-${h}.d" "libserde-${h}.rmeta"; do
-      : > "${t}/deps/${f}"
-    done
+    mkdir -p "${t}/build/fandhe-browser-ai/${h}/out" "${t}/build/serde/${h}/out" "${t}/build/api/${h}/out"
     for f in fandhe-browser.exe fandhe_browser.pdb fandhe-browser.d libfandhe_browser_ai.rlib fandhe_browser_ai.dll \
       fandhe_browser_ai.dll.lib fandhe_browser_ai.dll.exp; do
       : > "${t}/${f}"
@@ -81,25 +75,19 @@ SHIM
   ng=0
   for prof in debug release; do
     t="${tmp}/ws/target/${prof}"
-    for f in "deps/fandhe_browser_ai-${h}.pdb" "deps/fandhe_browser-${h}.exe" "deps/fandhe_browser_ai-${h}.dll.lib" \
-      "deps/libfandhe_browser_ai-${h}.rlib" ".fingerprint/fandhe-browser-ai-${h}" "build/fandhe-browser-ai-${h}" "build/fandhe-browser-ai" \
-      fandhe-browser.exe fandhe_browser.pdb fandhe_browser_ai.dll fandhe_browser_ai.dll.exp libfandhe_browser_ai.rlib; do
+    for f in "build/fandhe-browser-ai" fandhe-browser.exe fandhe_browser.pdb fandhe_browser_ai.dll fandhe_browser_ai.dll.exp libfandhe_browser_ai.rlib; do
       if [ -e "${t}/${f}" ]; then echo "NG(self-test): workspace artifact kept: ${prof}/${f}" >&2; ng=1; fi
     done
-    for f in "deps/serde-${h}.pdb" "deps/libserde-${h}.rlib" "deps/serde_json-${h}.d" ".fingerprint/serde-${h}" \
-      "build/serde/${h}"; do
+    for f in "build/serde/${h}" "build/api/${h}"; do
       if [ ! -e "${t}/${f}" ]; then echo "NG(self-test): dependency artifact removed: ${prof}/${f}" >&2; ng=1; fi
     done
   done
   # --- workspace-root 指定（servo-host の別 workspace）---
   # 本体 workspace（cwd）の target は 1 ファイルも変えず、指定先のメンバー成果物だけを消す。
   hh="fedcba9876543210"
-  mkdir -p "${tmp}/ws/servo-host/target/debug/deps" "${tmp}/ws/servo-host/target/debug/.fingerprint/fandhe-browser-servo-host-${hh}"
+  mkdir -p "${tmp}/ws/servo-host/target/debug/build/fandhe-browser-servo-host/${hh}/out" \
+    "${tmp}/ws/servo-host/target/debug/build/servo/${hh}/out"
   : > "${tmp}/ws/servo-host/Cargo.toml"
-  for f in "fandhe_browser_servo_host-${hh}.d" "fandhe_browser_servo_host-${hh}" "fandhe-browser-servo-host-${hh}.d"; do
-    : > "${tmp}/ws/servo-host/target/debug/deps/${f}"
-  done
-  : > "${tmp}/ws/servo-host/target/debug/deps/libservo-${hh}.rlib"
   : > "${tmp}/ws/servo-host/target/debug/fandhe-browser-servo-host"
   main_before="$(cd "${tmp}/ws" && find target | LC_ALL=C sort)"
   (cd "${tmp}/ws" && PATH="${tmp}/bin:${PATH}" bash "${self}" --workspace-root servo-host > "${tmp}/out2.txt" 2>&1) || {
@@ -108,10 +96,10 @@ SHIM
     exit 1
   }
   sh="${tmp}/ws/servo-host/target/debug"
-  for f in "deps/fandhe_browser_servo_host-${hh}.d" "deps/fandhe_browser_servo_host-${hh}" ".fingerprint/fandhe-browser-servo-host-${hh}" fandhe-browser-servo-host; do
+  for f in "build/fandhe-browser-servo-host" fandhe-browser-servo-host; do
     if [ -e "${sh}/${f}" ]; then echo "NG(self-test): host artifact kept: ${f}" >&2; ng=1; fi
   done
-  if [ ! -e "${sh}/deps/libservo-${hh}.rlib" ]; then echo "NG(self-test): host dependency artifact removed" >&2; ng=1; fi
+  if [ ! -e "${sh}/build/servo/${hh}" ]; then echo "NG(self-test): host dependency artifact removed" >&2; ng=1; fi
   if [ "$(cd "${tmp}/ws" && find target | LC_ALL=C sort)" != "${main_before}" ]; then
     echo "NG(self-test): cwd workspace target changed by --workspace-root run" >&2; ng=1
   fi
@@ -186,13 +174,24 @@ fi
 
 # メンバー package 名 + 全 target 名（lib/bin/test/bench/example）。
 # --no-deps は依存解決・ネットワーク不要（workspace 内のみを見る）。
+meta="$(cargo metadata --no-deps --format-version 1 --manifest-path "${workspace}/Cargo.toml")"
 raw=()
 while IFS= read -r n; do
   [ -n "${n}" ] && raw+=("${n}")
-done < <(cargo metadata --no-deps --format-version 1 --manifest-path "${workspace}/Cargo.toml" \
+done < <(printf '%s' "${meta}" \
   | jq -r '.packages[] | .name, (.targets[] | select(.kind | index("custom-build") | not) | .name)' \
   | tr -d '\r' | sort -u)
 if [ "${#raw[@]}" -eq 0 ]; then
+  echo "::error::failed to read workspace members from cargo metadata"
+  exit 1
+fi
+# build/ の照合はメンバーの package 名だけに限る（target 名を混ぜると、同名の依存 package の
+# build/<pkg>/ まで消すため。#1566）。名前の検証は下の raw のループが担う（package 名は raw に含まれる）
+member_pkgs=()
+while IFS= read -r n; do
+  [ -n "${n}" ] && member_pkgs+=("${n}")
+done < <(printf '%s' "${meta}" | jq -r '.packages[].name' | tr -d '\r' | sort -u)
+if [ "${#member_pkgs[@]}" -eq 0 ]; then
   echo "::error::failed to read workspace members from cargo metadata"
   exit 1
 fi
@@ -203,27 +202,26 @@ fi
 # 許可文字は正規表現メタ文字を含まないため、後段で alt_pkgs / alt_names として
 # 無エスケープのまま正規表現へ埋め込んでも安全（#133 レビュー指摘対応）。
 pkgs=(); names=()
-for n in "${raw[@]}"; do
+for n in "${raw[@]}" "${member_pkgs[@]}"; do
   if [ "$(jq -n --arg n "${n}" '$n | test("^[\\p{L}\\p{N}_-]+$")' | tr -d '\r')" != "true" ]; then
     echo "::error::unexpected crate / target name detected; aborting prune"
     echo "name: ${n}"
     exit 1
   fi
-  pkgs+=("${n}")
   names+=("${n}" "${n//-/_}")
 done
-mapfile_pkgs=(); while IFS= read -r n; do mapfile_pkgs+=("${n}"); done < <(printf '%s\n' "${pkgs[@]}" | sort -u)
-pkgs=("${mapfile_pkgs[@]}")
+pkgs=("${member_pkgs[@]}")
 mapfile_names=(); while IFS= read -r n; do mapfile_names+=("${n}"); done < <(printf '%s\n' "${names[@]}" | sort -u)
 names=("${mapfile_names[@]}")
 
 alt_pkgs="$(IFS='|'; printf '%s' "${pkgs[*]}")"
 alt_names="$(IFS='|'; printf '%s' "${names[*]}")"
-# .fingerprint/ build/（package 名・ハイフンのまま）。Cargo 1.99 以前の build/<pkg>-<hash> と、
-# 1.100 以降の build/<pkg>/<hash>（package 名のディレクトリごと消す）の両方に一致させる
-re_unit="^(${alt_pkgs})(-[0-9a-f]{16})?$"
-# deps/（target 名・`_` 正規化）。Windows の `name_<hash>.pdb` に備え区切りは `-` と `_` の両方
-re_dep="^(lib)?(${alt_names})[-_][0-9a-f]{16}(\..+)?$"
+# build/<pkg>/（package 名・ハイフンのまま。ディレクトリごと消す）。Cargo 1.100 以降の build-dir は
+# 単位ごとの成果物（テストバイナリ・fingerprint・OUT_DIR）を build/<pkg>/<hash>/ に置き、
+# deps/・.fingerprint/ を作らない（3 OS の main の CI ログで、テストバイナリが
+# build/<pkg>/<hash>/out/ から実行され、prune の削除件数が 1.99 以前の 928 件から 13〜15 件に減った
+# ことを確認。#1566）。cache key が rustc の版を含むため、旧配置の target は復元されない
+re_unit="^(${alt_pkgs})$"
 # <profile> 直下の uplift バイナリ（lib prefix・拡張子込み。Windows の exe・pdb・dll 系を含む）
 re_top="^(lib)?(${alt_names})(\.(d|rlib|rmeta|so|a|dylib|exe|pdb|dll|dll\.lib|dll\.exp|lib|exp))?$"
 
@@ -264,9 +262,7 @@ prune_profile() {  # $1=profile dir（target/debug または target/<triple>/deb
   for d in examples incremental; do
     [ -e "${profile}/${d}" ] && safe_rm "${profile}/${d}" "${profile}"
   done
-  prune_entries "${profile}/.fingerprint" "${re_unit}" "${profile}"
   prune_entries "${profile}/build" "${re_unit}" "${profile}"
-  prune_entries "${profile}/deps" "${re_dep}" "${profile}"
   while IFS= read -r -d '' e; do
     b="${e##*/}"
     if [[ "${b}" =~ ${re_top} ]] || [[ "${b}" == *.d ]]; then safe_rm "${e}" "${profile}"; fi

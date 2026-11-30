@@ -1817,9 +1817,13 @@ jobs:
         run: cargo build --manifest-path servo-host/Cargo.toml --locked --target-dir $env:SERVO_HOST_TARGET_DIR
       - name: "[servo-host] ANGLE の DLL を配置（libEGL.dll・libGLESv2.dll）"
         run: |
-          # Windows は `no-wgl`（ANGLE）で動く。mozangle の build.rs が OUT_DIR に作る DLL は、
-          # 実行時に exe の隣か PATH に要る。exe（debug）とテストバイナリ（debug\deps）の隣へ置く。
-          # Cargo 1.100 以降の配置（build\mozangle\<hash>\out）で、DLL を持つ OUT_DIR が 1 件でない・DLL が欠けるときは fail する
+          # Windows は `no-wgl`（ANGLE）で動く。mozangle の build.rs が OUT_DIR（Cargo 1.100 以降は
+          # build\mozangle\<hash>\out）に作る DLL は、実行時に exe の隣か PATH に要る。--selftest で直接起動する
+          # exe（debug）の隣へ置く。cargo test のテストバイナリは build\<pkg>\<hash>\out にあり、debug\deps の
+          # 隣ではない（main の CI ログ。#1566）。テストが DLL を見つけるのは、mozangle が出す rustc-link-search
+          # （OUT_DIR）を cargo test が PATH に足すためと見ている（Cargo の文書の挙動。ログでは直接確かめていない）。
+          # debug\deps への配置は Cargo 1.99 以前の配置の名残で、要否を確かめていないため残す。
+          # DLL を持つ OUT_DIR が 1 件でない・DLL が欠けるときは fail する
           $build = Join-Path $env:SERVO_HOST_TARGET_DIR 'debug\build'
           $outs = @(Get-ChildItem -Path (Join-Path $build 'mozangle') -Directory -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName 'out' } |
