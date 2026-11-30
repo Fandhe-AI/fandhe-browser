@@ -16,9 +16,9 @@ use fandhe_browser_render::codec::{
     effective_limit, encode_request, parse_json, read_frame, read_response, response_frame_limit,
 };
 use fandhe_browser_render::protocol::{
-    BoundingBoxParams, HostErrorKind, ImageFormat, LoadParams, Method, MethodResult, ProtocolError,
-    Request, RequestId, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE, ScreenshotParams, ViewportParams,
-    VisibilityParams,
+    BoundingBoxParams, HostErrorKind, ImageFormat, LoadFrozenParams, LoadParams, Method,
+    MethodResult, ProtocolError, Request, RequestId, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE,
+    ScreenshotParams, ViewportParams, VisibilityParams,
 };
 use serde_json::Value;
 
@@ -464,7 +464,7 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .collect()
     };
     let id = RequestId::new(1).expect("id");
-    let cases: [(Request, &str); 6] = [
+    let cases: [(Request, &str); 9] = [
         (
             Request::Load(LoadParams::new("https://example.com/", Some(1000)).expect("p")),
             "LoadParams",
@@ -488,6 +488,19 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         (
             Request::SetViewport(ViewportParams::new(800, 600).expect("p")),
             "SetViewportParams",
+        ),
+        // 写しの撮影（TASK-135・`CDP-8`・#1625）。
+        (
+            Request::Screenshot(ScreenshotParams::frozen(3, false).expect("p")),
+            "ScreenshotParams",
+        ),
+        (
+            Request::Screenshot(ScreenshotParams::frozen(3, true).expect("p")),
+            "ScreenshotParams",
+        ),
+        (
+            Request::LoadFrozen(LoadFrozenParams::new("https://example.com/", "<p>").expect("p")),
+            "LoadFrozenParams",
         ),
     ];
     let forbidden = [
@@ -523,14 +536,14 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         assert!(forbidden.iter().all(|f| !keys.contains(*f)), "{def}");
     }
     for (def, keys) in emitted {
-        let mut want = props(def);
-        // `doc_seq`（load_frozen のページの撮影。TASK-135・`CDP-8`）はクライアントがまだ出さない（#1625 の PR 3 で足す）。
-        if def == "ScreenshotParams" {
-            want.remove("doc_seq");
-        }
-        assert_eq!(keys, want, "{def}");
+        assert_eq!(keys, props(def), "{def}");
     }
     assert!(Request::Shutdown.to_json(id).get("params").is_none());
+    // `InspectDomParams` は properties を持たず、追加のキーを許さない。
+    let inspect = &schema["$defs"]["InspectDomParams"];
+    assert!(inspect.get("properties").is_none());
+    assert_eq!(inspect["additionalProperties"], Value::Bool(false));
+    assert!(Request::InspectDom.to_json(id).get("params").is_none());
 }
 
 #[test]
@@ -755,4 +768,135 @@ fn render11_interactive_responses_match_fixtures() {
     // dom_snapshot の応答フレームの上限は 12 MiB（他は 1 MiB）。
     assert_eq!(response_frame_limit(Method::DomSnapshot), 12 * 1024 * 1024);
     assert_eq!(response_frame_limit(Method::Act), MAX_RESPONSE_FRAME_BYTES);
+}
+
+// ---- 写しの撮影（TASK-135・`CDP-8`・#1625。fixture は `frozen/`） ----
+
+fn frozen(name: &str) -> Value {
+    let p = dir().join("frozen").join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(p).expect("fixture")).expect("fixture json")
+}
+
+/// TASK-135: 型付きの要求が正常な要求の fixture と同じ JSON になり、不正な要求の fixture に当たる値は組めない。
+#[test]
+fn cdp8_frozen_requests_match_fixtures() {
+    use fandhe_browser_render::codec::{MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES, request_frame_limit};
+    let html = r#"<!doctype html><meta charset="utf-8"><title>t</title><p id="a">写し</p>"#;
+    let cases: Vec<(&str, Request)> = vec![
+        (
+            "request-load-frozen-ok",
+            Request::LoadFrozen(LoadFrozenParams::new("https://example.com/a", html).unwrap()),
+        ),
+        ("request-inspect-dom-ok", Request::InspectDom),
+        (
+            "request-screenshot-doc-seq",
+            Request::Screenshot(ScreenshotParams::frozen(3, false).unwrap()),
+        ),
+        (
+            "request-screenshot-doc-seq-full-page",
+            Request::Screenshot(ScreenshotParams::frozen(3, true).unwrap()),
+        ),
+    ];
+    for (name, req) in cases {
+        let env = frozen(name);
+        assert_eq!(env["expect"], "valid", "{name}");
+        let id = RequestId::new(env["message"]["id"].as_u64().unwrap()).unwrap();
+        assert_eq!(req.to_json(id), env["message"], "{name}");
+        let wire = encode_request(id, &req).unwrap();
+        assert!(wire.len() <= request_frame_limit(req.method()), "{name}");
+    }
+    // 不正な要求（html なし・未知のキー・inspect_dom の params・負の doc_seq）は API の形で組めない。範囲外の
+    // doc_seq も断る。
+    assert!(ScreenshotParams::frozen(u64::MAX, false).is_err());
+    assert!(LoadFrozenParams::new("file:///etc/passwd", html).is_err());
+    // `load_frozen` の要求フレームだけが 8 MiB の HTML の base64 を収める上限（hello の申告と同じ値）。
+    assert_eq!(MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES, 11_250_348);
+    assert_eq!(
+        request_frame_limit(Method::LoadFrozen),
+        MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES
+    );
+    assert_eq!(
+        request_frame_limit(Method::InspectDom),
+        MAX_REQUEST_FRAME_BYTES
+    );
+    assert_eq!(
+        request_frame_limit(Method::Screenshot),
+        MAX_REQUEST_FRAME_BYTES
+    );
+}
+
+/// TASK-135: `frozen/` の応答・hello の fixture をクライアントが期待どおりに読む。
+#[test]
+fn cdp8_frozen_responses_match_fixtures() {
+    let decode = |name: &str, method| {
+        let env = frozen(name);
+        decode_response(&serde_json::to_vec(&env["message"]).unwrap(), method)
+    };
+    match decode("response-load-frozen-ok", Method::LoadFrozen)
+        .unwrap()
+        .outcome
+    {
+        Ok(MethodResult::LoadFrozen(l)) => assert_eq!(l.doc_seq(), 3),
+        other => panic!("{other:?}"),
+    }
+    match decode("response-inspect-dom-ok", Method::InspectDom)
+        .unwrap()
+        .outcome
+    {
+        Ok(MethodResult::InspectDom(d)) => {
+            assert_eq!((d.doc_seq(), d.frames(), d.shadow_roots()), (3, 1, 0));
+            let got: Vec<_> = d
+                .elements()
+                .iter()
+                .map(|e| (e.ns.as_deref(), e.name.as_str(), e.attrs.len()))
+                .collect();
+            let html = Some("http://www.w3.org/1999/xhtml");
+            assert_eq!(
+                got,
+                vec![
+                    (html, "html", 0),
+                    (html, "p", 2),
+                    (Some("http://www.w3.org/2000/svg"), "svg", 0),
+                    (None, "x", 0),
+                ]
+            );
+            assert_eq!(
+                d.elements()[1].attrs[1],
+                ("data-x".to_owned(), "値".to_owned())
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(decode("response-inspect-dom-bad-attr", Method::InspectDom).is_err());
+    for (name, kind) in [
+        ("response-error-not-frozen", HostErrorKind::InvalidState),
+        ("response-error-screenshot-stale", HostErrorKind::Stale),
+    ] {
+        let r = decode(name, Method::Screenshot).unwrap();
+        assert_eq!(r.outcome.unwrap_err().kind(), kind, "{name}");
+    }
+    let h = decode_hello(&serde_json::to_vec(&frozen("hello-frozen-current")["message"]).unwrap())
+        .unwrap();
+    assert!(h.capabilities.iter().any(|c| c == "load_frozen"));
+    assert!(h.capabilities.iter().any(|c| c == "inspect_dom"));
+    assert_eq!(
+        (
+            h.limits.load_frozen_html_bytes,
+            h.limits.load_frozen_frame_bytes,
+            h.limits.inspect_dom_frame_bytes,
+            h.limits.inspect_dom_timeout_ms,
+        ),
+        (
+            Some(8_388_608),
+            Some(11_250_348),
+            Some(12_582_912),
+            Some(30_000)
+        )
+    );
+    // `inspect_dom` の応答フレームの上限は `dom_snapshot` と同じ 12 MiB。
+    assert_eq!(response_frame_limit(Method::InspectDom), 12 * 1024 * 1024);
+    // 申告の 0 は拒否（省略は `None`）。
+    let mut m = frozen("hello-frozen-current")["message"].clone();
+    m["data"]["limits"]["load_frozen_html_bytes"] = serde_json::json!(0);
+    assert!(decode_hello(&serde_json::to_vec(&m).unwrap()).is_err());
 }

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fandhe_browser_render::codec::{
-    MAX_REQUEST_FRAME_BYTES, MAX_SCREENSHOT_RESPONSE_FRAME_BYTES, parse_json, read_frame,
-    write_frame,
+    MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES, MAX_SCREENSHOT_RESPONSE_FRAME_BYTES, parse_json,
+    read_frame, write_frame,
 };
 use fandhe_browser_render::host_process::{
     EgressIsolationUnavailable, HOST_ARGS, HostProcessConfig, HostTimeouts, IsolationProbe,
@@ -229,6 +229,31 @@ pub fn fake_host() -> ! {
         }
         hello["data"]["limits"]["dom_snapshot_frame_bytes"] = json!(12_582_912);
     }
+    // `frozen*` は写しの撮影（`load_frozen`・`inspect_dom`）を載せるホストを装う（TASK-135・`CDP-8`・#1625）。
+    // `frozen-no-inspect` は `inspect_dom` を、`frozen-no-full-page` は全ページの撮影を載せない。
+    // `frozen-small-html` は `load_frozen` の HTML の上限を 16 バイトと申告する。
+    if !interactive
+        && scenario.starts_with("frozen")
+        && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
+    {
+        caps.push(json!("load_frozen"));
+        if scenario != "frozen-no-inspect" {
+            caps.push(json!("inspect_dom"));
+        }
+        if scenario == "frozen-no-full-page" {
+            caps.retain(|c| c != "screenshot.full_page");
+        }
+        let limits = &mut hello["data"]["limits"];
+        let html_max = if scenario == "frozen-small-html" {
+            16
+        } else {
+            8_388_608
+        };
+        limits["load_frozen_html_bytes"] = json!(html_max);
+        limits["load_frozen_frame_bytes"] = json!(11_250_348);
+        limits["inspect_dom_frame_bytes"] = json!(12_582_912);
+        limits["inspect_dom_timeout_ms"] = json!(30_000);
+    }
     let page_of =
         |loads: usize| json!({"session": "0123456789abcdef0123456789abcdef", "doc_seq": loads});
     write_frame(&mut stdout, &serde_json::to_vec(&hello).unwrap(), 1 << 20).expect("hello");
@@ -238,8 +263,11 @@ pub fn fake_host() -> ! {
     // 実ホストと同じく、ページがある間は違う大きさを断る。撮影の寸法は今の大きさ（RENDER-8・TASK-133）。
     let mut viewport = (1280u64, 800u64);
     let mut has_page = false;
+    // 写しのページの `doc_seq`（実ホストと同じく、撮影の後と、他の要求の処理の前に閉じる）。
+    let mut frozen: Option<u64> = None;
+    let mut next_doc_seq = 41u64;
     loop {
-        let Ok(bytes) = read_frame(&mut stdin, MAX_REQUEST_FRAME_BYTES) else {
+        let Ok(bytes) = read_frame(&mut stdin, MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES) else {
             // `int-linger` は標準入力が閉じても自発的には終わらない（停止がホスト本体へ伝わったことを、
             // EOF での自発終了と区別して確かめる。#1648）。
             if scenario == "int-linger" {
@@ -255,10 +283,19 @@ pub fn fake_host() -> ! {
         let params = &v["params"];
         let logged = match method.as_str() {
             "load" => format!("load {}", params["url"].as_str().unwrap_or("")),
-            "screenshot" => match params["selector"].as_str() {
-                Some(sel) => format!("screenshot selector={sel}"),
-                None => format!("screenshot full_page={}", params["full_page"]),
+            "screenshot" => match (params["selector"].as_str(), params["doc_seq"].as_u64()) {
+                (Some(sel), _) => format!("screenshot selector={sel}"),
+                (None, Some(seq)) => {
+                    format!("screenshot doc_seq={seq} full_page={}", params["full_page"])
+                }
+                (None, None) => format!("screenshot full_page={}", params["full_page"]),
             },
+            "load_frozen" => format!(
+                "load_frozen {} html={}",
+                params["url"].as_str().unwrap_or(""),
+                params["html"].as_str().unwrap_or("")
+            ),
+            "inspect_dom" => format!("inspect_dom params={}", v.get("params").is_some()),
             "set_viewport" => format!("set_viewport {}x{}", params["width"], params["height"]),
             "visibility" | "bounding_box" => {
                 format!("{method} {}", params["selector"].as_str().unwrap_or(""))
@@ -430,7 +467,63 @@ pub fn fake_host() -> ! {
             _ => {}
         }
         let _ = requests;
+        let frozen_seq = frozen.take_if(|_| {
+            !(method == "inspect_dom" || (method == "screenshot" && params["doc_seq"].is_u64()))
+        });
+        if frozen_seq.is_some() {
+            // 写しのページを閉じた（今のページは無い。本体は次の要求の前に読み直す）。
+            has_page = false;
+        }
         match method.as_str() {
+            "load_frozen" => {
+                has_page = false;
+                next_doc_seq += 1;
+                frozen = Some(next_doc_seq);
+                send(&mut stdout, id, json!({"doc_seq": next_doc_seq}));
+            }
+            "inspect_dom" => {
+                let Some(seq) = frozen else {
+                    send_error(&mut stdout, id, "invalid_state");
+                    continue;
+                };
+                let seq = if scenario == "frozen-seq-mismatch" {
+                    seq + 1
+                } else {
+                    seq
+                };
+                let html = Some("http://www.w3.org/1999/xhtml");
+                send(
+                    &mut stdout,
+                    id,
+                    json!({
+                        "doc_seq": seq,
+                        "elements": [
+                            {"ns": html, "name": "html", "attrs": []},
+                            {"ns": html, "name": "p", "attrs": [["id", "a"]]},
+                            {"ns": null, "name": "x-y", "attrs": []}
+                        ],
+                        "frames": 0,
+                        "shadow_roots": 1
+                    }),
+                );
+            }
+            "screenshot" if params["doc_seq"].is_u64() => {
+                let seq = frozen.take();
+                if scenario == "frozen-stale" || seq != params["doc_seq"].as_u64() {
+                    send_error(&mut stdout, id, "stale");
+                    continue;
+                }
+                let height = if params["full_page"] == json!(true) {
+                    2400
+                } else {
+                    viewport.1
+                };
+                send(
+                    &mut stdout,
+                    id,
+                    json!({"format": "png", "width": viewport.0, "height": height, "data_base64": "iVBORw0KGgo="}),
+                );
+            }
             "load" => {
                 has_page = true;
                 append(&root.join("loads"), "x");

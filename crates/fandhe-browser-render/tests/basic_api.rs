@@ -12,9 +12,9 @@ mod support;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use fandhe_browser_core::render::ImageFormat;
 use fandhe_browser_core::render::{ElementRef, PageRef, RenderError, Renderer, ScreenshotOptions};
+#[cfg(unix)]
+use fandhe_browser_core::render::{FrozenCapture, FrozenDom, ImageFormat, Screenshot};
 use fandhe_browser_render::host_process::HostTimeouts;
 use fandhe_browser_render::host_renderer::{HostRenderer, HostRendererConfig};
 use support::*;
@@ -44,6 +44,8 @@ pub fn variant(e: &RenderError) -> &'static str {
         RenderError::TooLarge => "TooLarge",
         RenderError::InvalidParams => "InvalidParams",
         RenderError::Unsupported => "Unsupported",
+        RenderError::InvalidState => "InvalidState",
+        RenderError::Stale => "Stale",
         _ => "Other",
     }
 }
@@ -447,6 +449,179 @@ fn t_api_recovery_after_failure() {
     );
 }
 
+/// 写しを撮り、`check` に渡った DOM を返す。`reject` なら `check` は断る（`InvalidState`）。
+#[cfg(unix)]
+fn frozen(
+    r: &dyn Renderer,
+    url: &str,
+    html: &str,
+    full_page: bool,
+    reject: bool,
+) -> (Result<Screenshot, RenderError>, Vec<FrozenDom>) {
+    let mut seen = Vec::new();
+    let mut check = |dom: &FrozenDom| {
+        seen.push(dom.clone());
+        if reject {
+            Err(RenderError::InvalidState)
+        } else {
+            Ok(())
+        }
+    };
+    let shot = r.capture_frozen_screenshot(&FrozenCapture::new(url, html, full_page), &mut check);
+    (shot, seen)
+}
+
+#[cfg(unix)]
+const FROZEN_HTML: &str = "<p id=\"a\">写し</p>";
+
+/// S-7・TASK-135・`CDP-8`・#1625: `load_frozen` → `inspect_dom` → 検査 → `screenshot { doc_seq }` の順で送り、
+/// `doc_seq` を受け渡す。`full_page` は真のときだけ送る。撮った後の通常の撮影はページを読み直す。
+#[cfg(unix)]
+fn t_frozen_capture_order() {
+    let root = Root::new("b-frozen", "frozen");
+    let concrete = renderer(&root, base_timeouts(), false);
+    let r: &dyn Renderer = &concrete;
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let (shot, seen) = frozen(r, URL_A, FROZEN_HTML, false, false);
+    let shot = shot.expect("frozen shot");
+    assert_eq!((shot.width, shot.height), (1280, 800));
+    assert_eq!(shot.data, PNG_SIG.to_vec());
+    let [dom] = seen.as_slice() else {
+        panic!("check must run once: {seen:?}")
+    };
+    let names: Vec<_> = dom
+        .elements
+        .iter()
+        .map(|e| {
+            (
+                e.namespace.as_deref(),
+                e.local_name.as_str(),
+                e.attrs.clone(),
+            )
+        })
+        .collect();
+    let html = Some("http://www.w3.org/1999/xhtml");
+    assert_eq!(
+        names,
+        vec![
+            (html, "html", vec![]),
+            (html, "p", vec![("id".to_owned(), "a".to_owned())]),
+            (None, "x-y", vec![]),
+        ]
+    );
+    assert_eq!((dom.frames, dom.shadow_roots), (0, 1));
+    let (shot, _) = frozen(r, URL_A, FROZEN_HTML, true, false);
+    assert_eq!((shot.expect("full").height), 2400);
+    r.capture_screenshot(&ScreenshotOptions::new())
+        .expect("plain shot after frozen");
+    let b64 = fandhe_browser_core::base64::encode(FROZEN_HTML.as_bytes()).expect("b64");
+    assert_eq!(
+        log(&root),
+        format!(
+            "load {URL_A}\nload_frozen {URL_A} html={b64}\ninspect_dom params=false\n\
+             screenshot doc_seq=42 full_page=null\nload_frozen {URL_A} html={b64}\n\
+             inspect_dom params=false\nscreenshot doc_seq=43 full_page=true\n\
+             load {URL_A}\nscreenshot full_page=false\n"
+        )
+    );
+    assert_eq!(count(&root.0, "spawns"), 1);
+}
+
+/// S-7: `load_frozen` と `inspect_dom` の両方（全ページなら `screenshot.full_page` も）を載せないホストには何も送らず
+/// `Unsupported`。送る前に断る入力（URL・HTML の上限）もホストへ届かない。
+#[cfg(unix)]
+fn t_frozen_refused_before_sending() {
+    for (scenario, full_page) in [
+        ("ok", false),
+        ("frozen-no-inspect", false),
+        ("frozen-no-full-page", true),
+    ] {
+        let root = Root::new("b-frozen-old", scenario);
+        let r = renderer(&root, base_timeouts(), false);
+        let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, full_page, false);
+        assert_eq!(
+            variant(&shot.expect_err("old host")),
+            "Unsupported",
+            "{scenario}"
+        );
+        assert!(seen.is_empty(), "{scenario}");
+        assert_eq!(log(&root), "", "{scenario}: nothing sent");
+    }
+    let root = Root::new("b-frozen-input", "frozen-small-html");
+    let r = renderer(&root, base_timeouts(), false);
+    let too_big = "a".repeat(8 * 1024 * 1024 + 1);
+    for (url, html, want) in [
+        ("file:///etc/passwd", FROZEN_HTML, "Internal"),
+        ("http://127.0.0.1/", FROZEN_HTML, "Internal"),
+        (URL_A, too_big.as_str(), "TooLarge"),
+        // ホストの申告（16 バイト）を超える。
+        (URL_A, "<p>seventeen b</p>", "Internal"),
+    ] {
+        let (shot, seen) = frozen(&r, url, html, false, false);
+        assert_eq!(variant(&shot.expect_err("refused")), want, "{url}");
+        assert!(seen.is_empty());
+    }
+    assert_eq!(log(&root), "", "nothing sent");
+    // 送る前に断ったときはホストのページを変えないため、読み込み済みの記録を保ち、読み直さない。
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let (shot, _) = frozen(&r, URL_A, "<p>seventeen b</p>", false, false);
+    assert_eq!(variant(&shot.expect_err("over declared")), "Internal");
+    r.capture_screenshot(&ScreenshotOptions::new())
+        .expect("plain");
+    assert_eq!(
+        log(&root),
+        format!("load {URL_A}\nscreenshot full_page=false\n")
+    );
+}
+
+/// S-7: 検査で断る・`inspect_dom` の `doc_seq` の食い違い・撮影の `stale` では画像を返さない。検査で断ったら撮影を
+/// 送らず、食い違いはホストを破棄する。どの場合も後の通常の撮影はページを読み直す。
+#[cfg(unix)]
+fn t_frozen_failures() {
+    let root = Root::new("b-frozen-reject", "frozen");
+    let r = renderer(&root, base_timeouts(), false);
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, false, true);
+    assert_eq!(variant(&shot.expect_err("rejected")), "InvalidState");
+    assert_eq!(seen.len(), 1);
+    r.capture_screenshot(&ScreenshotOptions::new())
+        .expect("plain");
+    let b64 = fandhe_browser_core::base64::encode(FROZEN_HTML.as_bytes()).expect("b64");
+    assert_eq!(
+        log(&root),
+        format!(
+            "load {URL_A}\nload_frozen {URL_A} html={b64}\ninspect_dom params=false\n\
+             load {URL_A}\nscreenshot full_page=false\n"
+        )
+    );
+
+    let root = Root::new("b-frozen-mismatch", "frozen-seq-mismatch");
+    let r = renderer(&root, base_timeouts(), false);
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, false, false);
+    assert_eq!(variant(&shot.expect_err("mismatch")), "ProtocolMismatch");
+    assert!(seen.is_empty());
+    r.capture_screenshot(&ScreenshotOptions::new())
+        .expect("plain");
+    assert!(!log(&root).contains("screenshot doc_seq"), "{}", log(&root));
+    assert_eq!(count(&root.0, "spawns"), 2, "host discarded");
+
+    let root = Root::new("b-frozen-stale", "frozen-stale");
+    let r = renderer(&root, base_timeouts(), false);
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, false, false);
+    assert_eq!(variant(&shot.expect_err("stale")), "Stale");
+    assert_eq!(seen.len(), 1);
+    r.capture_screenshot(&ScreenshotOptions::new())
+        .expect("plain");
+    assert!(
+        log(&root).ends_with("screenshot doc_seq=42 full_page=null\nload https://example.com/a\nscreenshot full_page=false\n"),
+        "{}",
+        log(&root)
+    );
+    assert_eq!(count(&root.0, "spawns"), 1);
+}
+
 /// 起動直後の crash が 3 回続いたら以後ホストを起動しない（サーキットブレーカー）。
 #[cfg(unix)]
 fn t_api_circuit_breaker() {
@@ -498,6 +673,12 @@ fn main() {
         ("api_protocol_violations", t_api_protocol_violations),
         ("api_recovery_after_failure", t_api_recovery_after_failure),
         ("api_circuit_breaker", t_api_circuit_breaker),
+        ("frozen_capture_order", t_frozen_capture_order),
+        (
+            "frozen_refused_before_sending",
+            t_frozen_refused_before_sending,
+        ),
+        ("frozen_failures", t_frozen_failures),
     ];
     run("basic_api", tests);
 }

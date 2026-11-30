@@ -27,12 +27,24 @@ pub const MAX_SCREENSHOT_RESPONSE_FRAME_BYTES: usize = 24 * 1024 * 1024;
 /// `dom_snapshot` 応答フレームの上限（12 MiB。`RENDER-11`）。
 pub const MAX_DOM_SNAPSHOT_RESPONSE_FRAME_BYTES: usize = 12 * 1024 * 1024;
 
-/// メソッドに応じた応答フレームの上限。`screenshot` は 24 MiB、`dom_snapshot` は 12 MiB、他は 1 MiB。
+/// `load_frozen` の要求フレームの上限（8 MiB の HTML の base64 の長さ 4 × ⌈8 MiB ÷ 3⌉ に、要求の残りの
+/// [`MAX_REQUEST_FRAME_BYTES`] を足した 11,250,348 バイト。ホストの上限と同じ。TASK-135・`CDP-8`）。
+pub const MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES: usize = 11_184_812 + MAX_REQUEST_FRAME_BYTES;
+
+/// メソッドに応じた応答フレームの上限。`screenshot` は 24 MiB、`dom_snapshot`・`inspect_dom` は 12 MiB、他は 1 MiB。
 pub fn response_frame_limit(method: Method) -> usize {
     match method {
         Method::Screenshot => MAX_SCREENSHOT_RESPONSE_FRAME_BYTES,
-        Method::DomSnapshot => MAX_DOM_SNAPSHOT_RESPONSE_FRAME_BYTES,
+        Method::DomSnapshot | Method::InspectDom => MAX_DOM_SNAPSHOT_RESPONSE_FRAME_BYTES,
         _ => MAX_RESPONSE_FRAME_BYTES,
+    }
+}
+
+/// メソッドに応じた要求フレームの上限。`load_frozen` は [`MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES`]、他は 64 KiB。
+pub fn request_frame_limit(method: Method) -> usize {
+    match method {
+        Method::LoadFrozen => MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES,
+        _ => MAX_REQUEST_FRAME_BYTES,
     }
 }
 
@@ -118,43 +130,52 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value, ProtocolError> {
     serde_json::from_str(text).map_err(|_| ProtocolError::InvalidJson)
 }
 
-/// 要求を JSON バイト列にする。64 KiB を超える場合はエラー。
+/// 要求を JSON バイト列にする。メソッド別の上限（[`request_frame_limit`]）を超える場合はエラー。
 ///
 /// 上限は直列化しながら当てる（上限を超えて書き足さない）。`select` の値は件数・長さの上限の内でも、
 /// 制御文字のエスケープで符号化後に上限を超えうる（`AISNAP-17`・TASK-128・MS-11・#1632）。超えたときは
 /// 全体の長さを数えないため、長さを持たない `RequestTooLarge` を返す（#1676）。
 pub fn encode_request(id: RequestId, request: &Request) -> Result<Vec<u8>, ProtocolError> {
-    let mut out = Capped::default();
+    let max = request_frame_limit(request.method());
+    let mut out = Capped::new(max);
     if serde_json::to_writer(&mut out, &request.to_json(id)).is_err() {
         if out.over {
-            return Err(ProtocolError::RequestTooLarge {
-                max: MAX_REQUEST_FRAME_BYTES,
-            });
+            return Err(ProtocolError::RequestTooLarge { max });
         }
         return Err(ProtocolError::InvalidParams("request is not serializable"));
     }
     Ok(out.buf)
 }
 
-/// 上限（[`MAX_REQUEST_FRAME_BYTES`]）を超える書き込みを断る書き出し先（[`encode_request`] が使う）。
+/// 上限（`max`）を超える書き込みを断る書き出し先（[`encode_request`] が使う）。
 /// 容量は自分で倍に広げ、上限で頭打ちにする（`Vec` の自動の拡張に任せると上限を超えて確保しうる）。
-#[derive(Default)]
 struct Capped {
     buf: Vec<u8>,
     over: bool,
+    max: usize,
+}
+
+impl Capped {
+    fn new(max: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            over: false,
+            max,
+        }
+    }
 }
 
 impl Write for Capped {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let need = self.buf.len().saturating_add(data.len());
-        if need > MAX_REQUEST_FRAME_BYTES {
+        if need > self.max {
             self.over = true;
             return Err(std::io::Error::other("request frame too large"));
         }
         if need > self.buf.capacity() {
             let cap = need
                 .max(self.buf.capacity().saturating_mul(2))
-                .min(MAX_REQUEST_FRAME_BYTES);
+                .min(self.max);
             self.buf.reserve_exact(cap - self.buf.len());
         }
         self.buf.extend_from_slice(data);
@@ -173,7 +194,7 @@ pub fn write_request<W: Write>(
     request: &Request,
 ) -> Result<(), ProtocolError> {
     let bytes = encode_request(id, request)?;
-    write_frame(w, &bytes, MAX_REQUEST_FRAME_BYTES)
+    write_frame(w, &bytes, request_frame_limit(request.method()))
 }
 
 /// `hello` のフレーム本体を解釈する。
@@ -335,7 +356,7 @@ mod tests {
     /// `AISNAP-17`・TASK-128・MS-11・#1632: 書き出し先の容量は上限を超えず、上限を超える書き込みは断る。
     #[test]
     fn aisnap17_capped_writer_stays_within_limit() {
-        let mut out = Capped::default();
+        let mut out = Capped::new(MAX_REQUEST_FRAME_BYTES);
         for _ in 0..MAX_REQUEST_FRAME_BYTES / 3 {
             out.write_all(b"abc").unwrap();
         }

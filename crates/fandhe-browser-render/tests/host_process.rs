@@ -111,6 +111,16 @@ fn t_invalid_request() {
         .call_on_page(&page(), 1, Request::Shutdown)
         .expect_err("shutdown rejected");
     assert!(matches!(e, HostProcessError::InvalidRequest));
+    // 写しの撮影の要求（TASK-135・`CDP-8`）は `capture_frozen` だけが送る。
+    for req in [
+        Request::InspectDom,
+        Request::Screenshot(ScreenshotParams::frozen(1, false).expect("p")),
+    ] {
+        let e = h
+            .call_on_page(&page(), 1, req)
+            .expect_err("frozen rejected");
+        assert!(matches!(e, HostProcessError::InvalidRequest));
+    }
     assert_eq!(count(&root.0, "spawns"), 0);
 }
 
