@@ -565,8 +565,8 @@ jobs:
   # ubuntu も同じ組で 3 ジョブに分ける（オーナー判断 2026-11-28）。1 ジョブでは PR の CI の最長
   # （868〜1226 秒。直近の成功した PR 8 件）で、PR の所要時間を決めていたため。既定の組は既存の
   # ジョブ名 rust-features-ubuntu のまま（Windows の -default に当たる）、残りを
-  # rust-features-ubuntu-{engines,boa} とする。3 ジョブとも required（-engines・-boa は本変更の
-  # マージ直後に ruleset へ登録する）。ステップ名・コマンドは分割前と同一で、配分だけが異なる。
+  # rust-features-ubuntu-{engines,boa} とする。3 ジョブとも required（-engines・-boa は分割の
+  # PR #1764 のマージ直後に ruleset へ登録した）。ステップ名・コマンドは分割前と同一で、配分だけが異なる。
   # ubuntu の cache は容量の上限（10GB）に近いため、Windows と違い 3 ジョブで key（features-v4）を
   # 共有し、保存は rust-features-ubuntu だけが行う（-engines・-boa は restore のみ。保存される target は
   # 既定の組の分だけになるため、分割前の features-v3 から -vN を上げた）。macOS は 1 ジョブのまま
