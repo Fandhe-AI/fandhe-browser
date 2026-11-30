@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 
 pub(crate) use request::is_valid_url;
 pub(crate) use request::{
-    ActExpect, ActParams, Action, LoadParams, ScreenshotParams, SelectorParams, ViewportParams,
-    WaitParams,
+    ActExpect, ActParams, Action, LoadFrozenParams, LoadParams, ScreenshotParams, SelectorParams,
+    ViewportParams, WaitParams,
 };
 use request::{Request, parse_request};
 
@@ -38,6 +38,16 @@ use crate::sensitive::SensitiveReport;
 
 /// 要求フレームの上限（バイト）。長さ接頭辞の段階で確保前に検証する。
 pub(crate) const MAX_REQUEST_FRAME_BYTES: usize = 65_536;
+/// `load_frozen` の HTML の上限（UTF-8 のバイト。`dom_snapshot` と同じ 8 MiB。`RENDER-11`・設計
+/// `cdp-screenshot-frozen-render.md` の手順 3）。
+pub(crate) const MAX_LOAD_FROZEN_HTML_BYTES: usize = MAX_DOM_SNAPSHOT_HTML_BYTES;
+/// `load_frozen` の HTML の base64 の長さの上限（4 × ⌈8 MiB ÷ 3⌉）。
+pub(crate) const MAX_LOAD_FROZEN_HTML_BASE64_BYTES: usize =
+    MAX_LOAD_FROZEN_HTML_BYTES.div_ceil(3) * 4;
+/// `load_frozen` を載せるホストの要求フレームの上限（base64 の HTML に、ほかの要求と同じ上限を足した大きさ）。
+/// 長さ接頭辞の段階で確保前に検証し、`load_frozen` 以外の要求が [`MAX_REQUEST_FRAME_BYTES`] を超えたら違反にする。
+pub(crate) const MAX_LOAD_FROZEN_FRAME_BYTES: usize =
+    MAX_LOAD_FROZEN_HTML_BASE64_BYTES + MAX_REQUEST_FRAME_BYTES;
 /// 通常応答フレームの上限。
 pub(crate) const MAX_RESPONSE_FRAME_BYTES: usize = 1_048_576;
 /// `hello` フレームの上限。
@@ -108,6 +118,8 @@ pub(crate) enum Method {
     Act,
     /// 操作モードだけ（設計 §14.5。TASK-126）。
     Wait,
+    /// 本体の写しの HTML をスクリプトを止めて描く（静的モードだけ。TASK-135・`CDP-8`・設計 `cdp-screenshot-frozen-render.md`）。
+    LoadFrozen,
     Shutdown,
 }
 
@@ -122,6 +134,7 @@ impl Method {
             Self::DomSnapshot => "dom_snapshot",
             Self::Act => "act",
             Self::Wait => "wait",
+            Self::LoadFrozen => "load_frozen",
             Self::Shutdown => "shutdown",
         }
     }
@@ -137,6 +150,7 @@ impl Method {
             Self::DomSnapshot,
             Self::Act,
             Self::Wait,
+            Self::LoadFrozen,
             Self::Shutdown,
         ]
         .into_iter()
@@ -316,6 +330,11 @@ pub(crate) trait Handler {
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
+    /// 本体の写しを、ページのスクリプトを止めた新しい WebView に描く（TASK-135・設計 `cdp-screenshot-frozen-render.md`）。
+    /// 成功は文書番号（`doc_seq`）。既定は `unsupported`。
+    fn load_frozen(&mut self, _p: &LoadFrozenParams) -> Result<u64, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
     /// 待機（操作モードだけ。`AISNAP-18`・TASK-129・MS-11。設計 §14.5）。既定は `unsupported`（`ServoHandler` はまだ実装しない）。
     fn wait(&mut self, _p: &WaitParams) -> Result<WaitResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
@@ -371,7 +390,7 @@ enum FrameError {
 }
 
 /// 1 フレームを読む。境界での EOF は `Ok(None)`。長さは本体を読む前に検証する（確保前検証）。
-fn read_frame<R: Read>(r: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
+fn read_frame<R: Read>(r: &mut R, max: usize) -> Result<Option<Vec<u8>>, FrameError> {
     let mut header = [0u8; 4];
     let mut got = 0usize;
     while got < header.len() {
@@ -391,7 +410,7 @@ fn read_frame<R: Read>(r: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
     if len == 0 {
         return Err(FrameError::Violation("frame length is zero"));
     }
-    if len > MAX_REQUEST_FRAME_BYTES {
+    if len > max {
         return Err(FrameError::Violation("frame length exceeds limit"));
     }
     let mut body = Vec::with_capacity(len);
@@ -411,13 +430,14 @@ type FrameResult = Result<Option<Vec<u8>>, FrameError>;
 
 fn spawn_reader<R: Read + Send + 'static>(
     mut r: R,
+    max: usize,
 ) -> std::io::Result<mpsc::Receiver<FrameResult>> {
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new()
         .name("frame-reader".into())
         .spawn(move || {
             loop {
-                let frame = read_frame(&mut r);
+                let frame = read_frame(&mut r, max);
                 let last = !matches!(frame, Ok(Some(_)));
                 if tx.send(frame).is_err() || last {
                     break;
@@ -582,6 +602,7 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
             .act(p)
             .map(|r| json!({ "page": r.page.to_json(), "navigated": r.navigated })),
         Request::Wait(p) => h.wait(p).map(|r| json!({ "page": r.page.to_json() })),
+        Request::LoadFrozen(p) => h.load_frozen(p).map(|doc_seq| json!({ "doc_seq": doc_seq })),
         // shutdown は serve が処理する。ここへ来た場合は成功を装わず内部エラーにする。
         Request::Shutdown => Err(HandlerError(ErrorKind::Internal)),
     };
@@ -638,7 +659,13 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
     if let Err(e) = write_frame(w, &hello, MAX_HELLO_FRAME_BYTES) {
         return io_outcome(e);
     }
-    let rx = match spawn_reader(r) {
+    // `load_frozen` を載せるホストだけが大きいフレームを受ける（読む前に長さで検証する。超えた分は下で違反にする）。
+    let max_frame = if h.capabilities().contains(&Method::LoadFrozen) {
+        MAX_LOAD_FROZEN_FRAME_BYTES
+    } else {
+        MAX_REQUEST_FRAME_BYTES
+    };
+    let rx = match spawn_reader(r, max_frame) {
         Ok(rx) => rx,
         Err(e) => return ServeOutcome::Io(e.kind()),
     };
@@ -653,6 +680,10 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
             Ok(p) => p,
             Err(reason) => return ServeOutcome::ProtocolViolation(reason),
         };
+        // 大きいフレームは `load_frozen` の分だけ（ほかの要求の上限は従来どおり）。
+        if frame.len() > MAX_REQUEST_FRAME_BYTES && parsed.label != Method::LoadFrozen.as_str() {
+            return ServeOutcome::ProtocolViolation("frame length exceeds limit");
+        }
         let (response, limit, kind) = match &parsed.request {
             Err(kind) => (
                 error_response(parsed.id, *kind),

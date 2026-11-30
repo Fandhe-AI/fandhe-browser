@@ -12,6 +12,8 @@
 //! `doc_seq` は `load`・URL 変更の通知・新しい文書の読み込みの開始で上げる（#1582 の判断 A）。
 //! 操作（`act`）も同じ現在ページの上で行う（TASK-126・MS-11。スクリプトは `act`、クリックの判定は
 //! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4）。`wait` はまだ実装せず capabilities に載せない（`AISNAP-18`・TASK-129・MS-11。#1652・#1653）。
+//! 静的モードの `load_frozen`（TASK-135・`CDP-8`）は、主フレームの文書を本体の写しに差し替え、CSP の `sandbox` で
+//! ページのスクリプトを止めた新しい WebView を作る（[`FrozenDoc`]。設計 `cdp-screenshot-frozen-render.md`）。
 //!
 //! 待機の方針（PoC-13 の失敗の再発防止）: 条件は「`LoadStatus::Complete` かつ受信フレーム数が 1 以上」。
 //! Complete より前に届いたフレームも数え、「Complete より後の新しいフレーム」は要求しない
@@ -33,7 +35,7 @@ use servo::{
     InputEvent, InputEventId, InputEventResult, JSValue, JavaScriptEvaluationError, Key, KeyState,
     KeyboardEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
     RgbaImage, ScreenshotCaptureError, ServoUrl, WebDriverCommandMsg, WebDriverScriptCommand,
-    WebView, WebViewBuilder, WebViewDelegate, WebViewPoint,
+    WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint,
 };
 use servo_base::generic_channel::{TryReceiveError, channel, oneshot};
 use servo_base::id::BrowsingContextId;
@@ -48,9 +50,9 @@ use crate::screenshot::{self, SCREENSHOT_TIMEOUT};
 use crate::sensitive::SensitiveElements;
 use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
-    DomSnapshotResult, ErrorKind, Handler, HandlerError, LoadParams, LoadResult, MAX_URL_BYTES,
-    Method, PageInfo, ScreenshotParams, ScreenshotResult, SelectorParams, ViewportParams,
-    VisibilityResult, is_valid_url,
+    DomSnapshotResult, ErrorKind, Handler, HandlerError, LOAD_TIMEOUT_DEFAULT_MS, LoadFrozenParams,
+    LoadParams, LoadResult, MAX_URL_BYTES, Method, PageInfo, ScreenshotParams, ScreenshotResult,
+    SelectorParams, ViewportParams, VisibilityResult, is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -158,6 +160,60 @@ struct PageDelegate {
     unsupported_requested: Cell<bool>,
     /// WebView を作った時の描画の大きさ（`set_viewport`）。ページから見える画面の値（`screen.*`）をこれにする。
     viewport: (u32, u32),
+    /// `load_frozen` で作ったページの写し。`Some` の WebView は主フレームの文書を写しに差し替え、遷移をすべて断る。
+    frozen: Option<FrozenDoc>,
+}
+
+/// `load_frozen` の写し（設計 `cdp-screenshot-frozen-render.md` の流れ 5・T-9・TASK-135・`CDP-8`）。
+pub(crate) struct FrozenDoc {
+    /// 読み込む URL（fragment を外した形）。主フレームの最初の要求がこれと一致したときだけ写しを返す。
+    url: ServoUrl,
+    /// まだ返していない写しの HTML。返したら `None` にする（返したかの印を兼ねる。T-9）。
+    html: RefCell<Option<Vec<u8>>>,
+}
+
+/// 写しの応答ヘッダ。`sandbox` に `allow-scripts` を付けないことでページのスクリプト（classic・module・
+/// イベントハンドラ属性）を一度も走らせない。charset は `<meta charset>` より先に採られ、本体と同じ UTF-8 で読ませる（T-12）。
+const FROZEN_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+const FROZEN_CSP: &str = "sandbox allow-same-origin";
+
+impl FrozenDoc {
+    /// 主フレームの文書の要求に答える。`url` と一致する最初の要求だけに写しとヘッダを返し、それ以外
+    /// （2 回目以降・一致しない URL）は空の応答で終える。主フレームの要求をホストが取りに行くことはない（S-2）。
+    /// ヘッダを作れなければ写しを返さない（印が立たず `load_frozen` は失敗する。fail-closed）。
+    /// Servo は差し替えの前に HSTS を当てるため、HSTS で https に上がる http の `url` は一致せず `load_failed` になる
+    /// （本物の文書は読まない側に倒れる）。
+    fn serve(&self, load: WebResourceLoad) {
+        let req = load.request();
+        let mut url = req.url.clone();
+        url.set_fragment(None);
+        let mut resp = WebResourceResponse::new(req.url.clone().into_url());
+        let headers = (FROZEN_CONTENT_TYPE.parse(), FROZEN_CSP.parse());
+        let html = match headers {
+            (Ok(ct), Ok(csp)) if url == self.url => {
+                resp.headers.insert("content-type", ct);
+                resp.headers.insert("content-security-policy", csp);
+                self.html.borrow_mut().take()
+            }
+            _ => None,
+        };
+        match html {
+            Some(html) => {
+                let mut i = load.intercept(resp);
+                i.send_body_data(html);
+                i.finish();
+            }
+            None => load
+                .intercept(WebResourceResponse::new(url.into_url()))
+                .finish(),
+        }
+    }
+}
+
+/// ページから始まる遷移を許すか。`load_frozen` のページは常に断る（`meta refresh`・フォーム・リンクで
+/// スクリプトの動く本物の文書へ移らせない。S-2・T-9）。それ以外は [`crate::guard::navigation_allowed`]。
+fn navigation_permitted(frozen: bool, url: &str) -> bool {
+    !frozen && crate::guard::navigation_allowed(url)
 }
 
 impl PageDelegate {
@@ -174,14 +230,17 @@ impl WebViewDelegate for PageDelegate {
     }
 
     fn load_web_resource(&self, _webview: WebView, load: servo::WebResourceLoad) {
-        // 読み込み先を許可リストで制限する（RENDER-3・SEC-2）。
-        crate::guard::check(load);
+        // 読み込み先を許可リストで制限する（RENDER-3・SEC-2）。`load_frozen` のページの主フレームの文書だけは写しに差し替える。
+        match &self.frozen {
+            Some(frozen) if load.request().is_for_main_frame => frozen.serve(load),
+            _ => crate::guard::check(load),
+        }
     }
 
     fn request_navigation(&self, _webview: WebView, request: servo::NavigationRequest) {
         // ページから始まる遷移の scheme を絞る（RENDER-10・TASK-120）。既定（drop）は許可になるため、
         // 許可・拒否を必ず明示する（fail-closed）。
-        if crate::guard::navigation_allowed(request.url.as_str()) {
+        if navigation_permitted(self.frozen.is_some(), request.url.as_str()) {
             self.navigation_requested.set(true);
             request.allow();
         } else {
@@ -401,10 +460,12 @@ pub(crate) fn navigate(
     deadline: Instant,
     doc_seq: Rc<Cell<u64>>,
     viewport: (u32, u32),
+    frozen: Option<FrozenDoc>,
 ) -> Result<CurrentPage, PageError> {
     let delegate = Rc::new(PageDelegate {
         doc_seq,
         viewport,
+        frozen,
         ..PageDelegate::default()
     });
     // 画面の大きさ（CSS の `device-width`・`device-height`）は WebView を作った時の描画先の大きさで決まり、
@@ -641,6 +702,18 @@ impl ServoHandler {
     }
 
     fn load_page(&mut self, p: &LoadParams) -> Result<PageLoad, PageError> {
+        self.open_page(&p.url, p.timeout, None)
+    }
+
+    /// 新しい WebView で `url` を開く。`html` があれば主フレームの文書をその写しに差し替える（`load_frozen`）。
+    /// 写しのページは、写しを返したこと（T-9）と、最後の URL が fragment を外した `url` のままであることを確かめる。
+    /// どちらでも失敗したら WebView は保持せず閉じる（設計の流れ 9）。
+    fn open_page(
+        &mut self,
+        url: &str,
+        timeout: Duration,
+        html: Option<Vec<u8>>,
+    ) -> Result<PageLoad, PageError> {
         // 失敗しても現在のページは捨てる（クライアントと同じ意味論）。`load` は常に新しい文書なので
         // 文書番号を上げ、前の `dom_snapshot` の対応も捨てる（設計 §14.2）。
         self.page = None;
@@ -648,20 +721,35 @@ impl ServoHandler {
         self.sensitive.clear();
         self.doc_seq.set(self.doc_seq.get().saturating_add(1));
         // 入口（request.rs）に加えてホスト側でも再検証する（二重化。SSRF）。
-        if !is_valid_url(&p.url) {
+        if !is_valid_url(url) {
             return Err(PageError::InvalidUrl);
         }
-        let url = ServoUrl::parse(&p.url).map_err(|_| PageError::InvalidUrl)?;
+        let mut url = ServoUrl::parse(url).map_err(|_| PageError::InvalidUrl)?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
         {
             return Err(PageError::InvalidUrl);
         }
-        let deadline = Instant::now() + p.timeout;
+        let frozen = html.map(|html| {
+            // 位置 0 から描くため fragment を外す（設計「表示範囲と全ページ」）。
+            url.set_fragment(None);
+            FrozenDoc {
+                url: url.clone(),
+                html: RefCell::new(Some(html)),
+            }
+        });
+        let deadline = Instant::now() + timeout;
         self.ensure_engine()?;
         let engine = self.engine.as_ref().ok_or(PageError::Engine)?;
-        let page = navigate(engine, url, deadline, self.doc_seq.clone(), self.viewport)?;
+        let page = navigate(
+            engine,
+            url,
+            deadline,
+            self.doc_seq.clone(),
+            self.viewport,
+            frozen,
+        )?;
         if page.delegate.crashed.get() {
             return Err(PageError::Crashed);
         }
@@ -675,6 +763,11 @@ impl ServoHandler {
             .ok_or(PageError::LoadFailed)?;
         // リダイレクト後に許可外の URL へ移った場合も切り詰めず拒否する。
         if !is_valid_url(&final_url) {
+            return Err(PageError::LoadFailed);
+        }
+        if let Some(frozen) = &page.delegate.frozen
+            && (frozen.html.borrow().is_some() || final_url != frozen.url.as_str())
+        {
             return Err(PageError::LoadFailed);
         }
         if self.interactive {
@@ -714,6 +807,7 @@ impl Handler for ServoHandler {
                 Method::Visibility,
                 Method::BoundingBox,
                 Method::SetViewport,
+                Method::LoadFrozen,
             ]
         }
     }
@@ -725,6 +819,19 @@ impl Handler for ServoHandler {
             status: page.status,
             page: self.interactive.then(|| self.page_info()),
         })
+    }
+
+    /// 主フレームの文書を `html` の写しに差し替え、ページのスクリプトを止めて描く（TASK-135・`CDP-8`。設計
+    /// `cdp-screenshot-frozen-render.md` の流れ 5）。今のページは閉じる。結果は読み込み後の文書番号。
+    /// 静的モードだけ（操作モードの文書は撮らない）。
+    fn load_frozen(&mut self, p: &LoadFrozenParams) -> Result<u64, HandlerError> {
+        if self.interactive {
+            return Err(HandlerError(ErrorKind::Unsupported));
+        }
+        let timeout = Duration::from_millis(LOAD_TIMEOUT_DEFAULT_MS);
+        self.open_page(&p.url, timeout, Some(p.html.as_bytes().to_vec()))
+            .map(|_| self.doc_seq.get())
+            .map_err(|e| HandlerError(e.kind()))
     }
 
     /// 描画と撮影の大きさを決める（`RENDER-8`・TASK-133・MS-12）。値は覚えて次の `load` から効かせる。
@@ -885,13 +992,18 @@ impl Handler for ServoHandler {
     /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）。セレクタの検証を最初に行うため、未ロードでも
     /// 不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
+        // `load_frozen` のページは、この呼び出しがどう終わっても閉じる（撮る前に断っても。設計の流れ 9）。
+        // 取り出して持ち、戻るときに捨てる。
+        let frozen = self.page.take_if(|pg| pg.delegate.frozen.is_some());
         let script = p
             .selector
             .as_deref()
             .map(layout::bounding_box_script)
             .transpose()
             .map_err(|e| HandlerError(e.kind()))?;
-        let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
+        let (Some(page), Some(engine)) =
+            (frozen.as_ref().or(self.page.as_ref()), self.engine.as_ref())
+        else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
@@ -900,16 +1012,11 @@ impl Handler for ServoHandler {
             None if p.full_page => page.capture_full_page(engine, self.viewport, deadline),
             None => page.capture(engine, deadline),
         };
-        let image = match captured {
-            Ok(img) => img,
-            Err(e) => {
-                // クラッシュしたページは保持しない（以後は not_loaded になる。`run_query` と同じ）。
-                if e == PageError::Crashed {
-                    self.page = None;
-                }
-                return Err(HandlerError(e.kind()));
-            }
-        };
+        // クラッシュしたページは保持しない（以後は not_loaded になる。`run_query` と同じ）。
+        if matches!(captured, Err(PageError::Crashed)) {
+            self.page = None;
+        }
+        let image = captured.map_err(|e| HandlerError(e.kind()))?;
         screenshot::build_result(image.width(), image.height(), image.as_raw())
             .map_err(|e| HandlerError(e.kind()))
     }
@@ -1623,8 +1730,30 @@ mod tests {
                 Method::Visibility,
                 Method::BoundingBox,
                 Method::SetViewport,
+                Method::LoadFrozen,
             ]
         );
+    }
+
+    /// TASK-135・S-2: `load_frozen` のページは許可リストに載る遷移も断る（`meta refresh`・リンク・フォーム）。
+    /// それ以外のページは従来どおり許可リストで決める。操作モードは `load_frozen` を断る（未ロードでも Engine を作らない）。
+    #[test]
+    fn frozen_page_denies_every_navigation() {
+        for url in ["http://a/", "https://a/", "about:blank", "data:text/html,x"] {
+            assert!(!navigation_permitted(true, url), "{url}");
+        }
+        assert!(navigation_permitted(false, "http://a/"));
+        assert!(!navigation_permitted(false, "data:text/html,x"));
+        let mut h = ServoHandler::new(None, true);
+        let p = LoadFrozenParams {
+            url: "http://a/".to_owned(),
+            html: String::new(),
+        };
+        assert_eq!(
+            h.load_frozen(&p).err(),
+            Some(HandlerError(ErrorKind::Unsupported))
+        );
+        assert!(h.engine.is_none());
     }
 
     /// RENDER-11・TASK-122: 操作モードのハンドラだけが dom_snapshot を載せる。未ロードは not_loaded。

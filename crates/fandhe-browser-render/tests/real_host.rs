@@ -745,6 +745,7 @@ fn render3_real_host_process_layer() {
         [
             "bounding_box",
             "load",
+            "load_frozen",
             "screenshot",
             "screenshot.element",
             "screenshot.full_page",

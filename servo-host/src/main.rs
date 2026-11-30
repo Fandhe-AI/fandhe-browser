@@ -247,6 +247,7 @@ fn selftest_run(engine: &Engine) -> Result<Duration, String> {
         start + SELFTEST_TIMEOUT,
         Default::default(),
         engine::VIEWPORT,
+        None,
     )
     .map_err(|e| format!("page load did not complete within {SELFTEST_TIMEOUT:?}: {e:?}"))?;
     let elapsed = start.elapsed();

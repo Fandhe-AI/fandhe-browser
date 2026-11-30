@@ -12,9 +12,10 @@ use serde_json::{Map, Value};
 
 use super::{
     ErrorKind, LOAD_TIMEOUT_DEFAULT_MS, LOAD_TIMEOUT_MAX_MS, MAX_EXPECT_VALUE_BYTES,
-    MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_METHOD_BYTES, MAX_NODE, MAX_REQUEST_ID,
-    MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SELECTOR_BYTES, MAX_SNAPSHOT_ID_BYTES,
-    MAX_URL_BYTES, MAX_VIEWPORT_PIXELS, Method, PageInfo, WAIT_TIMEOUT_MAX_MS,
+    MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_LOAD_FROZEN_HTML_BASE64_BYTES,
+    MAX_LOAD_FROZEN_HTML_BYTES, MAX_METHOD_BYTES, MAX_NODE, MAX_REQUEST_ID, MAX_SELECT_VALUE_BYTES,
+    MAX_SELECT_VALUES, MAX_SELECTOR_BYTES, MAX_SNAPSHOT_ID_BYTES, MAX_URL_BYTES,
+    MAX_VIEWPORT_PIXELS, Method, PageInfo, WAIT_TIMEOUT_MAX_MS,
 };
 use crate::screenshot::MAX_DIMENSION;
 
@@ -24,6 +25,15 @@ pub(crate) struct LoadParams {
     pub url: String,
     /// 読み込みの待機上限（省略時は既定 30 秒を適用済み）。
     pub timeout: Duration,
+}
+
+/// `load_frozen` のパラメータ（TASK-135・設計 `cdp-screenshot-frozen-render.md` の手順 5）。待機の上限は
+/// `load` の既定（30 秒）に固定する。
+pub(crate) struct LoadFrozenParams {
+    /// 検証済みの http / https URL（`load` と同じ規則。`page` のハンドラが再検証し、fragment を外す）。
+    pub url: String,
+    /// base64 を復号し、UTF-8 と上限（[`MAX_LOAD_FROZEN_HTML_BYTES`]）を確かめた写しの HTML。
+    pub html: String,
 }
 
 /// `screenshot` のパラメータ。大きさは持たない（`set_viewport` で決めた描画の大きさで撮る。`RENDER-8`・TASK-133・MS-12）。
@@ -100,6 +110,7 @@ pub(crate) enum Request {
     DomSnapshot,
     Act(ActParams),
     Wait(WaitParams),
+    LoadFrozen(LoadFrozenParams),
     Shutdown,
 }
 
@@ -218,6 +229,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
         Method::SetViewport => parse_viewport(p).map(Request::SetViewport).ok_or(invalid),
         Method::Act => parse_act(p).map(Request::Act).ok_or(invalid),
         Method::Wait => parse_wait(p).map(Request::Wait).ok_or(invalid),
+        Method::LoadFrozen => parse_load_frozen(p).map(Request::LoadFrozen).ok_or(invalid),
         Method::DomSnapshot | Method::Shutdown => {
             if !p.is_empty() {
                 return Err(invalid);
@@ -350,6 +362,67 @@ fn parse_wait(p: &Map<String, Value>) -> Option<WaitParams> {
     })
 }
 
+/// `load_frozen` の params。キーは `url`・`html` だけ。`html` は標準アルファベット・`=` パディング・改行なしの base64
+/// で、長さを復号の前に検査する（確保の前。上限は [`MAX_LOAD_FROZEN_HTML_BASE64_BYTES`]）。復号した後も上限と UTF-8 を
+/// 確かめる（ホストは `charset=utf-8` として読ませるため、UTF-8 でない写しは断る）。
+fn parse_load_frozen(p: &Map<String, Value>) -> Option<LoadFrozenParams> {
+    if !has_only_keys(p, &["url", "html"]) {
+        return None;
+    }
+    let url = p.get("url")?.as_str().filter(|u| is_valid_url(u))?;
+    let b64 = bytes_in(p.get("html"), 0, MAX_LOAD_FROZEN_HTML_BASE64_BYTES)?;
+    let bytes = decode_base64(b64)?;
+    if bytes.len() > MAX_LOAD_FROZEN_HTML_BYTES {
+        return None;
+    }
+    Some(LoadFrozenParams {
+        url: url.to_owned(),
+        html: String::from_utf8(bytes).ok()?,
+    })
+}
+
+/// 厳密な base64 の復号（標準アルファベット・`=` パディング必須・改行なし。余りのビットが 0 でない符号は断る）。
+/// 本体の符号器（render の `host_renderer/base64.rs` と同じ形）が出す形だけを受ける。
+fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    let (chunks, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    let last = chunks.len().checked_sub(1);
+    for (i, chunk) in chunks.iter().enumerate() {
+        let pad = chunk.iter().rev().take_while(|c| **c == b'=').count();
+        // パディングは最後の塊の末尾 2 つまで。
+        if pad > 2 || (pad > 0 && Some(i) != last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for c in chunk.get(..4 - pad)? {
+            n = (n << 6) | value(*c)?;
+        }
+        n <<= 6 * pad as u32;
+        let [_, b0, b1, b2] = n.to_be_bytes();
+        match pad {
+            0 => out.extend_from_slice(&[b0, b1, b2]),
+            1 if b2 == 0 => out.extend_from_slice(&[b0, b1]),
+            2 if b1 == 0 && b2 == 0 => out.push(b0),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// すべてのキーが許可リストに含まれるか（未知キーは識別面を含めて拒否する。fail-closed）。
 fn has_only_keys(obj: &Map<String, Value>, allowed: &[&str]) -> bool {
     obj.keys().all(|k| allowed.contains(&k.as_str()))
@@ -413,4 +486,30 @@ pub(crate) fn is_valid_url(url: &str) -> bool {
         }
     };
     !host.is_empty() && port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_base64;
+
+    /// TASK-135: RFC 4648 の試験ベクタを復号し、形の崩れた符号を断る。
+    #[test]
+    fn decode_base64_accepts_only_strict_form() {
+        for (i, o) in [
+            ("", ""),
+            ("Zg==", "f"),
+            ("Zm8=", "fo"),
+            ("Zm9v", "foo"),
+            ("Zm9vYg==", "foob"),
+            ("Zm9vYmE=", "fooba"),
+            ("Zm9vYmFy", "foobar"),
+        ] {
+            assert_eq!(decode_base64(i).as_deref(), Some(o.as_bytes()), "{i}");
+        }
+        for bad in [
+            "Zg", "Zg=", "Zg===", "Z===", "Zh==", "Zm9=", "Zg==Zm9v", "Zm 9v", "Zm9v\n", "Zm-_",
+        ] {
+            assert_eq!(decode_base64(bad), None, "{bad}");
+        }
+    }
 }
