@@ -41,8 +41,8 @@ use crate::interactive::{
 use crate::page_actor::PageScriptHandle;
 use crate::render::{
     ActOutcome, ActRequest, BoundingBox, DisabledRenderer, ElementRef, ElementVisibility,
-    InteractivePageLoad, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
-    WaitOutcome, WaitRequest,
+    FrozenCapture, InteractivePageLoad, PageRef, RenderError, Renderer, Screenshot,
+    ScreenshotOptions, WaitOutcome, WaitRequest,
 };
 use crate::script_context::ScriptContextHandle;
 
@@ -877,6 +877,53 @@ impl RenderGate {
         )
     }
 
+    /// 今の確定文書の写しを、スクリプトを走らせずに描いて撮る（[`AppState::capture_frozen_screenshot`] の本体。TASK-135・
+    /// `CDP-8`。設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 2〜9）。予約から撮影までゲートを持ち続ける。
+    fn capture_frozen(
+        &self,
+        nav: &NavigationState,
+        full_page: bool,
+    ) -> Result<CapturedScreenshot, RenderError> {
+        let r = {
+            let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+            self.send_reserved(
+                nav,
+                |generation, latest| (generation, latest.cloned(), nav.redacts_all(generation)),
+                |(generation, latest, redacted), renderer| {
+                    let Some(latest) = latest else {
+                        return Err(RenderError::PageNotLoaded);
+                    };
+                    // 印は操作モードに限らず断る（静的な文書でも、伏せた世代の画素を出さない側に倒す）。
+                    if redacted {
+                        return Err(RenderError::Redacted);
+                    }
+                    // 操作モードの文書は撮らない（ページのスクリプトが動いている文書を止めて描くと、今の画面と変わる）。
+                    if latest.mode() != PageMode::Static {
+                        return Err(RenderError::NotCapturable);
+                    }
+                    // 確定結果は丸ごと置き換わるだけで、この `Arc` の HTML は変わらない。検査と描画は同じ写しを使う（T-1）。
+                    let tree_a = crate::frozen::inspect_copy(latest.html())?;
+                    self.take_release_locked();
+                    // ここから先は描画層が今のページを閉じうる。どう終わっても、次の描画系の呼び出しで読み直させる
+                    // （検査で断ったときも、写しのページはホストが次の要求の前に閉じる）。
+                    *loaded = None;
+                    let capture = FrozenCapture::new(latest.url(), latest.html(), full_page);
+                    renderer
+                        .capture_frozen_screenshot(&capture, &mut |dom| {
+                            crate::frozen::compare(&tree_a, dom)
+                        })
+                        .map(|screenshot| CapturedScreenshot {
+                            screenshot,
+                            generation,
+                            mode: PageMode::Static,
+                        })
+                },
+            )
+        };
+        self.drain_released();
+        r
+    }
+
     /// ホストへ要求を送る経路はすべてここを通す（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638）。ゲートを持った
     /// 状態で呼ぶ。[`NavigationState::reserve`] の中で `decide` を評価し（予約。停止の登録と同じロック）、その結果を
     /// 受けて `send` がすぐ続けて要求を送るか決める。予約と送信の間に停止の登録を待つ処理を挟まないため、停止の登録が
@@ -1272,6 +1319,23 @@ impl AppState {
                         mode,
                     })
             })
+    }
+
+    /// 今の確定文書（静的モード）の写しを、ページのスクリプトを走らせずに描いて撮る（TASK-135・`CDP-8`・#1625。設計
+    /// `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 2〜9。呼び出し元は cdp の `Page.captureScreenshot`）。
+    ///
+    /// 描画ゲートの 1 回の予約の中で、ページが無ければ [`RenderError::PageNotLoaded`]、伏せた世代は
+    /// [`RenderError::Redacted`]、操作モードの文書は [`RenderError::NotCapturable`] で断る。写しは描画層へ送る前に検査し
+    /// （伏せる対象の入力欄・別の文書・shadow root の宣言は `NotCapturable`、8 MiB・要素数・深さの上限超えは
+    /// [`RenderError::TooLarge`]）、描画層が作った DOM が写しの木と食い違えば撮らない（`NotCapturable`）。描画層の
+    /// 失敗（`Stale` など）はそのまま返し、スクリプトが動く撮影（[`Self::capture_screenshot`]）へ落とさない。描画層へ
+    /// 送った後はどう終わっても読み込み済みの世代を無効にし、次の描画系の呼び出しで今のページを読み直す。
+    /// 同期でブロックしうるため、async の呼び出し元は `spawn_blocking` 等で呼ぶこと。
+    pub fn capture_frozen_screenshot(
+        &self,
+        full_page: bool,
+    ) -> Result<CapturedScreenshot, RenderError> {
+        self.render.capture_frozen(&self.navigation, full_page)
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
@@ -1692,6 +1756,14 @@ mod tests {
         during_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// `dom_snapshot` の途中で 1 回だけ呼ぶ（送信中の要求に停止が来た場合の再現用）。
         during_dom_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// 写しの撮影（TASK-135）で受けた `(url, full_page)`。
+        frozen: Mutex<Vec<(String, bool)>>,
+        /// 写しの撮影で画像を返した回数（検査を通った後だけ数える）。
+        frozen_shots: std::sync::atomic::AtomicUsize,
+        /// 次の写しの撮影で描画層が作った DOM（`None` は写しをそのまま木にしたもの）。
+        frozen_dom: Mutex<Option<crate::render::FrozenDom>>,
+        /// 次の写しの撮影で、検査を通った後に返すエラー（`Stale` の再現用）。
+        frozen_error: Mutex<Option<RenderError>>,
     }
 
     impl CountingRenderer {
@@ -1705,7 +1777,17 @@ mod tests {
                 during_load_interactive: Mutex::new(None),
                 during_release: Mutex::new(None),
                 during_dom_snapshot: Mutex::new(None),
+                frozen: Mutex::new(Vec::new()),
+                frozen_shots: Default::default(),
+                frozen_dom: Mutex::new(None),
+                frozen_error: Mutex::new(None),
             })
+        }
+        fn frozen(&self) -> Vec<(String, bool)> {
+            self.frozen.lock().unwrap().clone()
+        }
+        fn frozen_shots(&self) -> usize {
+            self.frozen_shots.load(Ordering::SeqCst)
         }
         fn loads(&self) -> usize {
             self.loads.load(Ordering::SeqCst)
@@ -1781,6 +1863,35 @@ mod tests {
                 f();
             }
         }
+        fn capture_frozen_screenshot(
+            &self,
+            capture: &crate::render::FrozenCapture,
+            check: &mut dyn FnMut(&crate::render::FrozenDom) -> Result<(), RenderError>,
+        ) -> Result<Screenshot, RenderError> {
+            self.frozen
+                .lock()
+                .unwrap()
+                .push((capture.url.clone(), capture.full_page));
+            let dom = match self.frozen_dom.lock().unwrap().take() {
+                Some(d) => d,
+                None => crate::render::FrozenDom::new(
+                    crate::frozen::inspect_copy(&capture.html).unwrap(),
+                    0,
+                    0,
+                ),
+            };
+            check(&dom)?;
+            if let Some(e) = self.frozen_error.lock().unwrap().take() {
+                return Err(e);
+            }
+            self.frozen_shots.fetch_add(1, Ordering::SeqCst);
+            Ok(Screenshot::new(
+                crate::render::ImageFormat::Png,
+                1,
+                1,
+                vec![7],
+            ))
+        }
     }
 
     /// テスト用のプロファイルのディレクトリを、破棄（アサーションの失敗を含む）のときに消す。
@@ -1836,6 +1947,133 @@ mod tests {
                 }
             }
         })
+    }
+
+    /// 静的なページを確定させる（写しの撮影の試験用）。
+    fn commit_static_page(app: &AppState, html: &str) -> NavigationGeneration {
+        let g = app.navigation().begin_navigation().unwrap();
+        app.navigation()
+            .commit_navigation(g, NavigationResult::new("https://c.example/#top", html))
+            .unwrap();
+        g
+    }
+
+    /// `CDP-8`・S-6: 静的なページの写しを描いて撮り、予約の世代と静的モードを返す。スクリプトが動く撮影は呼ばず、
+    /// 撮った後の描画系の呼び出しは今のページを読み直す（写しを描くとホストは今のページを閉じるため）。
+    #[test]
+    fn cdp8_frozen_capture_returns_shot_and_invalidates_loaded() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-ok");
+        let g = commit_static_page(&app, "<p>a</p><input name=q>");
+        app.element_visibility(&ElementRef::Selector("p".into()))
+            .unwrap();
+        assert_eq!(r.loads(), 1);
+        let renders = r.renders();
+
+        let shot = app.capture_frozen_screenshot(true).unwrap();
+        assert_eq!((shot.generation, shot.mode), (g, PageMode::Static));
+        assert_eq!(shot.screenshot.data, vec![7]);
+        assert_eq!(r.frozen(), [("https://c.example/#top".to_owned(), true)]);
+        assert_eq!(
+            (r.renders(), r.loads()),
+            (renders, 1),
+            "no script-running capture"
+        );
+
+        app.element_visibility(&ElementRef::Selector("p".into()))
+            .unwrap();
+        assert_eq!(
+            r.loads(),
+            2,
+            "the page is loaded again after the frozen capture"
+        );
+    }
+
+    /// `CDP-8`・S-6: ページが無い・伏せた世代（静的な世代の印も）・操作モード・検査で断る文書は、描画層へ何も送らない。
+    /// 送っていないため、読み込み済みの世代は保つ。
+    #[test]
+    fn cdp8_frozen_capture_refusals_send_nothing() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-refuse");
+        let err =
+            |app: &AppState| format!("{:?}", app.capture_frozen_screenshot(false).unwrap_err());
+        assert_eq!(err(&app), "PageNotLoaded");
+
+        commit_static_page(&app, "<form><input type=password></form>");
+        app.element_visibility(&ElementRef::Selector("form".into()))
+            .unwrap();
+        let (loads, renders) = (r.loads(), r.renders());
+        assert_eq!(err(&app), "NotCapturable");
+        assert_eq!(r.renders(), renders, "no script-running capture");
+        app.element_visibility(&ElementRef::Selector("form".into()))
+            .unwrap();
+        assert_eq!(r.loads(), loads, "the loaded generation is kept");
+        commit_static_page(&app, "<iframe></iframe>");
+        assert_eq!(err(&app), "NotCapturable");
+        let big = "a".repeat(crate::interactive::MAX_INTERACTIVE_HTML_BYTES + 1);
+        commit_static_page(&app, &big);
+        assert_eq!(err(&app), "TooLarge");
+        let g = commit_static_page(&app, "<p>a</p>");
+        app.navigation().mark_redact_all(g).unwrap();
+        assert_eq!(err(&app), "Redacted");
+
+        commit_interactive_page(&app);
+        assert_eq!(err(&app), "NotCapturable");
+        assert!(r.frozen().is_empty(), "nothing reaches the renderer");
+        assert_eq!(r.frozen_shots(), 0);
+    }
+
+    /// `CDP-8`・S-6: 描画層の DOM が写しの木と食い違う（欄が増えた・属性が違う）・別の文書や shadow root がある・`Stale`
+    /// のときは画像を返さず、スクリプトが動く撮影へ落とさない。どれも読み込み済みの世代を無効にする。
+    #[test]
+    fn cdp8_frozen_capture_failures_after_sending_invalidate_loaded() {
+        use crate::render::{FrozenDom, FrozenElement};
+        let html = "<p id=a>a</p>";
+        let tree = crate::frozen::inspect_copy(html).unwrap();
+        let mut extra = tree.clone();
+        extra.push(FrozenElement::new(
+            Some("http://www.w3.org/1999/xhtml".into()),
+            "input",
+            vec![("type".into(), "password".into())],
+        ));
+        let mut attr = tree.clone();
+        attr[3].attrs[0].1 = "b".into();
+        let cases: Vec<(Option<FrozenDom>, Option<RenderError>, &str)> = vec![
+            (Some(FrozenDom::new(extra, 0, 0)), None, "NotCapturable"),
+            (Some(FrozenDom::new(attr, 0, 0)), None, "NotCapturable"),
+            (
+                Some(FrozenDom::new(tree.clone(), 1, 0)),
+                None,
+                "NotCapturable",
+            ),
+            (
+                Some(FrozenDom::new(tree.clone(), 0, 1)),
+                None,
+                "NotCapturable",
+            ),
+            (None, Some(RenderError::Stale), "Stale"),
+        ];
+        for (dom, error, want) in cases {
+            let r = CountingRenderer::new();
+            let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-fail");
+            commit_static_page(&app, html);
+            app.element_visibility(&ElementRef::Selector("p".into()))
+                .unwrap();
+            let renders = r.renders();
+            *r.frozen_dom.lock().unwrap() = dom;
+            *r.frozen_error.lock().unwrap() = error;
+            let got = app.capture_frozen_screenshot(false).unwrap_err();
+            assert_eq!(format!("{got:?}"), want);
+            assert_eq!(r.frozen().len(), 1);
+            assert_eq!(
+                (r.frozen_shots(), r.renders()),
+                (0, renders),
+                "no image, no fallback"
+            );
+            app.element_visibility(&ElementRef::Selector("p".into()))
+                .unwrap();
+            assert_eq!(r.loads(), 2, "{want}: the page is loaded again");
+        }
     }
 
     /// `AISNAP-17`・`RENDER-9`・#1624: 操作モードで機密の入力の印がある世代は撮影せず、ホストへ送らずに

@@ -869,6 +869,10 @@ pub enum RenderError {
     /// 画素でページの外へ出るため。`AISNAP-17`・`RENDER-9`・TASK-134・MS-12・#1624）。[`crate::state::AppState::capture_screenshot`] が
     /// 描画ゲートの予約の中で判定して返し、ホストへ要求を送っていない。新しい navigate で外れる。
     Redacted,
+    /// 写しの撮影（[`crate::state::AppState::capture_frozen_screenshot`]。TASK-135・`CDP-8`）で、文書を安全に撮れない
+    /// と判断して断った（伏せる対象の入力欄・別の文書・shadow root がある、描画層の DOM が本体の写しと食い違う、操作モード
+    /// の文書。設計 `cdp-screenshot-frozen-render.md`「検査（4 と 7）」）。画像は返さない。
+    NotCapturable,
     /// 上記に分類できない内部エラー。
     ///
     /// `message` はファイルパス等の内部実装詳細を含みうるため、`Display` と `Debug`
@@ -902,6 +906,7 @@ impl std::fmt::Debug for RenderError {
             Self::InvalidParams => f.write_str("InvalidParams"),
             Self::Busy => f.write_str("Busy"),
             Self::Redacted => f.write_str("Redacted"),
+            Self::NotCapturable => f.write_str("NotCapturable"),
             // 内部詳細（ファイルパス等）を含みうるため、variant 名のみを出力し
             // メッセージ本体は伏せる。詳細取得は `internal_detail()` を使うこと。
             Self::Internal(_) => f.write_str("Internal(..)"),
@@ -952,6 +957,7 @@ impl std::fmt::Display for RenderError {
             Self::InvalidParams => write!(f, "invalid render request parameters"),
             Self::Busy => write!(f, "render gate is busy"),
             Self::Redacted => write!(f, "page holds redacted input and cannot be captured"),
+            Self::NotCapturable => write!(f, "document cannot be captured safely"),
             Self::Internal(_) => write!(f, "internal render error"),
         }
     }

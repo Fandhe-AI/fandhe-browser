@@ -106,6 +106,7 @@ pub mod error;
 pub mod event_loop;
 mod exception_summary;
 pub mod fetch;
+mod frozen;
 pub mod host;
 pub mod interactive;
 pub mod js_shim;

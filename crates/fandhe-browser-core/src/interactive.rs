@@ -364,16 +364,16 @@ pub fn is_redaction_target(doc: &InteractiveDocument, node: NodeId) -> bool {
     sensitivity(document, node, name) != Sensitivity::Plain
 }
 
-/// 入力欄の伏せる区分。
+/// 入力欄の伏せる区分（写しの撮影の検査 `crate::frozen` も同じ判定を使う。TASK-135）。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Sensitivity {
+pub(crate) enum Sensitivity {
     Plain,
     Sensitive,
     /// 判定できない（すべての入力欄を消す）。
     Unknown,
 }
 
-fn sensitivity(document: &Document, id: NodeId, name: &str) -> Sensitivity {
+pub(crate) fn sensitivity(document: &Document, id: NodeId, name: &str) -> Sensitivity {
     if name == "input"
         && document
             .attribute(id, "type")
