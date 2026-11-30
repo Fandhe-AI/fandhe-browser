@@ -27,6 +27,8 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 ## スクリプトとの契約
 
 - WS エンドポイントは環境変数 `FANDHE_CDP_WS_ENDPOINT` で渡す
+- 撮影段階の遷移先（fixture ページ）は環境変数 `FANDHE_FIXTURE_URL` で渡す（ループバックの `http://` のみ。必須。
+  Playwright 側と同じ形。`script_harness` の `start_fixture_server` が出す）
 - stdout に `FANDHE_SCRIPT_RESULT` + 半角スペースで始まる 1 行の JSON を出す:
   `{"ok": bool, "step": string, "error": {"name": string, "message": string} | null}`
 - 任意フィールド `stages`（TASK-45.2）: `[{"name", "status": "ok" | "failed" | "not_reached", "error"}]`。
@@ -35,8 +37,9 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
   トップレベル `ok: true` と矛盾する報告は `Malformed`（偽陽性防止）
 - 段階は `connect` → `newPage` → `goto` → `selector` → `screenshot` → `disconnect`。最初の失敗で止め、残りは `not_reached`（先行段階が失敗済みの切断は後始末のみで結果を上書きしない）。
   各段階は期限（既定 10 秒）付き。`goto` は `about:blank` 固定（ネットワーク取得なしで確定遷移として
-  扱われ、SSRF 防御を緩めずに到達可否だけを測るため）。`screenshot` は表示範囲（800x600）と `fullPage`（幅 800）の
-  `page.screenshot()` が PNG を返すことを IHDR で確かめる（`Page.captureScreenshot`。TASK-135・`CDP-8`・#1625）。不一致は `ScreenshotMismatch`
+  扱われ、SSRF 防御を緩めずに到達可否だけを測るため）。`screenshot` は `FANDHE_FIXTURE_URL` へ遷移してから、表示範囲（800x600）と
+  `fullPage`（幅 800）の `page.screenshot()` が PNG を返すことを IHDR で確かめる（`Page.captureScreenshot`。TASK-135・`CDP-8`・#1625）。
+  `about:blank` の写しは描画層が http・https 以外として断るため撮れない（専用の経路は作らない。`RENDER-3`）。不一致は `ScreenshotMismatch`
 - 回収結果は `ScriptOutcome`（`Completed`〈`stages` を含む〉 / `NoResult` / `ExitedAbnormally` /
   `TimedOut` / `SpawnFailed` / `Malformed`）で表す
 - 呼び出し側が `run_script` に渡す締め切り（既定値なし）で kill し、stdout / stderr は各 1MiB、結果行は 64KiB を上限とする

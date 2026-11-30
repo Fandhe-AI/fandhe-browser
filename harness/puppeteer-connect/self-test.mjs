@@ -14,7 +14,7 @@ function pngHead(w, h) {
 }
 
 function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisconnect, shot = pngHead(800, 600), full = pngHead(800, 1500) } = {}) {
-  const calls = { disconnect: 0, screenshot: [] };
+  const calls = { disconnect: 0, screenshot: [], goto: [] };
   const maybe = async (name, v) => {
     if (hangAt === name) await new Promise(() => {});
     if (lateRejectAt === name) {
@@ -29,7 +29,10 @@ function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisc
     return v;
   };
   const page = {
-    goto: () => maybe("goto"),
+    goto: (url) => {
+      calls.goto.push(url);
+      return maybe("goto");
+    },
     $: () => maybe("selector", nullBody ? null : {}),
     screenshot: (o) => {
       calls.screenshot.push(o);
@@ -56,8 +59,9 @@ function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisc
 }
 
 const statuses = (r) => r.stages.map((s) => `${s.name}:${s.status}`);
+const FIXTURE_URL = "http://127.0.0.1:2/index.html";
 const run = (f, ms = 200) =>
-  runStages({ puppeteer: f.puppeteer, endpoint: "ws://127.0.0.1:1/x", stageTimeoutMs: ms });
+  runStages({ puppeteer: f.puppeteer, endpoint: "ws://127.0.0.1:1/x", fixtureUrl: FIXTURE_URL, stageTimeoutMs: ms });
 
 {
   const f = fake();
@@ -87,9 +91,11 @@ for (const [at, expected] of [
   assert.equal(f.calls.disconnect, at === "connect" ? 0 : 1);
 }
 {
-  // 撮影段階: 表示範囲（引数なし）と fullPage を順に撮る。表示範囲は 800x600、fullPage は幅 800 だけを見る。
+  // 撮影段階: fixture ページ（http）へ遷移してから、表示範囲（引数なし）と fullPage を順に撮る。表示範囲は 800x600、
+  // fullPage は幅 800 だけを見る。about:blank の写しは描画層が撮らないため、goto 段階の about:blank では撮らない。
   const f = fake();
   await run(f);
+  assert.deepEqual(f.calls.goto, ["about:blank", FIXTURE_URL]);
   assert.deepEqual(f.calls.screenshot, [undefined, { fullPage: true }]);
   for (const [opts, message] of [
     [{ shot: pngHead(1280, 720) }, "expected 800x600 got 1280x720"],
@@ -155,6 +161,7 @@ for (const [at, expected] of [
   await runStages({
     puppeteer: fake().puppeteer,
     endpoint: "ws://127.0.0.1:1/x",
+    fixtureUrl: FIXTURE_URL,
     stageTimeoutMs: 200,
     onStage: (n) => seen.push(n),
   });

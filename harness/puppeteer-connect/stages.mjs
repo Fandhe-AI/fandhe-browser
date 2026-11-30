@@ -4,8 +4,10 @@
 // 段階別の到達結果（stages）を返す純粋ロジック。puppeteer を注入できるため、
 // self-test.mjs が偽クライアントでオフライン検証する。最初の失敗で止め、残りは not_reached。
 // UA・フィンガープリントを変えるオプションは渡さない（SEC-2）。
-// screenshot 段階は表示範囲と fullPage の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が PNG を返し、
-// 表示範囲は既定の大きさ（800x600）、fullPage は幅が同じことを IHDR で確かめる。要素の撮影は cdp が未対応のため試さない。
+// screenshot 段階は fixtureUrl（ループバック http の fixture ページ）へ遷移してから、表示範囲と fullPage の
+// page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が PNG を返し、表示範囲は既定の大きさ（800x600）、
+// fullPage は幅が同じことを IHDR で確かめる。about:blank の写しは描画層が http・https 以外として断るため撮れない
+// （専用の経路は作らない。RENDER-3）。要素の撮影は cdp が未対応のため試さない。
 
 const MAX_LEN = 500;
 export const STAGE_NAMES = ["connect", "newPage", "goto", "selector", "screenshot", "disconnect"];
@@ -56,7 +58,7 @@ async function withTimeout(promise, ms) {
 }
 
 // onStage は実行中の段階名の通知（unhandledRejection 時の報告用）。
-export async function runStages({ puppeteer, endpoint, stageTimeoutMs = 10000, onStage = () => {} }) {
+export async function runStages({ puppeteer, endpoint, fixtureUrl, stageTimeoutMs = 10000, onStage = () => {} }) {
   const stages = STAGE_NAMES.map((name) => ({ name, status: "not_reached", error: null }));
   let browser;
   let page;
@@ -85,6 +87,7 @@ export async function runStages({ puppeteer, endpoint, stageTimeoutMs = 10000, o
       }
     },
     async () => {
+      await page.goto(fixtureUrl, { timeout: stageTimeoutMs });
       const view = pngSize(await page.screenshot());
       if (view.width !== VIEWPORT.width || view.height !== VIEWPORT.height) {
         throw mismatch(`expected ${VIEWPORT.width}x${VIEWPORT.height} got ${view.width}x${view.height}`);
