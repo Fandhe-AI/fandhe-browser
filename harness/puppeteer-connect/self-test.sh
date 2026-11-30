@@ -25,6 +25,17 @@ if [ "$status" -ne 1 ] || ! grep -q '^FANDHE_SCRIPT_RESULT {"ok":false,"step":"c
 fi
 echo "ok: non-loopback endpoint is rejected with a result line"
 
+# 撮影段階の遷移先も、非 loopback・http 以外は puppeteer 読み込み前に結果行つきで exit 1 になること。
+for fx in "" "http://example.com:8080/" "https://127.0.0.1:8080/" "http://127.0.0.1/"; do
+  status=0
+  out="$(FANDHE_CDP_WS_ENDPOINT=ws://127.0.0.1:9222/x FANDHE_FIXTURE_URL="$fx" node "$SCRIPT_DIR/connect.mjs" 2>/dev/null)" || status=$?
+  if [ "$status" -ne 1 ] || ! grep -q '^FANDHE_SCRIPT_RESULT {"ok":false,"step":"screenshot"' <<<"$out"; then
+    echo "FAIL: fixture url '$fx' must be rejected (got $status: $out)" >&2
+    exit 1
+  fi
+done
+echo "ok: non-loopback fixture url is rejected with a result line"
+
 # stages.mjs の結果行が Rust 側パーサー（script_harness）の契約を満たすこと（node 必須のため
 # cargo test の既定実行から外し、ここで --ignored 付きで実行する）。
 cd "$SCRIPT_DIR/../.."

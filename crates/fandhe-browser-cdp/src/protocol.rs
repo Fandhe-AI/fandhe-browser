@@ -525,6 +525,14 @@ pub(crate) fn builtin_handlers_with(fetch: FetchOptions) -> Result<HandlerTable,
             Box::new(crate::playwright_compat::EmulationSetTouchEmulationEnabled),
         ),
         (
+            "Page.captureScreenshot",
+            Box::new(crate::playwright_compat::PageCaptureScreenshot),
+        ),
+        (
+            "Page.getLayoutMetrics",
+            Box::new(crate::playwright_compat::PageGetLayoutMetrics),
+        ),
+        (
             "Page.createIsolatedWorld",
             Box::new(crate::runtime::PageCreateIsolatedWorld),
         ),

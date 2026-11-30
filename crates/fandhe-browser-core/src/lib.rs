@@ -97,6 +97,7 @@
 //!   テスト・簡易集計用で本番の出力先ではない）
 
 pub mod base64;
+pub mod blocking;
 pub mod config;
 pub mod cssom;
 pub mod cssom_profile;
@@ -106,7 +107,7 @@ pub mod error;
 pub mod event_loop;
 mod exception_summary;
 pub mod fetch;
-mod frozen;
+pub mod frozen;
 pub mod host;
 pub mod interactive;
 pub mod js_shim;

@@ -253,6 +253,8 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
   3. プロファイルを `mktemp -d` に向け（`XDG_DATA_HOME`・`HOME`。`--profile-dir` は存在しない子ディレクトリを指す）、`FANDHE_BROWSER_CONFIG` を外して `target/debug/fandhe-browser launch --port 0` を起動する（固定ポートは並列作業と衝突しうるため使わない）。stderr の `DevTools listening on ws://...` の URL を `FANDHE_CDP_WS_ENDPOINT` に使う（`/json/version` の `webSocketDebuggerUrl` でも可）
   4. 3 回繰り返す。`NODE_PATH=<導入先>/node_modules FANDHE_CDP_WS_ENDPOINT=<ws URL> NODE_DEBUG='puppeteer:*' node harness/puppeteer-connect/connect.mjs`（stdout の `FANDHE_SCRIPT_RESULT` 行が段階別 status、stderr がトレース。`puppeteer-core` 25.12.0 のトレースは `DEBUG` ではなく `NODE_DEBUG` で有効になる）
   5. サーバーを停止し、作った一時ディレクトリをすべて削除する。生のトレースはコミットしない
+  撮影段階を足した後（TASK-135・`CDP-8`・#1625）は、`connect.mjs` に撮影の遷移先 `FANDHE_FIXTURE_URL`（ループバックの `http://`）も
+  渡す（無いと接続前に `screenshot` 段階の失敗で終わる）。`about:blank` の写しは撮れない（`RENDER-3`）
   測定条件は `defaultViewport: null` のみで、UA・ヘッダ・`Emulation.*` は変えない（`SEC-2`）。サーバー側の stderr には `WebMCP.enable` と `Runtime.addBinding` の「unimplemented method」だけが出た
 
 ## 文書の Network イベント（#1364）

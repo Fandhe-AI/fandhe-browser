@@ -3,8 +3,18 @@
 import assert from "node:assert/strict";
 import { runStages } from "./stages.mjs";
 
-function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisconnect } = {}) {
-  const calls = { disconnect: 0 };
+// PNG の署名と IHDR（幅・高さ）だけのバイト列。
+function pngHead(w, h) {
+  const b = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]).copy(b);
+  b.write("IHDR", 12, "latin1");
+  b.writeUInt32BE(w, 16);
+  b.writeUInt32BE(h, 20);
+  return b;
+}
+
+function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisconnect, shot = pngHead(800, 600), full = pngHead(800, 1500) } = {}) {
+  const calls = { disconnect: 0, screenshot: [], goto: [] };
   const maybe = async (name, v) => {
     if (hangAt === name) await new Promise(() => {});
     if (lateRejectAt === name) {
@@ -19,8 +29,15 @@ function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisc
     return v;
   };
   const page = {
-    goto: () => maybe("goto"),
+    goto: (url) => {
+      calls.goto.push(url);
+      return maybe("goto");
+    },
     $: () => maybe("selector", nullBody ? null : {}),
+    screenshot: (o) => {
+      calls.screenshot.push(o);
+      return maybe("screenshot", o?.fullPage ? full : shot);
+    },
   };
   const browser = {
     newPage: () => maybe("newPage", page),
@@ -42,25 +59,27 @@ function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisc
 }
 
 const statuses = (r) => r.stages.map((s) => `${s.name}:${s.status}`);
+const FIXTURE_URL = "http://127.0.0.1:2/index.html";
 const run = (f, ms = 200) =>
-  runStages({ puppeteer: f.puppeteer, endpoint: "ws://127.0.0.1:1/x", stageTimeoutMs: ms });
+  runStages({ puppeteer: f.puppeteer, endpoint: "ws://127.0.0.1:1/x", fixtureUrl: FIXTURE_URL, stageTimeoutMs: ms });
 
 {
   const f = fake();
   const r = await run(f);
   assert.equal(r.ok, true);
   assert.equal(r.step, "disconnect");
-  assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:ok", "selector:ok", "disconnect:ok"]);
+  assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:ok", "selector:ok", "screenshot:ok", "disconnect:ok"]);
   assert.equal(f.calls.disconnect, 1);
   // 測定条件: defaultViewport は既定のまま渡さない（#1623・RENDER-8）。
   assert.equal("defaultViewport" in f.calls.connectOpts, false);
   assert.equal(f.calls.connectOpts.browserWSEndpoint, "ws://127.0.0.1:1/x");
 }
 for (const [at, expected] of [
-  ["connect", ["connect:failed", "newPage:not_reached", "goto:not_reached", "selector:not_reached", "disconnect:not_reached"]],
-  ["newPage", ["connect:ok", "newPage:failed", "goto:not_reached", "selector:not_reached", "disconnect:not_reached"]],
-  ["goto", ["connect:ok", "newPage:ok", "goto:failed", "selector:not_reached", "disconnect:not_reached"]],
-  ["selector", ["connect:ok", "newPage:ok", "goto:ok", "selector:failed", "disconnect:not_reached"]],
+  ["connect", ["connect:failed", "newPage:not_reached", "goto:not_reached", "selector:not_reached", "screenshot:not_reached", "disconnect:not_reached"]],
+  ["newPage", ["connect:ok", "newPage:failed", "goto:not_reached", "selector:not_reached", "screenshot:not_reached", "disconnect:not_reached"]],
+  ["goto", ["connect:ok", "newPage:ok", "goto:failed", "selector:not_reached", "screenshot:not_reached", "disconnect:not_reached"]],
+  ["selector", ["connect:ok", "newPage:ok", "goto:ok", "selector:failed", "screenshot:not_reached", "disconnect:not_reached"]],
+  ["screenshot", ["connect:ok", "newPage:ok", "goto:ok", "selector:ok", "screenshot:failed", "disconnect:not_reached"]],
 ]) {
   const f = fake({ failAt: at });
   const r = await run(f);
@@ -70,6 +89,24 @@ for (const [at, expected] of [
   assert.deepEqual(r.error, { name: "ProtocolError", message: `${at} boom` });
   // connect 失敗時は browser が無いので disconnect は呼ばれない。
   assert.equal(f.calls.disconnect, at === "connect" ? 0 : 1);
+}
+{
+  // 撮影段階: fixture ページ（http）へ遷移してから、表示範囲（引数なし）と fullPage を順に撮る。表示範囲は 800x600、
+  // fullPage は幅 800 だけを見る。about:blank の写しは描画層が撮らないため、goto 段階の about:blank では撮らない。
+  const f = fake();
+  await run(f);
+  assert.deepEqual(f.calls.goto, ["about:blank", FIXTURE_URL]);
+  assert.deepEqual(f.calls.screenshot, [undefined, { fullPage: true }]);
+  for (const [opts, message] of [
+    [{ shot: pngHead(1280, 720) }, "expected 800x600 got 1280x720"],
+    [{ full: pngHead(1024, 1500) }, "expected fullPage width 800 got 1024"],
+    [{ shot: Buffer.from("not png") }, "not a PNG (7 bytes)"],
+    [{ full: new Uint8Array(0) }, "not a PNG (0 bytes)"],
+  ]) {
+    const r = await run(fake(opts));
+    assert.equal(r.step, "screenshot");
+    assert.deepEqual(r.error, { name: "ScreenshotMismatch", message });
+  }
 }
 {
   const r = await run(fake({ nullBody: true }));
@@ -97,14 +134,14 @@ for (const [at, expected] of [
   assert.equal(unhandled, 0);
   assert.equal(r.step, "goto");
   assert.equal(r.error.name, "StageTimeout");
-  assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:failed", "selector:not_reached", "disconnect:not_reached"]);
+  assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:failed", "selector:not_reached", "screenshot:not_reached", "disconnect:not_reached"]);
 }
 {
   // 切断が応答しなくても stages を返す（切断にも期限。#691 codex）。
   const f = fake({ failAt: "goto", hangDisconnect: true });
   const r = await run(f, 50);
   assert.equal(r.step, "goto");
-  assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:failed", "selector:not_reached", "disconnect:not_reached"]);
+  assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:failed", "selector:not_reached", "screenshot:not_reached", "disconnect:not_reached"]);
   assert.equal(f.calls.disconnect, 1);
 }
 {
@@ -124,10 +161,11 @@ for (const [at, expected] of [
   await runStages({
     puppeteer: fake().puppeteer,
     endpoint: "ws://127.0.0.1:1/x",
+    fixtureUrl: FIXTURE_URL,
     stageTimeoutMs: 200,
     onStage: (n) => seen.push(n),
   });
-  assert.deepEqual(seen, ["connect", "newPage", "goto", "selector", "disconnect"]);
+  assert.deepEqual(seen, ["connect", "newPage", "goto", "selector", "screenshot", "disconnect"]);
 }
 console.log("puppeteer-connect self-test: all passed");
 process.exit(0);

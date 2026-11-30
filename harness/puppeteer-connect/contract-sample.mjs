@@ -15,11 +15,21 @@ const page = {
     }
   },
   $: async () => ({}),
+  // PNG の署名と IHDR（800x600）だけのバイト列。
+  screenshot: async () => {
+    const b = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]).copy(b);
+    b.write("IHDR", 12, "latin1");
+    b.writeUInt32BE(800, 16);
+    b.writeUInt32BE(600, 20);
+    return b;
+  },
 };
 const browser = { newPage: async () => page, disconnect: async () => {} };
 const result = await runStages({
   puppeteer: { connect: async () => browser },
   endpoint: "ws://127.0.0.1:1/x",
+  fixtureUrl: "http://127.0.0.1:2/index.html",
   stageTimeoutMs: 1000,
 });
 process.stdout.write(`FANDHE_SCRIPT_RESULT ${JSON.stringify(result)}\n`, () => {

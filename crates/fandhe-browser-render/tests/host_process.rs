@@ -1534,6 +1534,7 @@ fn t_renderer_interactive_roundtrip() {
 
 /// RENDER-8・TASK-133・MS-12: `HostRenderer::set_viewport` は静的・操作モードの両方に効き、モードを切り替えて
 /// 起動し直したホストにも送り直す。操作モードのページがある間に変えると `ViewportMismatch`。範囲外は `InvalidParams`。
+/// `viewport()` は今の値を返す（TASK-135）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_renderer_viewport_across_modes() {
     use fandhe_browser_core::render::{PageRef, RenderError, Renderer, ScreenshotOptions};
@@ -1546,11 +1547,15 @@ fn t_renderer_viewport_across_modes() {
             .expect("shot");
         (s.width, s.height)
     };
+    // 既定は 1280x800。範囲外の指定は値を変えない（cdp の `Page.captureScreenshot` が `clip` の照合に読む。TASK-135）。
+    assert_eq!(r.viewport(), Some((1280, 800)));
     assert!(matches!(
         r.set_viewport(0, 600),
         Err(RenderError::InvalidParams)
     ));
+    assert_eq!(r.viewport(), Some((1280, 800)));
     r.set_viewport(800, 600).expect("set_viewport");
+    assert_eq!(r.viewport(), Some((800, 600)));
     r.load(&PageRef::new("https://example.com/a"))
         .expect("load");
     assert_eq!(size(&r), (800, 600));

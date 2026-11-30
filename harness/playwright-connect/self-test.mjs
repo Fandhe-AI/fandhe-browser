@@ -3,8 +3,18 @@
 import assert from "node:assert/strict";
 import { FIXTURE_EXPECT, runStages } from "./stages.mjs";
 
-function fake({ failAt, hangAt, lateRejectAt, text = FIXTURE_EXPECT.text, attr = FIXTURE_EXPECT.attribute.value, count = 1 } = {}) {
-  const calls = { connectArgs: null, contextArgs: null, gotoArgs: null, loadStateArgs: null, attrArgs: null };
+// PNG の署名と IHDR（幅・高さ）だけのバイト列。
+function pngHead(w, h) {
+  const b = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]).copy(b);
+  b.write("IHDR", 12, "latin1");
+  b.writeUInt32BE(w, 16);
+  b.writeUInt32BE(h, 20);
+  return b;
+}
+
+function fake({ failAt, hangAt, lateRejectAt, text = FIXTURE_EXPECT.text, attr = FIXTURE_EXPECT.attribute.value, count = 1, shot = pngHead(1280, 720) } = {}) {
+  const calls = { connectArgs: null, contextArgs: null, gotoArgs: null, loadStateArgs: null, attrArgs: null, screenshotArgs: null };
   const maybe = async (name, v) => {
     if (hangAt === name) await new Promise(() => {});
     if (lateRejectAt === name) {
@@ -40,6 +50,10 @@ function fake({ failAt, hangAt, lateRejectAt, text = FIXTURE_EXPECT.text, attr =
       calls.selector = sel;
       return locator;
     },
+    screenshot: (o) => {
+      calls.screenshotArgs = o;
+      return maybe("screenshot", shot);
+    },
   };
   const context = { newPage: () => maybe("newPage", page) };
   const browser = {
@@ -67,14 +81,15 @@ const run = (f, ms = 200) =>
     fixtureUrl: "http://127.0.0.1:2/index.html",
     stageTimeoutMs: ms,
   });
-const ALL = ["connect", "newContext", "newPage", "goto", "selector"];
+const ALL = ["connect", "newContext", "newPage", "goto", "selector", "screenshot"];
 
 {
   const f = fake();
   const r = await run(f);
   assert.equal(r.ok, true);
-  assert.equal(r.step, "selector");
+  assert.equal(r.step, "screenshot");
   assert.deepEqual(statuses(r), ALL.map((n) => `${n}:ok`));
+  assert.deepEqual(f.calls.screenshotArgs, { timeout: 200 });
   assert.deepEqual(f.calls.gotoArgs, [
     "http://127.0.0.1:2/index.html",
     { waitUntil: "domcontentloaded", timeout: 200 },
@@ -110,7 +125,7 @@ for (const at of ALL) {
   const r = await run(fake({ lateRejectAt: "newPage" }), 50);
   await new Promise((res) => setTimeout(res, 200));
   assert.equal(unhandled, 0);
-  assert.deepEqual(statuses(r), ["connect:ok", "newContext:ok", "newPage:failed", "goto:not_reached", "selector:not_reached"]);
+  assert.deepEqual(statuses(r), ["connect:ok", "newContext:ok", "newPage:failed", "goto:not_reached", "selector:not_reached", "screenshot:not_reached"]);
 }
 {
   // セレクタ段階: テキスト不一致・属性不一致・要素なしは具体値のエラーで失敗する。
@@ -126,6 +141,18 @@ for (const at of ALL) {
   // 前後の空白は無視する（trim）。
   r = await run(fake({ text: "\n Hello fixture \n" }));
   assert.equal(r.ok, true);
+}
+{
+  // 撮影段階: 1280x720 の PNG でなければ具体値のエラーで失敗する。
+  for (const [shot, message] of [
+    [pngHead(1280, 800), "expected 1280x720 got 1280x800"],
+    [Buffer.from("not png"), "not a PNG (7 bytes)"],
+    [new Uint8Array(0), "not a PNG (0 bytes)"],
+  ]) {
+    const r = await run(fake({ shot }));
+    assert.equal(r.step, "screenshot");
+    assert.deepEqual(r.error, { name: "ScreenshotMismatch", message });
+  }
 }
 {
   const seen = [];

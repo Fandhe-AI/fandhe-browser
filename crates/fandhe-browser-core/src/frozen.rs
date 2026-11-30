@@ -41,6 +41,16 @@ pub(crate) fn compare(tree_a: &[FrozenElement], dom: &FrozenDom) -> Result<(), R
     Ok(())
 }
 
+/// 写しの検査（流れ 4）と、描画層が作った DOM と木 A の比較（流れ 7）を続けて行う（TASK-135・`CDP-8`）。
+///
+/// [`crate::state::AppState::capture_frozen_screenshot`] は 4 を描画層へ送る前に、7 を描画層の `check` の中で分けて呼ぶ。
+/// 本関数は同じ 2 つを 1 回で呼ぶ入口で、render の実ホストの結合試験（`tests/real_host.rs`）が、木 A の形と実 Servo の
+/// `inspect_dom` の形（属性の修飾名など）のずれを CI で見つけるために使う。ずれるとどの撮影も
+/// [`RenderError::NotCapturable`] になる（漏れる向きではない）。
+pub fn check_copy(html: &str, dom: &FrozenDom) -> Result<(), RenderError> {
+    compare(&inspect_copy(html)?, dom)
+}
+
 fn parse(html: &str, scripting_enabled: bool) -> Result<Document, RenderError> {
     let options = ParseOptions::default().with_scripting_enabled(scripting_enabled);
     // 回復するパースが失敗するのはノード数などの上限に当たったときだけ。

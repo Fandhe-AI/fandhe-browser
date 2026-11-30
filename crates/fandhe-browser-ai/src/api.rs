@@ -22,7 +22,7 @@
 //!   `session_lost` を返す。エラー名とステータスは 2026-11-19 のオーナー判断で spec の AISNAP-20 に足した
 //!   （Fandhe-AI/fandhe-browser-spec#52）
 //! - 操作モードの同期（最大で `dom_snapshot` の 30 秒＋余裕 5 秒）と読み込みは、専用のスレッドへ移して
-//!   待つ（[`crate::blocking`]。サーバーは current_thread のため、直接呼ぶとその間すべての要求が止まる。TASK-127）
+//!   待つ（[`fandhe_browser_core::blocking`]。サーバーは current_thread のため、直接呼ぶとその間すべての要求が止まる。TASK-127）
 //! - `POST /ai/navigate`（TASK-127・`AISNAP-16`）。`mode` の省略・`static` は静的モード（core の `navigate_static`。
 //!   #1630）、`interactive` は操作モード。本文の検査と失敗の写像は [`crate::navigate`]。前段の検査は
 //!   register と同じ（Host → `Origin` 付きは 403 → `Content-Type` が JSON でなければ 415）。成功は
@@ -69,7 +69,6 @@ use fandhe_browser_core::{AppState, NavigationGeneration, NavigationState};
 use serde_json::{Map, Value, json};
 
 use crate::act::{ActError, act};
-use crate::blocking::run_blocking;
 use crate::interactive::{SyncFailure, sync_interactive};
 use crate::navigate::{NavigateError, navigate_interactive, navigate_static_mode, parse};
 use crate::plugin_api::AiState;
@@ -77,6 +76,7 @@ use crate::plugin_api::AiState;
 use crate::plugin_api::{ManifestError, PluginManifest, PluginRegistry, RegistryError};
 use crate::snapshot::{CheckedState, DataLeafKind, Node, Snapshot, TableSummary, build_snapshot};
 use crate::wait::{MAX_WAIT_BODY_BYTES, WaitError, wait};
+use fandhe_browser_core::blocking::run_blocking;
 
 const JSON_CONTENT_TYPE: &str = "application/json; charset=UTF-8";
 
@@ -152,7 +152,7 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
                 if let Err(e) = host {
                     return host_error_response(e);
                 }
-                // 操作モードの同期はブロッキングするため、スレッドへ移して待つ（`crate::blocking`）。
+                // 操作モードの同期はブロッキングするため、スレッドへ移して待つ（`fandhe_browser_core::blocking`）。
                 run_blocking(move || snapshot_response(&state))
                     .await
                     .unwrap_or_else(internal_error_response)

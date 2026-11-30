@@ -4,6 +4,8 @@
 // fandhe-browser の CDP サーバーへ puppeteer-core で接続し、結果を stdout の 1 行
 // （FANDHE_SCRIPT_RESULT + JSON）で報告する。接続 → newPage → goto → セレクタ取得の
 // 段階別到達結果（stages。ロジックは stages.mjs）を最終 1 行に載せる。
+// 環境変数: FANDHE_CDP_WS_ENDPOINT（ループバックの ws://）・FANDHE_FIXTURE_URL（撮影段階の遷移先。ループバックの
+// http:// のみ。必須。TASK-135・CDP-8）。
 // UA・フィンガープリントを偽装するオプションは指定しない。
 
 import { createRequire } from "node:module";
@@ -30,6 +32,21 @@ process.on("unhandledRejection", async (e) => {
   process.exit(1);
 });
 
+// fixture ページの URL がループバックの http:// であることを確かめる（userinfo・ポートなしを断る）。
+function isLoopbackHttpUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  if (!["127.0.0.1", "[::1]"].includes(url.hostname)) return false;
+  const port = Number(url.port);
+  return url.port !== "" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 // 接続先がループバックの ws:// URL であることを URL 解析で厳密に検証する。
 // 正規表現の前方一致では `ws://localhost:80@evil.example/` のようにユーザー情報で
 // ホストを偽装できるため、hostname・port・userinfo を個別に確認する。
@@ -52,12 +69,19 @@ if (!isLoopbackWsEndpoint(endpoint)) {
   await report(false, "connect", new Error("endpoint must be a loopback ws:// URL"));
   process.exit(1);
 }
+// 撮影段階の遷移先もループバック http:// に限る（外部・file: へ出さない。SSRF 防止）。パスは許可する。
+const fixtureUrl = process.env.FANDHE_FIXTURE_URL ?? "";
+if (!isLoopbackHttpUrl(fixtureUrl)) {
+  await report(false, "screenshot", new Error("fixture url must be a loopback http:// URL"));
+  process.exit(1);
+}
 
 try {
   const puppeteer = createRequire(import.meta.url)("puppeteer-core");
   const result = await runStages({
     puppeteer,
     endpoint,
+    fixtureUrl,
     onStage: (name) => {
       currentStage = name;
     },

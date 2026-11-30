@@ -112,6 +112,13 @@ pub trait Renderer: Send + Sync {
         false
     }
 
+    /// 次の描画の大きさ（CSS px の幅・高さ。[`Self::set_viewport`] の値か実装の既定）。cdp の `Page.captureScreenshot` が
+    /// `clip` の照合に読む（TASK-135・`CDP-8`・`RENDER-8`）。受理した大きさを API の応答へ写す用途には使わない（`SEC-2`）。
+    /// 既定実装は `None`（大きさを持たない）。
+    fn viewport(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// 本体の確定文書の写しを、スクリプトを走らせずに描いて撮る（TASK-135・`CDP-8`・#1625。設計
     /// `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 5〜9）。
     ///
@@ -143,16 +150,28 @@ pub struct FrozenCapture {
     pub html: String,
     /// ページ全体を撮るか（`false` は表示範囲）。
     pub full_page: bool,
+    /// 呼び出し元が照合に使った大きさ（CSS px の幅・高さ）。`Some` なら、描画実装は撮影に使う大きさを同じロックの中で
+    /// 確定してから比べ、違えば [`RenderError::ViewportMismatch`] で撮らない（cdp の `clip` の照合と撮影の間に、別の接続の
+    /// `Emulation.setDeviceMetricsOverride` が大きさを変えた場合。TASK-135・`CDP-8`・`RENDER-8`）。`None` は比べない。
+    pub viewport: Option<(u32, u32)>,
 }
 
 impl FrozenCapture {
-    /// [`FrozenCapture`] を構築する（TASK-135）。
+    /// [`FrozenCapture`] を構築する（TASK-135）。大きさは比べない（[`Self::with_viewport`] で足す）。
     pub fn new(url: impl Into<String>, html: impl Into<String>, full_page: bool) -> Self {
         Self {
             url: url.into(),
             html: html.into(),
             full_page,
+            viewport: None,
         }
+    }
+
+    /// 撮影に使う大きさが `viewport` と同じときだけ撮らせる（[`Self::viewport`]）。
+    #[must_use]
+    pub fn with_viewport(mut self, viewport: Option<(u32, u32)>) -> Self {
+        self.viewport = viewport;
+        self
     }
 }
 
@@ -162,6 +181,7 @@ impl std::fmt::Debug for FrozenCapture {
             .field("url", &self.url)
             .field("html_bytes", &self.html.len())
             .field("full_page", &self.full_page)
+            .field("viewport", &self.viewport)
             .finish()
     }
 }
@@ -849,7 +869,8 @@ pub enum RenderError {
     /// 上限を超えた（切り詰めない。`RENDER-11` の `too_large`、全ページの撮影の大きさ。`RENDER-9`）。
     TooLarge,
     /// 操作モードのページが、求められた大きさと違う大きさで描かれている。ページを読み込み直すと新しい大きさになる
-    /// （`RENDER-8`・TASK-133。[`Renderer::set_viewport`]）。
+    /// （`RENDER-8`・TASK-133。[`Renderer::set_viewport`]）。写しの撮影では、撮影に使う大きさが呼び出し元の照合した
+    /// 大きさ（[`FrozenCapture::viewport`]）と違うこと（TASK-135・`CDP-8`）。
     ViewportMismatch,
     /// ホストが要求を受け付けなかった（ホストの kind `unsupported`）。操作モードの `load`・`dom_snapshot` では、
     /// 主フレームの `navigator.webdriver` が `true` でない文書を断ったことを表す（SEC-5・#1609。設計 §14.3）。
@@ -1449,7 +1470,7 @@ mod tests {
         // HTML は Debug に出さない。
         assert_eq!(
             format!("{capture:?}"),
-            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, full_page: false }"#
+            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, full_page: false, viewport: None }"#
         );
     }
 

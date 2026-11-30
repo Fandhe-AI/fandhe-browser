@@ -16,7 +16,8 @@ use fandhe_backend_core::server::Server;
 use fandhe_browser_cdp::{CdpState, endpoints};
 #[cfg(feature = "test-support")]
 use fandhe_browser_core::render::{
-    BoundingBox, ElementRef, ElementVisibility, RenderError, Screenshot, ScreenshotOptions,
+    BoundingBox, ElementRef, ElementVisibility, FrozenCapture, FrozenDom, ImageFormat, PageLoad,
+    PageRef, RenderError, Screenshot, ScreenshotOptions,
 };
 use fandhe_browser_core::render::{DisabledRenderer, Renderer};
 use fandhe_browser_core::{AppState, ScriptContextHandle};
@@ -156,27 +157,46 @@ pub fn start_server_allowing_loopback() -> TestServer {
 /// ゲート）を渡す版。cli 本番が `AppState` へ配線するのと同じ入口で、実 Playwright の
 /// セレクタ段階（utility world への注入スクリプト評価）を通すために使う
 /// （TASK-44.9・#1220・`CDP-2`）。本番の `endpoints()` は内部アドレスを拒否する。
-/// 描画層は [`ViewportOnlyRenderer`]（既定のビューポートの `newPage` を通すため。#1623・`RENDER-8`）。
+/// 描画層は [`HeaderOnlyRenderer`]（既定のビューポートの `newPage` と撮影を通すため。#1623・TASK-135・`RENDER-8`）。
 #[cfg(feature = "test-support")]
 #[allow(dead_code)] // 取り込むテストバイナリごとに使う項目が異なる（未使用は当該バイナリのみ）
 pub fn start_server_allowing_loopback_with_scripts(scripts: ScriptContextHandle) -> TestServer {
     start_server_with(
         fandhe_browser_cdp::test_support::endpoints_allowing_loopback,
         scripts,
-        Arc::new(ViewportOnlyRenderer),
+        Arc::new(HeaderOnlyRenderer(Mutex::new((1280, 800)))),
     )
 }
 
-/// 大きさの指定（`set_viewport`）だけを受け、描画は [`DisabledRenderer`] と同じく無効のままの描画層。
-/// Playwright の `newPage` が既定のビューポートで送る `Emulation.setDeviceMetricsOverride` は描画層が無いと
-/// `-32601` になるため、Servo ホスト無しの接続試験でそこを通す（#1623・TASK-133・`RENDER-8`）。
+/// 大きさの指定（`set_viewport`）を覚え、撮影には今の大きさの PNG の先頭（署名と IHDR）だけを返す描画層。
+/// Servo ホスト無しの接続試験で、Playwright・Puppeteer の `newPage` の大きさの指定（#1623・TASK-133・`RENDER-8`）と
+/// 撮影の段階（TASK-135・`CDP-8`）を通す。画素は描かず IHDR の CRC も計算しない（段階は IHDR の幅・高さだけを見る）。
+/// 可視性・境界ボックスは [`DisabledRenderer`] と同じく無効。
 #[cfg(feature = "test-support")]
-struct ViewportOnlyRenderer;
+struct HeaderOnlyRenderer(Mutex<(u32, u32)>);
 
 #[cfg(feature = "test-support")]
-impl Renderer for ViewportOnlyRenderer {
+impl Renderer for HeaderOnlyRenderer {
+    fn load(&self, page: &PageRef) -> Result<PageLoad, RenderError> {
+        Ok(PageLoad::new(page.url()))
+    }
     fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
         DisabledRenderer.capture_screenshot(o)
+    }
+    /// 写しの撮影（TASK-135）。偽の描画層は写しから DOM を作れないため、core の木 A との比較（`check`）は呼ばない
+    /// （比較は core の試験と render の `real_host` が見る）。core の写しの検査（流れ 4）は撮る前に通る。
+    fn capture_frozen_screenshot(
+        &self,
+        _: &FrozenCapture,
+        _: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
+        let (w, h) = self.viewport().ok_or(RenderError::RenderingDisabled)?;
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&w.to_be_bytes());
+        png.extend_from_slice(&h.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        Ok(Screenshot::new(ImageFormat::Png, w, h, png))
     }
     fn element_visibility(&self, e: &ElementRef) -> Result<ElementVisibility, RenderError> {
         DisabledRenderer.element_visibility(e)
@@ -184,11 +204,15 @@ impl Renderer for ViewportOnlyRenderer {
     fn bounding_box(&self, e: &ElementRef) -> Result<BoundingBox, RenderError> {
         DisabledRenderer.bounding_box(e)
     }
-    fn set_viewport(&self, _width: u32, _height: u32) -> Result<(), RenderError> {
+    fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
+        *self.0.lock().map_err(|_| RenderError::RenderingDisabled)? = (width, height);
         Ok(())
     }
     fn supports_viewport(&self) -> bool {
         true
+    }
+    fn viewport(&self) -> Option<(u32, u32)> {
+        self.0.lock().ok().map(|v| *v)
     }
 }
 

@@ -35,7 +35,14 @@
 //! `-32601` のまま（`SEC-2`・`CDP-6`）。#1623（TASK-133・`RENDER-8`）で `Emulation.setDeviceMetricsOverride`（Playwright・Puppeteer の既定の 2 組だけ）・
 //! `clearDeviceMetricsOverride`（1280x800 へ戻す）・`setTouchEmulationEnabled`（`enabled:false` だけ。何もしない）を足す。
 //! 大きさは描画層（Servo ホスト）へ渡し、ホストが無ければ `-32601`（決定記録 `docs/decisions/2026-11-25-device-metrics-exception.md`）。接続スコープの状態と寿命は [`crate::conn_state`]。方針は `docs/design/playwright-compat.md`。
+//! TASK-135（#1625・`CDP-8`・`RENDER-9`・MS-12）で `Page.captureScreenshot`（表示範囲と Puppeteer の `fullPage`。PNG のみ）と
+//! `Page.getLayoutMetrics`（位置 0・倍率 1 の定数。受理した大きさは写さない）を足す。受ける引数は実測の形だけで、
+//! 画像を変える値は黙って無視せず断る。
 
+use std::sync::Arc;
+
+use fandhe_browser_core::base64;
+use fandhe_browser_core::blocking::run_blocking;
 use fandhe_browser_core::render::RenderError;
 use serde_json::{Value, json};
 
@@ -1198,17 +1205,9 @@ fn apply_viewport(
     ctx: CommandContext<'_>,
     size: Option<(u32, u32)>,
 ) -> Result<HandlerOutput, CdpError> {
-    let renderer = ctx.state.app_state().renderer();
-    if !renderer.supports_viewport() {
-        return Err(CdpError::METHOD_NOT_FOUND);
-    }
-    let sid = ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
-    ctx.state
-        .registry()
-        .session_target(sid)
-        .ok_or(CdpError::INVALID_PARAMS)?;
+    require_host_session(&ctx)?;
     let (w, h) = size.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
-    match renderer.set_viewport(w, h) {
+    match ctx.state.app_state().renderer().set_viewport(w, h) {
         Ok(()) => Ok(HandlerOutput::result(json!({}))),
         Err(RenderError::RenderingDisabled) => Err(CdpError::METHOD_NOT_FOUND),
         Err(_) => Err(CdpError::SERVER_ERROR),
@@ -1261,18 +1260,132 @@ impl CommandHandler for EmulationSetTouchEmulationEnabled {
         params: &'a Value,
     ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
         Box::pin(async move {
-            if !ctx.state.app_state().renderer().supports_viewport() {
-                return Err(CdpError::METHOD_NOT_FOUND);
-            }
-            let sid = ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
-            ctx.state
-                .registry()
-                .session_target(sid)
-                .ok_or(CdpError::INVALID_PARAMS)?;
+            require_host_session(&ctx)?;
             if *params != json!({"enabled": false}) {
                 return Err(CdpError::UNSUPPORTED_PARAMS);
             }
             Ok(HandlerOutput::result(json!({})))
+        })
+    }
+}
+
+/// 描画層があり、`sessionId` が生きたセッションを指すことを確かめる（撮影・大きさの読み取りの前段。`RENDER-8`）。
+/// 描画層が無ければ引数を見ずに `-32601`、`sessionId` なしは `UNSUPPORTED_PARAMS`、未知のセッションは `INVALID_PARAMS`。
+fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
+    if !ctx.state.app_state().renderer().supports_viewport() {
+        return Err(CdpError::METHOD_NOT_FOUND);
+    }
+    let sid = ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+    ctx.state
+        .registry()
+        .session_target(sid)
+        .ok_or(CdpError::INVALID_PARAMS)?;
+    Ok(())
+}
+
+/// `Page.captureScreenshot` の引数を撮り方に直す（TASK-135・`CDP-8`・`RENDER-8`・`RENDER-9`）。受けるのは
+/// Playwright 1.63.0・Puppeteer 25.12.0 の実測の形だけで、画像を変える値は `None`（呼び出し元が `UNSUPPORTED_PARAMS`）。
+/// 返すのはページ全体を撮るか（`true` は Puppeteer の `fullPage`）。
+///
+/// - `format` は `"png"`、`optimizeForSpeed` は `false`、`fromSurface` は `true` だけ（どれも省略可。`quality` は受けない）
+/// - `clip` は今の表示範囲そのもの（`{x:0,y:0,width,height,scale:1}`）だけ。Playwright が表示範囲の撮影で送る
+/// - `captureBeyondViewport:true` は `clip` なしのときページ全体（Puppeteer の `fullPage`）。`clip` と組むもの
+///   （Playwright の `fullPage`・要素の撮影）は描画先の大きさが変わるため受けない
+///
+/// 大きさは変えない（`set_viewport` を呼ばない。`SEC-2`）。
+fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
+    let mut beyond = false;
+    let mut clip = None;
+    for (k, v) in params.as_object()? {
+        match k.as_str() {
+            "format" if *v == "png" => {}
+            "optimizeForSpeed" if *v == false => {}
+            "fromSurface" if *v == true => {}
+            "captureBeyondViewport" => beyond = v.as_bool()?,
+            "clip" => clip = Some(v),
+            _ => return None,
+        }
+    }
+    if let Some(c) = clip {
+        let (width, height) = viewport;
+        if beyond || *c != json!({"x": 0, "y": 0, "width": width, "height": height, "scale": 1}) {
+            return None;
+        }
+    }
+    Some(beyond)
+}
+
+/// `Page.captureScreenshot`: 今の確定文書を PNG で撮り `{data: <base64>}` を返す（TASK-135・`CDP-8`・`RENDER-9`。
+/// 設計 `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 1・10）。
+///
+/// 撮影は core の [`fandhe_browser_core::state::AppState::capture_frozen_screenshot`]（描画ゲートの 1 回の予約の中で、
+/// 伏せた世代・操作モード・伏せる対象の欄や別の文書を含む文書を断り、写しをページのスクリプトを走らせずに描いて撮る）を
+/// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。対象はプロファイルの今の
+/// ページで、セッションのターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。`RENDER-8`）。
+/// ページが無ければ `no document loaded`。断った・失敗したとき（`NotCapturable`・`Redacted`・`TooLarge`・`Stale`・
+/// `Unsupported`〔写しを描けない旧ホスト〕・`ViewportMismatch`〔照合の後に大きさが変わった〕・`Internal`〔http・https
+/// 以外の URL（`about:blank` を含む）など〕）は、理由を分けずに固定文の `server error`（`-32000`）で、画像を返さない
+/// （AGENTS.md「撮影の守りの範囲」）。
+pub(crate) struct PageCaptureScreenshot;
+
+impl CommandHandler for PageCaptureScreenshot {
+    fn handle<'a>(
+        &'a self,
+        ctx: CommandContext<'a>,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
+        Box::pin(async move {
+            require_host_session(&ctx)?;
+            let app = Arc::clone(ctx.state.app_state());
+            let viewport = app.renderer().viewport().ok_or(CdpError::SERVER_ERROR)?;
+            let full_page =
+                screenshot_full_page(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+            // 照合した大きさを渡し、描画層が撮影に使う大きさと同じロックの中で比べさせる（違えば撮らない。
+            // 別の接続の `Emulation.setDeviceMetricsOverride` が間に挟まっても `clip` と違う画像を返さない）。
+            let shot =
+                run_blocking(move || app.capture_frozen_screenshot(full_page, Some(viewport)))
+                    .await
+                    .ok_or(CdpError::SERVER_ERROR)?;
+            match shot {
+                Ok(c) => {
+                    let data = base64::encode(&c.screenshot.data).ok_or(CdpError::SERVER_ERROR)?;
+                    Ok(HandlerOutput::result(json!({"data": data})))
+                }
+                Err(RenderError::RenderingDisabled) => Err(CdpError::METHOD_NOT_FOUND),
+                Err(RenderError::PageNotLoaded) => Err(CdpError::NO_DOCUMENT),
+                Err(_) => Err(CdpError::SERVER_ERROR),
+            }
+        })
+    }
+}
+
+/// `Page.getLayoutMetrics`: 引数なし（`{}`）だけ受け、表示範囲の位置 0・倍率 1 の定数を返す（TASK-135・`CDP-8`。
+/// Playwright が表示範囲の撮影の前に `visualViewport` の `pageX`・`pageY`・`scale` を読む）。
+///
+/// 簡易実装（`REPAIR-3`）: 静的モードではページの位置が動かない前提で、位置は 0・倍率は 1 固定（ホストから
+/// スクロール位置を読めない）。`Emulation.setDeviceMetricsOverride` で受理した大きさは応答へ写さないため、
+/// `clientWidth`・`clientHeight` とページの大きさ（`contentSize`・`cssContentSize`）は返さない（`SEC-2`・`CDP-6`。
+/// AGENTS.md「CDP の stealth 系メソッド登録」）。
+pub(crate) struct PageGetLayoutMetrics;
+
+impl CommandHandler for PageGetLayoutMetrics {
+    fn handle<'a>(
+        &'a self,
+        ctx: CommandContext<'a>,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
+        Box::pin(async move {
+            require_host_session(&ctx)?;
+            if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+                return Err(CdpError::UNSUPPORTED_PARAMS);
+            }
+            let layout = json!({"pageX": 0, "pageY": 0});
+            let visual = json!({"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0,
+                "scale": 1, "zoom": 1});
+            Ok(HandlerOutput::result(json!({
+                "layoutViewport": layout, "visualViewport": visual,
+                "cssLayoutViewport": layout, "cssVisualViewport": visual,
+            })))
         })
     }
 }
@@ -1625,7 +1738,8 @@ mod tests {
     use crate::discovery::{Authority, version_body};
     use crate::target::BrowserId;
     use fandhe_browser_core::render::{
-        BoundingBox, ElementRef, ElementVisibility, Renderer, Screenshot, ScreenshotOptions,
+        BoundingBox, ElementRef, ElementVisibility, ImageFormat, PageLoad, PageRef, Renderer,
+        Screenshot, ScreenshotOptions,
     };
 
     #[test]
@@ -1681,10 +1795,10 @@ mod tests {
     }
 
     mod handlers {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use fandhe_browser_core::AppState;
+        use fandhe_browser_core::render::{FrozenCapture, FrozenDom};
+        use fandhe_browser_core::{AppState, NavigationResult};
         use fandhe_browser_profile::Profile;
 
         use super::*;
@@ -4983,6 +5097,341 @@ mod tests {
                     "{m}"
                 );
             }
+        }
+
+        // ---- Page.captureScreenshot・Page.getLayoutMetrics（TASK-135・#1625・`CDP-8`・`RENDER-9`） ----
+
+        /// 大きさを持ち、写しの撮影（`full_page`）と大きさの指定を記録し、PNG の署名 8 バイトを返す描画層。
+        ///
+        /// `frozen_dom` を置くと、それを描画層が作った DOM として core の検査（木 A との比較）へ渡す。置かなければ
+        /// 比較を呼ばない（偽の描画層は写しから DOM を作れない。比較そのものは core の S-6 と実ホストの試験が見る）。
+        /// `frozen_error` を置くと、比較の後にそのエラーで失敗する。スクリプトが動く撮影は数えるだけで撮らない。
+        struct ShotRenderer {
+            size: std::sync::Mutex<(u32, u32)>,
+            sets: AtomicUsize,
+            shots: std::sync::Mutex<Vec<bool>>,
+            /// 撮影の要求に載った、照合した大きさ。
+            shot_viewports: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
+            script_shots: AtomicUsize,
+            frozen_dom: std::sync::Mutex<Option<FrozenDom>>,
+            frozen_error: std::sync::Mutex<Option<RenderError>>,
+        }
+
+        impl ShotRenderer {
+            fn new() -> Self {
+                Self {
+                    size: std::sync::Mutex::new((1280, 800)),
+                    sets: AtomicUsize::new(0),
+                    shots: std::sync::Mutex::new(Vec::new()),
+                    shot_viewports: std::sync::Mutex::new(Vec::new()),
+                    script_shots: AtomicUsize::new(0),
+                    frozen_dom: std::sync::Mutex::new(None),
+                    frozen_error: std::sync::Mutex::new(None),
+                }
+            }
+        }
+
+        impl Renderer for ShotRenderer {
+            fn load(&self, page: &PageRef) -> Result<PageLoad, RenderError> {
+                Ok(PageLoad::new(page.url()))
+            }
+            fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+                self.script_shots.fetch_add(1, Ordering::SeqCst);
+                Err(RenderError::Internal("script-running capture".to_owned()))
+            }
+            fn capture_frozen_screenshot(
+                &self,
+                capture: &FrozenCapture,
+                check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+            ) -> Result<Screenshot, RenderError> {
+                self.shots.lock().unwrap().push(capture.full_page);
+                self.shot_viewports.lock().unwrap().push(capture.viewport);
+                // HostRenderer と同じく、http・https 以外の URL は送る前に断る（到達先の検査。`RENDER-3`）。
+                if !capture.url.starts_with("http://") && !capture.url.starts_with("https://") {
+                    return Err(RenderError::Internal("url rejected".to_owned()));
+                }
+                if let Some(dom) = self.frozen_dom.lock().unwrap().take() {
+                    check(&dom)?;
+                }
+                if let Some(e) = self.frozen_error.lock().unwrap().take() {
+                    return Err(e);
+                }
+                let (w, h) = *self.size.lock().unwrap();
+                Ok(Screenshot::new(
+                    ImageFormat::Png,
+                    w,
+                    h,
+                    PNG_SIGNATURE.to_vec(),
+                ))
+            }
+            fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn bounding_box(&self, _: &ElementRef) -> Result<BoundingBox, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
+                self.sets.fetch_add(1, Ordering::SeqCst);
+                *self.size.lock().unwrap() = (width, height);
+                Ok(())
+            }
+            fn supports_viewport(&self) -> bool {
+                true
+            }
+            fn viewport(&self) -> Option<(u32, u32)> {
+                Some(*self.size.lock().unwrap())
+            }
+        }
+
+        const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        /// [`PNG_SIGNATURE`] の base64。
+        const PNG_SIGNATURE_B64: &str = "iVBORw0KGgo=";
+
+        /// Playwright 1.63.0・Puppeteer 25.12.0 が Chrome へ送った実測の引数（表示範囲・Puppeteer の `fullPage`）。
+        const PW_SHOT: &str = r#"{"format":"png","clip":{"x":0,"y":0,"width":1280,"height":720,"scale":1},"captureBeyondViewport":false}"#;
+        const PPTR_SHOT: &str = r#"{"format":"png","optimizeForSpeed":false,"fromSurface":true,"captureBeyondViewport":false}"#;
+        const PPTR_FULL: &str = r#"{"format":"png","optimizeForSpeed":false,"fromSurface":true,"captureBeyondViewport":true}"#;
+
+        /// 描画層つきの状態・セッションを作り、Playwright の既定の大きさ（1280x720）にして https のページを確定する
+        /// （`about:blank` は撮れない。`cdp8_capture_screenshot_refuses_about_blank`）。
+        async fn shot_session(dir: &TempDir) -> (Arc<CdpState>, Arc<ShotRenderer>, ConnId, String) {
+            let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
+            let r = Arc::new(ShotRenderer::new());
+            let st = Arc::new(CdpState::new(Arc::new(AppState::new(profile, r.clone()))));
+            let c = open_conn(&st, 1);
+            let sid = attached_session(&st, c).await;
+            let m = "Emulation.setDeviceMetricsOverride";
+            call(&st, Some(c), &sreq(2, m, &sid, PW_METRICS)).await;
+            commit_static(&st, "<p>a</p>");
+            (st, r, c, sid)
+        }
+
+        /// `CDP-8`・`RENDER-9`・`RENDER-8`・`SEC-2`: 実測の 3 つの形と `{}` を受け、PNG を base64 で返す。Puppeteer の
+        /// `fullPage` はページ全体で撮り、大きさは変えない（撮影の前後で `set_viewport` を呼ばず、1280x720 のまま）。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_accepts_client_shapes_and_keeps_viewport() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let m = "Page.captureScreenshot";
+            for (id, p) in [(10, PW_SHOT), (11, PPTR_SHOT), (12, PPTR_FULL), (13, "{}")] {
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, p)).await,
+                    [json!({"id": id, "sessionId": sid, "result": {"data": PNG_SIGNATURE_B64}})],
+                    "{p}"
+                );
+            }
+            assert_eq!(*r.shots.lock().unwrap(), [false, false, true, false]);
+            // どの形も照合した大きさ（`clip` の無い形でも今の大きさ）を描画層へ渡す。
+            assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 4]);
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
+            assert_eq!(r.sets.load(Ordering::SeqCst), 1);
+            assert_eq!(r.viewport(), Some((1280, 720)));
+        }
+
+        /// `CDP-8`・`RENDER-3`・`SEC-2`: `about:blank` の写しは描画層が http・https 以外として断り（`HostRenderer` は
+        /// `basic_api` の `frozen_refused_before_sending` で確かめる）、`-32000` の固定文で画像を返さない。
+        /// `about:blank` 専用の描画経路は持たず、スクリプトが動く撮影へも落ちない。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_refuses_about_blank() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let nav = r#"{"url":"about:blank"}"#;
+            call(&st, Some(c), &sreq(9, "Page.navigate", &sid, nav)).await;
+            let m = "Page.captureScreenshot";
+            for (id, p) in [(10, PW_SHOT), (11, PPTR_SHOT), (12, PPTR_FULL)] {
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, p)).await,
+                    [serr(-32000, "server error", id, &sid)],
+                    "{p}"
+                );
+            }
+            assert_eq!(*r.shots.lock().unwrap(), [false, false, true]);
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
+        }
+
+        /// `CDP-8`・`SEC-2`・`CDP-6`: `getLayoutMetrics` は位置 0・倍率 1 の定数だけを返し、
+        /// `Emulation.setDeviceMetricsOverride` で受理した大きさ（1280x720・800x600）を応答へ写さない
+        /// （AGENTS.md「CDP の stealth 系メソッド登録」）。静的モードではページの位置が動かない前提の簡易実装（`REPAIR-3`）。
+        #[tokio::test]
+        async fn cdp8_layout_metrics_returns_constants_without_accepted_viewport() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let layout = json!({"pageX": 0, "pageY": 0});
+            let visual = json!({"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0,
+                "scale": 1, "zoom": 1});
+            let expected = |id: i64| {
+                [json!({"id": id, "sessionId": sid, "result": {
+                    "layoutViewport": layout, "visualViewport": visual,
+                    "cssLayoutViewport": layout, "cssVisualViewport": visual}})]
+            };
+            let m = "Page.getLayoutMetrics";
+            assert_eq!(
+                call(&st, Some(c), &sreq(20, m, &sid, "{}")).await,
+                expected(20)
+            );
+            let set = "Emulation.setDeviceMetricsOverride";
+            call(&st, Some(c), &sreq(21, set, &sid, PPTR_METRICS)).await;
+            assert_eq!(r.viewport(), Some((800, 600)));
+            assert_eq!(
+                call(&st, Some(c), &sreq(22, m, &sid, "{}")).await,
+                expected(22)
+            );
+        }
+
+        /// `CDP-8`・`RENDER-8`: 画像を変える引数（形式・画質・速度優先・表示範囲以外の `clip`・`clip` と
+        /// `captureBeyondViewport` の組・未知の項目）は黙って無視せず `-32602` で断り、撮らない。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_rejects_params_that_change_the_image() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let m = "Page.captureScreenshot";
+            let bad = [
+                (m, r#"{"format":"jpeg"}"#.to_owned()),
+                (m, r#"{"format":"webp"}"#.to_owned()),
+                (m, r#"{"format":"png","quality":80}"#.to_owned()),
+                (
+                    m,
+                    PPTR_SHOT.replace("\"optimizeForSpeed\":false", "\"optimizeForSpeed\":true"),
+                ),
+                (
+                    m,
+                    PPTR_SHOT.replace("\"fromSurface\":true", "\"fromSurface\":false"),
+                ),
+                (m, PW_SHOT.replace("\"height\":720", "\"height\":800")),
+                (m, PW_SHOT.replace("\"x\":0", "\"x\":1")),
+                (m, PW_SHOT.replace("\"scale\":1", "\"scale\":2")),
+                (m, PW_SHOT.replace("\"width\":1280", "\"width\":1280.5")),
+                (
+                    m,
+                    PW_SHOT.replace(
+                        "\"captureBeyondViewport\":false",
+                        "\"captureBeyondViewport\":true",
+                    ),
+                ),
+                (
+                    m,
+                    PPTR_SHOT.replace(
+                        "\"captureBeyondViewport\":false",
+                        "\"captureBeyondViewport\":\"yes\"",
+                    ),
+                ),
+                (m, r#"{"captureBeyondViewport":false,"x":1}"#.to_owned()),
+                ("Page.getLayoutMetrics", r#"{"x":1}"#.to_owned()),
+            ];
+            for (i, (method, params)) in bad.iter().enumerate() {
+                let id = 10 + i64::try_from(i).unwrap();
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, method, &sid, params)).await,
+                    [serr(-32602, "unsupported params", id, &sid)],
+                    "{method} {params}"
+                );
+            }
+            let no_session = format!(r#"{{"id":40,"method":"{m}","params":{PW_SHOT}}}"#);
+            assert_eq!(
+                call(&st, Some(c), &no_session).await,
+                [err(-32602, "unsupported params", 40)]
+            );
+            assert!(r.shots.lock().unwrap().is_empty());
+            assert_eq!(r.viewport(), Some((1280, 720)));
+        }
+
+        /// `CDP-8`・`CDP-6`: Servo ホストが無いと引数を見ずに `-32601`。ページが無いと `no document loaded`。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_without_host_or_page() {
+            let dir = TempDir::new();
+            let st = state(&dir);
+            let c = open_conn(&st, 1);
+            let sid = attached_session(&st, c).await;
+            for (id, m) in [(2, "Page.captureScreenshot"), (3, "Page.getLayoutMetrics")] {
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, "{}")).await,
+                    [serr(-32601, "method not implemented", id, &sid)],
+                    "{m}"
+                );
+            }
+
+            let dir = TempDir::new();
+            let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
+            let r = Arc::new(ShotRenderer::new());
+            let st = Arc::new(CdpState::new(Arc::new(AppState::new(profile, r.clone()))));
+            let c = open_conn(&st, 1);
+            let sid = attached_session(&st, c).await;
+            assert_eq!(
+                call(
+                    &st,
+                    Some(c),
+                    &sreq(4, "Page.captureScreenshot", &sid, PPTR_SHOT)
+                )
+                .await,
+                [serr(-32000, "no document loaded", 4, &sid)]
+            );
+            assert!(r.shots.lock().unwrap().is_empty());
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
+        }
+
+        /// 確定文書を `html` に置き換える（`Page.navigate` が保存する静的モードの確定結果と同じ形）。
+        fn commit_static(st: &CdpState, html: &str) {
+            let nav = st.app_state().navigation();
+            let g = nav.begin_navigation().unwrap();
+            nav.commit_navigation(g, NavigationResult::new("https://a.example/", html))
+                .unwrap();
+        }
+
+        /// `CDP-8`・`SEC-2`（AGENTS.md「撮影の守りの範囲」）: core が断る文書（伏せる対象の欄・iframe）は描画層へ届かず、
+        /// 描画層の DOM が木 A と食い違う・別の文書を数えた・`Stale`・旧ホストの `Unsupported`・`Internal` のときも、
+        /// 理由を分けない固定文の `-32000` で画像を返さない。どの場合もスクリプトが動く撮影へ落ちない。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_refusals_return_fixed_error_without_image() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let m = "Page.captureScreenshot";
+            let refused = |id: i64| [serr(-32000, "server error", id, &sid)];
+
+            // 描画層へ送る前に core が断る（流れ 4）。
+            for (id, html) in [
+                (10, r#"<input type="password">"#),
+                (11, r#"<input autocomplete="cc-number" value="4111">"#),
+                (12, r#"<iframe src="https://b.example/"></iframe>"#),
+            ] {
+                commit_static(&st, html);
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, PPTR_SHOT)).await,
+                    refused(id),
+                    "{html}"
+                );
+            }
+            assert!(r.shots.lock().unwrap().is_empty());
+
+            // 描画層まで届いて断る（流れ 7・8）。
+            commit_static(&st, "<p>a</p>");
+            // 要素の欠けた DOM（木 A と食い違う）。
+            *r.frozen_dom.lock().unwrap() = Some(FrozenDom::new(Vec::new(), 0, 0));
+            assert_eq!(
+                call(&st, Some(c), &sreq(20, m, &sid, PPTR_SHOT)).await,
+                refused(20)
+            );
+            let errors = [
+                RenderError::Stale,
+                RenderError::Unsupported,
+                RenderError::NotCapturable,
+                RenderError::ViewportMismatch,
+                RenderError::Internal("x".to_owned()),
+            ];
+            for (id, e) in (30..).zip(errors) {
+                *r.frozen_error.lock().unwrap() = Some(e);
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, PPTR_SHOT)).await,
+                    refused(id)
+                );
+            }
+            assert_eq!(r.shots.lock().unwrap().len(), 6);
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
+
+            // 断った後も、次の撮影は撮れる（断ったことを持ち越さない）。
+            assert_eq!(
+                call(&st, Some(c), &sreq(40, m, &sid, PPTR_SHOT)).await,
+                [json!({"id": 40, "sessionId": sid, "result": {"data": PNG_SIGNATURE_B64}})]
+            );
         }
 
         /// `CDP-6`・`SEC-2`: 識別面・画面系のエミュレーションは受理しない（描画層が無い構成。描画層がある構成の
