@@ -9,6 +9,7 @@ name: CI
 #   lint-docs                    常時。markdownlint・yamllint・editorconfig-checker・commitlint（PR のコミット範囲・PR 題名）
 #   rust-lint                    rust または servo 時。fmt・cargo deny（本体・Servo ホスト）・deny-license-reject（ubuntu のみ）
 #   rust-test-{ubuntu,macos,windows}      rust 時。clippy + test（3 OS）
+#   rust-test-ubuntu-engines     rust 時（PR でも実行）。ubuntu の test のうち JS エンジン別の結合テストを並列に分割
 #   rust-features-{ubuntu,macos}          rust 時。feature 構成別の clippy・test（ubuntu は既定の組のみ）
 #   rust-features-ubuntu-{engines,boa}    rust 時（PR でも実行）。ubuntu の feature 構成別の残りの組を並列に分割
 #   rust-features-windows-{default,engines,boa}  rust 時。Windows の feature 構成別を 3 並列に分割
@@ -392,12 +393,25 @@ jobs:
       # real_host は test = false で --all-targets から外れる。コンパイル崩れを PR で検出する（実行はしない）
       - name: "cargo clippy（real_host・コンパイル確認のみ）"
         run: cargo clippy -p fandhe-browser-render --test real_host --all-features -- -D warnings
-      - name: "cargo test（workspace・--all-features）"
+      # cargo test は rust-test-ubuntu-engines と 2 ジョブで分ける（オーナー判断 2026-11-30。
+      # .claude/rules/github-actions.md「必須チェックとジョブ名」の例外 3）。どちらも先に既定の
+      # `--no-run` で全 target をビルドし（example のビルド確認を含む）、担当の target だけを実行する。
+      # 振り分けは scripts/ci-test-shard.sh（cargo metadata から毎回作る。engines に当たらない
+      # target はすべて main に入る）。`-p` を使わないのは依存の feature の解決を変えないため
+      - name: "ci-test-shard.sh の自己テスト"
         if: ${{ !cancelled() }}
-        run: cargo test --workspace --all-features
+        run: bash scripts/ci-test-shard.sh --self-test
+      - name: "cargo test のビルド（workspace・--all-features・--no-run）"
+        id: build-tests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --all-features --no-run
+      - name: "cargo test（workspace・--all-features・JS エンジン別の結合テスト以外と doc test）"
+        if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
+        run: bash scripts/ci-test-shard.sh run main
       # prune は save のためだけの処理なので、save と同じ条件（main かつ exact hit でない）のときだけ
       # 走らせる。PR と exact hit の main では prune に Windows で約 1 分、ubuntu・macOS で
-      # 7〜20 秒かかるため省く。9 ジョブ（rust-test・rust-features・harness の 3 OS）で同じ形にする
+      # 7〜20 秒かかるため省く。9 ジョブ（rust-test・rust-features・harness の 3 OS）で同じ形にする。
+      # 共有の cache（test-v6）を保存するのは rust-test-ubuntu と rust-test-ubuntu-engines のうち本ジョブだけ
       - name: "cache 保存前に workspace 成果物を prune"
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         run: bash scripts/ci-prune-target.sh
@@ -411,6 +425,50 @@ jobs:
             ~/.cargo/git/db
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # rust-test-ubuntu の cargo test のうち、JS エンジン別の結合テスト（名前が `_boa`・`_v8` で終わるか
+  # `boa_`・`v8_` で始まるもの）を並列に実行する（オーナー判断 2026-11-30。1 ジョブでは PR の CI の
+  # 最長〔504〜707 秒〕だったため。.claude/rules/github-actions.md「必須チェックとジョブ名」の例外 3）。
+  # 起動条件は rust-test-ubuntu と同じ。clippy は rust-test-ubuntu だけが行う
+  rust-test-ubuntu-engines:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      # rust-test-ubuntu と同じ（cache の内容と依存のビルド条件を揃えるため env も同一にする）
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - id: toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      # rust-test-ubuntu が保存する cache（test-v6）を読むだけで保存しない（容量の上限 10GB に近いため、
+      # 新しい cache 種別を足さず 2 ジョブで 1 個を共有する）
+      - name: "cargo cache の復元（rust-test-ubuntu と共有・restore のみ）"
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-${{ runner.os }}-test-v6-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-test-v6-${{ steps.toolchain.outputs.cachekey }}-
+      - name: "cargo test のビルド（workspace・--all-features・--no-run）"
+        run: cargo test --workspace --all-features --no-run
+      - name: "cargo test（workspace・--all-features・JS エンジン別の結合テスト）"
+        run: bash scripts/ci-test-shard.sh run engines
 
   rust-test-macos:
     needs: changes

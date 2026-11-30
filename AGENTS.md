@@ -31,7 +31,7 @@ PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイル�
 | 検査 | 担当ジョブ（ステップ） | PR での起動条件 |
 | ---- | ---------------------- | --------------- |
 | `cargo fmt --all --check` | `rust-lint` | `rust` または `servo` |
-| clippy・`cargo test` | `rust-test-ubuntu` | `rust` |
+| clippy・`cargo test` | `rust-test-ubuntu`（JS エンジン別の結合テストは `rust-test-ubuntu-engines`。振り分けは `scripts/ci-test-shard.sh`） | `rust` |
 | clippy・`cargo test`（macOS・Windows ネイティブ） | `rust-test-macos`・`rust-test-windows` | `rust` かつ `native` |
 | feature 分離の検証（`scripts/check-render-isolation.sh` の A〜F。ホスト側の C〜E を含む） | `harness-ubuntu`（`[render-isolation]`） | `rust` または `harness` |
 | 同上（同じスクリプトを引数なしで実行） | `servo-host-ubuntu`（`[render-isolation]`） | `servo` |
