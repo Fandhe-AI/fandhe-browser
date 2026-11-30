@@ -3863,9 +3863,14 @@ fn visibility_of(h: &mut Host, id: &mut u64, id_attr: &str) -> serde_json::Value
 
 /// `load_frozen` で `http://127.0.0.1:{port}/p#x` に [`FROZEN_BODY`] の写しを描く。
 fn load_frozen(h: &mut Host, id: &mut u64, port: u16) {
+    load_frozen_at(h, id, &format!("http://127.0.0.1:{port}/p#x"));
+}
+
+/// `load_frozen` で `url` に [`FROZEN_BODY`] の写しを描く。
+fn load_frozen_at(h: &mut Host, id: &mut u64, url: &str) {
     *id += 1;
     h.send(&format!(
-        r#"{{"v":1,"id":{id},"method":"load_frozen","params":{{"url":"http://127.0.0.1:{port}/p#x","html":"{}"}}}}"#,
+        r#"{{"v":1,"id":{id},"method":"load_frozen","params":{{"url":"{url}","html":"{}"}}}}"#,
         encode_b64(FROZEN_BODY.as_bytes())
     ));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
@@ -3998,6 +4003,33 @@ fn load_frozen_page_answers_only_the_next_screenshot() {
             r["error"]["kind"], "not_loaded",
             "after {method} {params}: {r}"
         );
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+}
+
+/// TASK-135・`CDP-8`: `load_frozen` の写しは同じ Engine の後の `load` に残らない。写しを描いた URL を続けて
+/// `load` すると、ホストが本物の文書を取りに行き（ループバックに届く）、スクリプトが動く（印が現れる）。Servo 0.8.0 では
+/// 差し替えの応答は HTTP キャッシュに入らない（格納は `http_network_or_cache_fetch` だけで、差し替えはその手前の
+/// `main_fetch` で終わる）。版上げで写しがキャッシュから返るようになれば、要求が届かず印も現れないため落ちる。
+#[test]
+fn load_after_load_frozen_fetches_the_real_document() {
+    let (listener, port) = bind_loopback();
+    let (paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/control");
+    load_frozen_at(&mut h, &mut id, &url);
+    let img = shoot(&mut h, &mut id);
+    assert!(is_green(img.get_pixel(50, 50).0));
+    assert!(!paths.lock().unwrap().iter().any(|p| p == "/control"));
+    load_page(&mut h, &mut id, &url);
+    assert!(paths.lock().unwrap().iter().any(|p| p == "/control"));
+    let start = Instant::now();
+    while visibility_of(&mut h, &mut id, "ran_inline") != serde_json::json!({"visible": true}) {
+        assert!(start.elapsed() < Duration::from_secs(10), "ran_inline");
+        std::thread::sleep(Duration::from_millis(50));
     }
     finish_host(h, id + 1);
     let _ = stop.send(());
