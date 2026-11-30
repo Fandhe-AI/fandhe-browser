@@ -75,6 +75,10 @@ pub(crate) const LOAD_TIMEOUT_MAX_MS: u64 = 60_000;
 pub(crate) const MAX_DOM_SNAPSHOT_HTML_BYTES: usize = 8_388_608;
 /// `dom_snapshot` 応答フレームの上限（12 MiB。`RENDER-11`）。
 pub(crate) const MAX_DOM_SNAPSHOT_FRAME_BYTES: usize = 12_582_912;
+/// `inspect_dom` の応答フレームの上限（`dom_snapshot` と同じ 12 MiB）。超えたら `too_large`（切り詰めない）。
+// ponytail: 要素ごとに名前空間 URI を載せるため、要素数の上限（[`crate::dom::MAX_INSPECT_ELEMENTS`]）近くの文書は
+// この上限で `too_large` になる（撮らずに断るだけ）。断る文書が実際に出たら、名前空間を短い符号にする。
+pub(crate) const MAX_INSPECT_DOM_FRAME_BYTES: usize = MAX_DOM_SNAPSHOT_FRAME_BYTES;
 /// `dom_snapshot` の待機上限（ミリ秒。30 秒。設計 §14.6）。
 pub(crate) const DOM_SNAPSHOT_TIMEOUT_MS: u64 = 30_000;
 /// `act` の時間切れ（設計 §14.6）。過ぎたらホストは `timeout` を返し、本体はホストを破棄して `session_lost` にする
@@ -120,6 +124,8 @@ pub(crate) enum Method {
     Wait,
     /// 本体の写しの HTML をスクリプトを止めて描く（静的モードだけ。TASK-135・`CDP-8`・設計 `cdp-screenshot-frozen-render.md`）。
     LoadFrozen,
+    /// `load_frozen` のページの要素の並びと、別の文書・shadow root の数（静的モードだけ。設計 `cdp-screenshot-frozen-render.md` の流れ 6）。
+    InspectDom,
     Shutdown,
 }
 
@@ -135,6 +141,7 @@ impl Method {
             Self::Act => "act",
             Self::Wait => "wait",
             Self::LoadFrozen => "load_frozen",
+            Self::InspectDom => "inspect_dom",
             Self::Shutdown => "shutdown",
         }
     }
@@ -151,6 +158,7 @@ impl Method {
             Self::Act,
             Self::Wait,
             Self::LoadFrozen,
+            Self::InspectDom,
             Self::Shutdown,
         ]
         .into_iter()
@@ -173,6 +181,8 @@ pub(crate) enum ErrorKind {
     InvalidState,
     /// ページがある間に、違う大きさの `set_viewport` を受けた（kind は `invalid_state`。文言だけ分ける。`RENDER-8`・TASK-133・MS-12）。
     ViewportInUse,
+    /// `inspect_dom` の今のページが `load_frozen` で作ったものでない（kind は `invalid_state`。文言だけ分ける。設計の流れ 6）。
+    NotFrozen,
     /// 上限を超えた（切り詰めない。操作モード）。
     TooLarge,
     /// 撮る要素の大きさが 0、または描画先に写る部分が無い（kind は `not_actionable`。文言だけ分ける。`RENDER-9`・TASK-134）。
@@ -194,7 +204,7 @@ impl ErrorKind {
             Self::Timeout => "timeout",
             Self::LoadFailed => "load_failed",
             Self::Internal => "internal",
-            Self::InvalidState | Self::ViewportInUse => "invalid_state",
+            Self::InvalidState | Self::ViewportInUse | Self::NotFrozen => "invalid_state",
             Self::TooLarge => "too_large",
             Self::Stale => "stale",
             Self::NotActionable | Self::EmptyElement => "not_actionable",
@@ -214,6 +224,7 @@ impl ErrorKind {
             Self::Internal => "Internal host error.",
             Self::InvalidState => "Current document is not an http(s) page.",
             Self::ViewportInUse => "Viewport cannot change while a page is loaded.",
+            Self::NotFrozen => "Current page was not loaded with load_frozen.",
             Self::TooLarge => "Result exceeds the size limit.",
             Self::Stale => "The page or element is stale.",
             Self::NotActionable => "The element is not actionable.",
@@ -262,6 +273,25 @@ pub(crate) struct DomSnapshotResult {
     pub redacted: u64,
     /// `sensitive` の `fill` をした要素の、この取得での番号（`AISNAP-17`・#1631）。
     pub sensitive: SensitiveReport,
+}
+
+/// `inspect_dom` の結果（設計 `cdp-screenshot-frozen-render.md` の流れ 6・T-3）。`doc_seq` は読んだ文書の番号。
+pub(crate) struct InspectDomResult {
+    pub doc_seq: u64,
+    /// 主フレームの文書の要素の前順の並び（`template` の中身・shadow root の中は含めない）。
+    pub elements: Vec<InspectedElement>,
+    /// 別の文書（iframe など。`window.length`）の数。
+    pub frames: u64,
+    /// ホストから見える（開いた）shadow root の数。
+    pub shadow_roots: u64,
+}
+
+/// `inspect_dom` の要素 1 つ。`ns` は名前空間 URI（無ければ `None`）、`attrs` は属性の名前と値の並び。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InspectedElement {
+    pub ns: Option<String>,
+    pub name: String,
+    pub attrs: Vec<(String, String)>,
 }
 
 /// `act` の結果（設計 §14.4）。`page` は処理の後の値、`navigated` は文書が変わったか。
@@ -323,13 +353,18 @@ pub(crate) trait Handler {
     fn dom_snapshot(&mut self) -> Result<DomSnapshotResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
-    /// 直前の `dom_snapshot` の成功を取り消す（応答が上限を超えて `too_large` に差し替えたときに
-    /// サーバーが呼ぶ。返していない取得の要素を `act` で操作させない。設計 §14.3）。既定は何もしない。
+    /// 直前の `dom_snapshot`・`inspect_dom` の成功を取り消す（応答が上限を超えて `too_large` に差し替えたときに
+    /// サーバーが呼ぶ。返していない取得の要素を `act` で操作させない〔設計 §14.3〕。返していない検査の後に
+    /// `load_frozen` のページを撮らせない）。既定は何もしない。
     fn discard_snapshot(&mut self) {}
-    /// 要求の入口（検証の結果を見てハンドラを呼ぶ前）でサーバーが毎回呼ぶ。`shot` はこの要求が検証を通った
-    /// `screenshot` か。`load_frozen` のページを閉じる 1 か所（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）。
+    /// 要求の入口（検証の結果を見てハンドラを呼ぶ前）でサーバーが毎回呼ぶ。`method` は検証を通った要求のメソッド
+    /// （通らなければ `None`）。`load_frozen` のページを閉じる 1 か所（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）。
     /// 既定は何もしない。
-    fn begin_request(&mut self, _shot: bool) {}
+    fn begin_request(&mut self, _method: Option<Method>) {}
+    /// `load_frozen` のページの要素の並びを読む（設計 `cdp-screenshot-frozen-render.md` の流れ 6）。既定は `unsupported`。
+    fn inspect_dom(&mut self) -> Result<InspectDomResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
     /// 操作（操作モードだけ。設計 §14.4）。既定は `unsupported`。
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
@@ -519,6 +554,34 @@ fn hello_message(caps: &[Method], features: &[&str]) -> Value {
     {
         limits.insert("wait_timeout_max_ms".into(), WAIT_TIMEOUT_MAX_MS.into());
     }
+    if caps.contains(&Method::LoadFrozen)
+        && let Some(limits) = msg
+            .pointer_mut("/data/limits")
+            .and_then(Value::as_object_mut)
+    {
+        limits.insert(
+            "load_frozen_html_bytes".into(),
+            MAX_LOAD_FROZEN_HTML_BYTES.into(),
+        );
+        limits.insert(
+            "load_frozen_frame_bytes".into(),
+            MAX_LOAD_FROZEN_FRAME_BYTES.into(),
+        );
+    }
+    if caps.contains(&Method::InspectDom)
+        && let Some(limits) = msg
+            .pointer_mut("/data/limits")
+            .and_then(Value::as_object_mut)
+    {
+        limits.insert(
+            "inspect_dom_frame_bytes".into(),
+            MAX_INSPECT_DOM_FRAME_BYTES.into(),
+        );
+        limits.insert(
+            "inspect_dom_timeout_ms".into(),
+            DOM_SNAPSHOT_TIMEOUT_MS.into(),
+        );
+    }
     msg
 }
 
@@ -607,6 +670,19 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
             .map(|r| json!({ "page": r.page.to_json(), "navigated": r.navigated })),
         Request::Wait(p) => h.wait(p).map(|r| json!({ "page": r.page.to_json() })),
         Request::LoadFrozen(p) => h.load_frozen(p).map(|doc_seq| json!({ "doc_seq": doc_seq })),
+        Request::InspectDom => h.inspect_dom().map(|r| {
+            let elements: Vec<Value> = r
+                .elements
+                .into_iter()
+                .map(|e| json!({ "ns": e.ns, "name": e.name, "attrs": e.attrs }))
+                .collect();
+            json!({
+                "doc_seq": r.doc_seq,
+                "elements": elements,
+                "frames": r.frames,
+                "shadow_roots": r.shadow_roots,
+            })
+        }),
         // shutdown は serve が処理する。ここへ来た場合は成功を装わず内部エラーにする。
         Request::Shutdown => Err(HandlerError(ErrorKind::Internal)),
     };
@@ -688,7 +764,13 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
         if frame.len() > MAX_REQUEST_FRAME_BYTES && parsed.label != Method::LoadFrozen.as_str() {
             return ServeOutcome::ProtocolViolation("frame length exceeds limit");
         }
-        h.begin_request(matches!(parsed.request, Ok(Request::Screenshot(_))));
+        h.begin_request(
+            parsed
+                .request
+                .is_ok()
+                .then(|| Method::from_name(parsed.label))
+                .flatten(),
+        );
         let (response, limit, kind) = match &parsed.request {
             Err(kind) => (
                 error_response(parsed.id, *kind),
@@ -716,6 +798,7 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
                 let limit = match req {
                     Request::Screenshot(_) => MAX_SCREENSHOT_FRAME_BYTES,
                     Request::DomSnapshot => MAX_DOM_SNAPSHOT_FRAME_BYTES,
+                    Request::InspectDom => MAX_INSPECT_DOM_FRAME_BYTES,
                     _ => MAX_RESPONSE_FRAME_BYTES,
                 };
                 let (resp, kind) = dispatch(h, parsed.id, req);
@@ -732,7 +815,9 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
             // 符号化した後のフレーム長で判定する契約のため too_large（切り詰めない。`RENDER-11`）、
             // 他は想定外の超過として internal。
             log_line(log, format_args!("response exceeded size limit"));
-            let replaced = if parsed.label == Method::DomSnapshot.as_str() {
+            let replaced = if parsed.label == Method::DomSnapshot.as_str()
+                || parsed.label == Method::InspectDom.as_str()
+            {
                 h.discard_snapshot();
                 ErrorKind::TooLarge
             } else {

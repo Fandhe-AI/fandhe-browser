@@ -1,0 +1,47 @@
+{
+  "case": "inspect-dom-ok",
+  "direction": "response",
+  "method": "inspect_dom",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "result": {
+      "doc_seq": 3,
+      "elements": [
+        {
+          "ns": "http://www.w3.org/1999/xhtml",
+          "name": "html",
+          "attrs": []
+        },
+        {
+          "ns": "http://www.w3.org/1999/xhtml",
+          "name": "p",
+          "attrs": [
+            [
+              "id",
+              "a"
+            ],
+            [
+              "data-x",
+              "値"
+            ]
+          ]
+        },
+        {
+          "ns": "http://www.w3.org/2000/svg",
+          "name": "svg",
+          "attrs": []
+        },
+        {
+          "ns": null,
+          "name": "x",
+          "attrs": []
+        }
+      ],
+      "frames": 1,
+      "shadow_roots": 0
+    }
+  },
+  "note": "要素は前順。名前空間の無い要素は ns が null"
+}

@@ -1,0 +1,14 @@
+{
+  "case": "load-frozen-ok",
+  "direction": "response",
+  "method": "load_frozen",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "result": {
+      "doc_seq": 3
+    }
+  },
+  "note": "描いた文書の番号"
+}

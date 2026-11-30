@@ -523,7 +523,12 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         assert!(forbidden.iter().all(|f| !keys.contains(*f)), "{def}");
     }
     for (def, keys) in emitted {
-        assert_eq!(keys, props(def), "{def}");
+        let mut want = props(def);
+        // `doc_seq`（load_frozen のページの撮影。TASK-135・`CDP-8`）はクライアントがまだ出さない（#1625 の PR 3 で足す）。
+        if def == "ScreenshotParams" {
+            want.remove("doc_seq");
+        }
+        assert_eq!(keys, want, "{def}");
     }
     assert!(Request::Shutdown.to_json(id).get("params").is_none());
 }

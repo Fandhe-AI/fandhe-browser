@@ -1,0 +1,16 @@
+{
+  "case": "load-frozen-ok",
+  "direction": "request",
+  "method": "load_frozen",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "load_frozen",
+    "params": {
+      "url": "https://example.com/a",
+      "html": "PCFkb2N0eXBlIGh0bWw+PG1ldGEgY2hhcnNldD0idXRmLTgiPjx0aXRsZT50PC90aXRsZT48cCBpZD0iYSI+5YaZ44GXPC9wPg=="
+    }
+  },
+  "note": "html は UTF-8 の HTML を base64 にした値"
+}
