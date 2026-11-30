@@ -194,8 +194,9 @@ fn sync_inner(
     let result = fetched
         .map_err(|e| SyncFailure::from_render(&e))
         .and_then(|snapshot| {
-            // `sensitive` の操作があった世代では、すべての入力欄の値を消して組み立てる（`AISNAP-17`）。
-            build_interactive_document_with(snapshot, nav.redacts_all(generation))
+            // `sensitive` の操作があった世代では、入力欄の値を全部伏せて組み立てる（`AISNAP-17`）。伏せ方は取得の後に
+            // 読む（`/ai/act` は控えを足してから入力を送るため、入力の後の取得なら控えも見える）。
+            build_interactive_document_with(snapshot, nav.redaction(generation).as_ref())
                 .map_err(|_| SyncFailure::Failed)
         })
         .and_then(|sync| {

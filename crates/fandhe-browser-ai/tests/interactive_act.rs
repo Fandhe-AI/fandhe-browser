@@ -422,6 +422,68 @@ async fn aisnap17_sensitive_redacts_all_values_for_the_generation() {
     }
 }
 
+/// `AISNAP-17`・#1631・2026-11-30 の利用者の判断: 全部伏せた世代でも、ボタンの表示名・checkbox の `checked`・
+/// `select` の選ばれた項目は出す。文字を打つ欄の値は伏せたまま。入力した欄の `type` をページが `password` から
+/// `button` へ書き換えたら、入力した文字列もほかのボタンの表示名も出ない。
+#[tokio::test]
+async fn aisnap17_redact_all_keeps_buttons_checks_and_selection() {
+    let dir = TempDir::new();
+    let host = Arc::new(FakeHost::default());
+    let s = state(&dir, Arc::clone(&host));
+    let extra = concat!(
+        r#"<input id="ok" type="submit" value="Send" data-fandhe-n="8">"#,
+        r#"<input id="agree" type="checkbox" checked data-fandhe-n="9">"#,
+        r#"<select id="lang" data-fandhe-n="10"><option data-fandhe-n="11">Ja</option>"#,
+        r#"<option selected data-fandhe-n="12">En</option></select>"#,
+    );
+    let before = format!("{PAGE}{extra}");
+    let after = before.replace(
+        r#"<input id="q" name="q""#,
+        r#"<input id="q" name="q" value="typed-plain""#,
+    );
+    let rewritten = after.replace(
+        r#"<input id="pw" type="password""#,
+        r#"<input id="pw" type="button" value="s3cret-pw""#,
+    );
+    host.push(&before);
+    host.push(&before);
+    host.push(&after);
+    host.push(&rewritten);
+    let g = navigate(&s).await;
+    let action = r#"{"type":"fill","text":"s3cret-pw","sensitive":true}"#;
+    let res = post(&s, "/ai/act", &act_body(g, r##""selector":"#pw""##, action)).await;
+    assert_eq!(res.status, 200);
+    let res = snapshot(&s).await;
+    assert_eq!(res.status, 200);
+    let summary = json(&res);
+    assert!(find_ref(&summary["tree"], "Send").is_some(), "{summary}");
+    assert!(
+        summary.to_string().contains(r#""checked":true"#),
+        "{summary}"
+    );
+    let saved = saved_html(&s);
+    for shown in [r#"value="Send""#, " checked", " selected"] {
+        assert!(saved.contains(shown), "{shown}: {saved}");
+    }
+    for hidden in ["s3cret", "typed-plain"] {
+        assert!(!saved.contains(hidden), "{hidden}: {saved}");
+        assert!(!summary.to_string().contains(hidden), "{hidden}: {summary}");
+    }
+    // ページが入力した欄を `button` へ書き換えた写し（次の操作の取り直しで読む）。
+    let click = r#"{"type":"click"}"#;
+    let res = post(&s, "/ai/act", &act_body(g, r##""selector":"#go""##, click)).await;
+    assert_eq!(res.status, 200);
+    let res = snapshot(&s).await;
+    assert_eq!(res.status, 200);
+    let summary = json(&res);
+    let saved = saved_html(&s);
+    for hidden in ["s3cret", "Send"] {
+        assert!(!saved.contains(hidden), "{hidden}: {saved}");
+        assert!(!summary.to_string().contains(hidden), "{hidden}: {summary}");
+    }
+    assert!(saved.contains(" checked"), "{saved}");
+}
+
 /// `AISNAP-17`・`AISNAP-21`: 失敗の写像（世代違い・静的・未ナビゲート・解決の失敗・ホストの失敗・501）。
 /// エラー本文に入力文字列を出さない。
 #[tokio::test]

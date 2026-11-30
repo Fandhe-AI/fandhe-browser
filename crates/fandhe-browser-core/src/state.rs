@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use fandhe_browser_profile::Profile;
 
 use crate::interactive::{
-    HostDomSnapshot, InteractiveDocument, InteractivePageId, InteractiveSync,
+    HostDomSnapshot, InteractiveDocument, InteractivePageId, InteractiveSync, RedactAll,
 };
 use crate::page_actor::PageScriptHandle;
 use crate::render::{
@@ -237,6 +237,8 @@ pub struct NavigationState {
     lost_generation: AtomicU64,
     /// `sensitive` の操作があった世代（0 は無し。[`NavigationState::mark_redact_all`]）。
     redact_all_generation: AtomicU64,
+    /// その世代の伏せ方（入力した文字列の控え。世代と組で持つ。`latest` のロックの中で書く）。
+    redact_inputs: Mutex<(u64, RedactAll)>,
     scope: NavigationScope,
     /// 確定結果が操作モードでなくなったときに呼ぶ（静的な navigate の開始・操作モードの無効化。引数はその時点の世代）。
     /// [`AppState::new`] が描画層のゲートへつなぎ、操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・
@@ -291,6 +293,7 @@ impl NavigationState {
             generation: AtomicU64::new(generation),
             lost_generation: AtomicU64::new(0),
             redact_all_generation: AtomicU64::new(0),
+            redact_inputs: Mutex::new((0, RedactAll::default())),
             // wrap は実用上起こらない（u64）。起きても scope が重なるだけで安全側（打ち切り過多）。
             scope: NavigationScope(NEXT_NAVIGATION_SCOPE.fetch_add(1, Ordering::Relaxed)),
             left_interactive: std::sync::OnceLock::new(),
@@ -384,6 +387,11 @@ impl NavigationState {
         // `latest()` が古いページを現在の結果として返してしまう（`CDP-1`・`AISNAP-6`）。
         // 世代の払い出しに失敗した場合は状態を変更しない。
         *guard = None;
+        // 前の世代で控えた入力を捨てる（世代が違えば使わないが、メモリに残さない。`AISNAP-17`）。
+        *self
+            .redact_inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (0, RedactAll::default());
         if leave_interactive {
             self.register_left_interactive(next);
         }
@@ -491,9 +499,10 @@ impl NavigationState {
         if prev.page().session() != sync.page().session() {
             return Err(StateError::SessionMismatch);
         }
-        // `sensitive` の操作があった世代では、すべての値を消した結果しか保存しない（1 か所で守る。`AISNAP-17`）。
-        if !sync.all_redacted
-            && self.redact_all_generation.load(Ordering::SeqCst) == generation.get()
+        // `sensitive` の操作があった世代では、全部伏せた結果しか保存しない（1 か所で守る。`AISNAP-17`）。古い控えで
+        // 組み立てた結果（後から入力した文字列との照合をしていない）も拒む。
+        if self.redact_all_generation.load(Ordering::SeqCst) == generation.get()
+            && (!sync.all_redacted || sync.redact_inputs < self.redact_added_at(generation))
         {
             return Err(StateError::RedactionRequired);
         }
@@ -543,10 +552,17 @@ impl NavigationState {
     /// 伏せる対象だった要素への操作を、ホストへ送る前に付ける。新しい navigate で外れる（世代が進むため）。
     /// 世代が最新でなければ [`StateError::Superseded`]。
     ///
+    /// `input` は操作で入力する文字列（`fill` の `text`）。控えて、全部伏せの間に残すボタンの表示名との照合に使う
+    /// （[`RedactAll`]。2026-11-30 の利用者の判断）。`None`（入力を控えられない操作）の世代では残す 3 つも消す。
+    ///
     /// 保存済みの操作モードの結果も、同じロックの中で値を全部伏せた写しへ置き換える（版を 1 上げる）。CDP は
     /// 保存済みの結果を直接読むため、次の同期を待つと直前の同期で保存した値が見えてしまう。写しを作れなければ
     /// 印を付けず [`StateError::RedactionRequired`]（呼び出し元は操作を送らない）。
-    pub fn mark_redact_all(&self, generation: NavigationGeneration) -> Result<(), StateError> {
+    pub fn mark_redact_all(
+        &self,
+        generation: NavigationGeneration,
+        input: Option<&str>,
+    ) -> Result<(), StateError> {
         let mut guard = self.lock();
         let current = self.current_generation();
         if generation != current {
@@ -555,11 +571,16 @@ impl NavigationState {
                 current,
             });
         }
+        let mut redact = self.redact_inputs_at(generation);
+        match input {
+            Some(text) => redact.add_input(text),
+            None => redact.add_unrecorded(),
+        }
         let redacted = match guard.as_ref() {
             Some(record) => match record.interactive.as_ref() {
                 Some(doc) => {
                     let sync = doc
-                        .redacted_all(&record.url)
+                        .redacted_all(&record.url, &redact)
                         .map_err(|_| StateError::RedactionRequired)?;
                     let revision = doc
                         .revision()
@@ -574,15 +595,52 @@ impl NavigationState {
         if let Some(r) = redacted {
             *guard = Some(r);
         }
+        *self
+            .redact_inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (generation.get(), redact);
         self.redact_all_generation
             .store(generation.get(), Ordering::SeqCst);
         Ok(())
     }
 
-    /// `generation` に [`Self::mark_redact_all`] の印があるか（ai の同期が、すべての値を消して組み立てるかに使う）。
+    /// `generation` に [`Self::mark_redact_all`] の印があるか（撮影を断るかに使う）。
     pub fn redacts_all(&self, generation: NavigationGeneration) -> bool {
         generation.get() != 0
             && self.redact_all_generation.load(Ordering::SeqCst) == generation.get()
+    }
+
+    /// `generation` に印があれば、その伏せ方（ai の同期が全部伏せて組み立てるのに使う）。印は控えの後に付くため、
+    /// 印が見えれば控えも同じ世代のものが見える。
+    pub fn redaction(&self, generation: NavigationGeneration) -> Option<RedactAll> {
+        self.redacts_all(generation)
+            .then(|| self.redact_inputs_at(generation))
+    }
+
+    /// `generation` の控えの [`RedactAll::added`]（別の世代のものなら 0）。
+    fn redact_added_at(&self, generation: NavigationGeneration) -> usize {
+        let inputs = self
+            .redact_inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if inputs.0 == generation.get() {
+            inputs.1.added()
+        } else {
+            0
+        }
+    }
+
+    /// `generation` の控え（別の世代のものなら空）。
+    fn redact_inputs_at(&self, generation: NavigationGeneration) -> RedactAll {
+        let inputs = self
+            .redact_inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if inputs.0 == generation.get() {
+            inputs.1.clone()
+        } else {
+            RedactAll::default()
+        }
     }
 
     /// 現在の世代の操作モードの確定結果を [`Self::invalidate_interactive`] で無効にしたか。新しい navigate で
@@ -1845,7 +1903,7 @@ mod tests {
         let r = CountingRenderer::new();
         let (_dir, app) = interactive_app(Arc::clone(&r), "capture-redacted");
         let g = commit_interactive_page(&app);
-        app.navigation().mark_redact_all(g).unwrap();
+        app.navigation().mark_redact_all(g, None).unwrap();
         let renders = r.renders();
         assert!(matches!(
             app.capture_screenshot(&ScreenshotOptions::new()),
@@ -1882,7 +1940,7 @@ mod tests {
         app.navigation()
             .commit_navigation(g2, NavigationResult::new("https://c.example/", "<p>c</p>"))
             .unwrap();
-        app.navigation().mark_redact_all(g2).unwrap();
+        app.navigation().mark_redact_all(g2, None).unwrap();
         let shot = app.capture_screenshot(&ScreenshotOptions::new()).unwrap();
         assert_eq!((shot.generation, shot.mode), (g2, PageMode::Static));
     }
@@ -2640,7 +2698,7 @@ mod tests {
         use crate::interactive::{
             HostDomSnapshot, InteractivePageId, build_interactive_document_with,
         };
-        let built = |all: bool| {
+        let built = |all: Option<&RedactAll>| {
             build_interactive_document_with(
                 HostDomSnapshot::new(
                     InteractivePageId::new("s", 2).unwrap(),
@@ -2658,10 +2716,10 @@ mod tests {
         let g = nav.begin_navigation().unwrap();
         nav.commit_interactive(g, sync("s", 1, "<p></p>")).unwrap();
         assert!(!nav.redacts_all(g));
-        nav.replace_interactive(g, built(false)).unwrap();
+        nav.replace_interactive(g, built(None)).unwrap();
         assert!(nav.latest().unwrap().html().contains("value=\"v\""));
         let before = nav.latest().unwrap().interactive().unwrap().revision();
-        nav.mark_redact_all(g).unwrap();
+        nav.mark_redact_all(g, None).unwrap();
         assert!(nav.redacts_all(g));
         // 印と同時に、保存済みの結果も値を全部伏せた写しへ置き換わる（次の同期を待たない）。
         let latest = nav.latest().unwrap();
@@ -2676,17 +2734,69 @@ mod tests {
         assert_eq!(doc.document().attribute(input, "value"), None);
         assert_eq!(doc.host_number(input), Some(0), "numbers are kept");
         assert_eq!(
-            nav.replace_interactive(g, built(false)),
+            nav.replace_interactive(g, built(None)),
             Err(StateError::RedactionRequired)
         );
-        nav.replace_interactive(g, built(true)).unwrap();
+        nav.replace_interactive(g, built(nav.redaction(g).as_ref()))
+            .unwrap();
         assert!(!nav.latest().unwrap().html().contains("value=\"v\""));
         let g2 = nav.begin_navigation().unwrap();
         assert!(matches!(
-            nav.mark_redact_all(g),
+            nav.mark_redact_all(g, None),
             Err(StateError::Superseded { .. })
         ));
         assert!(!nav.redacts_all(g2));
+    }
+
+    /// AISNAP-17・#1631: 印に入力を控えると、保存済みの結果のボタンの表示名もそれと照合して伏せる。控えより古い
+    /// 伏せ方で組み立てた結果は差し替えない。控えは世代ごとで、新しい navigate で外れる。
+    #[test]
+    fn aisnap17_mark_keeps_inputs_for_the_generation() {
+        use crate::interactive::{
+            HostDomSnapshot, InteractivePageId, build_interactive_document_with,
+        };
+        let html = r#"<input data-fandhe-n="0" type="button" value="pw-1"><input data-fandhe-n="1" type="submit" value="Send">"#;
+        let built = |redact: Option<&RedactAll>| {
+            build_interactive_document_with(
+                HostDomSnapshot::new(
+                    InteractivePageId::new("s", 2).unwrap(),
+                    "https://a.example/",
+                    html.to_owned(),
+                    2,
+                    "snap",
+                )
+                .unwrap(),
+                redact,
+            )
+            .unwrap()
+        };
+        let nav = NavigationState::new();
+        let g = nav.begin_navigation().unwrap();
+        nav.commit_interactive(g, sync("s", 1, "<p></p>")).unwrap();
+        nav.replace_interactive(g, built(None)).unwrap();
+        nav.mark_redact_all(g, Some("pw-1")).unwrap();
+        let saved = nav.latest().unwrap().html().to_owned();
+        // 控えた入力が写ったボタンがあるため、表示名は全部消える。
+        assert!(
+            !saved.contains("pw-1") && !saved.contains("Send"),
+            "{saved}"
+        );
+        let redact = nav.redaction(g).unwrap();
+        assert_eq!(redact.added(), 1);
+        assert_eq!(
+            nav.replace_interactive(g, built(Some(&RedactAll::default()))),
+            Err(StateError::RedactionRequired)
+        );
+        nav.replace_interactive(g, built(Some(&redact))).unwrap();
+        assert!(!nav.latest().unwrap().html().contains("pw-1"));
+        let g2 = nav.begin_navigation().unwrap();
+        assert!(nav.redaction(g2).is_none());
+        let button = r#"<input data-fandhe-n="0" type="submit" value="Send">"#;
+        nav.commit_interactive(g2, sync("s", 3, button)).unwrap();
+        assert!(nav.latest().unwrap().html().contains("Send"));
+        nav.mark_redact_all(g2, None).unwrap();
+        assert_eq!(nav.redaction(g2).unwrap().added(), 1);
+        assert!(!nav.latest().unwrap().html().contains("Send"));
     }
 
     /// AISNAP-21・TASK-125: 同期の失敗で無効にすると、新しい navigate まで結果は無く `interactive_lost` が立つ。

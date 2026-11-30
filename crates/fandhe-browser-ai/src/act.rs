@@ -15,6 +15,15 @@
 //!   （失敗・時間切れでも途中まで入力されうるため）
 //! - `busy`: 操作の実行中に来た `/ai/snapshot` の同期と別の操作は、待たせずに `busy`（409）
 //!
+//! # 2026-11-30 の利用者の判断（#1631）
+//!
+//! - 全部伏せた世代でも、伏せる対象でない欄の 3 つは出す: `type` が `submit`・`button`・`reset` の `input` の
+//!   表示名、`checkbox`・`radio` の `checked`、`select` の選ばれた項目（core の `RedactAll`）。文字を打つ欄の値は
+//!   今までどおり出さない。印を付けた `fill` の文字列は控え、表示名と控えのどちらかがもう一方を含むボタンが 1 つ
+//!   でもあれば、その写しのボタンの表示名を全部出さない（ページが入力した欄の `type` を `button` へ書き換えた
+//!   場合に備える。ページの番号の対応・自己申告には頼らない）。`fill` 以外（`press` の文字・`select` の値など、
+//!   控えられない入力）で印を付けた世代は 3 つも出さない
+//!
 //! # spec に未記載の挙動（spec へは後追いで足す）
 //!
 //! - `/ai/snapshot` が操作モードの同期をしている間に来た操作も `busy`（同じ排他を読み側で取るため）
@@ -23,8 +32,9 @@
 //!
 //! # 既知の制約
 //!
-//! - 全部伏せた世代では、`<input type=submit value=…>` の表示名や checkbox の `checked` も消えるため、要約の
-//!   ボタン名・ref が伏せる前と変わりうる（spec の「すべての入力値を伏せる」どおり）
+//! - 全部伏せた世代では、文字を打つ欄の値が消えるため、要約の名前・ref が伏せる前と変わりうる。控えた入力と
+//!   照合が当たったとき・`fill` 以外で印を付けたときは、ボタンの表示名も消える。ページが値を変形して
+//!   （反転・符号化など）表示名へ写した場合は照合では防げない（本文のテキストへ写すのと同じで、範囲外）
 //! - 要求が固定するのはナビゲーション世代だけで、同じ世代の中でページが別の文書へ遷移していても、取り直した
 //!   文書の上で解決して操作する（クライアントが見た文書とは照合しない）
 //! - CDP からの見え方は [`crate::navigate`] の既知の制約と同じ（操作の結果はセッション付きの `DOM.*` から
@@ -338,7 +348,11 @@ pub fn act(state: &AiState, body: &[u8]) -> Result<ActOk, ActError> {
             }
         ) || is_redaction_target(doc, node);
         if sensitive {
-            nav.mark_redact_all(generation)
+            let input = match &request.action {
+                ActAction::Fill { text, .. } => Some(text.as_str()),
+                _ => None,
+            };
+            nav.mark_redact_all(generation, input)
                 .map_err(|_| ActError::Stale)?;
         }
         let out = app.act_at(generation, &req).map_err(|e| {

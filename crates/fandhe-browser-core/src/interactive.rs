@@ -16,6 +16,12 @@
 //!   同じ: `input` の `type=password`、`autocomplete` のトークンが `current-password`・`new-password`・
 //!   `one-time-code`・`cc-*` の `input`・`textarea`・`select`。伏せる対象を特定できない（`autocomplete` が
 //!   [`MAX_AUTOCOMPLETE_BYTES`] を超える）ときは、すべての `input`・`textarea`・`select` の値を消す
+//! - `sensitive` の操作があった世代（[`RedactAll`]）も値を全部消すが、伏せる対象でない欄の 3 つだけは残す
+//!   （2026-11-30 の利用者の判断。`AISNAP-17`・#1631）: `type` が `submit`・`button`・`reset` の `input` の
+//!   `value`（表示名）、`checkbox`・`radio` の `checked`、`select` の選ばれた項目。種類は写しの `type` 属性で
+//!   決める。表示名は、その世代で入力した文字列（本体が送った値）を含む・その先頭と一致するなら消す（ページが
+//!   入力した欄の `type` を `button` へ書き換えると、入力した値がそのまま表示名になるため）。文字を打つ欄の値は
+//!   今までどおりすべて消す
 
 use std::collections::HashMap;
 use std::fmt;
@@ -36,6 +42,81 @@ pub const MAX_INTERACTIVE_ID_BYTES: usize = 64;
 
 /// 伏せる対象を判定する `autocomplete` の長さの上限（バイト）。超えたら判定せず、すべての入力欄の値を消す。
 pub const MAX_AUTOCOMPLETE_BYTES: usize = 1024;
+
+/// [`RedactAll`] が控える入力の数の上限。超えた世代では、全部伏せの間に残す 3 つも消す。
+pub const MAX_REDACT_INPUTS: usize = 16;
+
+/// `sensitive` の操作があった世代の伏せ方（`AISNAP-17`・TASK-128・#1631）。core の `NavigationState` が世代ごとに
+/// 持ち、その世代で `/ai/act` が入力した文字列を控える（全部伏せの間に残すボタンの表示名との照合に使う）。
+/// `Debug` は数だけを出す。
+#[derive(Clone, Default)]
+pub struct RedactAll {
+    inputs: Vec<String>,
+    /// [`Self::add_input`] を呼んだ回数（保存の前に、古い控えで組み立てた結果を拒むのに使う）。
+    added: usize,
+    /// 控えきれなかった（残す 3 つも消す）。
+    overflow: bool,
+}
+
+impl fmt::Debug for RedactAll {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactAll")
+            .field("inputs", &self.inputs.len())
+            .field("added", &self.added)
+            .field("overflow", &self.overflow)
+            .finish()
+    }
+}
+
+impl RedactAll {
+    /// 入力した文字列を控える。上限（[`MAX_REDACT_INPUTS`]）を超えたら控えず、以後は残す 3 つも消す。
+    pub fn add_input(&mut self, text: &str) {
+        self.added = self.added.saturating_add(1);
+        let text = normalize_input(text);
+        if text.is_empty() {
+            return;
+        }
+        if self.inputs.len() < MAX_REDACT_INPUTS {
+            self.inputs.push(text);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    /// 入力を控えられない操作（`fill` 以外。`press` の文字・`select` の値など）で印を付けたときに呼ぶ。以後その
+    /// 世代では残す 3 つも消す（照合できない入力が `type` の書き換えで表示名に出るのを防ぐ）。
+    pub fn add_unrecorded(&mut self) {
+        self.added = self.added.saturating_add(1);
+        self.overflow = true;
+    }
+
+    /// [`Self::add_input`]・[`Self::add_unrecorded`] を呼んだ回数。
+    pub fn added(&self) -> usize {
+        self.added
+    }
+
+    /// 表示名と控えた入力のどちらかがもう一方を含むか（`maxlength` で切れた・途中でフォーカスが移って一部だけ
+    /// 入った場合を含む）。`str::contains` は長さに比例する。
+    fn leaks_into(&self, value: &str) -> bool {
+        let v = normalize_input(value);
+        !v.is_empty()
+            && self
+                .inputs
+                .iter()
+                .any(|s| s.contains(v.as_str()) || v.contains(s.as_str()))
+    }
+}
+
+/// 照合の前に入力と表示名をそろえる。`input` の値の正規化（改行を除く・前後の ASCII 空白を除く）と、HTML の
+/// パースが NUL を U+FFFD に置き換えるのに合わせる。
+fn normalize_input(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .map(|c| if c == '\0' { '\u{fffd}' } else { c })
+        .collect::<String>()
+        .trim_matches(|c| matches!(c, '\t' | '\x0c' | ' '))
+        .to_owned()
+}
 
 const NUMBER_ATTR: &str = "data-fandhe-n";
 
@@ -180,16 +261,20 @@ impl fmt::Debug for InteractiveDocument {
 }
 
 impl InteractiveDocument {
-    /// すべての入力欄の値を伏せた写しと、その HTML を作る（ノード ID・番号・取得の識別子・版は保つ）。
-    /// core の `NavigationState::mark_redact_all` が、印と同じロックの中で保存済みの結果を置き換えるのに使う
-    /// （`AISNAP-17`・TASK-128）。
-    pub(crate) fn redacted_all(&self, url: &str) -> Result<InteractiveSync, SyncError> {
+    /// 入力欄の値を全部伏せた（[`RedactAll`] の残す 3 つを除く）写しと、その HTML を作る（ノード ID・番号・取得の
+    /// 識別子・版は保つ）。core の `NavigationState::mark_redact_all` が、印と同じロックの中で保存済みの結果を
+    /// 置き換えるのに使う（`AISNAP-17`・TASK-128）。
+    pub(crate) fn redacted_all(
+        &self,
+        url: &str,
+        redact: &RedactAll,
+    ) -> Result<InteractiveSync, SyncError> {
         let mut document = self.document.duplicate();
         let elements: Vec<NodeId> = document
             .descendants(document.root())
             .filter(|id| document.local_name(*id).is_some())
             .collect();
-        redact_values(&mut document, &elements, true).map_err(|_| SyncError::Malformed)?;
+        redact_values(&mut document, &elements, Some(redact)).map_err(|_| SyncError::Malformed)?;
         let html = document
             .serialize_html()
             .map_err(|_| SyncError::Malformed)?
@@ -205,6 +290,7 @@ impl InteractiveDocument {
                 numbers: self.numbers.clone(),
             },
             all_redacted: true,
+            redact_inputs: redact.added(),
         })
     }
 
@@ -244,6 +330,8 @@ pub struct InteractiveSync {
     /// すべての入力欄の値を消したか（[`build_interactive_document_with`] の `redact_all`、または
     /// 伏せる対象を判定できなかった場合）。`sensitive` の操作があった世代の差し替えに要る（`AISNAP-17`）。
     pub(crate) all_redacted: bool,
+    /// 組み立てに使った [`RedactAll::added`]（使わなければ 0）。
+    pub(crate) redact_inputs: usize,
 }
 
 impl fmt::Debug for InteractiveSync {
@@ -273,16 +361,17 @@ impl InteractiveSync {
 
 /// ホストの取得結果を検査し、番号を外した文書と対応表を作る（§14.3・確定条件 1・4）。
 pub fn build_interactive_document(snapshot: HostDomSnapshot) -> Result<InteractiveSync, SyncError> {
-    build_interactive_document_with(snapshot, false)
+    build_interactive_document_with(snapshot, None)
 }
 
-/// [`build_interactive_document`] に、すべての入力欄の値を消すかを足したもの（`AISNAP-17`・TASK-128）。
+/// [`build_interactive_document`] に、入力欄の値を全部伏せるかを足したもの（`AISNAP-17`・TASK-128）。
 ///
-/// `sensitive` の操作があった世代では `redact_all` を真にする（2026-11-19 のオーナー判断。ホストの番号は
-/// 取得ごとに変わり、次の取得で同じ要素を特定できないため、その世代の間はすべて消す）。呼び出し元は ai の同期。
+/// `sensitive` の操作があった世代では `redact_all` にその世代の [`RedactAll`] を渡す（2026-11-19 のオーナー判断。
+/// ホストの番号は取得ごとに変わり、次の取得で同じ要素を特定できないため、その世代の間は全部伏せる。残す 3 つは
+/// 2026-11-30 の利用者の判断）。呼び出し元は ai の同期。
 pub fn build_interactive_document_with(
     snapshot: HostDomSnapshot,
-    redact_all: bool,
+    redact_all: Option<&RedactAll>,
 ) -> Result<InteractiveSync, SyncError> {
     let options = ParseOptions::default().with_scripting_enabled(true);
     let mut document = parse_document(&snapshot.html, &options)
@@ -347,6 +436,7 @@ pub fn build_interactive_document_with(
             numbers,
         },
         all_redacted,
+        redact_inputs: redact_all.map_or(0, RedactAll::added),
     })
 }
 
@@ -410,11 +500,12 @@ fn sensitivity(document: &Document, id: NodeId, name: &str) -> Sensitivity {
 /// `option` の `selected` を消す。名前空間は問わない（ホストより広く消す側に倒す）。SVG・MathML の中の
 /// `textarea` は子要素ごと外れるが、外れた要素は木から辿れないため対応表に残っても使われない。
 ///
-/// `force_all` が真ならすべて消す。すべて消したかを返す。
+/// `force_all` があれば全部消す。ただし伏せる対象でない欄の 3 つ（モジュールの doc）は残す（伏せる対象を判定
+/// できないとき・控えがあふれたときは残さない）。すべて消したかを返す。
 fn redact_values(
     document: &mut Document,
     elements: &[NodeId],
-    force_all: bool,
+    force_all: Option<&RedactAll>,
 ) -> crate::error::Result<bool> {
     let fields: Vec<(NodeId, &'static str)> = elements
         .iter()
@@ -432,19 +523,56 @@ fn redact_values(
         .iter()
         .map(|&(id, name)| sensitivity(document, id, name))
         .collect();
-    let all = force_all || kinds.contains(&Sensitivity::Unknown);
-    for (&(id, name), kind) in fields.iter().zip(kinds) {
+    let unknown = kinds.contains(&Sensitivity::Unknown);
+    let all = force_all.is_some() || unknown;
+    let keep = force_all.filter(|r| !unknown && !r.overflow);
+    // `input` の `type`（ASCII 小文字）と、残してよいボタンか。
+    let types: Vec<String> = fields
+        .iter()
+        .map(|&(id, name)| match name {
+            "input" => document
+                .attribute(id, "type")
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default(),
+            _ => String::new(),
+        })
+        .collect();
+    let buttons: Vec<bool> = types
+        .iter()
+        .zip(&kinds)
+        .map(|(ty, &kind)| {
+            kind == Sensitivity::Plain && matches!(ty.as_str(), "submit" | "button" | "reset")
+        })
+        .collect();
+    // 1 つでも控えた入力が写っていたら、写しのボタンの表示名を全部消す（当たったものだけ消すと、画面のキーパッド
+    // 等で消えたボタンから入力が割れる）。
+    let keep_buttons = keep.is_some_and(|r| {
+        !fields.iter().zip(&buttons).any(|(&(id, _), &button)| {
+            button
+                && document
+                    .attribute(id, "value")
+                    .is_some_and(|v| r.leaks_into(v))
+        })
+    });
+    for (((&(id, name), kind), ty), button) in fields.iter().zip(kinds).zip(types).zip(buttons) {
         if !all && kind == Sensitivity::Plain {
             continue;
         }
+        let keep = keep.filter(|_| kind == Sensitivity::Plain);
         match name {
             "input" => {
-                document.remove_attribute(id, "value")?;
-                document.remove_attribute(id, "checked")?;
+                let keep_value = keep_buttons && button;
+                if !keep_value {
+                    document.remove_attribute(id, "value")?;
+                }
+                if !(keep.is_some() && matches!(ty.as_str(), "checkbox" | "radio")) {
+                    document.remove_attribute(id, "checked")?;
+                }
             }
             "textarea" => {
                 document.set_text_content(id, "")?;
             }
+            _ if keep.is_some() => {}
             _ => {
                 let options: Vec<NodeId> = document
                     .descendants(id)
@@ -604,7 +732,7 @@ mod tests {
         assert!(!format!("{s:?}").contains("secret-text"));
     }
 
-    /// AISNAP-17・TASK-128: `sensitive` の操作があった世代では、すべての入力欄の値を消す（2026-11-19 の判断）。
+    /// AISNAP-17・TASK-128: `sensitive` の操作があった世代では、文字を打つ欄の値を消す（2026-11-19 の判断）。
     /// 伏せる対象かの判定は第 2 層と同じ条件。
     #[test]
     fn aisnap17_redact_all_clears_every_field_and_reports_it() {
@@ -617,11 +745,14 @@ mod tests {
         let plain = build_interactive_document(snap(html, 0)).unwrap();
         assert!(!plain.all_redacted);
         assert!(plain.html.contains("plain-value"));
-        let all = build_interactive_document_with(snap(html, 0), true).unwrap();
+        let all =
+            build_interactive_document_with(snap(html, 0), Some(&RedactAll::default())).unwrap();
         assert!(all.all_redacted);
-        for v in ["plain-value", "plain-text", "selected"] {
+        for v in ["plain-value", "plain-text"] {
             assert!(!all.html.contains(v), "{v}: {}", all.html);
         }
+        // `select` の選ばれた項目は残す（2026-11-30 の利用者の判断。#1631）。
+        assert!(all.html.contains("selected"), "{}", all.html);
         let d = all.document();
         let by_id = |id: &str| {
             d.document()
@@ -632,6 +763,132 @@ mod tests {
         assert!(is_redaction_target(d, by_id("pw")));
         assert!(!is_redaction_target(d, by_id("q")));
         assert!(!is_redaction_target(d, by_id("tb")));
+    }
+
+    /// AISNAP-17・#1631・2026-11-30 の利用者の判断: 全部伏せの間も、伏せる対象でない欄の 3 つ（ボタンの表示名・
+    /// checkbox と radio の `checked`・`select` の選ばれた項目）は残す。文字を打つ欄・伏せる対象の欄は消す。
+    #[test]
+    fn aisnap17_redact_all_keeps_three_kinds() {
+        let html = concat!(
+            "<input id=sb type=SUBMIT value=Send>",
+            "<input id=bt type=button value=Go>",
+            "<input id=rs type=reset value=Clear>",
+            "<input id=cb type=checkbox value=cb-value checked>",
+            "<input id=rd type=radio value=rd-value checked>",
+            "<select id=ln><option value=x>Ja</option><option value=y selected>En</option></select>",
+            "<input id=q value=plain-value>",
+            "<input id=hd type=hidden value=hidden-value>",
+            "<input id=sp type=\"submit \" value=spaced-value>",
+            "<textarea id=tb>plain-text</textarea>",
+            "<input id=np type=checkbox autocomplete=new-password checked>",
+            "<input id=cs type=submit autocomplete=cc-number value=cc-value>",
+            "<select id=ex autocomplete=cc-exp><option selected>12</option></select>",
+        );
+        let s =
+            build_interactive_document_with(snap(html, 0), Some(&RedactAll::default())).unwrap();
+        assert!(s.all_redacted);
+        let d = &s.document.document;
+        let by_id = |id: &str| {
+            d.descendants(d.root())
+                .find(|&n| d.attribute(n, "id") == Some(id))
+                .unwrap()
+        };
+        let value = |id: &str| d.attribute(by_id(id), "value");
+        let checked = |id: &str| d.attribute(by_id(id), "checked").is_some();
+        let selected = |id: &str| {
+            d.descendants(by_id(id))
+                .filter(|&o| d.attribute(o, "selected").is_some())
+                .count()
+        };
+        assert_eq!(
+            (value("sb"), value("bt"), value("rs")),
+            (Some("Send"), Some("Go"), Some("Clear"))
+        );
+        assert_eq!((checked("cb"), checked("rd")), (true, true));
+        assert_eq!(selected("ln"), 1);
+        // checkbox・radio の値、文字を打つ欄、`type` の判定できない欄、伏せる対象の欄は消す。
+        for id in ["cb", "rd", "q", "hd", "sp", "cs"] {
+            assert_eq!(value(id), None, "{id}");
+        }
+        assert_eq!(d.text_content(by_id("tb")).as_deref(), Some(""));
+        assert!(!checked("np"));
+        assert_eq!(selected("ex"), 0);
+    }
+
+    /// AISNAP-17・#1631: 入力した欄の `type` をページが書き換えても（`password` → `button` 等）、表示名と控えた入力の
+    /// どちらかがもう一方を含めば、写しのボタンの表示名を全部消す（当たったものだけ消すと、キーパッド等で入力が
+    /// 割れる）。改行・前後の空白・NUL は `input` の値とパースに合わせてそろえて照合する。
+    #[test]
+    fn aisnap17_redact_all_hides_button_values_that_carry_inputs() {
+        let mut redact = RedactAll::default();
+        redact.add_input(" s3cret\npw\0 ");
+        let others = "<input id=go type=button value=Go><input id=cb type=checkbox checked>";
+        for carried in [
+            "<input type=button value=s3cretpw&#xfffd;>",
+            "<input type=submit value=s3cr>",
+            "<input type=submit value=etpw>",
+            "<input type=reset value=\"x s3cretpw\u{fffd} y\">",
+        ] {
+            let html = format!("{carried}{others}");
+            let s = build_interactive_document_with(snap(&html, 0), Some(&redact)).unwrap();
+            assert!(
+                !s.html.contains("value=") && s.html.contains("checked"),
+                "{}",
+                s.html
+            );
+            assert_eq!(s.redact_inputs, 1);
+        }
+        // キーパッド: 入力 `4711` に対し、どのボタンが当たったかを残さない。
+        let mut pin = RedactAll::default();
+        pin.add_input("4711");
+        let keypad: String = (0..10)
+            .map(|n| format!("<input type=button value={n}>"))
+            .collect();
+        let s = build_interactive_document_with(snap(&keypad, 0), Some(&pin)).unwrap();
+        assert!(!s.html.contains("value="), "{}", s.html);
+        let s = build_interactive_document_with(snap(others, 0), Some(&redact)).unwrap();
+        assert!(s.html.contains("value=\"Go\""), "{}", s.html);
+        assert!(!format!("{redact:?}").contains("s3cret"));
+    }
+
+    /// AISNAP-17・#1631: 伏せる対象を判定できないとき・控えがあふれたとき・入力を控えられない操作（`press` 等）で
+    /// 印を付けたときは、残す 3 つも消す。
+    #[test]
+    fn aisnap17_redact_all_keeps_nothing_when_unknown_or_overflowed() {
+        let html = "<input type=submit value=Send><input type=checkbox checked>";
+        let mut full = RedactAll::default();
+        for i in 0..=MAX_REDACT_INPUTS {
+            full.add_input(&format!("in-{i}"));
+        }
+        let mut pressed = RedactAll::default();
+        pressed.add_input("typed");
+        pressed.add_unrecorded();
+        assert_eq!(pressed.added(), 2);
+        let long = "x ".repeat(MAX_AUTOCOMPLETE_BYTES);
+        let unknown = format!("{html}<input autocomplete=\"{long}\">");
+        for (html, redact) in [
+            (html.to_owned(), full),
+            (html.to_owned(), pressed),
+            (unknown, RedactAll::default()),
+        ] {
+            let s = build_interactive_document_with(snap(&html, 0), Some(&redact)).unwrap();
+            assert!(
+                !s.html.contains("Send") && !s.html.contains("checked"),
+                "{}",
+                s.html
+            );
+        }
+        // 上限ちょうどは残す。
+        let mut at = RedactAll::default();
+        for i in 0..MAX_REDACT_INPUTS {
+            at.add_input(&format!("in-{i}"));
+        }
+        let s = build_interactive_document_with(snap(html, 0), Some(&at)).unwrap();
+        assert!(
+            s.html.contains("Send") && s.html.contains("checked"),
+            "{}",
+            s.html
+        );
     }
 
     /// AISNAP-20・TASK-125: ホストが伏せずに返した値を、保存する文書と HTML の両方から消す（第 2 層）。

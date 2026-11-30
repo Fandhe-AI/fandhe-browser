@@ -74,7 +74,8 @@ pub(crate) struct FillParams {
     generation: u64,
     /// 入力する文字列。
     text: String,
-    /// 真なら、この世代の間すべての入力欄の値を snapshot に出さない（パスワード等）。
+    /// 真なら、この世代の間、文字を打つ欄の値を snapshot に出さない（パスワード等。ボタンの表示名・チェックの状態・
+    /// 選ばれた項目は出す。入力した文字列と照合が当たればボタンの表示名は出さない）。
     #[serde(default)]
     sensitive: bool,
 }
