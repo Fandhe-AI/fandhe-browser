@@ -1,0 +1,27 @@
+{
+  "case": "inspect-dom-bad-attr",
+  "direction": "response",
+  "method": "inspect_dom",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "result": {
+      "doc_seq": 3,
+      "elements": [
+        {
+          "ns": null,
+          "name": "x",
+          "attrs": [
+            [
+              "id"
+            ]
+          ]
+        }
+      ],
+      "frames": 0,
+      "shadow_roots": 0
+    }
+  },
+  "note": "属性は [名前, 値] の 2 要素"
+}

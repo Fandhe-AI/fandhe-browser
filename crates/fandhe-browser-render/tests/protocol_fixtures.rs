@@ -11,6 +11,10 @@
 //! `tests/fixtures/protocol/interactive/` に置く。本テストはスキーマとの整合と網羅を検証し、ホスト側・クライアント側の
 //! 操作モードの契約テストが同じ fixture を読む（直下を読む既存の契約テストは操作モードでないホストが前提のため分けたまま。
 //! 設計 `servo-host-design.md` §14.8・#1592）。
+//!
+//! 写しをスクリプトなしで描くメソッド（`load_frozen`・`inspect_dom` と `screenshot` の `doc_seq`。TASK-135・`CDP-8`）の
+//! fixture は `tests/fixtures/protocol/frozen/` に置く（設計 `cdp-screenshot-frozen-render.md`。直下を読む契約テストの
+//! クライアントはまだこのメソッドを知らないため分ける）。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -28,7 +32,9 @@ const METHODS: [&str; 6] = [
 ];
 /// 操作モードのメソッド（設計 §14。fixture は `interactive/`）。
 const INTERACTIVE_METHODS: [&str; 3] = ["dom_snapshot", "act", "wait"];
-/// 操作モードのメソッドだけが返す kind（設計 §14.7）。
+/// 写しを描くメソッド（TASK-135・`CDP-8`。fixture は `frozen/`）。
+const FROZEN_METHODS: [&str; 2] = ["load_frozen", "inspect_dom"];
+/// v1 の後に足した kind（操作モードのメソッド〔設計 §14.7〕と、`inspect_dom`・`screenshot` が返す）。
 const INTERACTIVE_ERROR_KINDS: [&str; 4] =
     ["invalid_state", "stale", "not_actionable", "too_large"];
 const ERROR_KINDS: [&str; 8] = [
@@ -114,9 +120,10 @@ fn json_const_eq(c: &Value, v: &Value) -> bool {
 /// フレーム上限（バイト）。screenshot 応答だけ専用上限を使う（設計の limits 既定値）。
 fn frame_limit(direction: &str, method: Option<&str>) -> usize {
     match (direction, method) {
+        ("request", Some("load_frozen")) => 11_250_348,
         ("request", _) => 65536,
         ("response", Some("screenshot")) => 25_165_824,
-        ("response", Some("dom_snapshot")) => 12_582_912,
+        ("response", Some("dom_snapshot" | "inspect_dom")) => 12_582_912,
         ("response", _) => 1_048_576,
         ("hello", _) => 16384,
         other => panic!("direction {other:?}"),
@@ -276,9 +283,12 @@ fn fixtures_dir() -> PathBuf {
         .join("protocol")
 }
 
-/// スキーマが定義する全メソッド（v1 の実装済みと操作モード）。
+/// スキーマが定義する全メソッド（v1 の実装済みと操作モードと写しを描くメソッド）。
 fn all_methods() -> impl Iterator<Item = &'static str> {
-    METHODS.into_iter().chain(INTERACTIVE_METHODS)
+    METHODS
+        .into_iter()
+        .chain(INTERACTIVE_METHODS)
+        .chain(FROZEN_METHODS)
 }
 
 fn load_fixtures() -> Vec<Fixture> {
@@ -287,6 +297,10 @@ fn load_fixtures() -> Vec<Fixture> {
 
 fn load_interactive_fixtures() -> Vec<Fixture> {
     load_fixtures_in(&fixtures_dir().join("interactive"))
+}
+
+fn load_frozen_fixtures() -> Vec<Fixture> {
+    load_fixtures_in(&fixtures_dir().join("frozen"))
 }
 
 fn load_fixtures_in(dir: &Path) -> Vec<Fixture> {
@@ -396,6 +410,7 @@ fn plug1_fixtures_match_schema() {
     let root = schema();
     let mut fixtures = load_fixtures();
     fixtures.extend(load_interactive_fixtures());
+    fixtures.extend(load_frozen_fixtures());
     assert!(!fixtures.is_empty(), "no fixtures found");
     for f in &fixtures {
         let errs = violations(&root, f);
@@ -621,6 +636,7 @@ fn repair4_result_defs_allow_unknown_fields() {
             "ResultResponse",
             "ErrorResponse",
             "PageInfo",
+            "InspectedElement",
         ]
         .map(String::from),
     );
@@ -637,7 +653,7 @@ fn repair4_result_defs_allow_unknown_fields() {
 fn plug1_limits_defaults_are_consistent() {
     let root = schema();
     let lim = &def(&root, "HelloLimits")["properties"];
-    let expect: [(&str, u64); 20] = [
+    let expect: [(&str, u64); 24] = [
         ("request_frame_bytes", 65536),
         ("response_frame_bytes", 1_048_576),
         ("hello_frame_bytes", 16384),
@@ -658,6 +674,10 @@ fn plug1_limits_defaults_are_consistent() {
         ("act_timeout_ms", 10000),
         ("wait_timeout_max_ms", 60000),
         ("fill_text_bytes", 8192),
+        ("load_frozen_html_bytes", 8_388_608),
+        ("load_frozen_frame_bytes", 11_250_348),
+        ("inspect_dom_frame_bytes", 12_582_912),
+        ("inspect_dom_timeout_ms", 30000),
     ];
     for (k, v) in expect {
         assert_eq!(lim[k]["default"].as_u64(), Some(v), "limit {k}");
@@ -678,6 +698,51 @@ fn plug1_limits_defaults_are_consistent() {
     assert_eq!(d("FillAction", "text", "maxLength"), Some(8192));
     assert_eq!(d("WaitParams", "timeout_ms", "maximum"), Some(60000));
     assert_eq!(d("ActParams", "node", "maximum"), Some(199_999));
+    // 写しを描くメソッド（TASK-135）。html は復号後 8 MiB の base64 の長さ、フレームはそれと要求の上限の和。
+    let b64 = 8_388_608_u64.div_ceil(3) * 4;
+    assert_eq!(d("LoadFrozenParams", "html", "maxLength"), Some(b64));
+    assert_eq!(
+        lim["load_frozen_frame_bytes"]["default"].as_u64(),
+        Some(b64 + 65536)
+    );
+    assert_eq!(d("InspectDomResult", "elements", "maxItems"), Some(200_000));
+}
+
+/// 写しを描くメソッド（TASK-135・`CDP-8`）の fixture の網羅。メソッドごとの正常・不正な要求と正常な結果、
+/// `screenshot` の `doc_seq` の正常・不正な要求、`invalid_state`・`stale` の応答を `frozen/` に揃える。
+#[test]
+fn cdp8_frozen_fixture_coverage() {
+    let fixtures = load_frozen_fixtures();
+    let find = |dir: &str, method: &str, expect: &str| {
+        fixtures.iter().any(|f| {
+            f.s("direction") == Some(dir)
+                && f.s("expect") == Some(expect)
+                && f.s("method") == Some(method)
+                && (method != "screenshot" || f.v.pointer("/message/params/doc_seq").is_some())
+        })
+    };
+    for m in FROZEN_METHODS.into_iter().chain(["screenshot"]) {
+        assert!(find("request", m, "valid"), "no valid request for {m}");
+        assert!(find("request", m, "invalid"), "no invalid request for {m}");
+    }
+    for m in FROZEN_METHODS {
+        assert!(find("response", m, "valid"), "no valid result for {m}");
+    }
+    let kinds: BTreeSet<&str> = fixtures
+        .iter()
+        .filter_map(|f| f.v.get("message")?.get("error")?.get("kind")?.as_str())
+        .collect();
+    for k in ["invalid_state", "stale"] {
+        assert!(kinds.contains(k), "error kind {k} is not covered");
+    }
+    let others: BTreeSet<String> = load_fixtures()
+        .into_iter()
+        .chain(load_interactive_fixtures())
+        .map(|f| f.file)
+        .collect();
+    for f in &fixtures {
+        assert!(!others.contains(&f.file), "{}: duplicated", f.file);
+    }
 }
 
 /// 操作モード（TASK-121・`RENDER-10`・`RENDER-11`）の fixture の網羅。メソッドごとの正常な要求・結果と、
@@ -738,6 +803,7 @@ fn plug1_fixture_messages_fit_frame_limits() {
     for f in load_fixtures()
         .into_iter()
         .chain(load_interactive_fixtures())
+        .chain(load_frozen_fixtures())
     {
         let Some(m) = message(&f) else { continue };
         let limit = frame_limit(f.s("direction").unwrap_or("?"), f.s("method"));

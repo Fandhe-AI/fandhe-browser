@@ -50,9 +50,9 @@ use crate::screenshot::{self, SCREENSHOT_TIMEOUT};
 use crate::sensitive::SensitiveElements;
 use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
-    DomSnapshotResult, ErrorKind, Handler, HandlerError, LOAD_TIMEOUT_DEFAULT_MS, LoadFrozenParams,
-    LoadParams, LoadResult, MAX_URL_BYTES, Method, PageInfo, ScreenshotParams, ScreenshotResult,
-    SelectorParams, ViewportParams, VisibilityResult, is_valid_url,
+    DomSnapshotResult, ErrorKind, Handler, HandlerError, InspectDomResult, LOAD_TIMEOUT_DEFAULT_MS,
+    LoadFrozenParams, LoadParams, LoadResult, MAX_URL_BYTES, Method, PageInfo, ScreenshotParams,
+    ScreenshotResult, SelectorParams, ViewportParams, VisibilityResult, is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -812,6 +812,7 @@ impl Handler for ServoHandler {
                 Method::BoundingBox,
                 Method::SetViewport,
                 Method::LoadFrozen,
+                Method::InspectDom,
             ]
         }
     }
@@ -825,11 +826,55 @@ impl Handler for ServoHandler {
         })
     }
 
-    /// `load_frozen` のページに答えるのは直後の撮影だけにする（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）。
-    /// 検証より前にページから外すため、検証で断った撮影・撮影以外の要求（`visibility` など。not_loaded になる）でも閉じる。
-    fn begin_request(&mut self, shot: bool) {
+    /// `load_frozen` のページに答えるのは `inspect_dom` と直後の撮影だけにする（設計 `cdp-screenshot-frozen-render.md`
+    /// 「撮る流れ」の 6・9）。`inspect_dom` はページを残し（失敗したらハンドラが閉じる）、撮影は入口でページから外して
+    /// 撮った後に捨てる。検証より前に外すため、検証で断った要求・ほかの要求（`visibility` など。not_loaded になる）でも閉じる。
+    fn begin_request(&mut self, method: Option<Method>) {
+        if method == Some(Method::InspectDom) {
+            return;
+        }
         let frozen = self.page.take_if(|pg| pg.delegate.frozen.is_some());
-        self.frozen_shot = frozen.filter(|_| shot);
+        self.frozen_shot = frozen.filter(|_| method == Some(Method::Screenshot));
+    }
+
+    /// `load_frozen` のページの要素の並びと、別の文書・開いた shadow root の数を返す（TASK-135・`CDP-8`・設計
+    /// `cdp-screenshot-frozen-render.md` の流れ 6・T-3。スクリプトと解釈は `dom`）。ほかのページには `invalid_state`
+    /// （ページが動く文書の検査を撮影の許可に使わせない。ページは閉じない）。読む前と後で文書の番号が違えば `stale`。
+    /// 失敗したら `load_frozen` のページを閉じる（流れ 9。以後の撮影は not_loaded）。
+    fn inspect_dom(&mut self) -> Result<InspectDomResult, HandlerError> {
+        let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
+            return Err(HandlerError(ErrorKind::NotLoaded));
+        };
+        if page.delegate.frozen.is_none() {
+            return Err(HandlerError(ErrorKind::NotFrozen));
+        }
+        let start = self.doc_seq.get();
+        let deadline = Instant::now() + Duration::from_millis(DOM_SNAPSHOT_TIMEOUT_MS);
+        let result = query_rounds(
+            || (page.delegate.crashed.get(), Instant::now() >= deadline),
+            || page.evaluate(engine, dom::inspect_script(), deadline),
+        )
+        .map_err(PageError::kind)
+        .and_then(|v| dom::parse_inspected(v).map_err(|e| e.kind()))
+        .and_then(|r| {
+            if self.doc_seq.get() == start {
+                Ok(r)
+            } else {
+                Err(ErrorKind::Stale)
+            }
+        });
+        match result {
+            Ok(r) => Ok(InspectDomResult {
+                doc_seq: start,
+                elements: r.elements,
+                frames: r.frames,
+                shadow_roots: r.shadow_roots,
+            }),
+            Err(kind) => {
+                self.page = None;
+                Err(HandlerError(kind))
+            }
+        }
     }
 
     /// 主フレームの文書を `html` の写しに差し替え、ページのスクリプトを止めて描く（TASK-135・`CDP-8`。設計
@@ -861,6 +906,8 @@ impl Handler for ServoHandler {
 
     fn discard_snapshot(&mut self) {
         self.snapshot = None;
+        // 返していない `inspect_dom` の後に `load_frozen` のページを撮らせない（流れ 9）。
+        self.page.take_if(|pg| pg.delegate.frozen.is_some());
     }
 
     /// 要求を待つ間もイベントループを回し、ページから始まる遷移・取得を進める（#1708。`AISNAP-18` の前提）。
@@ -1016,6 +1063,14 @@ impl Handler for ServoHandler {
         else {
             return Err(HandlerError(ErrorKind::NotLoaded));
         };
+        // `load_frozen` のページは番号を照合して撮る（読み込みの後に別の文書へ移っていない。T-7・流れ 8）。
+        if frozen.is_some() && p.doc_seq.is_none() {
+            return Err(HandlerError(ErrorKind::InvalidParams));
+        }
+        let start = self.doc_seq.get();
+        if p.doc_seq.is_some_and(|seq| seq != start) {
+            return Err(HandlerError(ErrorKind::Stale));
+        }
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
         let captured = match script {
             Some(script) => page.capture_element(engine, self.viewport, script, deadline),
@@ -1027,6 +1082,10 @@ impl Handler for ServoHandler {
             self.page = None;
         }
         let image = captured.map_err(|e| HandlerError(e.kind()))?;
+        // 撮る間もイベントループが回る。撮った後に番号が進んでいれば、どの文書の画像か決まらないため返さない。
+        if p.doc_seq.is_some() && self.doc_seq.get() != start {
+            return Err(HandlerError(ErrorKind::Stale));
+        }
         screenshot::build_result(image.width(), image.height(), image.as_raw())
             .map_err(|e| HandlerError(e.kind()))
     }
@@ -1711,6 +1770,7 @@ mod tests {
             h.screenshot(&ScreenshotParams {
                 full_page,
                 selector: selector.map(str::to_owned),
+                doc_seq: None,
             })
             .err()
             .expect("must fail")
@@ -1741,6 +1801,7 @@ mod tests {
                 Method::BoundingBox,
                 Method::SetViewport,
                 Method::LoadFrozen,
+                Method::InspectDom,
             ]
         );
     }
@@ -1762,6 +1823,17 @@ mod tests {
         assert_eq!(
             h.load_frozen(&p).err(),
             Some(HandlerError(ErrorKind::Unsupported))
+        );
+        assert!(h.engine.is_none());
+    }
+
+    /// TASK-135・S-3: 未ロードの `inspect_dom` は not_loaded（Engine を作らない）。
+    #[test]
+    fn inspect_dom_without_page_is_rejected() {
+        let mut h = ServoHandler::new(None, false);
+        assert_eq!(
+            h.inspect_dom().err(),
+            Some(HandlerError(ErrorKind::NotLoaded))
         );
         assert!(h.engine.is_none());
     }

@@ -153,6 +153,7 @@ fn hello_then_unsupported_then_shutdown() {
             "bounding_box",
             "set_viewport",
             "load_frozen",
+            "inspect_dom",
             "shutdown",
             "screenshot.full_page",
             "screenshot.element"
@@ -3861,20 +3862,44 @@ fn visibility_of(h: &mut Host, id: &mut u64, id_attr: &str) -> serde_json::Value
         .unwrap_or_else(|| r["error"]["kind"].clone())
 }
 
-/// `load_frozen` で `http://127.0.0.1:{port}/p#x` に [`FROZEN_BODY`] の写しを描く。
-fn load_frozen(h: &mut Host, id: &mut u64, port: u16) {
-    load_frozen_at(h, id, &format!("http://127.0.0.1:{port}/p#x"));
+/// `load_frozen` で `http://127.0.0.1:{port}/p#x` に [`FROZEN_BODY`] の写しを描く。結果は文書番号。
+fn load_frozen(h: &mut Host, id: &mut u64, port: u16) -> u64 {
+    load_frozen_at(h, id, &format!("http://127.0.0.1:{port}/p#x"))
 }
 
-/// `load_frozen` で `url` に [`FROZEN_BODY`] の写しを描く。
-fn load_frozen_at(h: &mut Host, id: &mut u64, url: &str) {
+/// `load_frozen` で `url` に [`FROZEN_BODY`] の写しを描く。結果は文書番号。
+fn load_frozen_at(h: &mut Host, id: &mut u64, url: &str) -> u64 {
+    load_frozen_html(h, id, url, FROZEN_BODY)
+}
+
+/// `load_frozen` で `url` に `html` の写しを描く。結果は文書番号。
+fn load_frozen_html(h: &mut Host, id: &mut u64, url: &str, html: &str) -> u64 {
     *id += 1;
     h.send(&format!(
         r#"{{"v":1,"id":{id},"method":"load_frozen","params":{{"url":"{url}","html":"{}"}}}}"#,
-        encode_b64(FROZEN_BODY.as_bytes())
+        encode_b64(html.as_bytes())
     ));
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert!(r["result"]["doc_seq"].as_u64().is_some(), "{r}");
+    r["result"]["doc_seq"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{r}"))
+}
+
+/// `load_frozen` のページを、文書番号 `seq` を付けて撮る（`params` に `doc_seq` を足す）。
+fn shoot_frozen(
+    h: &mut Host,
+    id: &mut u64,
+    seq: u64,
+    mut params: serde_json::Value,
+) -> serde_json::Value {
+    params["doc_seq"] = seq.into();
+    request_with(h, id, "screenshot", &params)
+}
+
+/// 応答の PNG を画像にする。
+fn png_of(r: &serde_json::Value) -> image::RgbaImage {
+    let png = decode_b64(r["result"]["data_base64"].as_str().expect("data_base64"));
+    image::load_from_memory(&png).expect("png").to_rgba8()
 }
 
 /// `params` を付けた要求の応答。
@@ -3927,25 +3952,20 @@ fn s1_s2_load_frozen_stops_every_script_form() {
         .chain(&["ns"])
         .map(|m| format!("#{m}"))
         .collect();
-    load_frozen(&mut h, &mut id, port);
-    let r = request_with(
+    let seq = load_frozen(&mut h, &mut id, port);
+    let r = shoot_frozen(
         &mut h,
         &mut id,
-        "screenshot",
-        &serde_json::json!({"selector": absent.join(", ")}),
+        seq,
+        serde_json::json!({"selector": absent.join(", ")}),
     );
     assert_eq!(r["error"]["kind"], "not_found", "frozen: {r}");
     // `Content-Type` の charset が `<meta charset>` より先に採られ、UTF-8 のまま読まれる（T-12）。
-    load_frozen(&mut h, &mut id, port);
-    let r = request_with(
-        &mut h,
-        &mut id,
-        "screenshot",
-        &serde_json::json!({"selector": "#字"}),
-    );
+    let seq = load_frozen(&mut h, &mut id, port);
+    let r = shoot_frozen(&mut h, &mut id, seq, serde_json::json!({"selector": "#字"}));
     assert!(r["result"]["data_base64"].is_string(), "{r}");
-    load_frozen(&mut h, &mut id, port);
-    let img = shoot(&mut h, &mut id);
+    let seq = load_frozen(&mut h, &mut id, port);
+    let img = png_of(&shoot_frozen(&mut h, &mut id, seq, serde_json::json!({})));
     assert!(
         is_green(img.get_pixel(50, 50).0),
         "{:?}",
@@ -3965,7 +3985,8 @@ fn s1_s2_load_frozen_stops_every_script_form() {
 
 /// TASK-135・`CDP-8`（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）: `load_frozen` のページに答えるのは
 /// 直後の撮影だけ。要求の検証で断った撮影（空のセレクタ・`full_page` とセレクタの併用）・撮る前に断った撮影
-/// （不正なセレクタ）・撮影以外の要求（`visibility`。写しに答えず not_loaded）のどれでもページを閉じ、次の撮影は not_loaded。
+/// （不正なセレクタ・`doc_seq` なし・違う `doc_seq`〔流れ 8〕）・撮影以外の要求（`visibility`。写しに答えず not_loaded）の
+/// どれでもページを閉じ、次の撮影は not_loaded。
 #[test]
 fn load_frozen_page_answers_only_the_next_screenshot() {
     let (listener, port) = bind_loopback();
@@ -3988,6 +4009,12 @@ fn load_frozen_page_answers_only_the_next_screenshot() {
             "screenshot",
             serde_json::json!({"selector": "#a\n"}),
             "invalid_params",
+        ),
+        ("screenshot", serde_json::json!({}), "invalid_params"),
+        (
+            "screenshot",
+            serde_json::json!({"doc_seq": 9_007_199_254_740_991_u64}),
+            "stale",
         ),
         (
             "visibility",
@@ -4020,8 +4047,8 @@ fn load_after_load_frozen_fetches_the_real_document() {
     let _hello = h.recv();
     let mut id = 0;
     let url = format!("http://127.0.0.1:{port}/control");
-    load_frozen_at(&mut h, &mut id, &url);
-    let img = shoot(&mut h, &mut id);
+    let seq = load_frozen_at(&mut h, &mut id, &url);
+    let img = png_of(&shoot_frozen(&mut h, &mut id, seq, serde_json::json!({})));
     assert!(is_green(img.get_pixel(50, 50).0));
     assert!(!paths.lock().unwrap().iter().any(|p| p == "/control"));
     load_page(&mut h, &mut id, &url);
@@ -4033,4 +4060,156 @@ fn load_after_load_frozen_fetches_the_real_document() {
     }
     finish_host(h, id + 1);
     let _ = stop.send(());
+}
+
+/// S-3 の fixture。名前付きの要素（`document` の `childNodes`・`firstChild` などを上書きしうる名前、`window` の
+/// `Node`・`Reflect` と同じ名前。Servo 0.8.0 の `document`・`form` の名前付きプロパティは組み込みを上書きしないため、
+/// 上書きへの守りは `dom.rs` の単体試験〔節点のプロパティを直に読まない〕が見る）・`<meta charset>` と違う文字コードの属性・iframe・開いた / 閉じた宣言的 shadow root・SVG を持つ。
+const INSPECT_BODY: &str = "<html><head><meta charset=\"shift_jis\"><title>t</title></head><body>\
+<form name=\"childNodes\"><input name=\"firstChild\"></form><img name=\"nextSibling\"><img name=\"Reflect\">\
+<div id=\"Node\" data-x=\"値\">字</div><iframe></iframe>\
+<div><template shadowrootmode=\"open\"><span>o</span></template></div>\
+<div><template shadowrootmode=\"closed\"><span>c</span></template></div>\
+<svg><circle r=\"1\"></circle></svg></body></html>";
+
+/// TASK-135・`CDP-8`・S-3（設計 `cdp-screenshot-frozen-render.md` の流れ 6・T-3・T-12）: `inspect_dom` は写しの要素を前順に
+/// 並べ（名前付きの要素があっても並びが変わらない。shadow root の中・宣言の `template` は並びに出ない）、別の文書の数と
+/// 開いた shadow root の数を返す。`<meta charset>` が別の文字コードでも属性は UTF-8 で読まれる。ページは残り、続けて
+/// 同じ `doc_seq` で撮れる。`load` で作ったページには `invalid_state` で、そのページは閉じない。
+#[test]
+fn s3_inspect_dom_lists_frozen_elements() {
+    use serde_json::json;
+    let (listener, port) = bind_loopback();
+    let (_paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let r = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
+    assert_eq!(r["error"]["kind"], "not_loaded", "{r}");
+
+    let seq = load_frozen_html(
+        &mut h,
+        &mut id,
+        &format!("http://127.0.0.1:{port}/p"),
+        INSPECT_BODY,
+    );
+    let r = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
+    let res = &r["result"];
+    assert_eq!(res["doc_seq"], seq, "{r}");
+    assert_eq!(
+        (&res["frames"], &res["shadow_roots"]),
+        (&json!(1), &json!(1)),
+        "{r}"
+    );
+    let names: Vec<&str> = res["elements"]
+        .as_array()
+        .expect("elements")
+        .iter()
+        .map(|e| e["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "html", "head", "meta", "title", "body", "form", "input", "img", "img", "div",
+            "iframe", "div", "div", "svg", "circle"
+        ],
+        "{r}"
+    );
+    let html = "http://www.w3.org/1999/xhtml";
+    assert_eq!(
+        res["elements"][9],
+        json!({"ns": html, "name": "div", "attrs": [["id", "Node"], ["data-x", "値"]]})
+    );
+    assert_eq!(
+        res["elements"][14]["ns"], "http://www.w3.org/2000/svg",
+        "{r}"
+    );
+    // 2 度目の検査も同じ答えで、ページは残る（撮影の前に何度読んでもよい）。
+    let again = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
+    assert_eq!(again["result"], r["result"]);
+    let shot = shoot_frozen(&mut h, &mut id, seq, json!({}));
+    assert!(shot["result"]["data_base64"].is_string(), "{shot}");
+    let r = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
+    assert_eq!(r["error"]["kind"], "not_loaded", "after shot: {r}");
+
+    load_page(&mut h, &mut id, &format!("http://127.0.0.1:{port}/control"));
+    let r = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
+    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    assert_eq!(
+        visibility_of(&mut h, &mut id, "static"),
+        json!({"visible": true})
+    );
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+}
+
+/// TASK-135・`CDP-8`（設計の流れ 9）: `inspect_dom` が `too_large` を返したら `load_frozen` のページを閉じ、同じ番号でも
+/// 撮れない（`not_loaded`）。見積もりで断る経路（値の短い属性を大量に並べる。検査のスクリプトの中で断る）と、応答
+/// フレームの長さで断る経路（見積もりは小さいが JSON のエスケープで膨らむ値。`discard_snapshot`）の両方。
+#[test]
+fn inspect_dom_too_large_closes_frozen_page() {
+    use serde_json::json;
+    let (listener, port) = bind_loopback();
+    let (_paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/p");
+    let attrs: String = (0..80).map(|i| format!(" a{i}")).collect();
+    let many = format!("<body>{}</body>", format!("<i{attrs}></i>").repeat(15_000));
+    let escaped = format!(
+        "<body><i title=\"{}\"></i></body>",
+        "\u{1}".repeat(2_200_000)
+    );
+    for (case, html) in [("many attrs", many), ("escaped", escaped)] {
+        let seq = load_frozen_html(&mut h, &mut id, &url, &html);
+        let r = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
+        assert_eq!(r["error"]["kind"], "too_large", "{case}: {r}");
+        let r = shoot_frozen(&mut h, &mut id, seq, json!({}));
+        assert_eq!(r["error"]["kind"], "not_loaded", "{case}: {r}");
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+}
+
+/// S-4 の fixture: 高さ 3000px の緑の文書。`resize` で赤に塗るハンドラを持つ（スクリプトが動けば全ページの撮影で赤くなる）。
+const RESIZE_BODY: &str = "<html><head><title>r</title>\
+<script>addEventListener('resize', function(){document.body.style.background='#f00'});</script></head>\
+<body style=\"margin:0;background:#0f0\" onresize=\"document.body.style.background='#f00'\">\
+<div style=\"height:3000px\"></div></body></html>";
+
+/// TASK-135・`CDP-8`・S-4（設計 `cdp-screenshot-frozen-render.md`「表示範囲と全ページ」）: `load_frozen` のページの全ページの撮影は
+/// 描画先を文書の高さまで伸ばしても `resize` のハンドラが動かない（上端も下端も緑）。撮った後はページを閉じるため、
+/// 元の大きさへの戻しはこのページでは観測できない（`load` のページの全ページの撮影の試験が見る）。
+/// 対照: 同じ文書を `load` で描くと、全ページの撮影でハンドラが動いて赤くなる（ハンドラが効かなくなれば落ちる）。
+#[test]
+fn s4_frozen_full_page_does_not_run_resize_handlers() {
+    use serde_json::json;
+    let (port, srv, stop) = serve_http_with(RESIZE_BODY, false);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/r");
+    load_page(&mut h, &mut id, &url);
+    let r = request_with(&mut h, &mut id, "screenshot", &json!({"full_page": true}));
+    assert!(is_red(png_of(&r).get_pixel(640, 10).0), "control");
+    let url = url.as_str();
+    let seq = load_frozen_html(&mut h, &mut id, url, RESIZE_BODY);
+    let r = shoot_frozen(&mut h, &mut id, seq, json!({"full_page": true}));
+    assert_eq!(
+        (&r["result"]["width"], &r["result"]["height"]),
+        (&json!(1280), &json!(3000)),
+        "{r}"
+    );
+    let img = png_of(&r);
+    for y in [10, 2990] {
+        assert!(
+            is_green(img.get_pixel(640, y).0),
+            "y={y} {:?}",
+            img.get_pixel(640, y)
+        );
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+    let _ = srv.join();
 }

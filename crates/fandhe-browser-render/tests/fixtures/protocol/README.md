@@ -19,6 +19,14 @@
 操作モードでないホストを前提にするため、ディレクトリを分けたままにする（#1592。設計 `servo-host-design.md` §14.8）。
 不正な要求の fixture は `expected_response` を持ち、ホストはそれと同じ応答を返す。
 
+## 写しを描くメソッドの fixture（`frozen/`）
+
+写しをスクリプトなしで描くメソッド（`load_frozen`・`inspect_dom` と `screenshot` の `doc_seq`。TASK-135・`CDP-8`。
+設計 `docs/design/cdp-screenshot-frozen-render.md`）の fixture は `frozen/` に置く。`tests/protocol_fixtures.rs` が
+スキーマとの整合と網羅を検証し、ホスト側（`servo-host/src/server/tests.rs` の `frozen_request_fixtures_match_host_behavior`・
+`servo_handler_static_hello_matches_frozen_fixture`）が読む。クライアント側の契約テストは、クライアントがこのメソッドを
+実装するとき（#1625）に足す。
+
 ## 封筒（envelope）
 
 ```json

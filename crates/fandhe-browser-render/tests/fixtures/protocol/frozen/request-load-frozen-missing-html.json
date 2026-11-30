@@ -1,0 +1,23 @@
+{
+  "case": "load-frozen-missing-html",
+  "direction": "request",
+  "method": "load_frozen",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "load_frozen",
+    "params": {
+      "url": "https://example.com/a"
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "html は必須"
+}

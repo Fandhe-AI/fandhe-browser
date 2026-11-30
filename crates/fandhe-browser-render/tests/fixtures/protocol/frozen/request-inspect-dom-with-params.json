@@ -1,0 +1,23 @@
+{
+  "case": "inspect-dom-with-params",
+  "direction": "request",
+  "method": "inspect_dom",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "inspect_dom",
+    "params": {
+      "doc_seq": 1
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "inspect_dom は params を取らない（番号は結果で返す）"
+}

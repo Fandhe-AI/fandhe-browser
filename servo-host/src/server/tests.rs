@@ -1164,22 +1164,49 @@ fn interactive_fill_passes_sensitive_flag() {
     assert_eq!(calls.borrow().clone(), vec!["act_sensitive", "act", "act"]);
 }
 
-/// `load_frozen` を載せる偽ハンドラ。受けた写しの長さと入口の呼び出し（検証を通った撮影か）を記録し、文書番号 7 を返す。
+/// `load_frozen`・`inspect_dom` を載せる偽ハンドラ。受けた写しの長さ・入口の呼び出し（検証を通った要求のメソッド）・
+/// 撮影の `doc_seq`・取り消しの回数を記録し、文書番号 7 を返す。`inspect_dom` は `attr` の長さの値を 1 つ持つ要素を返す。
 #[derive(Default)]
 struct FrozenHandler {
     html_lens: Vec<usize>,
-    begins: Vec<bool>,
+    begins: Vec<Option<Method>>,
+    shot_seqs: Vec<Option<u64>>,
+    discards: usize,
+    attr: usize,
 }
 
 impl Handler for FrozenHandler {
     fn capabilities(&self) -> &'static [Method] {
-        &[Method::LoadFrozen]
+        &[Method::Screenshot, Method::LoadFrozen, Method::InspectDom]
     }
     fn load(&mut self, _p: &LoadParams) -> Result<LoadResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
-    fn screenshot(&mut self, _p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
-        Err(HandlerError(ErrorKind::Unsupported))
+    fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
+        self.shot_seqs.push(p.doc_seq);
+        Err(HandlerError(ErrorKind::Stale))
+    }
+    fn inspect_dom(&mut self) -> Result<InspectDomResult, HandlerError> {
+        Ok(InspectDomResult {
+            doc_seq: 7,
+            elements: vec![
+                InspectedElement {
+                    ns: Some("http://www.w3.org/1999/xhtml".to_owned()),
+                    name: "a".to_owned(),
+                    attrs: vec![("href".to_owned(), "x".repeat(self.attr))],
+                },
+                InspectedElement {
+                    ns: None,
+                    name: "b".to_owned(),
+                    attrs: vec![],
+                },
+            ],
+            frames: 1,
+            shadow_roots: 2,
+        })
+    }
+    fn discard_snapshot(&mut self) {
+        self.discards += 1;
     }
     fn visibility(&mut self, _p: &SelectorParams) -> Result<VisibilityResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
@@ -1191,13 +1218,13 @@ impl Handler for FrozenHandler {
         self.html_lens.push(p.html.len());
         Ok(7)
     }
-    fn begin_request(&mut self, shot: bool) {
-        self.begins.push(shot);
+    fn begin_request(&mut self, method: Option<Method>) {
+        self.begins.push(method);
     }
 }
 
 /// TASK-135・`CDP-8`（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）: 入口はすべての要求で呼ばれ、
-/// 検証を通った `screenshot` だけが真。検証で断った撮影（空のセレクタ・`full_page` とセレクタの併用）は偽で、
+/// 検証を通った要求だけがメソッドを持つ。検証で断った撮影（空のセレクタ・`full_page` とセレクタの併用）は `None` で、
 /// `load_frozen` のページはそこで閉じる。
 #[test]
 fn begin_request_marks_only_valid_screenshots() {
@@ -1223,7 +1250,122 @@ fn begin_request_marks_only_valid_screenshots() {
         "{}",
         r.frames[3]
     );
-    assert_eq!(h.begins, vec![true, false, false, false]);
+    assert_eq!(
+        h.begins,
+        vec![
+            Some(Method::Screenshot),
+            None,
+            None,
+            Some(Method::Visibility)
+        ]
+    );
+}
+
+/// TASK-135・S-3・S-4（設計 `cdp-screenshot-frozen-render.md` の流れ 6・8）: `inspect_dom` は params を持たず、要素
+/// （名前空間なしは null）と数を返す。撮影の `doc_seq` は 0 以上の整数だけを受けてハンドラへ渡す。
+#[test]
+fn inspect_dom_and_screenshot_doc_seq_are_validated() {
+    let req = |id: u64, method: &str, params: Value| {
+        jframe(&json!({"v":1,"id":id,"method":method,"params":params}))
+    };
+    let input = [
+        req(1, "inspect_dom", json!({})),
+        req(2, "inspect_dom", json!({"doc_seq": 7})),
+        req(3, "screenshot", json!({"doc_seq": 7})),
+        req(4, "screenshot", json!({"doc_seq": -1})),
+        req(5, "screenshot", json!({"doc_seq": "7"})),
+        req(6, "screenshot", json!({})),
+    ]
+    .concat();
+    let mut h = FrozenHandler::default();
+    let r = run_with(&mut h, input);
+    assert_eq!(
+        r.frames[1],
+        json!({"v":1,"id":1,"result":{
+            "doc_seq": 7,
+            "elements": [
+                {"ns": "http://www.w3.org/1999/xhtml", "name": "a", "attrs": [["href", ""]]},
+                {"ns": null, "name": "b", "attrs": []}
+            ],
+            "frames": 1,
+            "shadow_roots": 2
+        }})
+    );
+    let kinds: Vec<&Value> = r.frames[2..].iter().map(|f| &f["error"]["kind"]).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "invalid_params",
+            "stale",
+            "invalid_params",
+            "invalid_params",
+            "stale"
+        ]
+    );
+    assert_eq!(h.shot_seqs, vec![Some(7), None]);
+}
+
+/// TASK-135・`CDP-8`: 契約 fixture（`frozen/` の要求）をホストへ通す。正常な要求は検証を通って入口にメソッドが渡り、
+/// 不正な要求は `expected_response`（invalid_params）と同じ応答を返して入口にメソッドを渡さない。
+#[test]
+fn frozen_request_fixtures_match_host_behavior() {
+    let mut seen = 0;
+    for e in std::fs::read_dir(fixture_dir().join("frozen")).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !name.starts_with("request-") {
+            continue;
+        }
+        let fx: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let method = Method::from_name(fx["method"].as_str().unwrap()).unwrap();
+        let mut h = FrozenHandler::default();
+        let r = run_with(&mut h, jframe(&fx["message"]));
+        if fx["expect"] == "valid" {
+            assert_eq!(h.begins, vec![Some(method)], "{name}: {}", r.frames[1]);
+        } else {
+            assert_eq!(r.frames.get(1), Some(&fx["expected_response"]), "{name}");
+            assert_eq!(h.begins, vec![None], "{name}");
+        }
+        seen += 1;
+    }
+    assert!(seen >= 8, "{seen}");
+}
+
+/// TASK-135: 実ハンドラ（`ServoHandler` の静的モード）の hello は、契約 fixture `frozen/hello-frozen-current` と
+/// 同じ capabilities（集合）・limits を申告する。
+#[test]
+fn servo_handler_static_hello_matches_frozen_fixture() {
+    let h = crate::page::ServoHandler::new(None, false);
+    let msg = hello_message(h.capabilities(), h.features());
+    let fx = load_fixture("frozen/hello-frozen-current.json");
+    let set = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        set(&msg["data"]["capabilities"]),
+        set(&fx["message"]["data"]["capabilities"])
+    );
+    assert_eq!(msg["data"]["limits"], fx["message"]["data"]["limits"]);
+}
+
+/// TASK-135: 応答フレームが上限（12 MiB）を超える `inspect_dom` は切り詰めず `too_large` にし、ハンドラに取り消させる
+/// （返していない検査の後に `load_frozen` のページを撮らせない）。
+#[test]
+fn oversized_inspect_dom_is_too_large_and_discarded() {
+    let mut h = FrozenHandler {
+        attr: MAX_INSPECT_DOM_FRAME_BYTES,
+        ..FrozenHandler::default()
+    };
+    let r = run_with(
+        &mut h,
+        jframe(&json!({"v":1,"id":1,"method":"inspect_dom","params":{}})),
+    );
+    assert_eq!(r.frames[1]["error"]["kind"], "too_large", "{}", r.frames[1]);
+    assert_eq!(h.discards, 1);
 }
 
 /// `html` を base64 にした `load_frozen` の要求。

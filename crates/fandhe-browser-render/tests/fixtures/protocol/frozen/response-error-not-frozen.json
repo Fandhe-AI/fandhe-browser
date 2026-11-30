@@ -1,0 +1,14 @@
+{
+  "case": "error-not-frozen",
+  "direction": "response",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_state",
+      "message": "Current page was not loaded with load_frozen."
+    }
+  },
+  "note": "load で作ったページへの inspect_dom（ページは閉じない）"
+}

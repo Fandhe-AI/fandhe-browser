@@ -27,10 +27,18 @@
 //!
 //! スクリプトは即時関数で、ページのグローバルへ書き込まない。ページは prototype を書き換えて出力を
 //! 変えられるため、結果は自己申告として扱う（本体の検査が前提。§14.3）。
+//!
+//! 静的モードの `inspect_dom`（`page::ServoHandler::inspect_dom`。TASK-135・`CDP-8`・設計 `cdp-screenshot-frozen-render.md`
+//! の流れ 6・T-3）の検査スクリプトと結果の解釈もここに置く。`load_frozen` の文書ではページのスクリプトが一度も動かないが、
+//! HTML だけで作れる上書き（`<form name=childNodes>` など）に頼られないよう、木は prototype の getter を取り出して
+//! `Reflect.apply` で呼んで読む。主フレームの要素を前順に並べ（`template` の中身・shadow root の中は歩かない）、
+//! 別の文書の数（`window.length`）と開いた shadow root の数を返す。
 
 use servo::JSValue;
 
-use crate::server::{ErrorKind, MAX_DOM_SNAPSHOT_HTML_BYTES};
+use crate::server::{
+    ErrorKind, InspectedElement, MAX_DOM_SNAPSHOT_HTML_BYTES, MAX_INSPECT_DOM_FRAME_BYTES,
+};
 
 /// 直列化の関数式。引数は HTML の上限（UTF-16 の長さ）で、呼び出し側が整数から整形して渡す。
 const SERIALIZE_FN: &str = r#"(function(LIMIT){
@@ -123,6 +131,115 @@ return [out.join(""), els, ifr, shd, red];
 /// 直列化スクリプト（上限を整数から整形して渡す）。ページ由来の値を含まない固定の文字列。
 pub(crate) fn serialize_script() -> String {
     format!("{SERIALIZE_FN}({MAX_DOM_SNAPSHOT_HTML_BYTES})")
+}
+
+/// `inspect_dom` の要素数の上限（本体の `MAX_INTERACTIVE_ELEMENTS` と同じ。`RENDER-11`）。超えたら `too_large`。
+pub(crate) const MAX_INSPECT_ELEMENTS: usize = 200_000;
+
+/// 検査の関数式。引数は要素数の上限と、符号化した応答の大きさの見積もりの上限（応答フレームの上限）。見積もりは名前と
+/// 属性の名前・値の UTF-16 の長さに、要素ごと 64・属性ごと 8（JSON の枠と名前空間 URI）を足したもの。値の短い属性を
+/// 大量に並べた文書も、ホストが応答を組み立てる前に断る（ASCII 以外・エスケープで膨らむ分はフレーム長の検査が断る）。
+const INSPECT_FN: &str = r#"(function(MAX_ELEMENTS, MAX_SIZE){
+var R = Reflect.apply, D = Object.getOwnPropertyDescriptor;
+function get(o, p) { var d = D(o, p); if (!d || typeof d.get !== "function") { throw new TypeError("getter"); } return d.get; }
+var firstChild = get(Node.prototype, "firstChild"), nextSibling = get(Node.prototype, "nextSibling"),
+  parentNode = get(Node.prototype, "parentNode"), nodeType = get(Node.prototype, "nodeType"),
+  nsOf = get(Element.prototype, "namespaceURI"), localName = get(Element.prototype, "localName"),
+  attributes = get(Element.prototype, "attributes"), shadowRoot = get(Element.prototype, "shadowRoot"),
+  mapLength = get(NamedNodeMap.prototype, "length"), item = D(NamedNodeMap.prototype, "item").value,
+  attrName = get(Attr.prototype, "name"), attrValue = get(Attr.prototype, "value"),
+  frames = get(D(window, "length") ? window : Window.prototype, "length");
+var doc = document, els = [], size = 0, shadows = 0, isEl = false;
+function next(n) {
+  if (isEl) { var c = R(firstChild, n, []); if (c !== null) { return c; } }
+  while (n !== doc) { var s = R(nextSibling, n, []); if (s !== null) { return s; } n = R(parentNode, n, []); }
+  return null;
+}
+for (var n = R(firstChild, doc, []); n !== null; n = next(n)) {
+  isEl = R(nodeType, n, []) === 1;
+  if (!isEl) { continue; }
+  if (els.length >= MAX_ELEMENTS) { return {tooLarge: true}; }
+  var name = R(localName, n, []), map = R(attributes, n, []), len = R(mapLength, map, []), e = [R(nsOf, n, []), name];
+  size += name.length + 64;
+  for (var i = 0; i < len; i++) {
+    var a = R(item, map, [i]), an = R(attrName, a, []), av = R(attrValue, a, []);
+    size += an.length + av.length + 8;
+    if (size > MAX_SIZE) { return {tooLarge: true}; }
+    e.push(an, av);
+  }
+  if (size > MAX_SIZE) { return {tooLarge: true}; }
+  els.push(e);
+  if (R(shadowRoot, n, []) !== null) { shadows++; }
+}
+return [els, R(frames, window, []), shadows];
+})"#;
+
+/// 検査スクリプト（上限を整数から整形して渡す）。ページ由来の値を含まない固定の文字列。
+pub(crate) fn inspect_script() -> String {
+    format!("{INSPECT_FN}({MAX_INSPECT_ELEMENTS}, {MAX_INSPECT_DOM_FRAME_BYTES})")
+}
+
+/// 検証済みの検査結果（`doc_seq` は呼び出し元が付ける）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Inspected {
+    pub elements: Vec<InspectedElement>,
+    pub frames: u64,
+    pub shadow_roots: u64,
+}
+
+/// 検査スクリプトの戻り値を検証して [`Inspected`] にする。要素は `[名前空間, 名前, 属性名, 値, …]` の配列。
+pub(crate) fn parse_inspected(value: JSValue) -> Result<Inspected, DomError> {
+    let items = match value {
+        JSValue::Array(items) => items,
+        JSValue::Object(map) => {
+            return Err(match map.get("tooLarge") {
+                Some(JSValue::Boolean(true)) => DomError::TooLarge,
+                _ => DomError::Malformed,
+            });
+        }
+        _ => return Err(DomError::Malformed),
+    };
+    let mut it = items.into_iter();
+    let (Some(JSValue::Array(els)), Some(frames), Some(shadows), None) =
+        (it.next(), it.next(), it.next(), it.next())
+    else {
+        return Err(DomError::Malformed);
+    };
+    if els.len() > MAX_INSPECT_ELEMENTS {
+        return Err(DomError::TooLarge);
+    }
+    let elements = els
+        .into_iter()
+        .map(element)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Inspected {
+        elements,
+        frames: count(frames)?,
+        shadow_roots: count(shadows)?,
+    })
+}
+
+fn element(v: JSValue) -> Result<InspectedElement, DomError> {
+    let JSValue::Array(parts) = v else {
+        return Err(DomError::Malformed);
+    };
+    let mut it = parts.into_iter();
+    let ns = match it.next() {
+        Some(JSValue::String(ns)) => Some(ns),
+        Some(JSValue::Null) => None,
+        _ => return Err(DomError::Malformed),
+    };
+    let Some(JSValue::String(name)) = it.next() else {
+        return Err(DomError::Malformed);
+    };
+    let mut attrs = Vec::new();
+    while let Some(n) = it.next() {
+        let (JSValue::String(n), Some(JSValue::String(v))) = (n, it.next()) else {
+            return Err(DomError::Malformed);
+        };
+        attrs.push((n, v));
+    }
+    Ok(InspectedElement { ns, name, attrs })
 }
 
 /// 検証済みの直列化結果。
@@ -289,6 +406,91 @@ mod tests {
             assert_eq!(parse_serialized(v), Err(DomError::Malformed));
         }
         assert_eq!(DomError::Malformed.kind(), ErrorKind::Internal);
+    }
+
+    /// TASK-135・`CDP-8`: 検査の結果は要素（名前空間なしを含む）と数に分け、形の違う値・上限超えは受けない。
+    #[test]
+    fn parses_inspected_and_rejects_malformed() {
+        let s = |v: &str| JSValue::String(v.to_owned());
+        let ok = JSValue::Array(vec![
+            JSValue::Array(vec![
+                JSValue::Array(vec![s(XHTML_NS), s("html"), s("lang"), s("ja")]),
+                JSValue::Array(vec![JSValue::Null, s("x")]),
+            ]),
+            JSValue::Number(1.0),
+            JSValue::Number(2.0),
+        ]);
+        assert_eq!(
+            parse_inspected(ok),
+            Ok(Inspected {
+                elements: vec![
+                    InspectedElement {
+                        ns: Some(XHTML_NS.to_owned()),
+                        name: "html".to_owned(),
+                        attrs: vec![("lang".to_owned(), "ja".to_owned())],
+                    },
+                    InspectedElement {
+                        ns: None,
+                        name: "x".to_owned(),
+                        attrs: vec![],
+                    },
+                ],
+                frames: 1,
+                shadow_roots: 2,
+            })
+        );
+        let mut m = HashMap::new();
+        m.insert("tooLarge".to_owned(), JSValue::Boolean(true));
+        assert_eq!(parse_inspected(JSValue::Object(m)), Err(DomError::TooLarge));
+        let wrap = |e: JSValue| {
+            JSValue::Array(vec![
+                JSValue::Array(vec![e]),
+                JSValue::Number(0.0),
+                JSValue::Number(0.0),
+            ])
+        };
+        for bad in [
+            // 属性の値が欠ける・名前が文字列でない・名前空間が数・要素が配列でない。
+            wrap(JSValue::Array(vec![s(XHTML_NS), s("a"), s("href")])),
+            wrap(JSValue::Array(vec![s(XHTML_NS), JSValue::Null])),
+            wrap(JSValue::Array(vec![JSValue::Number(1.0), s("a")])),
+            wrap(s("a")),
+            JSValue::Array(vec![
+                JSValue::Array(vec![]),
+                JSValue::Number(0.5),
+                JSValue::Number(0.0),
+            ]),
+            JSValue::Array(vec![JSValue::Array(vec![]), JSValue::Number(0.0)]),
+            JSValue::Null,
+        ] {
+            assert_eq!(parse_inspected(bad), Err(DomError::Malformed));
+        }
+    }
+
+    const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
+
+    /// 検査のスクリプトは固定で、上限は整数から整形して渡す。木は prototype の getter で読む（T-3）。
+    #[test]
+    fn inspect_script_is_fixed_and_reads_through_prototype_getters() {
+        let s = inspect_script();
+        assert!(s.ends_with(&format!(
+            "({MAX_INSPECT_ELEMENTS}, {MAX_INSPECT_DOM_FRAME_BYTES})"
+        )));
+        // 節点のプロパティを直に読まない（`n.firstChild` などは名前付きのプロパティ・改変した prototype に負ける）。
+        for p in [
+            "childNodes",
+            "firstChild",
+            "nextSibling",
+            "parentNode",
+            "nodeType",
+            "namespaceURI",
+            "localName",
+            "attributes",
+            "shadowRoot",
+        ] {
+            assert!(!s.contains(&format!(".{p}")), "{p}");
+            assert!(p == "childNodes" || s.contains(&format!("\"{p}\"")), "{p}");
+        }
     }
 
     /// スクリプトは固定で、上限は整数から整形して渡す（ページ由来の値を含まない。確定条件 8）。

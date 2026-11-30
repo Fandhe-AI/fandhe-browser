@@ -1,0 +1,12 @@
+{
+  "case": "inspect-dom-ok",
+  "direction": "request",
+  "method": "inspect_dom",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "inspect_dom"
+  },
+  "note": "params を持たない（省略は空オブジェクトと同じ）"
+}

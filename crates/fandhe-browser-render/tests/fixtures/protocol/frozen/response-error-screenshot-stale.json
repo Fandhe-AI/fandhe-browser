@@ -1,0 +1,14 @@
+{
+  "case": "error-screenshot-stale",
+  "direction": "response",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "stale",
+      "message": "The page or element is stale."
+    }
+  },
+  "note": "撮る前か後に文書の番号が doc_seq と違った（画像を返さない）"
+}

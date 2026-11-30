@@ -1,0 +1,25 @@
+{
+  "case": "load-frozen-unknown-param",
+  "direction": "request",
+  "method": "load_frozen",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "load_frozen",
+    "params": {
+      "url": "https://example.com/a",
+      "html": "PCFkb2N0eXBlIGh0bWw+PG1ldGEgY2hhcnNldD0idXRmLTgiPjx0aXRsZT50PC90aXRsZT48cCBpZD0iYSI+5YaZ44GXPC9wPg==",
+      "timeout_ms": 1000
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "load_frozen は url・html 以外を受けない"
+}
