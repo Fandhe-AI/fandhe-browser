@@ -1164,10 +1164,11 @@ fn interactive_fill_passes_sensitive_flag() {
     assert_eq!(calls.borrow().clone(), vec!["act_sensitive", "act", "act"]);
 }
 
-/// `load_frozen` を載せる偽ハンドラ。受けた写しの長さを記録し、文書番号 7 を返す。
+/// `load_frozen` を載せる偽ハンドラ。受けた写しの長さと入口の呼び出し（検証を通った撮影か）を記録し、文書番号 7 を返す。
 #[derive(Default)]
 struct FrozenHandler {
     html_lens: Vec<usize>,
+    begins: Vec<bool>,
 }
 
 impl Handler for FrozenHandler {
@@ -1190,6 +1191,39 @@ impl Handler for FrozenHandler {
         self.html_lens.push(p.html.len());
         Ok(7)
     }
+    fn begin_request(&mut self, shot: bool) {
+        self.begins.push(shot);
+    }
+}
+
+/// TASK-135・`CDP-8`（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）: 入口はすべての要求で呼ばれ、
+/// 検証を通った `screenshot` だけが真。検証で断った撮影（空のセレクタ・`full_page` とセレクタの併用）は偽で、
+/// `load_frozen` のページはそこで閉じる。
+#[test]
+fn begin_request_marks_only_valid_screenshots() {
+    let shot = |id: u64, params: Value| {
+        jframe(&json!({"v":1,"id":id,"method":"screenshot","params":params}))
+    };
+    let input = [
+        shot(1, json!({})),
+        shot(2, json!({"selector": ""})),
+        shot(3, json!({"full_page": true, "selector": "#a"})),
+        jframe(&json!({"v":1,"id":4,"method":"visibility","params":{"selector":"#a"}})),
+    ]
+    .concat();
+    let mut h = FrozenHandler::default();
+    let r = run_with(&mut h, input);
+    assert_eq!(
+        r.frames[2]["error"]["kind"], "invalid_params",
+        "{}",
+        r.frames[2]
+    );
+    assert_eq!(
+        r.frames[3]["error"]["kind"], "invalid_params",
+        "{}",
+        r.frames[3]
+    );
+    assert_eq!(h.begins, vec![true, false, false, false]);
 }
 
 /// `html` を base64 にした `load_frozen` の要求。

@@ -3861,9 +3861,34 @@ fn visibility_of(h: &mut Host, id: &mut u64, id_attr: &str) -> serde_json::Value
         .unwrap_or_else(|| r["error"]["kind"].clone())
 }
 
+/// `load_frozen` で `http://127.0.0.1:{port}/p#x` に [`FROZEN_BODY`] の写しを描く。
+fn load_frozen(h: &mut Host, id: &mut u64, port: u16) {
+    *id += 1;
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"load_frozen","params":{{"url":"http://127.0.0.1:{port}/p#x","html":"{}"}}}}"#,
+        encode_b64(FROZEN_BODY.as_bytes())
+    ));
+    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+    assert!(r["result"]["doc_seq"].as_u64().is_some(), "{r}");
+}
+
+/// `params` を付けた要求の応答。
+fn request_with(
+    h: &mut Host,
+    id: &mut u64,
+    method: &str,
+    params: &serde_json::Value,
+) -> serde_json::Value {
+    *id += 1;
+    h.send(&format!(
+        r#"{{"v":1,"id":{id},"method":"{method}","params":{params}}}"#
+    ));
+    serde_json::from_str(&h.recv()).unwrap()
+}
+
 /// TASK-135・`CDP-8`・S-1・S-2（設計 `cdp-screenshot-frozen-render.md`）: 同じ fixture を `load` で描いた対照では
 /// 6 つの印がすべて現れ、`load_frozen` で描くと 1 つも無い（CSP の `sandbox` が効く。Servo の版上げで効かなくなれば落ちる。
-/// T-11）。どちらでもホストの検査（`visibility`）は答え、写しは撮れる。`load_frozen` の主フレームの文書はホストが
+/// T-11）。写しは要素を選んだ撮影（無い要素は not_found）と全体の撮影で確かめる。`load_frozen` の主フレームの文書はホストが
 /// 取りに行かず（ループバックに `/p` が届かない。差し替えが外れたら落ちる）、画像はホストが自分で取得する。
 /// `<meta charset>` が別の文字コードでも UTF-8 で読ませる（T-12）。撮った後はページを閉じる（以後は not_loaded）。
 #[test]
@@ -3886,41 +3911,35 @@ fn s1_s2_load_frozen_stops_every_script_form() {
     finish_host(h, id + 1);
     let control_requests = paths.lock().unwrap().len();
 
-    // 写し: 新しいホストで、fragment 付きの URL に同じ fixture を描く。
+    // 写し: 新しいホストで、fragment 付きの URL に同じ fixture を描く。写しに答えるのは直後の撮影だけのため、
+    // 確かめるたびに描き直す（`load_frozen_page_answers_only_the_next_screenshot`）。
     let mut h = spawn(&["--stdio"]);
     let _hello = h.recv();
     let mut id = 0;
-    let load_frozen = |h: &mut Host, id: &mut u64| {
-        *id += 1;
-        h.send(&format!(
-            r#"{{"v":1,"id":{id},"method":"load_frozen","params":{{"url":"http://127.0.0.1:{port}/p#x","html":"{}"}}}}"#,
-            encode_b64(FROZEN_BODY.as_bytes())
-        ));
-        let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-        assert!(r["result"]["doc_seq"].as_u64().is_some(), "{r}");
-    };
-    load_frozen(&mut h, &mut id);
-    for mark in FROZEN_MARKS {
-        assert_eq!(
-            visibility_of(&mut h, &mut id, mark),
-            serde_json::json!("not_found"),
-            "frozen: {mark}"
-        );
-    }
-    assert_eq!(
-        visibility_of(&mut h, &mut id, "static"),
-        serde_json::json!({"visible": true})
+    // 印も `noscript` の中身（設計「実機の確認の結果」。テキストのまま）も要素にならない。
+    let absent: Vec<String> = FROZEN_MARKS
+        .iter()
+        .chain(&["ns"])
+        .map(|m| format!("#{m}"))
+        .collect();
+    load_frozen(&mut h, &mut id, port);
+    let r = request_with(
+        &mut h,
+        &mut id,
+        "screenshot",
+        &serde_json::json!({"selector": absent.join(", ")}),
     );
+    assert_eq!(r["error"]["kind"], "not_found", "frozen: {r}");
     // `Content-Type` の charset が `<meta charset>` より先に採られ、UTF-8 のまま読まれる（T-12）。
-    assert_eq!(
-        visibility_of(&mut h, &mut id, "字"),
-        serde_json::json!({"visible": true})
+    load_frozen(&mut h, &mut id, port);
+    let r = request_with(
+        &mut h,
+        &mut id,
+        "screenshot",
+        &serde_json::json!({"selector": "#字"}),
     );
-    // `noscript` の中身はテキストのまま（設計「実機の確認の結果」）。
-    assert_eq!(
-        visibility_of(&mut h, &mut id, "ns"),
-        serde_json::json!("not_found")
-    );
+    assert!(r["result"]["data_base64"].is_string(), "{r}");
+    load_frozen(&mut h, &mut id, port);
     let img = shoot(&mut h, &mut id);
     assert!(
         is_green(img.get_pixel(50, 50).0),
@@ -3931,22 +3950,55 @@ fn s1_s2_load_frozen_stops_every_script_form() {
         visibility_of(&mut h, &mut id, "static"),
         serde_json::json!("not_loaded")
     );
-    // 撮る前に断った撮影（不正なセレクタ）でも閉じる。
-    load_frozen(&mut h, &mut id);
-    id += 1;
-    h.send(&format!(
-        r##"{{"v":1,"id":{id},"method":"screenshot","params":{{"selector":"#a\n"}}}}"##
-    ));
-    let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
-    assert_eq!(r["error"]["kind"], "invalid_params", "{r}");
-    assert_eq!(
-        visibility_of(&mut h, &mut id, "static"),
-        serde_json::json!("not_loaded")
-    );
     finish_host(h, id + 1);
     let _ = stop.send(());
 
     let frozen = paths.lock().unwrap().split_off(control_requests);
     assert!(!frozen.iter().any(|p| p.starts_with("/p")), "{frozen:?}");
     assert!(frozen.iter().any(|p| p == "/missing.png"), "{frozen:?}");
+}
+
+/// TASK-135・`CDP-8`（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）: `load_frozen` のページに答えるのは
+/// 直後の撮影だけ。要求の検証で断った撮影（空のセレクタ・`full_page` とセレクタの併用）・撮る前に断った撮影
+/// （不正なセレクタ）・撮影以外の要求（`visibility`。写しに答えず not_loaded）のどれでもページを閉じ、次の撮影は not_loaded。
+#[test]
+fn load_frozen_page_answers_only_the_next_screenshot() {
+    let (listener, port) = bind_loopback();
+    let (_paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    for (method, params, kind) in [
+        (
+            "screenshot",
+            serde_json::json!({"selector": ""}),
+            "invalid_params",
+        ),
+        (
+            "screenshot",
+            serde_json::json!({"full_page": true, "selector": "#static"}),
+            "invalid_params",
+        ),
+        (
+            "screenshot",
+            serde_json::json!({"selector": "#a\n"}),
+            "invalid_params",
+        ),
+        (
+            "visibility",
+            serde_json::json!({"selector": "#static"}),
+            "not_loaded",
+        ),
+    ] {
+        load_frozen(&mut h, &mut id, port);
+        let r = request_with(&mut h, &mut id, method, &params);
+        assert_eq!(r["error"]["kind"], kind, "{method} {params}: {r}");
+        let r = request_with(&mut h, &mut id, "screenshot", &serde_json::json!({}));
+        assert_eq!(
+            r["error"]["kind"], "not_loaded",
+            "after {method} {params}: {r}"
+        );
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
 }

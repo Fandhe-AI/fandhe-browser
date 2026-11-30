@@ -534,6 +534,9 @@ fn is_error_page_title(title: Option<&str>) -> bool {
 pub(crate) struct ServoHandler {
     // 宣言順が drop 順: WebView を Engine（Servo）より先に破棄する。入れ替えないこと。
     page: Option<CurrentPage>,
+    /// 入口で `page` から取り出した `load_frozen` のページ。直後の撮影だけが使い、次の要求の入口で必ず捨てる
+    /// （[`Handler::begin_request`]）。`engine` より先に宣言する（drop 順）。
+    frozen_shot: Option<CurrentPage>,
     engine: Option<Engine>,
     /// 生成に失敗済み。Servo は 1 プロセス 1 回のため再試行しない（親がプロセスを作り直す）。
     engine_failed: bool,
@@ -662,6 +665,7 @@ impl ServoHandler {
     pub(crate) fn new(proxy: Option<LoopbackProxy>, interactive: bool) -> Self {
         Self {
             page: None,
+            frozen_shot: None,
             engine: None,
             engine_failed: false,
             proxy,
@@ -819,6 +823,13 @@ impl Handler for ServoHandler {
             status: page.status,
             page: self.interactive.then(|| self.page_info()),
         })
+    }
+
+    /// `load_frozen` のページに答えるのは直後の撮影だけにする（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）。
+    /// 検証より前にページから外すため、検証で断った撮影・撮影以外の要求（`visibility` など。not_loaded になる）でも閉じる。
+    fn begin_request(&mut self, shot: bool) {
+        let frozen = self.page.take_if(|pg| pg.delegate.frozen.is_some());
+        self.frozen_shot = frozen.filter(|_| shot);
     }
 
     /// 主フレームの文書を `html` の写しに差し替え、ページのスクリプトを止めて描く（TASK-135・`CDP-8`。設計
@@ -992,9 +1003,8 @@ impl Handler for ServoHandler {
     /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）。セレクタの検証を最初に行うため、未ロードでも
     /// 不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
-        // `load_frozen` のページは、この呼び出しがどう終わっても閉じる（撮る前に断っても。設計の流れ 9）。
-        // 取り出して持ち、戻るときに捨てる。
-        let frozen = self.page.take_if(|pg| pg.delegate.frozen.is_some());
+        // `load_frozen` のページは入口で取り出してある（[`Handler::begin_request`]）。戻るときに捨てる。
+        let frozen = self.frozen_shot.take();
         let script = p
             .selector
             .as_deref()

@@ -326,6 +326,10 @@ pub(crate) trait Handler {
     /// 直前の `dom_snapshot` の成功を取り消す（応答が上限を超えて `too_large` に差し替えたときに
     /// サーバーが呼ぶ。返していない取得の要素を `act` で操作させない。設計 §14.3）。既定は何もしない。
     fn discard_snapshot(&mut self) {}
+    /// 要求の入口（検証の結果を見てハンドラを呼ぶ前）でサーバーが毎回呼ぶ。`shot` はこの要求が検証を通った
+    /// `screenshot` か。`load_frozen` のページを閉じる 1 か所（設計 `cdp-screenshot-frozen-render.md`「撮る流れ」の 9）。
+    /// 既定は何もしない。
+    fn begin_request(&mut self, _shot: bool) {}
     /// 操作（操作モードだけ。設計 §14.4）。既定は `unsupported`。
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
@@ -684,6 +688,7 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
         if frame.len() > MAX_REQUEST_FRAME_BYTES && parsed.label != Method::LoadFrozen.as_str() {
             return ServeOutcome::ProtocolViolation("frame length exceeds limit");
         }
+        h.begin_request(matches!(parsed.request, Ok(Request::Screenshot(_))));
         let (response, limit, kind) = match &parsed.request {
             Err(kind) => (
                 error_response(parsed.id, *kind),
