@@ -1,71 +1,22 @@
-//! 親プロセスと JS 評価用の子プロセスの間で stdio 越しにやり取りする
-//! バイナリプロトコルのフレーミング・コーデック（`JS-1`・`TASK-29`・
-//! Issue #503「JS 評価の子プロセス分離」設計書 §3.5・§7 W2）。
+//! 親プロセスと JS 評価用の子プロセスの間で stdio 越しにやり取りするバイナリプロトコルのフレーミング・コーデック
+//! （`JS-1`・`TASK-29`「JS 評価の子プロセス分離」設計書 §3.5・§7 W2）。
 //!
-//! 呼び出し元（将来）: 子プロセスの入口（[`super::worker`]。W3 で追加）と
-//! 親側のプロキシ（[`super::process_engine`]。W4 で追加）の双方が本
-//! モジュールを経由してフレームを送受信する。**`v8` crate には依存しない**
-//! （子・親どちらが読んでも、この段階では V8 固有の型・API を一切参照
-//! しない設計にする。テストも `js-v8` feature なしで実行できる）。
+//! 呼び出し元: 子プロセスの入口（[`super::worker`]。W3）と親側のプロキシ（[`super::process_engine`]。W4）の双方が本モジュールを経由して
+//! フレームを送受信する。**`v8` crate には依存しない**（V8 固有の型・API を参照せず、テストも `js-v8` feature なしで実行できる）。
 //!
 //! # フレーム形式
-//!
-//! `u32 LE len`（タグ 1 バイトを含むペイロード全体のバイト数）＋
-//! `u8 tag`（[`tag`] モジュール参照）＋ `payload`（`len - 1` バイト）。
-//!
-//! # tag の一覧（設計書 §3.5）
-//!
-//! - [`tag::HELLO`]: 子 → 親。ハンドシェイク（[`encode_hello`]）
-//! - [`tag::EVALUATE`]: 親 → 子。`u64 LE timeout_ms` ＋ `u64 LE
-//!   max_result_bytes` ＋ 評価対象のスクリプト全文（[`encode_evaluate`]。
-//!   `TASK-109`・Issue #776）
-//! - [`tag::RESULT`]: 子 → 親。評価結果（[`encode_js_value`]）
-//! - [`tag::ERROR`]: 子 → 親。評価失敗（[`encode_error`]）
-//! - [`tag::NATIVE_CALL`]: 子 → 親。逆方向 RPC の呼び出し（グローバル関数
-//!   注入・DOM 風バインディングの子プロセス対応。`u32 id` ＋ 引数列。
-//!   [`encode_native_call`]/[`decode_native_call`]。`JS-1`・`TASK-29`・
-//!   Issue #511）
-//! - [`tag::NATIVE_RETURN`]: 親 → 子。逆方向 RPC の戻り値
-//!   （[`NativeReturn`]。[`encode_native_return`]/[`decode_native_return`]。
-//!   Issue #511）。親側の dispatch（`NativeFn` の実行・本フレームの送信。
-//!   `super::process_engine::dispatch_native_call`）は Issue #526 で
-//!   実装済み
-//! - [`tag::SHUTDOWN`]: 親 → 子。ペイロードなし
-//! - [`tag::REGISTER_GLOBAL_FUNCTION`]: 親 → 子。グローバル関数の登録
-//!   （`u32 id` ＋ name。[`encode_register_global_function`]/
-//!   [`decode_register_global_function`]）。応答は `RESULT(Undefined)`
-//!   （成功）または `ERROR{Binding}`（登録失敗）。`JS-1`・`TASK-29.4`・
-//!   Issue #155
-//! - [`tag::BIND_DOM_LIKE_OBJECT`]: 親 → 子。DOM 風オブジェクトの bind
-//!   （handle ID・グローバル名・メンバー名と `NativeCall` ID の対応表。
-//!   [`encode_bind_dom_like_object`]/[`decode_bind_dom_like_object`]）。
-//!   応答は `RESULT(Undefined)`（成功）または `ERROR{Binding}`（失敗）。
-//!   親の送信（`process_engine`）・子の処理（`worker`）は実装済み
-//!   （`TASK-29.5b`・Issue #525）。`JS-1`・`TASK-29.5a`・Issue #524
-//! - [`tag::COMPILE_MODULE`]・[`tag::MODULE_COMPILED`]・[`tag::LINK_MODULE`]・
-//!   [`tag::EVALUATE_MODULE`]・[`tag::MODULE_RESULT`]・
-//!   [`tag::TAKE_DYNAMIC_IMPORTS`]・[`tag::DYNAMIC_IMPORTS`]・
-//!   [`tag::FINISH_DYNAMIC_IMPORT`]: ES module 用（プロトコル v6。
-//!   [`module_frames`]。`JS-4`・Issue #1110）。子は静的 import の 3 操作を実装し（boa・
-//!   V8。Issue #1114・#1111）、動的 import の 2 操作には `ERROR{NotYetImplemented}` を返す（`REPAIR-3`）
+//! `u32 LE len`（タグ 1 バイトを含むペイロード全体のバイト数）＋ `u8 tag`（[`tag`] モジュール参照）＋ `payload`（`len - 1` バイト）。
+//! tag の一覧は [`tag`]（設計書 §3.5）。`EVALUATE` のヘッダ（`TASK-109`）・逆方向 RPC（`JS-1`・`TASK-29`）・登録フレーム
+//! （`TASK-29.4`）・DOM 風 bind（`TASK-29.5a`・`TASK-29.5b`）・ES module 用（`JS-4`。[`module_frames`]。静的 import の 3 操作は実装済みで、
+//! 動的 import の 2 操作は `ERROR{NotYetImplemented}` を返す。`REPAIR-3`）。
 //!
 //! # 検証方針（外部入力として扱う。coding-rust.md「外部入力」節）
-//!
-//! 親から見て子は untrusted な JS を実行しているプロセスであり、子から
-//! 見ても親からのバイトは信頼できる保証がない（プロトコル自体にバグが
-//! あれば壊れたフレームが来うる）。このため本モジュールは双方向とも
-//! 「送信側を信頼しない」前提で実装する。
-//!
-//! - フレーム長は読み取る**前**に上限（[`read_frame`] の `max_payload_len`
-//!   引数。呼び出し側が方向ごとの上限を渡す）と比較し、上限を超える場合は
-//!   ペイロードを確保する前に `Err` を返す（無制限確保による DoS を防ぐ。
-//!   security.md・OWASP A04）
-//! - `unwrap`・`expect`・添字アクセス（`[]`）は使わない。`get()`・
-//!   `try_into()`・`str::from_utf8` を使う
-//! - 未知の tag・不正な UTF-8・想定より短いペイロードは
-//!   [`ProtocolError`] として呼び出し側に返す。呼び出し側（`super::worker`・
-//!   `super::process_engine`）がこれをプロトコル違反として扱い、相手側の
-//!   プロセスを終了させる方針は W3・W4 のドキュメントコメントを参照
+//! 親から見て子は untrusted な JS を実行しているプロセスで、子から見ても親のバイトは信頼できる保証がない。双方向とも送信側を信頼しない。
+//! - フレーム長は読み取る**前**に上限（[`read_frame`] の `max_payload_len`。方向ごとの上限を呼び出し側が渡す）と比較し、超える場合は
+//!   ペイロードを確保する前に `Err` を返す（無制限確保による DoS を防ぐ。security.md・OWASP A04）
+//! - `unwrap`・`expect`・添字アクセス（`[]`）は使わず、`get()`・`try_into()`・`str::from_utf8` を使う
+//! - 未知の tag・不正な UTF-8・想定より短いペイロードは [`ProtocolError`] として返す。呼び出し側（`super::worker`・`super::process_engine`）が
+//!   プロトコル違反として扱い相手側のプロセスを終了させる方針は W3・W4 のドキュメントコメントを参照
 
 use std::io::{self, Read, Write};
 use std::time::Duration;
@@ -83,48 +34,26 @@ use super::engine_trait::{EngineKind, EvaluateOptions, JsValue, ObjectHandle};
 /// 起動する。
 pub(crate) const MARKER_ENV_VAR: &str = "FANDHE_BROWSER_JS_WORKER";
 
-/// 本 crate が実装しているワーカープロトコルのバージョン（設計書 §3.1）。
-/// [`super::worker`]（`js-v8` feature 有効時のみ）が実際に検証・送信に
-/// 使う。
+/// 本 crate が実装しているワーカープロトコルのバージョン（設計書 §3.1）。[`super::worker`]（`js-v8` feature 有効時のみ）が
+/// 実際に検証・送信に使う。バイナリの世代が混ざった場合（子は未知の tag・エラー種別をプロトコル違反として扱う）をハンドシェイクで
+/// 検出できるよう、ワイヤ形式を変えるたびに上げる。
 #[cfg_attr(
     not(any(test, feature = "js-v8", feature = "js-boa")),
     allow(dead_code)
 )]
 ///
-/// 2: 親 → 子の登録フレーム [`tag::REGISTER_GLOBAL_FUNCTION`] を追加
-/// （`TASK-29.4`・Issue #155）。子は未知の tag をプロトコル違反として
-/// 扱うため、バイナリの世代が混ざった場合にハンドシェイクで検出できる
-/// ようにバージョンを上げた。
-///
-/// 3: 値タグ 5（[`JsValue::ObjectHandle`]）と親 → 子の
-/// [`tag::BIND_DOM_LIKE_OBJECT`] を追加（`TASK-29.5a`・Issue #524）。
-/// `NativeReturn`／`Result` 経由で新しい値タグが実際に流れうるため、
-/// ワイヤ形式の世代差をハンドシェイクで検出できるよう上げた。
-///
-/// 4: [`ErrorKind::ResourceLimit`]（ワイヤ値 3）を追加（`TASK-32.2`・
-/// Issue #166）。旧世代の親は未知のエラー種別を解釈できないため、世代差を
-/// ハンドシェイクで検出できるよう上げた。
-///
-/// 5: [`tag::EVALUATE`] のペイロード先頭に 16 バイトのヘッダ
-/// （`timeout_ms`・`max_result_bytes`）を追加（`TASK-109`・Issue #776）。
-/// ヘッダ無しのフレームをスクリプトと誤解釈しないよう世代差をハンドシェイクで
-/// 検出する。
-///
-/// 6: ES module 用フレーム（親 → 子の [`tag::COMPILE_MODULE`]・
-/// [`tag::LINK_MODULE`]・[`tag::EVALUATE_MODULE`]・[`tag::TAKE_DYNAMIC_IMPORTS`]・
-/// [`tag::FINISH_DYNAMIC_IMPORT`]、子 → 親の [`tag::MODULE_COMPILED`]・
-/// [`tag::MODULE_RESULT`]・[`tag::DYNAMIC_IMPORTS`]）と
-/// [`ErrorKind::NotYetImplemented`]・[`ErrorKind::ModuleResolution`]（ワイヤ値
-/// 4・5）を追加（`JS-4`・Issue #1110・設計 `es-module-design.md` §4）。旧世代の
-/// 子は新 tag をプロトコル違反として終了し、旧世代の親は新しいエラー種別を
-/// 解釈できないため、世代差をハンドシェイクで検出できるよう上げた。
-///
-/// 7: [`tag::FINISH_DYNAMIC_IMPORT`] のペイロード先頭に [`tag::EVALUATE`] と同じ 16 バイトの
-/// ヘッダ（残り時間）を追加し、応答を ack（`RESULT`）から `import()` の Promise の確定結果
-/// （[`tag::MODULE_RESULT`]）へ変更（`JS-4`・`JS-6`・Issue #1117）。
-///
-/// 8: `EVALUATE` 系ヘッダを 17 バイトにし、末尾に flags 1 バイト（bit 0 = 完了値を捨てる）を
-/// 追加（`JS-4`・Issue #1134）。
+/// - 2: 親 → 子の登録フレーム [`tag::REGISTER_GLOBAL_FUNCTION`] を追加（`TASK-29.4`）
+/// - 3: 値タグ 5（[`JsValue::ObjectHandle`]）と親 → 子の [`tag::BIND_DOM_LIKE_OBJECT`] を追加（`TASK-29.5a`）
+/// - 4: [`ErrorKind::ResourceLimit`]（ワイヤ値 3）を追加（`TASK-32.2`）
+/// - 5: [`tag::EVALUATE`] のペイロード先頭に 16 バイトのヘッダ（`timeout_ms`・`max_result_bytes`）を追加（`TASK-109`）。
+///   ヘッダ無しのフレームをスクリプトと誤解釈しない
+/// - 6: ES module 用フレーム（親 → 子の [`tag::COMPILE_MODULE`]・[`tag::LINK_MODULE`]・[`tag::EVALUATE_MODULE`]・
+///   [`tag::TAKE_DYNAMIC_IMPORTS`]・[`tag::FINISH_DYNAMIC_IMPORT`]、子 → 親の [`tag::MODULE_COMPILED`]・
+///   [`tag::MODULE_RESULT`]・[`tag::DYNAMIC_IMPORTS`]）と [`ErrorKind::NotYetImplemented`]・
+///   [`ErrorKind::ModuleResolution`]（ワイヤ値 4・5）を追加（`JS-4`・設計 `es-module-design.md` §4）
+/// - 7: [`tag::FINISH_DYNAMIC_IMPORT`] のペイロード先頭に [`tag::EVALUATE`] と同じ 16 バイトのヘッダ（残り時間）を追加し、
+///   応答を ack（`RESULT`）から `import()` の Promise の確定結果（[`tag::MODULE_RESULT`]）へ変更（`JS-4`・`JS-6`）
+/// - 8: `EVALUATE` 系ヘッダを 17 バイトにし、末尾に flags 1 バイト（bit 0 = 完了値を捨てる）を追加（`JS-4`）
 pub(crate) const PROTOCOL_VERSION: u16 = 8;
 
 /// フレームの `tag` バイトの値。
@@ -153,18 +82,18 @@ pub(crate) mod tag {
     pub(crate) const NATIVE_CALL: u8 = 5;
     /// 親 → 子。逆方向 RPC の戻り値（[`super::encode_native_return`]。
     /// 親側の送信は `super::process_engine::dispatch_native_call`
-    /// が担う。Issue #526）。
+    /// が担う）。
     pub(crate) const NATIVE_RETURN: u8 = 6;
     /// 親 → 子。ペイロードなし。
     pub(crate) const SHUTDOWN: u8 = 7;
     /// 親 → 子。グローバル関数の登録
-    /// （[`super::encode_register_global_function`]。`TASK-29.4`・
-    /// Issue #155）。応答は `RESULT(Undefined)` / `ERROR{Binding}`。
+    /// （[`super::encode_register_global_function`]。`TASK-29.4`）。
+    /// 応答は `RESULT(Undefined)` / `ERROR{Binding}`。
     pub(crate) const REGISTER_GLOBAL_FUNCTION: u8 = 8;
     /// 親 → 子。DOM 風オブジェクトの bind
-    /// （[`super::encode_bind_dom_like_object`]。`TASK-29.5a`・Issue #524）。
+    /// （[`super::encode_bind_dom_like_object`]。`TASK-29.5a`）。
     /// 応答は `RESULT(Undefined)` / `ERROR{Binding}`。親の送信は
-    /// `process_engine`、子の処理は `worker` が担う（Issue #525）。
+    /// `process_engine`、子の処理は `worker` が担う。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(
@@ -174,7 +103,7 @@ pub(crate) mod tag {
     )]
     pub(crate) const BIND_DOM_LIKE_OBJECT: u8 = 9;
     /// 親 → 子。ES module の compile（`super::module_frames::encode_compile_module`。
-    /// `JS-4`・Issue #1110）。応答は [`MODULE_COMPILED`] / `ERROR`。
+    /// `JS-4`）。応答は [`MODULE_COMPILED`] / `ERROR`。
     pub(crate) const COMPILE_MODULE: u8 = 10;
     /// 子 → 親。compile 結果（module id と依存 specifier 列）。
     pub(crate) const MODULE_COMPILED: u8 = 11;
@@ -193,8 +122,7 @@ pub(crate) mod tag {
     pub(crate) const FINISH_DYNAMIC_IMPORT: u8 = 17;
 }
 
-/// ES module 用フレームのコーデック・上限定数・id 台帳（`JS-4`・`JS-6`・
-/// Issue #1110）。
+/// ES module 用フレームのコーデック・上限定数・id 台帳（`JS-4`・`JS-6`）。
 ///
 /// エンジン feature（`js-v8`・`js-boa`）もテストも無い構成では利用者が
 /// 存在しないため、モジュールごとコンパイルしない（広範な `allow` で
@@ -202,8 +130,8 @@ pub(crate) mod tag {
 #[cfg(any(test, feature = "js-v8", feature = "js-boa"))]
 pub(crate) mod module_frames;
 
-/// 注入するグローバル関数名の最大バイト数（`JS-1`・`TASK-29.4`・
-/// Issue #155）。親の事前検証・登録フレームの decode・子の
+/// 注入するグローバル関数名の最大バイト数（`JS-1`・`TASK-29.4`）。
+/// 親の事前検証・登録フレームの decode・子の
 /// `v8_engine` が同じ値を共有する。
 #[cfg_attr(
     not(any(test, feature = "js-v8", feature = "js-boa")),
@@ -212,7 +140,7 @@ pub(crate) mod module_frames;
 pub(crate) const MAX_GLOBAL_FUNCTION_NAME_BYTES: usize = 256;
 
 /// 注入できるグローバル関数の最大件数（親の登録簿・子の登録数の双方で
-/// 検証する。子は親を信頼しない。`JS-1`・`TASK-29.4`・Issue #155）。
+/// 検証する。子は親を信頼しない。`JS-1`・`TASK-29.4`）。
 #[cfg_attr(
     not(any(test, feature = "js-v8", feature = "js-boa")),
     allow(dead_code)
@@ -252,7 +180,7 @@ pub(crate) const MAX_FRAME_PAYLOAD_CHILD_TO_PARENT: usize = 3 * 1_048_576 + 65_5
 pub(crate) const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
 
 /// [`DomLikeObjectBinding`] のメンバー（メソッド・プロパティ）の最大件数
-/// （`JS-1`・`TASK-29.5a`・Issue #524）。DoS 対策として
+/// （`JS-1`・`TASK-29.5a`）。DoS 対策として
 /// [`decode_bind_dom_like_object`] は `member_count` をこの値と比較してから
 /// 確保する。ヘッダ最大 266 B ＋ メンバー最大 263 B × 256 件 ＝ 最大
 /// 67,594 B で、[`MAX_FRAME_PAYLOAD_PARENT_TO_CHILD`] に十分収まる。
@@ -265,7 +193,7 @@ pub(crate) const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
 )]
 pub(crate) const MAX_DOM_LIKE_OBJECT_MEMBERS: usize = 256;
 
-/// [`DomLikeMember`] の名前の最大バイト数（`JS-1`・`TASK-29.5a`・Issue #524）。
+/// [`DomLikeMember`] の名前の最大バイト数（`JS-1`・`TASK-29.5a`）。
 /// グローバル名の上限は [`MAX_GLOBAL_FUNCTION_NAME_BYTES`] を共用する。
 #[cfg_attr(
     not(any(test, feature = "js-v8", feature = "js-boa")),
@@ -277,7 +205,7 @@ pub(crate) const MAX_DOM_LIKE_OBJECT_MEMBERS: usize = 256;
 pub(crate) const MAX_DOM_LIKE_MEMBER_NAME_BYTES: usize = 256;
 
 /// [`encode_native_call`]/[`decode_native_call`] が受け付ける引数の最大件数
-/// （`JS-1`・`TASK-29`・Issue #511）。
+/// （`JS-1`・`TASK-29`）。
 ///
 /// DoS 対策の件数上限（OWASP A04「不安全な設計」・security.md）。
 /// [`decode_native_call`] は `argc` をこの定数と比較してから
@@ -290,8 +218,7 @@ pub(crate) const MAX_DOM_LIKE_MEMBER_NAME_BYTES: usize = 256;
 )]
 pub(crate) const MAX_NATIVE_CALL_ARGS: usize = 64;
 
-/// フレーム・値のデコードに失敗したことを表すエラー（`JS-1`・`TASK-29`・
-/// Issue #503）。
+/// フレーム・値のデコードに失敗したことを表すエラー（`JS-1`・`TASK-29`）。
 ///
 /// 呼び出し元（`super::worker`・`super::process_engine`）は、この
 /// エラーをプロトコル違反として扱い、相手側のプロセスとの通信を打ち切る
@@ -327,7 +254,7 @@ pub(crate) enum ProtocolError {
     /// 未知の tag バイト。呼び出し元がタグの意味解釈をした結果として構築する
     /// （`read_frame` 自体はタグの妥当性を検証しない。現状の構築元は
     /// `super::worker` の module フレーム処理の防御的な分岐とテスト。
-    /// `JS-4`・Issue #1110）。
+    /// `JS-4`）。
     UnknownTag(u8),
     /// 値のデコード時に、未知の [`JsValue`] タグバイトを受け取った
     /// （[`decode_js_value`]。W4（process_engine.rs）から使われるまで
@@ -368,8 +295,7 @@ pub(crate) enum ProtocolError {
     Truncated,
     /// ペイロードが期待する長さを超えている（末尾に余分なバイトが
     /// 付いている。[`decode_hello`] のように、フレーム全体を 1 つの
-    /// 固定長値として解釈する箇所で構築する。codex レビュー指摘 #503
-    /// P1「decode_hello が末尾の余分なバイトを拒否していない」対応）。
+    /// 固定長値として解釈する箇所で構築する）。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(dead_code)
@@ -385,14 +311,14 @@ pub(crate) enum ProtocolError {
     )]
     InvalidUtf8,
     /// [`encode_native_call`] に渡した引数の件数が [`MAX_NATIVE_CALL_ARGS`]
-    /// を超えていた（`JS-1`・Issue #511）。
+    /// を超えていた（`JS-1`）。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(dead_code)
     )]
     TooManyNativeCallArgs { count: usize, max: usize },
     /// [`decode_native_return`] が未知の status バイト（0=Ok, 1=Err 以外）を
-    /// 受け取った（`JS-1`・Issue #511）。
+    /// 受け取った（`JS-1`）。
     #[cfg_attr(
         not(any(
             test,
@@ -403,7 +329,7 @@ pub(crate) enum ProtocolError {
     )]
     InvalidNativeReturnStatus(u8),
     /// [`decode_native_return`] の Err ペイロード（エラーメッセージ）が
-    /// [`MAX_ERROR_MESSAGE_BYTES`] を超えていた（`JS-1`・Issue #511）。
+    /// [`MAX_ERROR_MESSAGE_BYTES`] を超えていた（`JS-1`）。
     #[cfg_attr(
         not(any(
             test,
@@ -414,8 +340,7 @@ pub(crate) enum ProtocolError {
     )]
     ErrorMessageTooLong { len: usize, max: usize },
     /// [`encode_native_call`] の引数列をエンコードした場合の合計サイズが
-    /// [`MAX_FRAME_PAYLOAD_CHILD_TO_PARENT`] を超える（`JS-1`・Issue #511・
-    /// codex レビュー指摘 #533 P0）。
+    /// [`MAX_FRAME_PAYLOAD_CHILD_TO_PARENT`] を超える（`JS-1`）。
     ///
     /// 引数の**件数**は [`MAX_NATIVE_CALL_ARGS`]（[`TooManyNativeCallArgs`]）
     /// で別途検証済みだが、1 引数あたり最大 ~1 MiB の文字列を渡せるため、
@@ -428,15 +353,14 @@ pub(crate) enum ProtocolError {
     )]
     NativeCallPayloadTooLarge { size: usize, max: usize },
     /// [`decode_register_global_function`] の name が
-    /// [`MAX_GLOBAL_FUNCTION_NAME_BYTES`] を超えていた（`TASK-29.4`・
-    /// Issue #155）。
+    /// [`MAX_GLOBAL_FUNCTION_NAME_BYTES`] を超えていた（`TASK-29.4`）。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(dead_code)
     )]
     GlobalFunctionNameTooLong { len: usize, max: usize },
     /// bind フレームのメンバー数が [`MAX_DOM_LIKE_OBJECT_MEMBERS`] を超えた
-    /// （`TASK-29.5a`・Issue #524）。
+    /// （`TASK-29.5a`）。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(
@@ -446,7 +370,7 @@ pub(crate) enum ProtocolError {
     )]
     TooManyDomLikeMembers { count: usize, max: usize },
     /// bind フレームのグローバル名・メンバー名が上限を超えた
-    /// （`TASK-29.5a`・Issue #524）。
+    /// （`TASK-29.5a`）。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(
@@ -455,7 +379,7 @@ pub(crate) enum ProtocolError {
         )
     )]
     DomLikeNameTooLong { len: usize, max: usize },
-    /// bind フレームのグローバル名・メンバー名が空（`TASK-29.5a`・Issue #524）。
+    /// bind フレームのグローバル名・メンバー名が空（`TASK-29.5a`）。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(
@@ -464,7 +388,7 @@ pub(crate) enum ProtocolError {
         )
     )]
     EmptyDomLikeName,
-    /// bind フレームのメンバー種別バイトが未知（`TASK-29.5a`・Issue #524）。
+    /// bind フレームのメンバー種別バイトが未知（`TASK-29.5a`）。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
         allow(
@@ -473,7 +397,7 @@ pub(crate) enum ProtocolError {
         )
     )]
     InvalidDomLikeMemberKind(u8),
-    /// bind フレームでメンバー名が重複した（`TASK-29.5a`・Issue #524）。
+    /// bind フレームでメンバー名が重複した（`TASK-29.5a`）。
     /// untrusted な名前をメッセージへ埋め込まないため名前は保持しない。
     #[cfg_attr(
         not(any(test, feature = "js-v8", feature = "js-boa")),
@@ -484,7 +408,7 @@ pub(crate) enum ProtocolError {
     )]
     DuplicateDomLikeMemberName,
     /// ES module 1 件の依存 specifier 数、または 1 回の link の対応表の行数が
-    /// [`module_frames::MAX_MODULE_REQUESTS`] を超えた（`JS-6`・Issue #1110）。
+    /// [`module_frames::MAX_MODULE_REQUESTS`] を超えた（`JS-6`）。
     TooManyModuleRequests { count: usize, max: usize },
     /// specifier が [`module_frames::MAX_MODULE_SPECIFIER_BYTES`] を超えた。
     ModuleSpecifierTooLong { len: usize, max: usize },
@@ -895,9 +819,8 @@ pub(crate) fn encode_hello(protocol_version: u16, engine: EngineKind) -> Vec<u8>
 pub(crate) fn decode_hello(payload: &[u8]) -> Result<(u16, EngineKind), ProtocolError> {
     // `Hello` は常にちょうど 3 バイト（`u16` の version＋`u8` の engine）の
     // 固定長フレームであり、他の値が後ろに連結される設計ではない。
-    // 末尾に余分なバイトがあれば黙って無視せず拒否する（codex レビュー
-    // 指摘 #503 P1「decode_hello が末尾の余分なバイトを拒否していない」
-    // 対応。`decode_js_value` のように複数値の連結読み取りに使う関数とは
+    // 末尾に余分なバイトがあれば黙って無視せず拒否する
+    // （`decode_js_value` のように複数値の連結読み取りに使う関数とは
     // 契約が異なる）。
     const HELLO_PAYLOAD_LEN: usize = 3;
     if payload.len() < HELLO_PAYLOAD_LEN {
@@ -953,7 +876,7 @@ pub(crate) fn wire_timeout(options: &EvaluateOptions) -> Duration {
 /// （`[u64 LE timeout_ms][u64 LE max_result_bytes][スクリプト UTF-8]`）。
 ///
 /// 呼び出し元: `super::process_engine` が子へ評価対象のスクリプトと
-/// 評価上限（`JS-6`・`TASK-109`・Issue #776）を送る際に使う。
+/// 評価上限（`JS-6`・`TASK-109`）を送る際に使う。
 #[cfg_attr(
     not(any(test, feature = "js-v8", feature = "js-boa")),
     allow(dead_code)
@@ -968,7 +891,7 @@ pub(crate) fn encode_evaluate(script: &str, options: &EvaluateOptions) -> Vec<u8
 /// `EVALUATE`・`EVALUATE_MODULE` が共有する 17 バイトのヘッダ
 /// （`u64 LE timeout_ms` ＋ `u64 LE max_result_bytes` ＋ `u8 flags`）を組み立てる。
 /// タイムアウトの丸め規則を [`wire_timeout`] に一本化するための共通部
-/// （`JS-6`・Issue #1110）。
+/// （`JS-6`）。
 pub(super) fn encode_evaluate_header(options: &EvaluateOptions) -> [u8; EVALUATE_HEADER_BYTES] {
     let timeout_ms = u64::try_from(wire_timeout(options).as_millis()).unwrap_or(u64::MAX);
     let max_bytes = u64::try_from(options.max_result_bytes()).unwrap_or(u64::MAX);
@@ -1026,7 +949,7 @@ pub(crate) fn decode_evaluate(payload: &[u8]) -> Result<(EvaluateOptions, String
     Ok((options, script))
 }
 
-/// [`tag::ERROR`] フレームが表す失敗の種別（`JS-1`・Issue #503 設計書
+/// [`tag::ERROR`] フレームが表す失敗の種別（`JS-1` 設計書
 /// §3.3）。
 ///
 /// 呼び出し元（`super::process_engine`）はこれを
@@ -1043,7 +966,7 @@ pub(crate) enum ErrorKind {
     Evaluation,
     /// グローバル関数・DOM 風オブジェクトの登録に失敗した
     /// （[`JsEngineError::BindingFailed`] に対応）。`TASK-29.4`
-    /// （Issue #155）から、[`tag::REGISTER_GLOBAL_FUNCTION`] への応答として
+    /// から、[`tag::REGISTER_GLOBAL_FUNCTION`] への応答として
     /// 子が返す（登録に失敗しても子と Context は生きている）。DOM 風
     /// オブジェクトの登録は `TASK-29.5` で同じ種別を使う想定。
     Binding,
@@ -1052,16 +975,16 @@ pub(crate) enum ErrorKind {
     Timeout,
     /// ランタイム上限（boa のループ反復・再帰・スタック上限等）に到達して
     /// 評価が打ち切られた（[`JsEngineError::ResourceLimitExceeded`] に対応。
-    /// `JS-1`・`TASK-32.2`・Issue #166）。子プロセスと Context は生きている
+    /// `JS-1`・`TASK-32.2`）。子プロセスと Context は生きている
     /// ため、親は "context was discarded" を付けずにそのまま返す。
     ResourceLimit,
     /// 子がまだ対応していない操作（[`JsEngineError::NotYetImplemented`] に
-    /// 対応。ワイヤ値 4。`JS-4`・`REPAIR-3`・Issue #1110）。子と Context は
+    /// 対応。ワイヤ値 4。`JS-4`・`REPAIR-3`）。子と Context は
     /// 生きている。
     NotYetImplemented,
     /// モジュールの解決・link の失敗（[`JsEngineError::ModuleResolutionFailed`]
     /// に対応。ワイヤ値 5。メッセージには specifier・URL を入れず固定の種別
-    /// 文言にする。`JS-4`・Issue #1110）。子と Context は生きている。
+    /// 文言にする。`JS-4`）。子と Context は生きている。
     ModuleResolution,
 }
 
@@ -1121,9 +1044,8 @@ pub(crate) fn encode_error(kind: ErrorKind, message: &str) -> Vec<u8> {
 /// 呼び出し元（将来）: `super::process_engine`（W4）が子からの `Error`
 /// フレームをデコードする際に使う。
 ///
-/// **末尾の余分なバイトを拒否する必要が無い**（codex レビュー指摘 #503
-/// P1「decode_js_value が返す消費バイト数を捨てている」と同じ観点での
-/// 確認。`decode_hello`・`decode_js_value` の呼び出し元とは異なり対応は
+/// **末尾の余分なバイトを拒否する必要が無い**（`decode_hello`・
+/// `decode_js_value` の呼び出し元とは異なり対応は
 /// 不要）: `message` は「`kind` の 1 バイトより後ろの残り全部」として
 /// 定義されており（長さプレフィックスを持たない）、`payload.len()` を
 /// 常に過不足なく消費する。末尾に余分なバイトが付く余地自体が無い
@@ -1141,7 +1063,7 @@ pub(crate) fn decode_error(payload: &[u8]) -> Result<(ErrorKind, String), Protoc
 }
 
 /// [`tag::REGISTER_GLOBAL_FUNCTION`] フレームのペイロードを組み立てる
-/// （親 → 子。`JS-1`・`TASK-29.4`・Issue #155）。
+/// （親 → 子。`JS-1`・`TASK-29.4`）。
 ///
 /// 表現: `u32 LE id` ＋ `name` の UTF-8 バイト列（残り全部。長さは
 /// フレーム長で決まる）。呼び出し元: `super::process_engine` の
@@ -1189,7 +1111,7 @@ pub(crate) fn decode_register_global_function(
     Ok((id, name.to_string()))
 }
 
-/// [`DomLikeMember`] の種別（`JS-1`・`TASK-29.5a`・Issue #524）。
+/// [`DomLikeMember`] の種別（`JS-1`・`TASK-29.5a`）。
 ///
 /// setter（書き込み可能なプロパティ）は未対応で、将来の kind 値として
 /// 予約するのみ（REPAIR-3。デコードは未知の kind として拒否する）。
@@ -1239,7 +1161,7 @@ impl DomLikeMemberKind {
     }
 }
 
-/// bind する DOM 風オブジェクトの 1 メンバー（`JS-1`・`TASK-29.5a`・Issue #524）。
+/// bind する DOM 風オブジェクトの 1 メンバー（`JS-1`・`TASK-29.5a`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     not(any(test, feature = "js-v8", feature = "js-boa")),
@@ -1259,10 +1181,9 @@ pub(crate) struct DomLikeMember {
     pub(crate) native_call_id: u32,
 }
 
-/// [`tag::BIND_DOM_LIKE_OBJECT`] フレームの内容（`JS-1`・`TASK-29.5a`・
-/// Issue #524）。
+/// [`tag::BIND_DOM_LIKE_OBJECT`] フレームの内容（`JS-1`・`TASK-29.5a`）。
 ///
-/// 親（`super::process_engine`。Issue #525 で配線済み）が子へ送り、子の
+/// 親（`super::process_engine`）が子へ送り、子の
 /// `super::worker` が受けて JS のグローバルへプロキシオブジェクトを生やす。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -1303,7 +1224,7 @@ fn validate_dom_like_name(name: &str, max: usize) -> Result<(), ProtocolError> {
 }
 
 /// [`tag::BIND_DOM_LIKE_OBJECT`] フレームのペイロードを組み立てる
-/// （親 → 子。`JS-1`・`TASK-29.5a`・Issue #524）。
+/// （親 → 子。`JS-1`・`TASK-29.5a`）。
 ///
 /// 表現（すべて LE）: `u32 handle_id` ＋ `u16 name_len` ＋ name ＋
 /// `u32 member_count` ＋ メンバー × N（`u8 kind`〔0=Method, 1=Property〕＋
@@ -1511,7 +1432,7 @@ impl DomLikeReader<'_> {
 }
 
 /// [`tag::NATIVE_CALL`] フレームのペイロードを組み立てる（子 → 親。`JS-1`・
-/// `TASK-29`・Issue #511）。
+/// `TASK-29`）。
 ///
 /// 表現: `u32 LE id` ＋ `u32 LE argc` ＋ `argc` 個の [`JsValue`]
 /// （[`encode_js_value`] の自己区切り形式を連結したもの）。
@@ -1525,8 +1446,7 @@ impl DomLikeReader<'_> {
 /// 件数の検証に加え、`out` へ追記する**前**に各引数のエンコード後サイズを
 /// [`encoded_js_value_len`] で checked 演算により積算し、
 /// [`MAX_FRAME_PAYLOAD_CHILD_TO_PARENT`]（`NativeCall` は子 → 親フレーム）
-/// を超えた時点で確保・追記を一切行わずに `Err` を返す（codex レビュー
-/// 指摘 #533 P0「サイズ検証前に全件確保している」対応。呼び出し元
+/// を超えた時点で確保・追記を一切行わずに `Err` を返す（呼び出し元
 /// （[`super::worker::StdioTransport::call`]）は本関数が返した `Vec` の
 /// 長さを送信直前に再確認するが、その時点ではすでに確保が終わっている
 /// ため、DoS 対策としては確保前の本検証が主たる防御線になる）。
@@ -1580,15 +1500,14 @@ pub(crate) fn encode_native_call(id: u32, args: &[JsValue]) -> Result<Vec<u8>, P
 
 /// [`encode_js_value`] が `value` に対して実際に追記するバイト数を、
 /// 確保・追記の**前**に計算する（[`encode_native_call`] が合計サイズを
-/// 検証してから `Vec::with_capacity` するために使う補助関数。`JS-1`・
-/// Issue #511・codex レビュー指摘 #533）。
+/// 検証してから `Vec::with_capacity` するために使う補助関数。`JS-1`）。
 ///
 /// 表現は [`encode_js_value`] のドキュメントコメントと一致させる
 /// （`u8 tag` ＋ 種別ごとの値）。`String` の長さ検証（`u32` に収まるか）も
 /// [`encode_js_value`] と同じ基準で行う。
 ///
 /// `pub(crate)`: [`super::v8_engine`] の `native_call_arg_encoded_len`
-/// （複製を伴わない V8 側の見積もり。codex レビュー指摘 #533 P0 対応）の
+/// （複製を伴わない V8 側の見積もり）の
 /// ドキュメンテーションコメントから参照する。表現形式（タグ 1 バイト＋
 /// 種別ごとの値）は手作業で同期する必要がある。
 #[cfg_attr(
@@ -1619,7 +1538,7 @@ pub(crate) fn encoded_js_value_len(value: &JsValue) -> Result<usize, ProtocolErr
     }
 }
 
-/// [`encode_native_call`] の逆変換（親側で使う。`JS-1`・Issue #511）。
+/// [`encode_native_call`] の逆変換（親側で使う。`JS-1`）。
 ///
 /// `argc` を [`MAX_NATIVE_CALL_ARGS`] と比較してから `Vec::with_capacity`
 /// する（外部入力である `argc` を信用してそのまま確保に使わない。
@@ -1627,7 +1546,7 @@ pub(crate) fn encoded_js_value_len(value: &JsValue) -> Result<usize, ProtocolErr
 /// 余っていれば [`ProtocolError::TrailingBytes`] を返す。
 ///
 /// 呼び出し元: `super::process_engine::dispatch_native_call`（`js-v8`
-/// feature 有効時のみ）。Issue #526 で実装済み。
+/// feature 有効時のみ）。
 #[cfg_attr(
     not(any(test, feature = "js-v8", feature = "js-boa")),
     allow(dead_code)
@@ -1673,11 +1592,11 @@ pub(crate) fn decode_native_call(payload: &[u8]) -> Result<(u32, Vec<JsValue>), 
 }
 
 /// [`tag::NATIVE_RETURN`] フレームが表す逆方向 RPC の戻り値（親 → 子。
-/// `JS-1`・`TASK-29`・Issue #511）。
+/// `JS-1`・`TASK-29`）。
 ///
 /// 呼び出し元: `super::process_engine::dispatch_native_call`（`Ok` は
 /// `NativeFn` の戻り値、`Err` は `NativeFn` の実行失敗・呼び出し規約違反を
-/// 表す。Issue #526）。子側（[`super::v8_engine`] のプロキシ関数）は
+/// 表す）。子側（[`super::v8_engine`] のプロキシ関数）は
 /// [`decode_native_return`] でこれを読み、`Ok` は JS の戻り値へ、`Err` は
 /// JS の例外（`try`/`catch` で捕捉可能）へ変換する。
 #[derive(Debug, Clone, PartialEq)]
@@ -1696,8 +1615,7 @@ pub(crate) enum NativeReturn {
 /// 確保・追記の**前**に計算する（[`super::process_engine::encode_bounded_native_return`]
 /// が、上限超過を確保してから検出するのではなく、確保**前**に上限超過を
 /// 検出できるようにするための補助関数。[`encoded_js_value_len`] と同じ
-/// 考え方を `NativeReturn` に適用する。`JS-1`・`TASK-29`・Issue #526・
-/// codex レビュー指摘「`NativeReturn` のサイズを確保前に検証する」対応）。
+/// 考え方を `NativeReturn` に適用する。`JS-1`・`TASK-29`）。
 ///
 /// 表現は [`encode_native_return`] のドキュメントコメントと一致させる
 /// （`u8 status` ＋ 本体）。`Ok` は `1（status バイト）+
@@ -1733,8 +1651,7 @@ pub(crate) fn encoded_native_return_len(value: &NativeReturn) -> Result<usize, P
     }
 }
 
-/// [`NativeReturn`] のペイロードを組み立てる（親側で使う。`JS-1`・
-/// Issue #511）。
+/// [`NativeReturn`] のペイロードを組み立てる（親側で使う。`JS-1`）。
 ///
 /// 表現: `u8 status`（0=Ok, 1=Err）＋ 本体（Ok は 1 つの [`JsValue`]、Err は
 /// 残り全部を UTF-8 のエラーメッセージとして扱う）。
@@ -1772,7 +1689,7 @@ pub(crate) fn encode_native_return(value: &NativeReturn) -> Result<Vec<u8>, Prot
 /// 呼び出し元: [`super::worker`]（子側。評価失敗メッセージを `Error`
 /// フレームで送る前）と、[`super::process_engine`] の親側 dispatch
 /// （`NativeFn` が `Err` を返した場合の `NativeReturn::Err` を組み立てる
-/// 前。`JS-1`・`TASK-29`・Issue #526）の双方が使う共通の切り詰め処理
+/// 前。`JS-1`・`TASK-29`）の双方が使う共通の切り詰め処理
 /// （元は `worker.rs` に private 実装として存在した。両者が使う
 /// プロトコル上の制約であるため本モジュールへ移した）。
 #[cfg_attr(
@@ -1790,7 +1707,7 @@ pub(crate) fn truncate_for_wire(message: &str) -> String {
     message.get(..end).unwrap_or_default().to_string()
 }
 
-/// [`encode_native_return`] の逆変換（子側で使う。`JS-1`・Issue #511）。
+/// [`encode_native_return`] の逆変換（子側で使う。`JS-1`）。
 ///
 /// 呼び出し元: [`super::v8_engine`] のプロキシ関数コールバックが、親からの
 /// 応答を JS の戻り値・例外へ変換する前に呼ぶ。
@@ -1843,7 +1760,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// JS-1・TASK-29・Issue #503: `write_frame`/`read_frame` の往復で
+    /// JS-1・TASK-29: `write_frame`/`read_frame` の往復で
     /// タグ・ペイロードが一致すること。
     #[test]
     fn js_1_frame_round_trip_preserves_tag_and_payload() {
@@ -1877,7 +1794,7 @@ mod tests {
         assert!(matches!(result, Err(ProtocolError::Io(_))));
     }
 
-    /// JS-1・codex レビュー想定の回帰確認: ペイロード長が上限を超える
+    /// JS-1: ペイロード長が上限を超える
     /// フレームは、ペイロードを確保する前に `Err` を返すこと（OWASP A04
     /// 対策の検証）。
     #[test]
@@ -2042,8 +1959,7 @@ mod tests {
         ));
     }
 
-    /// codex レビュー指摘 #503 P1「decode_hello が末尾の余分なバイトを
-    /// 拒否していない」の単体テスト: 3 バイトより短いペイロードは
+    /// `decode_hello` の単体テスト: 3 バイトより短いペイロードは
     /// `Truncated`、3 バイトより長い（末尾に余分なバイトが付いた）
     /// ペイロードは `TrailingBytes` として明示的に拒否されること
     /// （黙って先頭 3 バイトだけを解釈して残りを無視しないことの確認）。
@@ -2121,7 +2037,7 @@ mod tests {
         assert_eq!(w(Duration::MAX), MAX_EVALUATE_TIMEOUT);
     }
 
-    /// JS-4・Issue #1134: 完了値を捨てるフラグがワイヤを往復し、既定は false。
+    /// JS-4: 完了値を捨てるフラグがワイヤを往復し、既定は false。
     #[test]
     fn js_4_discard_completion_value_round_trips() {
         let on = EvaluateOptions::default().with_discard_completion_value(true);
@@ -2242,7 +2158,7 @@ mod tests {
         }
     }
 
-    /// JS-1・Issue #511: `NativeCall` の往復（0 引数・複数引数・`id` が
+    /// JS-1: `NativeCall` の往復（0 引数・複数引数・`id` が
     /// `u32::MAX` のケースを含む）で、id・引数列が一致すること。
     #[test]
     fn js_1_native_call_round_trip() {
@@ -2269,7 +2185,7 @@ mod tests {
         }
     }
 
-    /// JS-1・Issue #511: 引数の件数が上限を超える場合、`encode_native_call`
+    /// JS-1: 引数の件数が上限を超える場合、`encode_native_call`
     /// は `Err` を返すこと。
     #[test]
     fn js_1_encode_native_call_rejects_too_many_args() {
@@ -2282,7 +2198,7 @@ mod tests {
         ));
     }
 
-    /// codex レビュー指摘 #533 P0: 引数の件数は `MAX_NATIVE_CALL_ARGS`
+    /// 引数の件数は `MAX_NATIVE_CALL_ARGS`
     /// 以内でも、合計サイズが `MAX_FRAME_PAYLOAD_CHILD_TO_PARENT` を
     /// 超える場合は `encode_native_call` が確保前に `Err` を返すこと。
     /// （1 引数あたり約 1 MiB の文字列を複数渡し、件数の上限には収まるが
@@ -2305,7 +2221,7 @@ mod tests {
         }
     }
 
-    /// JS-1・Issue #511・OWASP A04: `argc` が `MAX_NATIVE_CALL_ARGS` を
+    /// JS-1・OWASP A04: `argc` が `MAX_NATIVE_CALL_ARGS` を
     /// 超えると主張するフレームは、実際には確保する前に `Err` を返すこと。
     /// `argc = u32::MAX` を主張しつつ本体を一切持たないペイロードで検証する
     /// （実装が誤って `Vec::with_capacity(u32::MAX)` を呼べば OOM で abort
@@ -2324,7 +2240,7 @@ mod tests {
         }
     }
 
-    /// JS-1・Issue #511: 末尾に余分なバイトが付いた `NativeCall` ペイロードは
+    /// JS-1: 末尾に余分なバイトが付いた `NativeCall` ペイロードは
     /// `Err(TrailingBytes)` を返すこと。
     #[test]
     fn js_1_decode_native_call_rejects_trailing_bytes() {
@@ -2336,7 +2252,7 @@ mod tests {
         ));
     }
 
-    /// JS-1・Issue #511: 引数列が途中で切り詰められた `NativeCall` ペイロードは
+    /// JS-1: 引数列が途中で切り詰められた `NativeCall` ペイロードは
     /// `Err(Truncated)` を返すこと（添字アクセスで panic しないことの確認）。
     #[test]
     fn js_1_decode_native_call_rejects_truncated_args() {
@@ -2348,7 +2264,7 @@ mod tests {
         ));
     }
 
-    /// JS-1・Issue #511: `NativeReturn::Ok`/`Err` の往復（マルチバイトの
+    /// JS-1: `NativeReturn::Ok`/`Err` の往復（マルチバイトの
     /// エラーメッセージを含む）。
     #[test]
     fn js_1_native_return_round_trip() {
@@ -2361,8 +2277,7 @@ mod tests {
         assert_eq!(decode_native_return(&encoded).expect("decode"), err);
     }
 
-    /// `TASK-29`・Issue #526・codex レビュー指摘「`NativeReturn` のサイズを
-    /// 確保前に検証する」対応: [`encoded_native_return_len`] が
+    /// `TASK-29`: [`encoded_native_return_len`] が
     /// [`encode_native_return`] の実際の出力長と一致すること（`Ok`・`Err`
     /// の両方）。呼び出し元（`super::process_engine::encode_bounded_native_return`）
     /// は、この一致を前提に「符号化する前に上限超過を判定できる」ため、
@@ -2393,7 +2308,7 @@ mod tests {
         }
     }
 
-    /// JS-1・Issue #511: `decode_native_return` の拒否ケース（未知の
+    /// JS-1: `decode_native_return` の拒否ケース（未知の
     /// status・Ok の末尾に余分なバイト・不正な UTF-8・上限を超える
     /// メッセージ・空のペイロード）。
     #[test]
@@ -2519,16 +2434,16 @@ mod tests {
         );
     }
 
-    /// JS-1・Issue #503: 上限以内のメッセージはそのまま返すこと
-    /// （`worker.rs` から移設。`TASK-29`・Issue #526）。
+    /// JS-1: 上限以内のメッセージはそのまま返すこと
+    /// （`worker.rs` から移設。`TASK-29`）。
     #[test]
     fn js_1_truncate_for_wire_keeps_short_messages_untouched() {
         assert_eq!(truncate_for_wire("boom"), "boom");
     }
 
-    /// JS-1・Issue #503: 上限を超えるメッセージは `MAX_ERROR_MESSAGE_BYTES`
+    /// JS-1: 上限を超えるメッセージは `MAX_ERROR_MESSAGE_BYTES`
     /// 以下（かつ文字境界で切られたバイト列）に切り詰められること
-    /// （`worker.rs` から移設。`TASK-29`・Issue #526）。
+    /// （`worker.rs` から移設。`TASK-29`）。
     #[test]
     fn js_1_truncate_for_wire_truncates_oversized_messages_at_a_char_boundary() {
         // マルチバイト文字（3 バイトの日本語）を境界ちょうどに配置し、
@@ -2575,7 +2490,7 @@ mod tests {
         assert_eq!(sorted.len(), tags.len(), "tag values must be distinct");
     }
 
-    // ---- TASK-29.5a・Issue #524: ObjectHandle 値・bind フレーム ----
+    // ---- TASK-29.5a: ObjectHandle 値・bind フレーム ----
 
     fn sample_binding() -> DomLikeObjectBinding {
         DomLikeObjectBinding {

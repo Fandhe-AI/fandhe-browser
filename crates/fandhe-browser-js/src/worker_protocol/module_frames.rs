@@ -1,18 +1,8 @@
-//! ES module 用フレームのコーデック・上限定数・module id 台帳
-//! （`JS-4`・`JS-6`・`REPAIR-3`・Issue #1110・設計
-//! `docs/design/es-module-design.md` §4）。
+//! ES module 用フレームのコーデック・上限定数・module id 台帳（`JS-4`・`JS-6`・`REPAIR-3`。設計 `docs/design/es-module-design.md` §4）。
 //!
-//! 呼び出し元: 親側の [`super::super::process_engine`]（`JsEngine` のモジュール
-//! 評価 API 5 メソッドを新フレームの送受信へ対応づける）と、子側の
-//! [`super::super::worker`]（新 tag を検証して `ChildEngine` へ dispatch する。
-//! boa・V8 は静的 import のグラフを評価し、動的 import・TLA は「未対応」の
-//! `ERROR` を返す）。`v8` crate には依存しない（テストも feature
-//! なしで動く）。
-//!
-//! # ワイヤ形式（プロトコル v6。整数はすべて LE）
-//!
-//! 文字列は `u16 len` ＋ UTF-8 本体。ただし「残り全部」の項目は長さを持たない。
-//!
+//! 呼び出し元: 親側の [`super::super::process_engine`]（`JsEngine` のモジュール評価 API 5 メソッドを新フレームの送受信へ対応づける）と、
+//! 子側の [`super::super::worker`]（新 tag を検証して `ChildEngine` へ dispatch する。動的 import・TLA は「未対応」の `ERROR`）。`v8` 非依存。
+//! # ワイヤ形式（プロトコル v6。整数はすべて LE。文字列は `u16 len` ＋ UTF-8 本体で、「残り全部」の項目は長さを持たない）
 //! | tag | 方向 | ペイロード |
 //! |---|---|---|
 //! | `COMPILE_MODULE` | 親 → 子 | `u64 timeout_ms` ＋ `u16 url_len` ＋ url ＋ source（残り全部） |
@@ -24,15 +14,10 @@
 //! | `DYNAMIC_IMPORTS` | 子 → 親 | `u16 count` ＋ count × (`u32 id` ＋ `u8 has_referrer` ＋ [`u32 referrer`] ＋ specifier) |
 //! | `FINISH_DYNAMIC_IMPORT` | 親 → 子 | `EVALUATE` と同じ 16 バイトのヘッダ ＋ `u32 id` ＋ `u8 status`（0 Ok・1 Err）＋ Ok は `u32 module_id`、Err は message（残り全部） |
 //!
-//! link の応答は登録系と同じ `RESULT(Undefined)` の ack を流用する。finish の応答は
-//! `import()` の Promise の確定結果を `MODULE_RESULT` で返す（Issue #1117）。
-//!
+//! link の応答は登録系と同じ `RESULT(Undefined)` の ack を流用し、finish の応答は `import()` の Promise の確定結果を `MODULE_RESULT` で返す。
 //! # 検証方針（`JS-6`・coding-rust.md「外部入力」）
-//!
-//! 件数・長さは確保の**前**に上限と比較する。双方向とも送信側を信頼せず、
-//! encode でも同じ上限を検査して `Result` を返す。違反は呼び出し側が
-//! プロトコル違反として扱い、相手側プロセスを終了させる。specifier・URL は
-//! untrusted で、エラーの `Display` には件数・長さ・種別だけを入れる。
+//! 件数・長さは確保の**前**に上限と比較する。双方向とも送信側を信頼せず、encode でも同じ上限を検査して `Result` を返す。違反は呼び出し側が
+//! プロトコル違反として扱い、相手側プロセスを終了させる。specifier・URL は untrusted で、エラーの `Display` には件数・長さ・種別だけを入れる。
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -48,10 +33,10 @@ use crate::engine_trait::{
 };
 
 /// 1 モジュールの依存 specifier 数、および 1 回の `LINK_MODULE` の対応表の行数の
-/// 上限（設計 §4 の例示値。`JS-6`・Issue #1110）。
+/// 上限（設計 §4 の例示値。`JS-6`）。
 pub(crate) const MAX_MODULE_REQUESTS: usize = 256;
 
-/// specifier 1 件の最大バイト数（実用的な URL 長。`JS-6`・Issue #1110）。
+/// specifier 1 件の最大バイト数（実用的な URL 長。`JS-6`）。
 ///
 /// 全項目が最大でも `MODULE_COMPILED` は 4 + 2 + 256 × (2 + 2048) = 524,806 B、
 /// `LINK_MODULE` は 4 + 2 + 256 × (2 + 2048 + 4) = 525,830 B で、どちらも方向ごとの
@@ -60,20 +45,20 @@ pub(crate) const MAX_MODULE_REQUESTS: usize = 256;
 pub(crate) const MAX_MODULE_SPECIFIER_BYTES: usize = 2048;
 
 /// モジュールの絶対 URL の最大バイト数。解決後の URL は specifier より長く
-/// なりうるため別に設ける（`JS-6`・Issue #1110）。
+/// なりうるため別に設ける（`JS-6`）。
 ///
 /// `COMPILE_MODULE` の最悪値は 8 + 2 + 4096 + 1,048,576 = 1,052,682 B で
 /// [`MAX_FRAME_PAYLOAD_PARENT_TO_CHILD`]（1,114,112 B）に収まる。
 pub(crate) const MAX_MODULE_URL_BYTES: usize = 4096;
 
 /// 子 1 つ（1 世代）が保持できる compile 済みモジュール数の上限
-/// （`MAX_REGISTERED_GLOBAL_FUNCTIONS` と同じ桁。`JS-6`・Issue #1110）。
+/// （`MAX_REGISTERED_GLOBAL_FUNCTIONS` と同じ桁。`JS-6`）。
 /// ページ単位の `max_modules` は core 側の後続 issue で決める（設計 §7）。
 pub(crate) const MAX_MODULES_PER_WORKER: usize = 1024;
 
 /// 1 回の `DYNAMIC_IMPORTS` の件数、および親が保持する保留件数の上限。
 /// 最悪値は 2 + 256 × (4 + 1 + 4 + 2 + 2048) = 527,106 B で子 → 親の
-/// フレーム上限に収まる（`JS-6`・Issue #1110）。
+/// フレーム上限に収まる（`JS-6`）。
 pub(crate) const MAX_PENDING_DYNAMIC_IMPORTS: usize = 256;
 
 /// `MODULE_RESULT` の status バイト。
@@ -604,7 +589,7 @@ pub(crate) fn decode_finish_dynamic_import(
 // ---- 親側の id 台帳 ----
 
 /// 親が子から通知された module id・動的 import id を照合する台帳
-/// （`JS-4`・`JS-6`・Issue #1110・設計 §3）。
+/// （`JS-4`・`JS-6`・設計 §3）。
 ///
 /// 子から届いた id は untrusted。`WorkerHandle` が 1 つ保持し、子の破棄・再起動で
 /// 台帳も消える（古い id が新しい子に対して「既知」として通らない）。違反は

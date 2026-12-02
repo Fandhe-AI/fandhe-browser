@@ -1,68 +1,26 @@
-//! JS 評価用子プロセスと親の間の `NativeCall`→`NativeReturn` 往復時間を
-//! 実測するベンチ（`TASK-29`・Issue #556・ビヘイビア `CORE-3`・`PERF-6`・
-//! `PERF-7`。親 issue #519。sibling: `worker_spawn_latency`・
-//! `worker_memory_footprint`）。
+//! JS 評価用子プロセスと親の間の `NativeCall`→`NativeReturn` 往復時間を実測するベンチ（`TASK-29`・ビヘイビア `CORE-3`・`PERF-6`・`PERF-7`。
+//! sibling: `worker_spawn_latency`・`worker_memory_footprint`）。1 往復のコストを記録するだけで、目標値との比較・達成可否の判定は行わない（REPAIR-3。判定はユーザー）。
 //!
-//! JS から注入関数や DOM 風オブジェクトのメンバーを呼ぶたびに、子→親へ
-//! `NATIVE_CALL`、親→子へ `NATIVE_RETURN` のフレームが往復する。本ベンチは
-//! その 1 往復のコストを記録するためのものであり、目標値との比較・達成
-//! 可否の判定は行わない（REPAIR-3）。判定はユーザーが行う。
-//!
-//! # 計測区間（1 往復に含まれる処理）
-//!
-//! 1. 子の JS プロキシが引数を encode し `NATIVE_CALL` を書く
-//! 2. 親の reader スレッドが受信し、評価スレッドへ渡す
-//! 3. `dispatch_native_call` が decode し、`NativeFn` 用スレッドを 1 本
-//!    起動して実行する
-//! 4. 結果を encode して stdin パイプへ書く
-//! 5. 子が decode して JS へ値を返す
-//!
+//! # 計測区間
+//! 1 往復は、子の JS プロキシが引数を encode して `NATIVE_CALL` を書く → 親の reader スレッドが受信して評価スレッドへ渡す →
+//! `dispatch_native_call` が decode し `NativeFn` 用スレッドを 1 本起動して実行する → 結果を encode して stdin パイプへ書く → 子が decode して JS へ値を返す、までを含む。
 //! # 計測法
-//!
-//! - 主計測（到着間隔法）: `ParentNativeFn` が呼ばれた瞬間の `Instant` を
-//!   記録し、1 回の `evaluate_script` 内のタイトループで N 回呼ぶ。隣接
-//!   到着の差分が（ほぼ）1 往復で、1 回ずつのサンプルとして分布を取れる。
-//!   1 バッチ目はウォームアップとして要約から除き `firstBatchMedianUs`
-//!   として別枠に出す。
-//! - 副計測（バッチ差分法）: 呼び出しありループと、native 呼び出しを
-//!   同じ形の定数式に置き換えたループの `evaluate_script` 経過時間の中央値
-//!   の差を N で割る。主計測の裏付け。
-//!
+//! - 主計測（到着間隔法）: `ParentNativeFn` が呼ばれた瞬間の `Instant` を記録し、1 回の `evaluate_script` 内のタイトループで N 回呼ぶ。隣接到着の差分が
+//!   （ほぼ）1 往復で、1 バッチ目はウォームアップとして要約から除き `firstBatchMedianUs` として別枠に出す
+//! - 副計測（バッチ差分法）: 呼び出しありループと native 呼び出しを同形の定数式に置き換えたループの `evaluate_script` 経過時間の中央値の差を N で割る（主計測の裏付け）
 //! # バリアント
-//!
-//! `globalNoArgs`（注入関数）・`domGetter`（`dom.title.length`）・
-//! `domMethod`（`dom.setText('x', i)`）・`argPayload{0,1024,65536}`（子→親
-//! 方向のペイロード）・`retPayload{0,1024,65536}`（親→子方向）。ペイロードの
-//! 上限は `MAX_FRAME_PAYLOAD_PARENT_TO_CHILD`（1 MiB + 64 KiB）・
-//! `MAX_FRAME_PAYLOAD_CHILD_TO_PARENT`（3 MiB + 64 KiB）のどちらも大きく
-//! 下回る。超えるとフォールバックの `NativeReturn::Err` 経路を測って
-//! しまうため、定数を変えるときは両上限を再確認すること。起動時間は
-//! `worker_spawn_latency` が測るため含めない（`spawn_worker_for_test` で
-//! 起動を済ませてから計測する）。
-//!
-//! # 健全性ガード
-//!
-//! `dispatch_native_call` は生存スレッド数が 64 を超えると JS へ例外を返す。
-//! エラー経路を測っていないことを保証するため、各バッチで
-//! `evaluate_script` が `Ok`・到着件数が N・JS の戻り値が期待する具体値・
-//! 子の PID が不変、をすべて確認し、破れたらベンチを失敗させる。
-//!
-//! # 実行方法
-//!
+//! `globalNoArgs`（注入関数）・`domGetter`（`dom.title.length`）・`domMethod`（`dom.setText('x', i)`）・`argPayload{0,1024,65536}`（子→親方向のペイロード）・
+//! `retPayload{0,1024,65536}`（親→子方向）。ペイロードは `MAX_FRAME_PAYLOAD_PARENT_TO_CHILD`（1 MiB + 64 KiB）・`MAX_FRAME_PAYLOAD_CHILD_TO_PARENT`
+//! （3 MiB + 64 KiB）のどちらも大きく下回る（超えるとフォールバックの `NativeReturn::Err` 経路を測ってしまうため、定数を変えるときは両上限を再確認する）。
+//! 起動時間は `worker_spawn_latency` が測るため含めない（`spawn_worker_for_test` で起動を済ませてから計測する）。
+//! # 健全性ガードと実行方法
+//! `dispatch_native_call` は生存スレッド数が 64 を超えると JS へ例外を返すため、各バッチで `evaluate_script` が `Ok`・到着件数が N・JS の戻り値が期待する具体値・
+//! 子の PID が不変、をすべて確認し、破れたらベンチを失敗させる。`JS_NATIVE_CALL_BATCH`（1 バッチの呼び出し回数。既定 1000・範囲 10〜5000）と
+//! `JS_NATIVE_CALL_BATCHES`（バッチ数。既定 10・範囲 2〜100）で指定できる（上限 5000 は、1 回の評価が子の watchdog（2 秒）と親の受信期限（3 秒）に収まる値）。
 //! ```text
 //! cargo bench -p fandhe-browser-js --features test-support --bench native_call_roundtrip
 //! ```
-//!
-//! 環境変数 `JS_NATIVE_CALL_BATCH`（1 バッチの呼び出し回数。既定 1000・
-//! 範囲 10〜5000）と `JS_NATIVE_CALL_BATCHES`（バッチ数。既定 10・範囲
-//! 2〜100）で指定できる。上限 5000 は、1 回の評価が子の watchdog
-//! （2 秒）と親の受信期限（3 秒）に収まるよう、悲観値 200 µs/往復で
-//! 1 秒に収まる値として決めた。
-//!
-//! `harness = false`（`Cargo.toml` 参照）: このバイナリ自身が
-//! `run_js_worker_if_requested` 経由で子プロセス役を兼ねる。子プロセス役の
-//! ときの stdout はプロトコルフレーム専用のため、結果 JSON 以外を
-//! stdout へ出さない。
+//! `harness = false`: このバイナリ自身が `run_js_worker_if_requested` 経由で子プロセス役を兼ね、子の stdout はプロトコルフレーム専用のため結果 JSON 以外を出さない。
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

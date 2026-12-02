@@ -1,39 +1,19 @@
-//! JS 評価用子プロセスの「起動＋ハンドシェイク」レイテンシを実測する
-//! ベンチ（`TASK-29`・Issue #555・ビヘイビア `CORE-3`・`PERF-6`・
-//! `PERF-7`。親 issue #519）。
-//!
-//! PR #503（#154）で JS 評価を子プロセス（`V8ProcessEngine`）へ分離した
-//! （設計は `docs/spec` 側「JS プロセス分離」設計書）。本ベンチは、その
-//! 子の「起動してから `Hello` を受信し検証を終えるまで」に何 ms
-//! かかるかを実測して記録するためのものであり、目標値との比較・
-//! 達成可否の判定は行わない（REPAIR-3「計測結果に達成・未達の判定を
-//! 入れない」）。判定はユーザーが行う。
+//! JS 評価用子プロセスの「起動＋ハンドシェイク」レイテンシを実測するベンチ（`TASK-29`・ビヘイビア `CORE-3`・`PERF-6`・`PERF-7`）。
+//! 子プロセス（`V8ProcessEngine`。設計は `docs/spec` 側「JS プロセス分離」設計書）が「起動してから `Hello` を受信し検証を終えるまで」に
+//! 何 ms かかるかを記録するだけで、目標値との比較・達成可否の判定は行わない（REPAIR-3「計測結果に達成・未達の判定を入れない」。判定はユーザー）。
 //!
 //! # 計測区間の定義
-//!
-//! `spawn_worker_for_test()`（`process_engine.rs`）の呼び出しから、
-//! 戻り値を受け取るまで。内訳:
-//! `Command::spawn`（fork/exec・`env_clear`）→ 子の
-//! `run_js_worker_if_requested` → メモリ上限の設定（Linux は
-//! `RLIMIT_DATA` と `oom_score_adj`、Windows は Job Object）→ V8
-//! platform の初期化（protected）→ Isolate と永続 Context の生成 →
-//! `Hello` の送信 → 親の reader スレッドが受信 → decode と検証。
+//! `spawn_worker_for_test()`（`process_engine.rs`）の呼び出しから戻り値を受け取るまで。内訳: `Command::spawn`（fork/exec・`env_clear`）→ 子の
+//! `run_js_worker_if_requested` → メモリ上限の設定（Linux は `RLIMIT_DATA` と `oom_score_adj`、Windows は Job Object）→ V8 platform の初期化
+//! （protected）→ Isolate と永続 Context の生成 → `Hello` の送信 → 親の reader スレッドが受信 → decode と検証。
 //!
 //! # 実行方法
-//!
+//! 試行回数は環境変数 `JS_WORKER_SPAWN_TRIALS`（既定 30・範囲 1〜200）で指定できる。
 //! ```text
 //! cargo bench -p fandhe-browser-js --features test-support --bench worker_spawn_latency
 //! ```
-//!
-//! 試行回数は環境変数 `JS_WORKER_SPAWN_TRIALS`（既定 30・範囲 1〜200）で
-//! 指定できる。
-//!
-//! `harness = false`（`Cargo.toml` 参照）: このバイナリ自身が
-//! `run_js_worker_if_requested` 経由で子プロセス役を兼ねる
-//! （`tests/v8_worker.rs` と同じ作法）。子プロセス役のときの stdout は
-//! プロトコルフレーム専用のため、libtest ハーネスが書く文字列は混入
-//! させられない。本ベンチも独自の `main` を持ち、結果 JSON 以外を
-//! stdout へ出さない。
+//! `harness = false`: このバイナリ自身が `run_js_worker_if_requested` 経由で子プロセス役を兼ねる（`tests/v8_worker.rs` と同じ作法）。子プロセス役の
+//! ときの stdout はプロトコルフレーム専用のため libtest ハーネスの出力は混入させられず、本ベンチも結果 JSON 以外を stdout へ出さない。
 
 use std::time::{Duration, Instant};
 

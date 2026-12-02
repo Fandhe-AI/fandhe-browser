@@ -1,19 +1,10 @@
-//! 「JS を使わない経路では遅延起動により子プロセスが起動せず、cold start・
-//! アイドル RSS に影響しない」ことを実測するベンチ（`TASK-29`・Issue #558・
-//! ビヘイビア `CORE-3`・`PERF-6`・`PERF-7`。親 issue #519。sibling:
-//! `worker_spawn_latency`・`native_call_roundtrip`・`worker_memory_footprint`）。
+//! 「JS を使わない経路では遅延起動により子プロセスが起動せず、cold start・アイドル RSS に影響しない」ことを実測するベンチ
+//! （`TASK-29`・ビヘイビア `CORE-3`・`PERF-6`・`PERF-7`。sibling: `worker_spawn_latency`・`native_call_roundtrip`・`worker_memory_footprint`）。
 //!
-//! `V8ProcessEngine`（`process_engine.rs`）は `new()` では子を起動せず、
-//! 最初の注入・評価で遅延起動する（TASK-29.4・Issue #155）。本ベンチは
-//! 記録だけを行い、PERF-7「cold start 増分 3ms 以内」等の目標に対する
-//! 達成可否の判定はしない（REPAIR-3。判定はユーザー）。
-//!
-//! # 計測区間とモード
-//!
-//! 親は自分自身（`current_exe()`）を、環境変数 `FANDHE_BROWSER_JS_LAZY_BENCH_MODE`
-//! 付きで子として起動し、`Command::spawn` から終了（`wait`）までの wall time を
-//! cold start とする（PERF-7 の「プロセス起動〜終了」に対応）。モードは
-//! 交互（interleave）に回し、最初の 1 巡はウォームアップとして要約から外す。
+//! `V8ProcessEngine` は `new()` では子を起動せず、最初の注入・評価で遅延起動する（TASK-29.4）。本ベンチは記録だけを行い、
+//! PERF-7「cold start 増分 3ms 以内」等の達成可否の判定はしない（REPAIR-3。判定はユーザー）。親は自分自身（`current_exe()`）を
+//! 環境変数 `FANDHE_BROWSER_JS_LAZY_BENCH_MODE` 付きで子として起動し、`Command::spawn` から終了（`wait`）までの wall time を cold start とする
+//! （モードは交互に回し、最初の 1 巡はウォームアップとして要約から外す）。
 //!
 //! | モード | 子の動作 |
 //! | ------ | -------- |
@@ -22,33 +13,13 @@
 //! | `engineUsedOnce` | `new()` → `evaluate_script("0")` 1 回 → drop（対照） |
 //! | `bindOnly` | `new()` → `inject_global_function` 1 件 → drop（注入でも子が起動することの観察） |
 //!
-//! 各モード子は自プロセス内で worker の pid 有無、自プロセスを親に持つ
-//! プロセス数（`/proc/[pid]/stat` の ppid 走査）、`/proc/self/smaps_rollup` の
-//! RSS/PSS 差分（`new()` 前後）を測って 1 行で返す。`engineUnused` では
-//! pid 無し・子 0 件でなければ fail-closed（非 0 終了）にする。
-//!
-//! # 注意（絶対値の意味）
-//!
-//! 全モードが V8 を静的リンクした同一バイナリ（`test-support` ⊃ `js-v8`）で
-//! 動くため、比較できるのはモード間の差分だけである。「JS を使わないのに
-//! V8 をリンクしていること」自体のロードコストは分離できない（TASK-30 以降・
-//! `core-proto` 相当の feature on/off 再計測で扱う）。cold start の待機は
-//! 期限監視のため 50µs 間隔のポーリングであり、全モードに同じ量の
-//! 誤差が乗る。
-//!
-//! # 実行方法
-//!
+//! 各モード子は worker の pid 有無・子プロセス数・`/proc/self/smaps_rollup` の RSS/PSS 差分を測って 1 行で返し、`engineUnused` では pid 無し・子 0 件でなければ
+//! fail-closed（非 0 終了）。全モードが V8 を静的リンクした同一バイナリ（`test-support` ⊃ `js-v8`）なので、比較できるのはモード間の差分だけ（リンク自体のロードコストは分離できない。TASK-30 以降の feature on/off 再計測で扱う）。
+//! 試行回数は環境変数 `JS_LAZY_SPAWN_TRIALS`（既定 30・範囲 1〜200。異常値は JSON を出さず exit 1）。計測は Linux 限定（`/proc`）で、他 OS では偽の JSON を出さず非 0 で終了する（REPAIR-3）。
 //! ```text
 //! cargo bench -p fandhe-browser-js --features test-support --bench lazy_spawn_unused_path
 //! ```
-//!
-//! 試行回数は環境変数 `JS_LAZY_SPAWN_TRIALS`（既定 30・範囲 1〜200）。
-//! 異常値は JSON を出さず exit 1。計測は Linux 限定（`/proc`）で、他 OS では
-//! 偽の JSON を出さず非 0 で終了する（REPAIR-3）。
-//!
-//! `harness = false`（`Cargo.toml` 参照）: このバイナリ自身が
-//! `run_js_worker_if_requested` 経由でワーカー子プロセス役を兼ねるため、
-//! stdout はプロトコルフレーム専用であり libtest の出力を混入できない。
+//! `harness = false`: このバイナリ自身が `run_js_worker_if_requested` 経由でワーカー子プロセス役を兼ね、stdout はプロトコルフレーム専用で libtest の出力を混入できない。
 
 #[cfg(target_os = "linux")]
 #[path = "worker_spawn_latency/stats.rs"]

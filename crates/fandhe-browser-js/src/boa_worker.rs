@@ -1,67 +1,23 @@
-//! boa を JS ワーカー子プロセスの評価エンジンとして使うアダプタ
-//! （MS-3・TASK-32（32.2）・ビヘイビア `JS-1`・Issue #166）。
+//! boa を JS ワーカー子プロセスの評価エンジンとして使うアダプタ（MS-3・TASK-32（32.2）・ビヘイビア `JS-1`）。
 //!
-//! 呼び出し元: [`super::worker`] の `create_boa_child_engine` が、子プロセスの
-//! 中で [`BoaChildEngine::new`] を呼び、`Box<dyn ChildEngine>` としてフレーム
-//! ループへ渡す。親（[`super::process_engine::V8ProcessEngine`] を
-//! `EngineKind::Boa` で生成したもの）が子を kill・破棄できるため、boa 自体に
-//! 中断 API・ヒープ上限 API が無くても、次の上限をプロセス境界で強制できる
-//! （AGENTS.md「リソース上限」P0。codex レビュー指摘 #656）。
+//! 呼び出し元: [`super::worker`] の `create_boa_child_engine` が子プロセスの中で [`BoaChildEngine::new`] を呼ぶ。親が子を kill・破棄
+//! できるため、boa に中断・ヒープ上限 API が無くても次をプロセス境界で強制する（AGENTS.md「リソース上限」P0）。
 //!
-//! - **実時間**: 親が評価開始時に決めた期限（`process_engine` の
-//!   `options.timeout()` + 猶予。`TASK-109`・Issue #776）を過ぎると子プロセスごと `kill` し、
-//!   [`crate::JsEngineError::Timeout`] を返す。入れ子ループ・重い組込み関数でも
-//!   子が占有するのは子の CPU だけで、ホストの呼び出しスレッドは期限で戻る
-//! - **メモリ**: 起動直後に [`super::resource_limits::enforce_child_memory_limit`]
-//!   が子へ OS 側の上限（Linux `RLIMIT_DATA`・Windows Job Object）を掛け、
-//!   親の RSS 監視（`MemoryMonitor`）が超過を検出して `kill` する。巨大確保は
-//!   子の異常終了となり、ホストは [`crate::JsEngineError::ResourceLimitExceeded`]
-//!   として受け取る。OS ごとの強制の強さは `resource_limits` のドキュメント参照
+//! - **実時間**: 親の期限（`options.timeout()` + 猶予。`TASK-109`）を過ぎると子ごと `kill` し [`crate::JsEngineError::Timeout`]
+//! - **メモリ**: 起動直後に [`super::resource_limits::enforce_child_memory_limit`] が OS 側の上限（Linux `RLIMIT_DATA`・Windows Job Object）を掛け、
+//!   親の RSS 監視（`MemoryMonitor`）が超過で `kill` する。ホストへは [`crate::JsEngineError::ResourceLimitExceeded`]（強さは `resource_limits` 参照）
+//! - **バッファ**: `ArrayBuffer`・`SharedArrayBuffer` の 1 回の確保は 128 MiB まで（超過は catch 可能な `RangeError`）。合計は OS 上限
+//!   （Linux は boa 専用の `RLIMIT_DATA` 1 GiB）と親の RSS 監視で抑える
 //!
-//! - **バッファ確保（boa 内）**: `ArrayBuffer`・`SharedArrayBuffer` の 1 回の確保は
-//!   boa のホストフック（`boa_engine::BoundedBufferHooks`）で 128 MiB（V8 版の
-//!   `HEAP_EXTERNAL_ALLOWANCE_BYTES` と同値）に制限し、超過は catch 可能な
-//!   `RangeError` になる
+//! **macOS では boa を無効にする（fail-closed。REPAIR-3）**: 確保時に効く OS 上限もヒープ上限 API も無く、事後 RSS 監視だけでは強制にならない。
+//! `create_engine(EngineKind::Boa)` は `NotYetImplemented` を返し、子も起動を拒否する（解除条件は `JS-1`）。
 //!
-//! **macOS では boa を無効にしている（fail-closed。実装済みを装わない。REPAIR-3）**:
-//! macOS には確保時に効く OS のプロセス単位メモリ上限が無く（`resource_limits`
-//! の macOS 行参照）、boa にはヒープ上限 API も無いため、親の事後 RSS 監視だけでは
-//! 強制にならない（AGENTS.md「リソース上限」P0）。`create_engine(EngineKind::Boa)`
-//! は `NotYetImplemented` を返し、子プロセス側も起動を拒否する。確保時に効く
-//! 上限を macOS で掛けられるようになった時点で解除する（`JS-1`）。
-//!
-//! **合計確保量**: boa のホストフックは 1 回の確保の上限しか決められないため、
-//! 128 MiB 未満のバッファを積み上げた合計は、Linux では boa 専用の `RLIMIT_DATA`
-//! （1 GiB。`resource_limits::tighten_child_memory_limit_for_boa`）、Windows では
-//! Job Object のコミット上限（確保時に効く）と、各 OS共通の親の RSS 監視で抑える
-//!
-//! boa の具象型（`Context`・`JsValue`）は [`super::boa_engine`] の中に閉じ、
-//! 本モジュールは `JsEngine` トレイト越しにしか boa を扱わない。
-//!
-//! # 逆方向 RPC
-//!
-//! 親が登録するホスト関数は、子では「`NativeCall` フレームを親へ送って
-//! `NativeReturn` を待つ」プロキシ関数として登録する（V8 版と同じプロトコル）。
-//! プロキシは [`NativeFn`]（`Send`）として boa エンジンへ渡すため、transport は
-//! `Arc<Mutex<_>>` で共有する。fatal（プロトコル違反・EOF・I/O エラー）が
-//! 起きたら状態へ記録し、以降のプロキシ呼び出しは transport に触れず失敗させる。
-//! 評価の後に [`BoaChildEngine::take_native_call_fatal`] を確認した子は、応答を
-//! 送らずにプロセスを終了する（`worker::evaluate_and_respond`）。
+//! **逆方向 RPC**: 親のホスト関数は、子では `NativeCall` を親へ送り `NativeReturn` を待つプロキシ関数（transport は `Arc<Mutex<_>>` 共有）。
+//! fatal（プロトコル違反・EOF・I/O エラー）後のプロキシ呼び出しは transport に触れず失敗し、評価後に [`BoaChildEngine::take_native_call_fatal`] を確認した子は応答せず終了する。
 //!
 //! # 既知の制限（実装済みを装わない。REPAIR-3）
-//!
-//! - ES module は静的 import のグラフだけを評価する（`JS-4`・Issue #1114）。
-//!   動的 `import()`・top-level await を含むモジュールは compile が
-//!   `NotYetImplemented`、`TAKE_DYNAMIC_IMPORTS`・`FINISH_DYNAMIC_IMPORT` も未対応
-//!   （詳細は `boa_engine::module`）
-//! - 読み取り専用プロパティ（`DomLikeMemberKind::Property`）の bind は未対応で、
-//!   `BindingFailed` を返す（メソッドのみ。V8 版との差。将来仕様は `JS-1`
-//!   「DOM 風オブジェクト」の getter 対応）
-//! - 逆方向 RPC の `Rejected`（件数・サイズ超過）は V8 版では `RangeError`、boa 版
-//!   では通常の `Error` として JS へ投げる（`NativeFn` の `Err` 経路に畳むため）
-//! - fatal 後も、すでに走っている JS は `try/catch` で続行できる。ただし以降の
-//!   プロキシ呼び出しは失敗し、評価終了後に子は終了する（親は EOF として検出し
-//!   `EngineUnavailable` へ変換する）。続行中の無限ループは親の期限 kill で止まる
+//! - ES module は静的 import のグラフだけ（`JS-4`。詳細は `boa_engine::module`）。読み取り専用プロパティ（`DomLikeMemberKind::Property`）の bind は `BindingFailed`
+//! - 逆方向 RPC の `Rejected`（件数・サイズ超過）は V8 版では `RangeError`、boa 版では通常の `Error`。fatal 後も走行中の JS は続行でき、無限ループは親の期限 kill で止まる
 
 use std::sync::{Arc, Mutex};
 
@@ -202,7 +158,7 @@ impl ChildEngine for BoaChildEngine {
 
     // `take_dynamic_import_requests`・`finish_dynamic_import` は実装しない
     // （`ChildEngine` の既定実装が `NotYetImplemented` を返す。動的 `import()` は
-    // compile 時に拒否するため保留中の要求は発生しない。`REPAIR-3`・Issue #1114）。
+    // compile 時に拒否するため保留中の要求は発生しない。`REPAIR-3`）。
 }
 
 #[cfg(test)]
