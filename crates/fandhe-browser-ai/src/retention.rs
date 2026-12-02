@@ -1,42 +1,23 @@
 //! 表・一覧の圧縮で「どの項目を保持するか」を決める優先保持の選択層
-//! （`AISNAP-12`・`TASK-16`・`TASK-16.1`・`TASK-16.2`・`TASK-16.3`・`TASK-16.4`・`MS-2`・Issue #104・#105・#106・#107）。
+//! （`AISNAP-12`・`TASK-16`・`TASK-16.1`・`TASK-16.2`・`TASK-16.3`・`TASK-16.4`・`MS-2`）。
 //!
-//! 役割: 固定件数キャップの単純な `take(cap)` に代わり、キャップ境界付近の
-//! 軽微なページ変化で重要要素が簡約表現から消える問題（PoC-4）を避けるための
-//! 予算モデルを提供する。選択層（本ファイル）は項目数（`len`）・方針
-//! （[`RetentionPolicy`]）・優先候補（[`PriorityCandidate`]）から保持する index
-//! だけを返し、`select_retained*` は DOM に依存しない（表の行・`li` などの並びへ
-//! [`Retention::apply`] で写像する）。[`priority_candidates`] は DOM 検出子
-//! モジュールを束ねる薄い合成関数である。DOM 上の優先項目の検出は子モジュール
-//! （ページネーションは [`pagination`]・TASK-16.2、フォーム送信ボタンは
-//! [`submit_button`]・TASK-16.3）が担う。
+//! 役割: 固定件数キャップの単純な `take(cap)` に代わり、キャップ境界付近の軽微なページ変化で重要要素が簡約表現から
+//! 消える問題（PoC-4）を避ける予算モデルを提供する。本ファイルは項目数（`len`）・方針（[`RetentionPolicy`]）・
+//! 優先候補（[`PriorityCandidate`]）から保持する index だけを返し、`select_retained*` は DOM に依存しない
+//! （並びへは [`Retention::apply`] で写像する）。DOM 上の優先項目の検出は子モジュール（ページネーションは [`pagination`]・
+//! TASK-16.2、フォーム送信ボタンは [`submit_button`]・TASK-16.3）が担い、[`priority_candidates`] はそれらを束ねる合成関数。
 //!
-//! # 予算モデル
-//!
-//! 総予算 `cap`・先頭確保数 `head_keep` について、次の順で選ぶ。
-//!
-//! 1. 先頭から `min(head_keep, cap, len)` 件を [`RetentionReason::Head`] で予約する。
-//!    後続の段がこの予約を追い出すことはない
-//! 2. 優先項目の段（ページネーション・フォーム送信ボタンとも実装済み・
-//!    TASK-16.2・TASK-16.3）。呼び出し元が渡す優先候補を、残り予算
-//!    `cap - 確保済み` の範囲で index 昇順に採用する。先頭確保の範囲内・範囲外の
+//! 予算モデル: 総予算 `cap`・先頭確保数 `head_keep` について、次の順で選ぶ。
+//! 1. 先頭から `min(head_keep, cap, len)` 件を [`RetentionReason::Head`] で予約する（後続の段は追い出さない）
+//! 2. 優先項目の段（TASK-16.2・TASK-16.3）: 優先候補を残り予算 `cap - 確保済み` の範囲で index 昇順に採用する。先頭確保の範囲内・範囲外の
 //!    候補は無視し、同一 index の重複は最初の理由を採る
-//! 3. 残り予算で未選択の項目を文書順に [`RetentionReason::Fill`] で充填する
-//! 4. 結果は文書順（index 昇順）で返し、省略件数は [`Retention::omitted`] に入れる
+//! 3. 残り予算で未選択の項目を文書順に [`RetentionReason::Fill`] で充填する。結果は index 昇順で返し、省略件数は [`Retention::omitted`]
 //!
-//! `cap == 0` は保持の明示的な無効化で何も保持しない。「先頭件が必ず含まれる」
-//! 保証は `cap >= 1`・`head_keep >= 1` が前提である。
-//!
-//! # 現状
-//!
-//! 統合済み（TASK-16.4・Issue #107）。`compress_table::compress_rows` が
-//! [`priority_candidates`] → [`select_retained_with_priority`] → [`Retention::apply`]
-//! で表示対象行を選ぶ。操作要素を含む表・一覧は `can_compress` により全体を圧縮できないため、
-//! `build_snapshot` は `compress_table::rows_to_fold` で同じ予算モデルを展開側へ適用し、
-//! 保持対象外かつ失われる内容のない通常行を 1 行文字列へ畳む（内容は省略しない）。
-//! 操作要素を持つ行は ref・state を保つため上限を超えても展開して残す。
-//! `<select>` の件数キャップは Rust 実装に存在しないため本モジュールの対象外で、
-//! 将来 `<select>` を圧縮するときは本モジュールを使う。
+//! `cap == 0` は保持の明示的な無効化で何も保持しない。「先頭件が必ず含まれる」保証は `cap >= 1`・`head_keep >= 1` が前提。
+//! 統合（TASK-16.4）: `compress_table::compress_rows` が [`priority_candidates`] → [`select_retained_with_priority`] →
+//! [`Retention::apply`] で表示対象行を選ぶ。操作要素を含む表・一覧は全体を圧縮できないため、`build_snapshot` が
+//! `compress_table::rows_to_fold` で同じ予算モデルを展開側へ適用し、保持対象外の通常行を 1 行文字列へ畳む（内容は省略しない）。
+//! 操作要素を持つ行は ref・state を保つため上限を超えても展開して残す。`<select>` の件数キャップは Rust 実装に無く対象外。
 
 use fandhe_browser_core::dom::{Document, NodeId};
 
@@ -464,7 +445,7 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0] < w[1]));
     }
 
-    /// AISNAP-12（TASK-16.2・Codex P2）: 同一 index の重複は先着の理由を残し、
+    /// AISNAP-12（TASK-16.2）: 同一 index の重複は先着の理由を残し、
     /// 採用順位は最小の rank になる。
     #[test]
     fn aisnap_12_duplicate_index_keeps_first_reason_and_min_rank() {

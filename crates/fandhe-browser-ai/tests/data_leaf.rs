@@ -1,54 +1,23 @@
-//! PoC-4 の情報保持チェック（代表タスク 7 種）を Rust の結合テストへ移植し、
-//! 簡約表現（`Snapshot`）から対象要素を判別できるタスク数が 7 件中 6 件以上である
-//! ことを機械的に確認する（`AISNAP-3`・TASK-13.4・Issue #89・`MS-2`）。
+//! PoC-4 の情報保持チェック（代表タスク 7 種）を Rust の結合テストへ移植し、簡約表現（`Snapshot`）から対象要素を判別できる
+//! タスク数が 7 件中 6 件以上であることを機械的に確認する（`AISNAP-3`・TASK-13.4・`MS-2`）。
 //!
-//! 呼び出し文脈: core の `parse_document` で得た `Document` を ai の `build_snapshot`
-//! へ渡し、`Snapshot` 内で対象要素が判別できるかを検査する。`data_leaf` 判定の
-//! 個別ロジックは `src/data_leaf.rs`・`src/snapshot/build.rs` のユニットテスト
-//! （TASK-13.1〜13.3）が担い、本ファイルは受入基準の集計だけを担う。
-//!
-//! PoC の `task_check.mjs` との対応: `Node` は DOM の `NodeId` を持たず ref から DOM
-//! への公開リゾルバも無いため、DOM 上の対象要素と Snapshot 上のノードをテスト側の
-//! 添字対応付け（`map_to_snapshot`）で結び付け、role・name・data_leaf の一致で
-//! 対応付けの正しさを確認する。判別可能の条件は次の 3 点。
+//! 呼び出し文脈: core の `parse_document` で得た `Document` を ai の `build_snapshot` へ渡して検査する。`data_leaf` 判定の
+//! 個別ロジックは `src/data_leaf.rs`・`src/snapshot/build.rs` のユニットテスト（TASK-13.1）が担い、本ファイルは受入基準の集計だけを担う。
+//! PoC の `task_check.mjs` との対応: `Node` は DOM の `NodeId` を持たず ref から DOM への公開リゾルバも無いため、DOM 上の対象要素と
+//! Snapshot 上のノードをテスト側の添字対応付け（`map_to_snapshot`）で結び、role・name・data_leaf の一致で対応付けを確認する。
+//! 判別可能の条件は次の 3 点。
 //! 1. 対応ノードが ref を持つ（PoC の `found`）。
-//! 2. その ref が形式上妥当で木全体で一意。ref から DOM を復元できること（PoC の
-//!    `restoreOk`）は検証しない（下記「未検証の契約」）。
+//! 2. その ref が形式上妥当で木全体で一意（ref から DOM の復元は検証しない。PoC の `restoreOk` 相当は主張せず、リゾルバ提供後に
+//!    ref 経由の解決テストへ差し替える。ref 復元性は `AISNAP-10` 側の契約）。
 //! 3. snapshot の情報だけで作る述語の「先行順で最初の一致」が対象ノードと一致する。
 //!
-//! 値の確認（`expected_text`）の範囲: Snapshot は価格等のテキスト値を保持しないため、
-//! 値そのものの保持ではなく「Snapshot 木の添字位置から DOM を再特定して値に到達できる
-//! こと」を検証する。これは ref ではなく子添字の位置による再特定であり、ref の復元性は
-//! 保証しない。name を持つノード（リンク・表見出し）は name も照合する。
-//!
-//! 未検証の契約（ref から対象 DOM 要素を解決できること）: ref から DOM への公開リゾルバが
-//! 未提供のため本ファイルでは検証せず、`restoreOk` 相当を満たしたとは主張しない。リゾルバ
-//! 提供後に ref 経由の解決テストへ差し替える（`AISNAP-3` は判別可能性の集計、ref 復元性は
-//! `AISNAP-10` 側の契約）。
-//!
-//! 圧縮表のヘッダ（AISNAP-2・TASK-12.5）: `TableSummary::header` の `HeaderCell` を
-//! 表ノード直下の葉として走査する（`Item`）。`HeaderCell::data_leaf` は型の値をそのまま
-//! 検査し、テスト側で補完しない（Issue #625）。
-//!
-//! 圧縮表の行内操作要素（AISNAP-2・AISNAP-13・Issue #632）: リンク・ボタンだけの表・一覧は
-//! 圧縮され、行内の `a[href]`・`button` は `TableRow::controls` の `RowControl` として ref を
-//! 持つ。表ノード直下の葉としてヘッダの後ろに文書順で並べて走査する（`Item::Control`）。
-//!
-//! フィクスチャ制約: `<body>` 内に `build_snapshot` が除外する要素（`script`・`style`・
-//! `noscript`・`template`・`hidden`・`aria-hidden="true"`・`input[type=hidden]`）を
-//! 置かない。除外されると添字対応付けがずれるため。また圧縮表に非表示セルを置かない
-//! （`header` の添字と列位置がずれるため）。
-//!
-//! TASK-15.4（`AISNAP-11`・Issue #102）: 引用文・地の文データ値のフィクスチャ単位テスト
-//! （`aisnap_11_*` の後半）も本ファイルが担う。規則単体は `src/data_leaf.rs` のユニット
-//! テストが担い、ここでは実フィクスチャ上の要素単位判定と、拡充が TASK-13.4 の
-//! 代表 7 タスクのベースラインを動かさないことを固定する。PoC-4 extract-05 のタスク
-//! レベル回帰は TASK-18.2（`AISNAP-13`）の担当でここでは扱わない。`python-portal.html` は
-//! nav 等の除外要素を含むため添字対応付け（`map_to_snapshot`）を使わない。
-//!
-//! フィクスチャは PoC の 7 ページの構造を模した合成 HTML で、値はすべてダミー
-//! （実サイトの HTML・外部通信・実資格情報なし。`docs/spec` も参照しない）。
-//! ref のリテラルは固定しない（ref の安定性 `AISNAP-10` は `tests/snapshot.rs` の担当）。
+//! 値の確認（`expected_text`）: Snapshot は価格等のテキスト値を保持しないため、子添字の位置から DOM を再特定して値に到達できることを
+//! 検証する。name を持つノード（リンク・表見出し）は name も照合する。圧縮表のヘッダ（AISNAP-2・TASK-12.5）と行内操作要素
+//! （AISNAP-2・AISNAP-13。`TableRow::controls`）は表ノード直下の葉として走査し、`HeaderCell::data_leaf` は型の値をそのまま検査する。
+//! フィクスチャ制約: `<body>` 内に `build_snapshot` が除外する要素（`script`・`style`・`noscript`・`template`・`hidden`・`aria-hidden="true"`・
+//! `input[type=hidden]`）と圧縮表の非表示セルを置かない（添字対応付けがずれるため）。値はすべてダミー（実サイトの HTML・外部通信・実資格情報なし）。
+//! TASK-15.4（`AISNAP-11`）: 引用文・地の文のフィクスチャ単位テスト（`aisnap_11_*` の後半）も本ファイルが担い、拡充が TASK-13.4 の
+//! ベースラインを動かさないことを固定する。extract-05 のタスクレベル回帰は TASK-18.2（`AISNAP-13`）の担当。`python-portal.html` は除外要素を含むため `map_to_snapshot` を使わない。
 
 use std::collections::HashSet;
 
@@ -663,7 +632,7 @@ fn aisnap_3_data_tasks_rely_on_data_leaf() {
     // 述語 (generic, "") は価格ではなく別ノードを選ぶ。
     // 名前のない generic の折り畳み（TASK-23.3）で素のラッパーは消えるため、折り畳まれない
     // 同形ノード（`tabindex` 付きの操作要素 div）を価格より前に置いて、role/name だけでは
-    // 価格を特定できないことを引き続き検証する（以前は html・body 等の generic が担っていた）。
+    // 価格を特定できないことを検証する。
     let html = EC_PRODUCT_LIST.replace("<body>", r#"<body><div tabindex="0"></div>"#);
     let doc = parse(&html);
     let snapshot = snap(&doc);

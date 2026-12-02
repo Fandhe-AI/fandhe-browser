@@ -1,31 +1,21 @@
-//! エージェント回答の採点と種別別集計（TASK-21.3・`AISNAP-8`・Issue #121・MS-2）。
+//! エージェント回答の採点と種別別集計（TASK-21.3・`AISNAP-8`・MS-2）。
 //!
-//! 別途取得したエージェント回答（簡約表現だけを見て答えたもの）を golden と照合し、
-//! タスクごとの正誤・4 種別（click / extract / form / nav）の成功率・全体成功率・
-//! 全体 70% 以上の判定を算出する純ロジック。PoC の `score.mjs` 相当だが、ref が
-//! `AISNAP-10` のダイジェスト形式で、プログラム出力は英語規約のため移植ではなく再定義している。
+//! 別途取得したエージェント回答（簡約表現だけを見て答えたもの）を golden と照合し、タスクごとの正誤・
+//! 4 種別（click / extract / form / nav）の成功率・全体成功率・全体 70% 以上の判定を算出する純ロジック
+//! （I/O なし）。PoC の `score.mjs` 相当だが、ref が `AISNAP-10` のダイジェスト形式でプログラム出力は
+//! 英語規約のため再定義している。呼び出し元は `score_tests.rs`（`[[test]] agent_eval_score`）で、取り込み側
+//! ルートが `tasks`（golden 定義）と `generate_reduced`（`ResolvedTask`）を同名の `mod` で `#[path]` 宣言している前提。
 //!
-//! 呼び出し元は `score_tests.rs`（`[[test]] agent_eval_score`）で、取り込み側ルートが
-//! `tasks`（golden 定義）と `generate_reduced`（`ResolvedTask`。golden ロケータの ref 解決結果）を
-//! 同名の `mod` で `#[path]` 宣言している前提で `crate::` 参照する。I/O は持たない。
+//! 回答 JSON は LLM 出力由来の外部入力。サイズ・件数・手順数・文字列長を上限検証し、`get()` 系のみで辿る
+//! （`unwrap`・添字アクセスを使わない）。
 //!
-//! 暫定事項（`REPAIR-3`）: 本モジュールは採点器であり測定結果を持たない。実エージェントの回答取得と
-//! 「全体 70% 以上」の実測は親 #118 の工程で、ここでは判定ロジックを提供するのみ。
-//!
-//! 回答 JSON は LLM 出力由来の外部入力。サイズ・件数・手順数・文字列長を上限検証し、
-//! `get()` 系のみで辿る（`unwrap`・添字アクセスを使わない）。
-//!
-//! TASK-22.1b（`AISNAP-9`・Issue #805・`MS-2`）: 生 DOM 直渡し方式の `{selector, index}` ロケータ回答も
-//! 採点する（`parse_raw_answers` / `resolve_raw_dom`）。回答者が見たのは `serialize_raw_dom` の出力なので、
-//! 回答と golden のロケータは「生 DOM を再パースした Document」上で解決し、要素の同一性
-//! （文書順の位置から作るキー）で比べる。セレクタ文字列の一致では比べない。解決結果は
-//! `Answer::Ref` / `ResolvedTask` のキーへ変換して既存の `judge` / `score` へ渡すため、簡約方式の
-//! 採点経路は変わらない。部分点は付けず（0/1）、`golden_unresolved` を含む集計と除いた集計の
-//! 両方を `ScoreReport` に持たせる（#123 のオーナー判断）。
-//!
-//! 暫定事項（`REPAIR-3`）: 2 方式の差の計算と −5pt 判定は `compare.rs`（#126・TASK-22.3）が担い、ここでは行わない。
-//! セレクタは core が対応する一部の構文に限られ、未対応構文の回答は `invalid_shape` になる
-//! （指示テンプレート #125 で使用可能な構文を明示する前提）。
+//! TASK-22.1b（`AISNAP-9`・`MS-2`）: 生 DOM 直渡し方式の `{selector, index}` ロケータ回答も採点する
+//! （`parse_raw_answers` / `resolve_raw_dom`）。回答と golden のロケータは生 DOM を再パースした Document 上で解決し、
+//! 要素の同一性（文書順の位置から作るキー）で比べる（セレクタ文字列の一致では比べない）。結果は `Answer::Ref` /
+//! `ResolvedTask` のキーへ変換して既存の `judge` / `score` へ渡す。部分点は付けず（0/1）、`golden_unresolved` を
+//! 含む集計と除いた集計の両方を `ScoreReport` に持つ。
+//! 暫定事項（`REPAIR-3`）: 本モジュールは採点器で測定結果を持たない。2 方式の差と −5pt 判定は `compare.rs`
+//! （TASK-22.3）が担う。セレクタは core が対応する一部の構文に限られ、未対応構文の回答は `invalid_shape` になる。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

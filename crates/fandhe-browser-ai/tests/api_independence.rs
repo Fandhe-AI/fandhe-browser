@@ -1,25 +1,20 @@
-//! CDP がスタブ状態でも `GET /ai/snapshot` を単体で使えることを検証するための
-//! テスト用サーバー組み立てヘルパー
-//! （TASK-20.1・Issue #473、ビヘイビア `AISNAP-7`・MS-4）。
-//! TASK-20.2（#474）は同じヘルパー上で、スタブ CDP 状態の `GET /ai/snapshot` の応答
-//! （未ナビゲート時の `no_navigation`・ナビゲート後の簡約表現全体）を具体値で検証する。
-//! TASK-20.3（#475）は同じヘルパー上で、スタブ CDP の未実装エラー応答（501・`-32601`）を
-//! 繰り返し受けても `GET /ai/snapshot` の応答・共有ナビゲート状態が変わらないことを検証する。
+//! CDP がスタブ状態でも `GET /ai/snapshot` を単体で使えることを検証するためのテスト用サーバー組み立てヘルパー
+//! （TASK-20.1、ビヘイビア `AISNAP-7`・MS-4）。同じヘルパー上で、TASK-20.2 はスタブ CDP 状態の `GET /ai/snapshot` の応答
+//! （未ナビゲート時の `no_navigation`・ナビゲート後の簡約表現全体）を具体値で検証し、TASK-20.3 はスタブ CDP の未実装エラー応答
+//! （501・`-32601`）を繰り返し受けても `GET /ai/snapshot` の応答・共有ナビゲート状態が変わらないことを検証する。
 //!
 //! # 前提
 //!
-//! CDP 側の対象メソッド（`Page.captureScreenshot` 等）は未実装・スタブのままである。
-//! 本ファイルの CDP 側ルータ（[`stub_cdp_router`]）は CDP の実装ではなく、固定の未実装応答
-//! （JSON-RPC の `-32601` 相当）を返す代役であり、成功を装わない（`REPAIR-3`）。
+//! CDP 側の対象メソッド（`Page.captureScreenshot` 等）は未実装・スタブのまま。本ファイルの CDP 側ルータ（[`stub_cdp_router`]）は
+//! CDP の実装ではなく、固定の未実装応答（JSON-RPC の `-32601` 相当）を返す代役であり、成功を装わない（`REPAIR-3`）。
 //!
 //! # 設計上の判断
 //!
-//! - 実 `fandhe-browser-cdp` は使わない: ai と cdp の相互依存は禁止
-//!   （AGENTS.md「crate 間の許可依存」）。実 cdp との合成・`AppState` 共有は
-//!   cli のテスト（TASK-19.3・19.4、`AISNAP-6`）が担う。
-//! - TCP bind はしない: ai の依存に bind 手段が無く、追加は承認事項のため
-//!   合成済み `Router` を `Router::dispatch` で直接駆動する（`tests/api.rs` と同方式）。
-//! - 3 OS 共通: `Profile::open` は Windows でも `%LOCALAPPDATA%` 配下なら成功する（Issue #955）。
+//! - 実 `fandhe-browser-cdp` は使わない: ai と cdp の相互依存は禁止（AGENTS.md「crate 間の許可依存」）。実 cdp との合成・
+//!   `AppState` 共有は cli のテスト（TASK-19.3・19.4、`AISNAP-6`）が担う。
+//! - TCP bind はしない: ai の依存に bind 手段が無く、追加は承認事項のため合成済み `Router` を `Router::dispatch` で直接駆動する
+//!   （`tests/api.rs` と同方式）。
+//! - 3 OS 共通: `Profile::open` は Windows でも `%LOCALAPPDATA%` 配下なら成功する。
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -1,31 +1,21 @@
-//! 代表 5 サイトの MCP `snapshot` ツール出力のトークン削減率測定
-//! （TASK-96.1・`PLUG-4`・Issue #381・`MS-9`）。
+//! 代表 5 サイトの MCP `snapshot` ツール出力のトークン削減率測定（TASK-96.1・`PLUG-4`・`MS-9`）。
 //!
-//! 役割: MCP 参照プラグイン（`fandhe-browser-mcp`）の `snapshot` ツールが返すテキストと
-//! 生 HTML を `cl100k_base` で数え、サイトごとの削減率と平均を算出する。
-//! 84.0% 以上の判定は本ファイルの `judge_plug4` / `assert_plug4` が担う（TASK-96.2・#382）。
-//! 測定レポートは TASK-96.3（#383）で `render_report` が Markdown として stdout に出し、
-//! `docs/design/mcp-token-reduction-report.md` へ転記する（再生成: `cargo test -p fandhe-browser-ai
-//! --test mcp_token_reduction plug4_mcp_token_reduction_report_prints_markdown -- --nocapture`）。
-//! コミット済みレポートとの同期は `plug4_committed_report_contains_rendered_block` が検査する。
-//! 再利用が要る場合は判定を `benches/token_reduction/` へ移す。
+//! 役割: MCP 参照プラグイン（`fandhe-browser-mcp`）の `snapshot` ツールが返すテキストと生 HTML を `cl100k_base` で数え、
+//! サイトごとの削減率と平均を算出する。84.0% 以上の判定は `judge_plug4` / `assert_plug4`（TASK-96.2）が担い、測定レポートは
+//! `render_report`（TASK-96.3）が Markdown として stdout に出して `docs/design/mcp-token-reduction-report.md` へ転記する
+//! （再生成: `cargo test -p fandhe-browser-ai --test mcp_token_reduction plug4_mcp_token_reduction_report_prints_markdown -- --nocapture`。
+//! コミット済みレポートとの同期は `plug4_committed_report_contains_rendered_block` が検査）。再利用が要る場合は判定を `benches/token_reduction/` へ移す。
 //!
-//! 実データの現状: 平均削減率は 84.0% に届いていない（約 10.2%）。PLUG-4 の前提は PoC-5 の
-//! フラット形式だが、現行ホストは JSON ツリーのエンベロープを返し生 HTML より大きいため
-//! （PLUG-5・TASK-97・AISNAP-6 の論点）。実データの verdict は未達のまま固定して事実を記録し
+//! 実データの現状: 平均削減率は 84.0% に届いていない（約 10.2%）。PLUG-4 の前提は PoC-5 のフラット形式だが、現行ホストは JSON ツリーの
+//! エンベロープを返し生 HTML より大きいため（PLUG-5・TASK-97・AISNAP-6 の論点）。実データの verdict は未達のまま固定して事実を記録し
 //! （REPAIR-3）、合否ロジックは合成データで境界値まで検証する。
 //!
-//! 配置の理由: ルート manifest は仮想 manifest でルートの `tests/` は cargo に拾われず、
-//! mcp crate は ai・core と `tiktoken-rs` に依存できない（`PLUG-1`・#92 の承認は ai の
-//! dev-dependency に限る）ため、ai の結合テストとして置く。後続 Issue も本ファイルを編集する。
+//! 配置の理由: ルート manifest は仮想 manifest でルートの `tests/` は cargo に拾われず、mcp crate は ai・core と `tiktoken-rs` に
+//! 依存できない（`PLUG-1` の承認は ai の dev-dependency に限る）ため、ai の結合テストとして置く。
 //!
-//! 測定対象の同一性: mcp の `interpret` はホストの `GET /ai/snapshot` 応答本文を
-//! `serde_json::Value` に解析して `to_string` で再直列化し、text コンテンツ 1 件として返す。
-//! 本テストは ai の `snapshot_body`（応答本文の生成元）に同じ変換をかけてバイト一致を確かめ、
-//! その文字列を数える。数える範囲は text コンテンツのみで JSON-RPC のフレームは含めない
-//! （PoC-15 と同じ）。
-//!
-//! 注意: フィクスチャは合成で、PoC-15 の実ページ（87.8%）とは厳密に比較できない。
+//! 測定対象の同一性: mcp の `interpret` はホストの `GET /ai/snapshot` 応答本文を `serde_json::Value` に解析して `to_string` で再直列化し、
+//! text コンテンツ 1 件として返す。本テストは ai の `snapshot_body` に同じ変換をかけてバイト一致を確かめ、その文字列を数える
+//! （JSON-RPC のフレームは含めない。PoC-15 と同じ）。フィクスチャは合成で、PoC-15 の実ページ（87.8%）とは厳密に比較できない。
 //! 固定値は snapshot の形（TASK-15/16/19・`AISNAP-6`）が変われば測り直しが要る。
 
 use std::error::Error;

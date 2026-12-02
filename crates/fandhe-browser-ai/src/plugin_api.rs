@@ -1,30 +1,21 @@
-//! プラグインマニフェスト型とレジストリ状態（`PLUG-2`・TASK-92.1・Issue #353・TASK-92.2・Issue #354・`MS-9`）。
-//! `runtime` / `language` の申告フィールド（`PLUG-6`・TASK-98.1・Issue #389）も本モジュールが持つ。
+//! プラグインマニフェスト型とレジストリ状態（`PLUG-2`・TASK-92.1・TASK-92.2・`MS-9`）。
+//! `runtime` / `language` の申告フィールド（`PLUG-6`・TASK-98.1）も本モジュールが持つ。
 //!
-//! プラグインが自己申告する識別子・バージョン・トランスポート・提供ツール一覧・要求権限を
-//! 表す [`PluginManifest`] と、その JSON からの構築・JSON への出力を提供する。
-//! 外部入力（プラグイン由来で untrusted）を扱うため、スキーマ制約（
-//! `docs/design/host-api.schema.json` の `PluginManifest`。TASK-92.5）を構築時に全て検証し、不正な状態の値を作れない
+//! プラグインが自己申告する識別子・バージョン・トランスポート・提供ツール一覧・要求権限を表す [`PluginManifest`] と、
+//! その JSON からの構築・出力を提供する。外部入力（プラグイン由来で untrusted）のため、スキーマ制約
+//! （`docs/design/host-api.schema.json` の `PluginManifest`。TASK-92.5）を構築時に全て検証し、不正な状態の値を作れない
 //! ようにしている。未知キー・未知の transport / permission は拒否する（fail-closed）。
 //!
-//! 検証済みマニフェストを保持する [`PluginRegistry`] と、それを `Arc<AppState>` と共に持つ ai 固有の
-//! 状態型 [`AiState`] も本モジュールに置く（core の `AppState` は変更しない。spec
-//! `self-repair-design.md` の「プロトコル固有の状態は各 crate に閉じる」決定）。
+//! 検証済みマニフェストを保持する [`PluginRegistry`] と、それを `Arc<AppState>` と共に持つ ai 固有の状態型 [`AiState`] も
+//! 本モジュールに置く（core の `AppState` は変更しない。spec `self-repair-design.md` の「プロトコル固有の状態は各 crate に閉じる」決定）。
 //!
-//! 呼び出し文脈: TASK-92.3 の登録ハンドラ（`POST /ai/plugins/register`）が [`PluginManifest::from_slice`]
-//! を、TASK-92.4 の一覧（`GET /ai/plugins`）が [`PluginManifest::to_value`] を使う想定。
-//!
-//! # スタブ・暫定仕様について（REPAIR-3）
-//!
-//! - 登録ルート `POST /ai/plugins/register` と HTTP ステータス写像は [`crate::api`] に実装済み
-//!   （TASK-92.3・Issue #355）。一覧 `GET /ai/plugins` も実装済み（TASK-92.4・Issue #356。
-//!   [`crate::api::router_with_state`]）
+//! 呼び出し文脈: TASK-92.3 の登録ハンドラ（`POST /ai/plugins/register`）が [`PluginManifest::from_slice`] を、
+//! TASK-92.4 の一覧（`GET /ai/plugins`）が [`PluginManifest::to_value`] を使う（HTTP ステータスの写像は [`crate::api`]）。
+//! 暫定仕様（REPAIR-3）:
 //! - レジストリはインメモリでプロセス寿命のみ保持し、永続化しない。削除・上書き API は持たない
-//! - `permissions` は申告値の保持のみで、権限の付与・強制は行わない
-//! - `tcp` / `unix-socket` は列挙値として受理するだけで、接続処理は持たない
-//! - `runtime` / `language` は申告値の保持と出力に加え、`PLUG-3` 目標の適用判定を [`SupportTier`] が行う
-//!   （TASK-98.2・Issue #390）。判定結果は目標適用の分岐のみに使い、HTTP 応答には出さない。計測の実施は TASK-95。
-//!   省略時の `unspecified` は「公式サポート（Rust ネイティブ）」扱いにしない（未申告は公式扱いにしない。fail-closed）。
+//! - `permissions` は申告値の保持のみで権限の付与・強制は行わない。`tcp` / `unix-socket` は列挙値として受理するだけで接続処理は持たない
+//! - `runtime` / `language` は申告値の保持と出力に加え、`PLUG-3` 目標の適用判定を [`SupportTier`] が行う（TASK-98.2。計測は TASK-95）。
+//!   判定結果は目標適用の分岐のみに使い HTTP 応答には出さない。省略時の `unspecified` は公式サポート扱いにしない（fail-closed）。
 //!   値は自己申告で untrusted であり、プロセス起動やインタプリタ選択には使わない
 //! - 新規依存を避けるため serde の derive は使わず、`serde_json::Value` から手動で抽出する
 
@@ -656,7 +647,7 @@ pub struct AiState {
     app: Arc<AppState>,
     /// 操作モードの同期の記録（`/ai/snapshot` の最小間隔。TASK-125）。
     sync: SyncTracker,
-    /// 操作の排他（TASK-128・`AISNAP-17`。2026-11-19 のオーナー判断）。`/ai/act` は書き込み、操作モードの
+    /// 操作の排他（TASK-128・`AISNAP-17`）。`/ai/act` は書き込み、操作モードの
     /// `/ai/snapshot` の同期は読み取りを `try_*` で取り、取れなければ待たせずに `busy` で返す。
     /// `/ai/snapshot` 同士は読み取りどうしで重ならない（同期の直列化は [`SyncTracker`] のロック）。
     /// ロックの順は「操作 → 同期 → 描画ゲート → `HostRenderer` → ナビゲーション」。

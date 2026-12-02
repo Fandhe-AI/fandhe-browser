@@ -1,61 +1,23 @@
-//! `/ai/*` HTTP API の入口（`AISNAP-6`・TASK-19.1・Issue #223・`MS-4`、`PLUG-2`・TASK-92.3・Issue #355・`MS-9`）。
+//! `/ai/*` HTTP API の入口（`AISNAP-6`・TASK-19.1・`MS-4`、`PLUG-2`・TASK-92.3・`MS-9`）。
 //!
-//! core の [`AppState`] が保持する直近ナビゲート結果から [`Snapshot`]
-//! （`AISNAP-1` 方式 B）を構築し、JSON で返す `GET /ai/snapshot` と、プラグインマニフェストを
-//! 検証してレジストリへ登録する `POST /ai/plugins/register` のルータを提供する。
-//! 後者 2 つのプラグイン系ルートは `plugin-registry` feature（既定 on）で切り替えられ、off では
-//! 404 になる（`PERF-7`・TASK-104・Issue #822）。
-//! [`router`] は bind・アクセス制御（loopback 限定。`SEC-4`）を行わないが、DNS rebinding 対策として
-//! `Host` ヘッダ（localhost / IP リテラルのみ許可）を cdp と共通の core 実装で検証する。cli が
-//! `RouterFactory` として受け取り、cdp のルータと `Router::merge` で合成する
-//! （TASK-19.3・Issue #225）。cdp と ai は互いに依存せず、`Arc<AppState>` だけを共有する。
+//! 直近ナビゲート結果から [`Snapshot`]（`AISNAP-1` 方式 B）を構築する `GET /ai/snapshot` と、プラグイン系の
+//! `GET /ai/plugins`・`POST /ai/plugins/register` のルータを提供する（後者は `plugin-registry` feature で、off では
+//! 404。`PERF-7`・TASK-104）。[`router`] は bind・アクセス制御（loopback 限定。`SEC-4`）を行わず、DNS rebinding 対策に
+//! `Host` ヘッダ（localhost / IP リテラルのみ許可）を cdp と共通の core 実装で検証する。cli が `RouterFactory` として
+//! 受け取り cdp のルータと合成する（TASK-19.3）。ai と cdp は互いに依存しない。
 //!
-//! # スタブ・暫定仕様について（REPAIR-3）
-//!
-//! - JSON の形は spec `api-ai-snapshot.md` の想定スキーマ（検討中）に寄せた暫定形で、
-//!   確定スキーマではない。エンベロープは `{"url", "generation", "mode", "tree", "truncated"}`。`url` は
-//!   `NavigationResult::url` の値で、[`Snapshot`] 型には持たせない。`generation`（ナビゲーション世代）と
-//!   `mode`（`static` / `interactive`）は互換のある追加（`AISNAP-20`・TASK-125）
-//! - 操作モードの確定結果なら、要約の前にホストの DOM を取り直す（[`crate::interactive::sync_interactive`]）。
-//!   同期の失敗は `session_lost`・`rendering_disabled`・`stale`（409）と `sync_failed`（502）で返し、
-//!   古い内容を返さない（`AISNAP-20`・`AISNAP-21`）。`stale` 以外では確定結果を無効にし、新しい navigate まで
-//!   `session_lost` を返す。エラー名とステータスは 2026-11-19 のオーナー判断で spec の AISNAP-20 に足した
-//!   （Fandhe-AI/fandhe-browser-spec#52）
-//! - 操作モードの同期（最大で `dom_snapshot` の 30 秒＋余裕 5 秒）と読み込みは、専用のスレッドへ移して
-//!   待つ（[`fandhe_browser_core::blocking`]。サーバーは current_thread のため、直接呼ぶとその間すべての要求が止まる。TASK-127）
-//! - `POST /ai/navigate`（TASK-127・`AISNAP-16`）。`mode` の省略・`static` は静的モード（core の `navigate_static`。
-//!   #1630）、`interactive` は操作モード。本文の検査と失敗の写像は [`crate::navigate`]。前段の検査は
-//!   register と同じ（Host → `Origin` 付きは 403 → `Content-Type` が JSON でなければ 415）。成功は
-//!   `{"ok": true, "url", "generation", "mode": "static" | "interactive"}`。操作モードへ入れるのは設定キー
-//!   `[rendering] interactive = true` のときだけ（`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）
-//! - 同期の失敗のうち、ホストの `navigator.webdriver` の確認の失敗（SEC-5・#1609）は `interactive_unavailable`
-//!   （409）で返す（2026-11-19 のオーナー判断）
-//! - 未ナビゲート時は 409 と `{"code":"no_navigation","message":...}` を返す（成功を装わない。
-//!   TASK-19.2・Issue #224・`AISNAP-14`）。spec 上 `AISNAP-14` の形式・ステータスは検討中で、
-//!   spec の例示形に合わせた暫定確定。エラー本文は全 variant で `code` と `message` の 2 キー
-//! - 共有状態を跨ぐ結合テストは cli の `server.rs` テスト（TASK-19.4・Issue #226。ai ⇔ cdp 依存は
-//!   禁止のため両者を合成できる cli に置く）で実施済み
-//! - プラグインレジストリを持つ ai 固有の状態型 `AiState` は定義済み（TASK-92.2・Issue #354）。
-//!   [`router_with_state`] が `Arc<AiState>` を受け取り、`GET /ai/plugins`（TASK-92.4・Issue #356・
-//!   `PLUG-2`）と登録 `POST /ai/plugins/register`（TASK-92.3・Issue #355）を提供する
-//! - `GET /ai/plugins` の応答は `{"plugins":[<manifest>...]}`（登録順。未登録は空配列）の暫定形で、
-//!   PoC-15 の `host-api.schema.json` 準拠。正式スキーマの文書化は TASK-92.5（Issue #357）。
-//!   各マニフェストは `runtime`・`language` の申告値も含む（`PLUG-6`・TASK-98.1・Issue #389。未申告は `unspecified`）。
-//!   一覧はプラグインの申告値をそのまま返すだけで「接続済み」「権限付与済み」を意味しない。
-//!   ページング・絞り込みは持たない（上限 `MAX_PLUGINS` 件）
-//! - `POST /ai/plugins/register` の応答形は暫定: 成功 `{"ok":true,"id":...}`（200）、失敗 `{"code","message"}`
-//!   （マニフェスト不正 400・id 重複 409・満杯 429・Content-Type 不正 415・Origin 付き 403）。
-//!   入力値（id・キー名・ヘッダ値）は応答に含めない。正式スキーマは TASK-92.5（Issue #357）
-//! - 状態を変更する POST のため、cross-site からの登録を防ぐ目的で `Origin` ヘッダ付き要求を一律拒否し、
-//!   `Content-Type: application/json` を必須とする（CORS 許可ヘッダは付けない）。許可リストは将来の設定項目
-//! - 登録は申告値の保持のみで、プラグインプロセスの起動・接続・権限付与は行わない。
-//!   成功は「接続済み」「権限付与済み」を意味しない
-//!
-//! # 資源上限
-//!
-//! パースは [`ParseOptions::default`] の入力サイズ・ノード数上限に従い、木の深さは
-//! [`build_snapshot`] が `MAX_TREE_DEPTH` 以下に保証する。ハンドラは同期的にパースするため、
-//! 巨大文書ではその間リクエスト処理を占有する（骨格段階では許容）。
+//! 暫定仕様（REPAIR-3）:
+//! - JSON の形は spec `api-ai-snapshot.md` の想定スキーマ（検討中）に寄せた暫定形で、エンベロープは
+//!   `{"url", "generation", "mode", "tree", "truncated"}`。`generation` と `mode`（`static` / `interactive`）は互換のある追加（`AISNAP-20`・TASK-125）
+//! - 操作モードの確定結果は要約の前にホストの DOM を取り直す（[`crate::interactive::sync_interactive`]）。失敗は `session_lost`・
+//!   `rendering_disabled`・`stale`（409）と `sync_failed`（502）で返して古い内容を返さず（`AISNAP-20`・`AISNAP-21`）、`stale` 以外は
+//!   確定結果を無効にする。`navigator.webdriver` の確認の失敗（SEC-5）は `interactive_unavailable`（409）。同期は専用スレッドへ
+//!   移して待つ（[`fandhe_browser_core::blocking`]。current_thread のサーバーで直接呼ぶと全要求が止まる。TASK-127）
+//! - `POST /ai/navigate`（TASK-127・`AISNAP-16`・TASK-131・MS-11）の検査と失敗の写像は [`crate::navigate`]。前段の検査は register と同じ
+//!   （Host → `Origin` 付きは 403 → JSON でなければ 415）。未ナビゲート時は 409 `no_navigation`（TASK-19.2・`AISNAP-14`）。結合テストは cli の `server.rs`（TASK-19.4）
+//! - プラグイン: `AiState`（TASK-92.2）が登録を保持する。`GET /ai/plugins`（TASK-92.4）は申告値（`runtime`・`language`。PLUG-6・TASK-98.1）を
+//!   そのまま返すだけで接続・権限付与は意味せず、ページングは無い（上限 `MAX_PLUGINS`。正式スキーマは TASK-92.5）。register（TASK-92.3）は申告値の保持のみでプロセスの起動・接続・権限付与は行わず、状態を変更する POST のため cross-site 登録を防ぐ目的で
+//!   `Origin` 付きを一律拒否し JSON を必須とする（CORS 許可ヘッダは付けない）。パースは [`ParseOptions::default`] の上限に従い（深さは `MAX_TREE_DEPTH` 以下）、巨大文書ではその間要求処理を占有する
 
 use std::fmt;
 use std::sync::Arc;
@@ -404,7 +366,7 @@ fn post_precheck(head: &fandhe_backend_http::request::RequestHead) -> Result<(),
 /// `/ai/snapshot` の応答（操作モードの同期を含む。ブロッキングする）。
 ///
 /// 操作の排他を読み取りで `try_read` し、`/ai/act` の実行中なら待たせずに `busy`（409）を返す（確定結果は無効に
-/// しない。`AISNAP-20`・2026-11-19 のオーナー判断）。確定結果のモードによらず取る（先にモードを見て省くと、
+/// しない。`AISNAP-20`）。確定結果のモードによらず取る（先にモードを見て省くと、
 /// 見た後に操作モードの結果が確定した場合に排他の外で同期し、`/ai/act` を同期のロックで待たせてしまう）。
 fn snapshot_response(state: &AiState) -> Response {
     let _guard = match state.operation_lock().try_read() {
@@ -433,13 +395,13 @@ fn mode_name(mode: PageMode) -> Option<&'static str> {
     }
 }
 
-/// `POST /ai/navigate` の失敗の応答（2026-11-19 のオーナー判断の表。本文は `{"code","message"}`）。
+/// `POST /ai/navigate` の失敗の応答（本文は `{"code","message"}`）。
 fn navigate_error_response(e: NavigateError) -> Response {
     let (status, code) = e.status_and_code();
     fixed_error_response(status, code, &e.to_string())
 }
 
-/// `POST /ai/act` の失敗の応答（2026-11-19 のオーナー判断の表。本文は `{"code","message"}`）。
+/// `POST /ai/act` の失敗の応答（本文は `{"code","message"}`）。
 fn act_error_response(e: ActError) -> Response {
     let (status, code) = e.status_and_code();
     fixed_error_response(status, code, &e.to_string())
@@ -493,7 +455,7 @@ fn error_response(e: ApiError) -> Response {
         ApiError::Sync(SyncFailure::SessionLost) => (409, "session_lost"),
         ApiError::Sync(SyncFailure::RenderingDisabled) => (409, "rendering_disabled"),
         ApiError::Sync(SyncFailure::Stale) => (409, "stale"),
-        // `navigator.webdriver` の確認の失敗など（SEC-5・#1609。2026-11-19 のオーナー判断）。
+        // `navigator.webdriver` の確認の失敗など（SEC-5）。
         ApiError::Sync(SyncFailure::Unavailable) => (409, "interactive_unavailable"),
         ApiError::Sync(_) => (502, "sync_failed"),
     };

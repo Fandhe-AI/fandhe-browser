@@ -196,9 +196,8 @@ fn aisnap8_compressed_row_controls_resolve_to_refs() {
 #[test]
 fn aisnap8_truncated_pages_are_those_with_snapshot_cap() {
     // 上限で打ち切られるページは 0 件。測定結果の解釈に必要な事実の固定。
-    // TASK-23.6（Issue #828）以前は hn-list・large-table の row の name（フル name が 120 文字
-    // 上限で打ち切られていた）で立っていたが、row・cell の出力 name が子孫に出ない
-    // テキストだけへ縮んだため、表示 name の打ち切りが出力から消えた（AISNAP-1）。
+    // hn-list・large-table の row・cell の出力 name は子孫に出ないテキストだけへ縮んでおり
+    // （TASK-23.6）、表示 name の打ち切り（120 文字上限）は出力から消えている（AISNAP-1）。
     let truncated: Vec<String> = generate_all(&fixtures())
         .expect("generate")
         .into_iter()

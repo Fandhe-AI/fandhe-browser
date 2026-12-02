@@ -1,42 +1,23 @@
-//! フォーム送信ボタンの DOM 検出（`AISNAP-12`・`TASK-16.3`・`MS-2`・Issue #106）。
+//! フォーム送信ボタンの DOM 検出（`AISNAP-12`・`TASK-16.3`・`MS-2`）。
 //!
-//! 役割: 親モジュール [`super`]（選択層）は index しか扱わないため、本モジュールが
-//! 一覧・表の各項目（`li`・`tr` 等）のサブツリーから「フォームの送信ボタン」を検出し、
-//! 優先候補（[`PriorityCandidate`]）へ変換する。TASK-16.4（Issue #107）で
-//! `compress_table::compress_rows` が [`priority_candidates`](super::priority_candidates)
-//! 経由で `submit_button_candidates` を呼び、ページネーション候補と連結して
-//! [`select_retained_with_priority`](super::select_retained_with_priority) へ渡す
-//! （統合済み）。
+//! 役割: 親モジュール [`super`]（選択層）は index しか扱わないため、本モジュールが一覧・表の各項目（`li`・`tr` 等）の
+//! サブツリーから「フォームの送信ボタン」を検出し、優先候補（[`PriorityCandidate`]）へ変換する。TASK-16.4 で
+//! `compress_table::compress_rows` が [`priority_candidates`](super::priority_candidates) 経由で `submit_button_candidates` を
+//! 呼び、ページネーション候補と連結して [`select_retained_with_priority`](super::select_retained_with_priority) へ渡す。
 //!
-//! # 判定規則
-//!
-//! 対象は HTML 名前空間の次の要素で、非表示（`hidden`・`aria-hidden="true"`）でなく、
-//! フォームオーナーを持つもの。
-//!
-//! - `<button>`: `type` が省略・`submit`・無効値（Auto 状態）なら送信ボタン。ただし
-//!   WHATWG の定義どおり、Auto 状態で `command` または `commandfor` を持つものは
-//!   送信ボタンではない。`reset`・`button` は対象外
+//! 判定規則: 対象は HTML 名前空間の次の要素で、非表示（`hidden`・`aria-hidden="true"`）でなく、フォームオーナーを持つもの。
+//! - `<button>`: `type` が省略・`submit`・無効値（Auto 状態）なら送信ボタン。ただし WHATWG の定義どおり、Auto 状態で
+//!   `command` または `commandfor` を持つものは送信ボタンではない。`reset`・`button` は対象外
 //! - `<input type=submit>`・`<input type=image>`
 //!
-//! `type` は ASCII 大文字小文字を区別せず完全一致で照合し、前後の空白は除去しない
-//! （`type=" submit "` は無効値）。`disabled` の送信ボタンも対象に含める。有効・無効の
-//! 切り替えで簡約表現から出入りすると参照が不安定になるため（`AISNAP-12` の目的）。
-//!
-//! フォームオーナーは、`form` 属性があればその値を id に持つ HTML の `<form>` が文書内に
-//! 実在すること（WHATWG のとおり `form` 属性は祖先の `<form>` より優先し、参照先が無い・
-//! `<form>` でない場合はオーナー無し）。`form` 属性が無ければ祖先に HTML の `<form>` が
-//! あること。core に id から要素を引く API が無いため、参照先は文書全体の前順走査で
-//! 作る id 索引（`MAX_FORM_ID_SCAN_NODES` で打ち切り、超過後の id は未解決としてオーナー無し）で
-//! 解決する。索引は [`submit_button_candidates`] の全項目で共有し、走査は高々 1 回。
-//!
-//! # 上限（security.md「不安全な設計」）
-//!
-//! ネットワーク由来の HTML を走査するため、属性値は複製・正規化せず（`type` は
-//! `eq_ignore_ascii_case`、`form` は空判定のみ）、項目サブツリー走査
-//! （`MAX_ITEM_SCAN_STEPS`）・祖先探索（`MAX_FORM_ANCESTOR_DEPTH`）を定数上限で
-//! 打ち切り、明示スタックで再帰しない。[`submit_button_candidates`] の確保量は
-//! `items.len()` 以下、項目走査量は `items.len()` × 定数、
-//! `form` 属性解決の文書走査は候補数に依らず 1 回で上限が決まる。
+//! `type` は ASCII 大文字小文字を区別せず完全一致で照合し、前後の空白は除去しない（`type=" submit "` は無効値）。`disabled` の
+//! 送信ボタンも対象に含める（有効・無効の切り替えで簡約表現から出入りすると参照が不安定になるため。`AISNAP-12` の目的）。
+//! フォームオーナーは、`form` 属性があればその値を id に持つ HTML の `<form>` が文書内に実在すること（`form` 属性は祖先の
+//! `<form>` より優先し、参照先が無い・`<form>` でない場合はオーナー無し）。無ければ祖先に HTML の `<form>` があること。
+//! core に id から要素を引く API が無いため、参照先は文書全体の前順走査で作る id 索引（`MAX_FORM_ID_SCAN_NODES` で打ち切り、
+//! 超過後の id は未解決）で解決し、索引は [`submit_button_candidates`] の全項目で共有して走査は高々 1 回。
+//! ネットワーク由来の HTML を走査するため（security.md「不安全な設計」）、属性値は複製・正規化せず、項目サブツリー走査
+//! （`MAX_ITEM_SCAN_STEPS`）・祖先探索（`MAX_FORM_ANCESTOR_DEPTH`）は定数上限で打ち切り、明示スタックで再帰しない。
 
 use super::{PriorityCandidate, RetentionReason};
 use crate::snapshot::name::{SKIPPED_SUBTREES, is_hidden_element};

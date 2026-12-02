@@ -262,7 +262,7 @@ async fn aisnap16_rejections_have_no_side_effects() {
     assert_eq!(host2.calls(), (0, 0));
 }
 
-/// `AISNAP-21`・2026-11-19 の判断: 描画実装の失敗の写像。`navigator.webdriver` の確認の失敗は
+/// `AISNAP-21`: 描画実装の失敗の写像。`navigator.webdriver` の確認の失敗は
 /// `interactive_unavailable` で message で区別する。失敗の後は確定結果が無い（`/ai/snapshot` は
 /// `no_navigation`）。エラー本文に URL（クエリ）を出さない。
 #[tokio::test]
