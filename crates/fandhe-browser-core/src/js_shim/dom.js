@@ -1,91 +1,23 @@
 // js_shim/dom.js: ページ内 JS に見せる document / Node / Element / Text の shim
-// （TASK-108・Issue #778・ビヘイビア JS-5。SSOT: js-engine.md「ページ内 JS 実行の設計制約」決定 3）。
+// （TASK-108・ビヘイビア JS-5・JS-7。SSOT: js-engine.md「ページ内 JS 実行の設計制約」決定 3）。
 //
-// 役割: ノード ID（数値）だけを持つ薄いラッパーを作り、操作はすべてネイティブ関数
-// `__dom.op(opName, ...args)` へ転送する。DOM の実体・HTML パース・上限検証・ID 検証は
-// core 側（dom_bridge.rs）が担い、この shim は ID の隠蔽と JS らしい API の形を整えるだけ。
+// 役割: ノード ID（数値）だけを持つ薄いラッパーを作り、操作をすべてネイティブ関数 `__dom.op(opName, ...args)` へ転送する。DOM の実体・HTML パース・上限・ID 検証は core 側（dom_bridge.rs）。
 // 呼び出し元: core の `js_shim::install`（`JsRuntime::install_dom_shim` 経由）が評価前に注入する。
 //
 // 設計上の要点:
-// - ノード ID はクロージャ内の WeakMap/Map にだけ置き、ページ JS から直接見えない。
-//   shim を迂回して `__dom.op` を直接呼ばれても、bridge 側が世代・範囲・型・arity を検証する。
-// - `__dom.op` は初期化時に捕捉し、`__dom` 自体を固定する。ページが上書き・削除しても
-//   再注入で真正な op が使われる。
-// - readyState / currentScript は bridge（Rust 側）が持つ状態を毎回 op で読む（キャッシュしない）。
-// - 全体を IIFE で包むため、同じコンテキストで再評価（ページごとの再 install）しても
-//   SyntaxError にならない。
-// - ES2015 の範囲に留める（V8 と boa で同一のソースを使うため。Proxy は使わない）。
-// - 変更系ラッパー（appendChild 等）は、ネイティブ op が成功した後に限り、observers.js の
-//   MutationObserver へ変更を通知するフック（mutationSink）を呼ぶ（#1138・JS-5・JS-7）。
-//   フックの受け渡しは install 中だけ存在する一時グローバル `__fandheDomMutationHandoff`
-//   （observers.js が読んですぐ削除する）で行い、ノード ID はラッパーの外へ出さない。
-//   フックの例外は DOM 操作の結果に影響させない。
-//
-// 未実装（REPAIR-3。後続 issue / #779 で追加）:
-// - bridge のエラーはエンジンの例外（Error）のまま伝わる。DOMException への写像は未対応
-//   （classList のトークン検証の例外も DOMException ではなく TypeError。#1236）。
-// - classList（#1236）は DOMTokenList の最小実装（add・remove・contains・toggle・length・item）。
-//   value・toString・replace・supports・forEach / entries / keys / values / Symbol.iterator・添字アクセス・
-//   グローバル `DOMTokenList` は未実装（成功を装わない）。
-// - getElementsByTagName は簡略版（#1200）: live でない静的な Array で HTMLCollection（item / namedItem）
-//   ではない。照合は要素の名前空間ごと（HTML は小文字化・それ以外は大文字小文字を区別）。
-//   getElementsByTagNameNS・getElementsByClassName は未実装。
-// - Element.prototype.matches（#1363）・closest・webkitMatchesSelector（#1375。op `matches` / `closest`）は
-//   実装済み。不正なセレクタは DOMException SyntaxError ではなく bridge の Error になる。core のセレクタは
-//   兄弟結合子（`+`・`~`）に未対応で、querySelector / matches / closest に直接渡すと Unsupported の例外になる
-//   （不一致を装わない）。Playwright の兄弟結合子は previousElementSibling を辿るため動く。
-// - previousElementSibling / nextElementSibling は実装済み（#1375。Element と CharacterData に置く）。
-//   Node.prototype.contains も実装済み（#1375。op `isInclusiveAncestor`）。ParentNode の children・
-//   firstElementChild・lastElementChild・childElementCount は未実装（未定義のまま）。
-// - NodeList / HTMLCollection 互換（querySelectorAll は素の Array を返す）。
-// - Element の tagName / localName / nodeName は実装済み（#1236）。op `elementLocalName` と
-//   `htmlLocalName` から求め、HTML 名前空間の要素の tagName・nodeName は大文字。接頭辞付きの要素は
-//   作られないため qualified name は local name と一致する。
-// - parentNode / parentElement は簡略版（#1203）: op `parentNode` が返す親（Element か文書）だけを
-//   読み取り専用で返し、親が DocumentFragment なら null（ラッパー型が無い。REPAIR-3）。
-// - isEqualNode（#1227）は標準どおりの比較。Comment・Doctype のラッパーは無いが、子としては比較に含まれる。
-// - childNodes / firstChild / lastChild / nextSibling / previousSibling / nodeValue / data / length /
-//   hasChildNodes は実装済み（#1241。React のハイドレーションが辿る）。Text・Comment・Doctype を含む Node 単位で、
-//   ラッパー型は op `nodeType` で選ぶ。簡略版（REPAIR-3）: childNodes は live でない静的な Array（item() つき）で
-//   呼ぶたびに別の配列になる。ラッパー型を持たない ProcessingInstruction・DocumentFragment に当たると TypeError
-//   （HTML パースでは到達しない）。DocumentType の publicId / systemId・splitText 等の CharacterData の編集メソッド・
-//   MutationRecord の previousSibling（常に null）は未実装。
-// - Element.attributes は実装済み（#1245。Playwright の previewNode が読む）。簡略版（REPAIR-3）: live でない
-//   静的な Array（item / getNamedItem つき）で、呼ぶたびに作り直す。Attr は読み取り専用で Node を継承せず
-//   （`attr instanceof Node` は false）、prefix 付き属性の localName は qualified name のまま・prefix と
-//   namespaceURI は null。名前付きプロパティアクセス（`attrs.id`）・setNamedItem / removeNamedItem /
-//   getNamedItemNS・Attr.value の代入・グローバルの NamedNodeMap / Attr は未実装。
-// - namespaceURI / isConnected / compareDocumentPosition。対応する op が無く未定義のまま。
-// - HTMLElement・HTMLIFrameElement は名前だけ（instanceof / typeof 判定が通るため。常に false。
-//   `new` は Illegal constructor。継承は Element ← HTMLElement ← HTMLIFrameElement）。他の
-//   サブクラスは未定義のまま（#1168・#1184）。要素名を返す op（`elementLocalName`）は追加済みだがラッパーは常に Element で作る。将来は HTML
-//   名前空間の要素を HTMLElement のインスタンスにする（REPAIR-3）。
-// - createElementNS は HTML・SVG の名前空間だけを扱う簡略版（#1192）。HTML 名前空間では名前を
-//   小文字化する（仕様は大文字小文字を保つ。差異）。MathML・null・その他の名前空間と接頭辞付きの名前
-//   （`svg:rect`）は例外になる（成功を装わない）。`namespaceURI` / `prefix`
-//   の IDL、`SVGElement` などの SVG 側のクラス、`setAttributeNS` / `getAttributeNS` は未実装。
-// - IDL 属性の反映（#1176・#1186）は簡略版。反映するのは `name`・`type`（全要素。`type` の getter は
-//   input を列挙値へ正規化し既定 "text"、button は既定 "submit"）、`id`・`className`（全要素。SVG の
-//   className も文字列で返す点が標準と異なる）、`placeholder`・`value`・`disabled`・`checked`・
-//   `readOnly`・`required`・`multiple`（HTML 名前空間の該当要素のみ。適用外の要素では属性へ反映せず
-//   通常の own データプロパティとして代入値を読み戻すだけで、`'value' in div` が代入前から true になる点が標準と異なる）。
-//   未実装（REPAIR-3）: `value` の dirty value flag・内部値（代入は属性を書き換える。AI スナップショット・
-//   セレクタ・22 タスク判定と一致させるため）、checkedness・ラジオ排他、`defaultValue` /
-//   `defaultChecked` / `selected`、value mode・サニタイズ、select / textarea の value（読み戻しのみ）、
-//   select.type 等の計算済み type、form.method 等の列挙既定値・`htmlFor`・URL 反映属性、
-//   HTMLInputElement 等の具象サブクラス。
-// - フォーカス追跡は簡略版（#1173・#1185）。`Element.prototype.focus()` / `blur()` が `document.activeElement` を
-//   更新する（何もフォーカスされていなければ body。無ければ null）。フォーカスできるかは op `isFocusable`
-//   （Rust 側の簡略判定。dom_bridge/focus.rs）で決め、状態はこのクロージャの 1 枠だけが持つ。DOM・属性を変える操作の直後（と `activeElement` の読み取り時）に有効性を
-//   確かめ直し、切り離し・disabled 付与・tabindex 除去でフォーカスを失った要素は失効を保持して
-//   blur を配らず body に戻す（HTML の focus fixup の近似）。focus / blur は install 中だけの一時グローバル
+// - ノード ID はクロージャ内の WeakMap/Map にだけ置く。`__dom.op` を直接呼ばれても bridge が世代・範囲・型・arity を検証する。`__dom.op` は初期化時に捕捉して `__dom` を固定する。
+// - readyState / currentScript は毎回 op で読む。全体を IIFE で包む。ES2015 の範囲に留める（V8 と boa で同一ソース。Proxy 不使用）。
+// - 変更系ラッパー（appendChild 等）は op 成功後に限り observers.js の mutationSink を呼ぶ（JS-5・JS-7）。受け渡しは install 中だけの一時グローバル
+//   `__fandheDomMutationHandoff`（observers.js が読んですぐ削除）で、ノード ID は外へ出さず、フックの例外は DOM 操作に影響させない。
+// - フォーカス追跡は 1 枠の状態で `document.activeElement` を更新し、可否は op `isFocusable`（Rust 側の簡略判定）で決める。focus / blur は一時グローバル
 //   `__fandheDomFocusHandoff` 経由で events.js が対象要素にだけ配る。
-//   未実装（REPAIR-3）: `document.hasFocus()`・FocusEvent / relatedTarget・focusin / focusout・祖先への
-//   伝播・`tabIndex` IDL 属性・autofocus・レンダリングに基づく判定。focus / blur は仕様では
-//   HTMLOrSVGElement の mixin だがラッパーがすべて Element のため Element.prototype に置く。
-// - `Element.prototype.sheet` / `document.styleSheets` は stylesheet.js が担う（#1202）。
-// - DocumentFragment のラッパー（nodeType 定数のみ。DOCUMENT_POSITION_* も未定義）。Comment・DocumentType は #1241 で追加。
-// - window / location / navigator / console は js_shim の別ソース（#779）。
+// 未実装・簡略版（REPAIR-3。成功を装わない）:
+// - bridge のエラーは DOMException ではなくエンジンの Error。core のセレクタは兄弟結合子（`+`・`~`）が Unsupported の例外。classList は最小実装。
+// - querySelectorAll・getElementsByTagName・childNodes・Element.attributes は live でない静的な Array。
+// - IDL 属性の反映は name・type・id・className・placeholder・value・disabled・checked・readOnly・required・multiple のみで、dirty
+//   flag・checkedness・具象サブクラスは未実装。
+// - createElementNS は HTML・SVG だけ。namespaceURI / isConnected / compareDocumentPosition・ParentNode の children
+//   系・`document.hasFocus()`・focusin / focusout は未実装。
 (function (global) {
     'use strict';
 

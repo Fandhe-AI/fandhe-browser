@@ -1,46 +1,23 @@
 // js_shim/history.js: `History` / `history` の最小 shim
-// （TASK-108・Issue #1171・ビヘイビア JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// （TASK-108・ビヘイビア JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
 //
-// 役割: ページの bundle（Backtrace SDK 等）が起動時に `history.pushState` を包む処理で、`history` が
-// 未定義のため ReferenceError にならないようにする（d2 の module 評価で観測。REPORT.md の #1171 節）。
-// 呼び出し元: core の `js_shim::install`（`JS_SHIM_SOURCES` の末尾。abort.js・events.js の後に評価）。
-// URL の実体は core 側（dom_bridge.rs）にあり、この shim は `pushState` / `replaceState` のたびに
-// bridge op `historySetUrl` を呼ぶ。同一オリジンの検査は op の中（Rust 側）で行うので、
-// ページが `__dom.op` を直接呼んでも現在のオリジンの外へは書き換えられない。
-//
+// 役割: ページの bundle が起動時に `history.pushState` を包む処理で、`history` 未定義の ReferenceError にならないようにする。
+// 呼び出し元: core の `js_shim::install`（abort.js・events.js の後）。URL の実体は core 側で、移動のたびに bridge op `historySetUrl` を呼ぶ。同一オリジンの検査は Rust 側なので
+// `__dom.op` を直接呼んでもオリジンの外へは書き換えられない。
 // 設計上の要点:
-// - 内部状態（履歴エントリ・現在位置・scrollRestoration）はクロージャに置き、ページから見えるプロパティにしない。
-//   getter・メソッドは自分のインスタンスかを確認し、違えば TypeError。組み込み関数は install 時に捕捉する。
-// - 履歴エントリ（#1177）: 同一ドキュメント内の履歴を {url, state} の列と現在位置で持つ（null プロトタイプの
-//   コンテナ＋件数。配列メソッドは使わない。JS-4）。初期エントリの URL は未確定（null）で、最初の pushState /
-//   移動のときに `getLocation('href')` で確定する（`location.hash` 代入で変わった URL も取り込む）。
-//   pushState は前方のエントリを捨てて末尾に足し、`length` は件数。上限 50（一般的な値で本実装に固有にしない）を
-//   超えたら最古を捨てる。replaceState は現在のエントリを置き換える。
-// - back / forward / go(delta): 取得・遷移はせず、履歴の範囲で URL と state を動かして `popstate` を window へ配る
-//   （JS-5）。実ブラウザは task で処理し呼び出し直後の location は変わらないため、install 時に捕捉した
-//   `queueMicrotask` で非同期に実行する（近似）。移動の URL 書き換えは `historySetUrl` op（同一オリジンの検査は
-//   Rust 側）。範囲外は何もしない。`go(0)`（再読み込み）は実行せず `ignoreLocationChange` に記録する。
-//   キュー登録・URL 書き換えに失敗した移動も `ignoreLocationChange` に記録し、黙って成功扱いにしない。
-// - pushState / replaceState: 失敗時に状態を変えない順序（直列化と上限検査 → URL op → 反映）。
-//   別オリジン・長すぎる URL（8192 UTF-16 unit 超。bridge を呼ぶ前に判定。#1175）等は SecurityError（DOMException）。URL の省略 / null は state（と length）だけ更新する。
-//   メソッドは writable・configurable で、`history.pushState = wrapper` の包み直しができる。
-// - state は構造化複製の代わりに予算付きの再帰複製（配列は添字で defineProperty、オブジェクトは for...in を
-//   逐次処理。ページが書き換え可能な Array.prototype.push・Object.keys は使わない）で複製し、1 件あたり累計 2 MiB
-//   （UTF-16 code unit）・10 万ノード・深さ 100 を確保前に検査して上限にする（JS-6。共有参照による指数展開も打ち切る）。
-//   超過・複製不能は DataCloneError。加えて保持する全エントリの合計を 8 MiB・40 万ノードまでとし、超えたら現在の
-//   エントリ以外を古い順に捨てる（JS-6）。`history.state` は毎回同じオブジェクトを返し、popstate の `event.state` と同一。
-// - `PopStateEvent` / `window.onpopstate`（events.js）は主要ブラウザすべてにある標準 API で、UA・navigator 等の
-//   識別面を変えず、実装を伴わない機能検出の偽装にもならない（SEC-2 の確認結果。#1177）。`navigation` API や
-//   残量・上限を示すプロパティは定義しない。ページが生成したイベントの `isTrusted` は false（信頼済みを装わない）。
-// - エラー文は固定文で入力（URL・state）を反響しない。ES2015 の範囲に留める（class / Proxy は使わない）。
-//
+// - 履歴（{url, state} の列・現在位置・scrollRestoration）はクロージャに持つ（null プロトタイプのコンテナ＋件数。配列メソッドは使わない。JS-4）。上限 50 件で最古を捨て、初期エントリの URL は最初の操作時に
+//   `getLocation('href')` で確定する。違うインスタンスのメソッド呼び出しは TypeError。
+// - pushState / replaceState は失敗時に状態を変えない順序（上限検査 → URL op → 反映）。別オリジン・長すぎる URL（8192 UTF-16 unit 超。bridge 呼び出し前に判定）は
+//   SecurityError（DOMException）。
+// - back / forward / go(delta) は遷移せず、履歴の範囲で URL と state を動かして `popstate` を window へ配る（JS-5。捕捉済みの `queueMicrotask` で非同期に近似）。範囲外は何もせず、
+//   `go(0)` とキュー・URL 書き換えの失敗は `ignoreLocationChange` に記録する。
+// - state は予算付きの再帰複製で、1 件 2 MiB・10 万ノード・深さ 100 を確保前に検査し、超過・複製不能は DataCloneError（JS-6）。全エントリ合計 8 MiB・40 万ノードを超えたら現在以外を古い順に捨てる（JS-6）。
+// - `PopStateEvent` / `window.onpopstate`（events.js）は標準 API で識別面を変えない（SEC-2 の確認結果）。`navigation` API や残量のプロパティは定義せず、`isTrusted` は
+//   false。エラー文は固定文で入力を反響しない。
 // 未実装（REPAIR-3。黙って成功扱いにはしない）:
-// - 移動を task 単位で処理するタイミングと信頼済みの popstate（`isTrusted` が true）。hashchange の配送。
-//   `PopStateEvent.hasUAVisualTransition`。
-// - 構造化複製の完全な実装。Date・Map・Blob 等は保持されず（own enumerable プロパティだけの素の
-//   オブジェクトになる）、関数・symbol・bigint は DataCloneError。循環参照は深さ上限で DataCloneError。
-// - about:blank（opaque origin）での URL 付き pushState / replaceState は常に SecurityError。
-// - 履歴のプロファイルへの永続化（実行ごとに空から始まる）。scroll restoration の実際の挙動。
+// - task 単位の移動・信頼済みの popstate・hashchange の配送・永続化（実行ごとに空から始まる）・scroll restoration の実挙動。
+// - 構造化複製は不完全: Date・Map・Blob 等は素のオブジェクトになり、関数・symbol・bigint・循環参照は DataCloneError。about:blank（opaque origin）での URL 付き pushState /
+//   replaceState は常に SecurityError。
 (function (global) {
     'use strict';
 

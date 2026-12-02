@@ -1,36 +1,21 @@
 // js_shim/timers.js: setTimeout / setInterval / queueMicrotask の shim
-// （TASK-110・MS-6・Issue #782・ビヘイビア JS-7・JS-6。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
-//
-// 役割: ページの bundle が登録したタイマーのコールバックを保持し、タイマーの期限・順序・上限の
-// 管理は core 側（event_loop.rs / dom_bridge の timerSet・timerClear op）に任せる。ランナー
-// （core の page_runner）が仮想時間の順に `__fandheRunTimer(id)` を評価してコールバックを呼ぶ。
-// 実時間は待たない。呼び出し元: core の `js_shim::install`（dom.js・window.js の後、abort.js・events.js の前に評価）と、
-// ランナーのイベントループ段および各 <script> / ライフサイクルイベント後の microtask checkpoint。
-//
+// （TASK-110・MS-6・ビヘイビア JS-7・JS-6。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// 役割: ページが登録したタイマーのコールバックを保持し、期限・順序・上限の管理は core 側（event_loop.rs / dom_bridge の timerSet・timerClear op）に任せる。
+// ランナー（core の page_runner）が仮想時間の順に `__fandheRunTimer(id)` を評価してコールバックを呼ぶ。実時間は待たない。
+// 呼び出し元: core の `js_shim::install`（dom.js・window.js の後、abort.js・events.js の前）と、ランナーのイベントループ段および各 <script> / ライフサイクルイベント後の microtask
+// checkpoint。
 // 設計上の要点:
-// - 期限・発火回数・保留中の件数の実体は Rust 側にあり、ページ JS がこの shim を改竄しても
-//   上限は回避できない。遅延値は Number に変換して渡すだけで、丸めは Rust 側で行う。
-// - 文字列ハンドラ（setTimeout("code", ...)）は eval 相当のため評価しない。0 を返し、
-//   `timerStringHandlerIgnored` op で件数だけ通知する（インジェクション面を作らない）。
-// - __fandheRunTimer は `timerConsume` op（Rust が選んだ発火の一回限りの許可）が true のときだけ実行する。
-// - ディスパッチャー（__fandheRunTimer / __fandheRunMicrotasks）は決して throw しない。
-//   コールバックの例外は try/catch で捕捉し、`timerCallbackError` op で種類の名前とメッセージだけ通知して
-//   後続を続行する。両者は non-writable / non-configurable で固定し、再 install 時の実体の
-//   差し替えは events.js と同じく `lifecycleInstallOpen` op が true（shim 注入中）のときだけ許す。
-// - microtask は shim 内の JS キューで実装し、エンジンに依存しない。drain は各タイマーの発火の
-//   末尾（JS 内）と、ランナーが評価する `__fandheRunMicrotasks()` で行う。
-// - 配列メソッドは使わず（ページによる Array.prototype の改変の影響を避ける）、null プロトタイプの
-//   コンテナと添字演算で状態を持つ。ES2015 の範囲に留める（V8 と boa で同一ソース）。
-//
-// - 登録元 stack の捕捉（Issue #1176）は診断専用の opt-in。install 時に `timerOriginCapture` op（Rust が
-//   ランナーの `retain_raw_exception_messages` から設定する bool）を 1 回だけ問い合わせ、false（既定）なら
-//   setTimeout ごとのコストも挙動も変えない。true のときだけ `new Error().stack`（文字列のときのみ・
-//   1024 単位で切る）を `timerOrigin` op で渡す。window に新しい名前は足さない。
-//
+// - 期限・発火回数・保留件数の実体は Rust 側にあり、ページ JS がこの shim を改竄しても上限は回避できない。遅延値は Number に変換して渡すだけで、丸めは Rust 側で行う。
+// - 文字列ハンドラ（setTimeout("code", ...)）は eval 相当のため評価しない。0 を返し、`timerStringHandlerIgnored` op で件数だけ通知する（インジェクション面を作らない）。
+// - `__fandheRunTimer` は `timerConsume` op（Rust が選んだ発火の一回限りの許可）が true のときだけ実行する。
+// - ディスパッチャー（`__fandheRunTimer` / `__fandheRunMicrotasks`）は throw しない。コールバックの例外は捕捉し、`timerCallbackError` op で種類の名前とメッセージだけ通知して後続を続ける。
+//   両者は non-writable / non-configurable で、再 install 時の差し替えは `lifecycleInstallOpen` op が true のときだけ許す。
+// - microtask は shim 内の JS キューで実装しエンジンに依存しない。drain は各タイマーの発火の末尾と、ランナーが評価する `__fandheRunMicrotasks()` で行う。
+// - 配列メソッドは使わず（Array.prototype の改変の影響を避ける）null プロトタイプのコンテナと添字演算で状態を持つ。ES2015 の範囲に留める（V8 と boa で同一ソース）。
+// - 登録元 stack の捕捉は診断専用の opt-in。install 時に `timerOriginCapture` op（ランナーの `retain_raw_exception_messages` 由来の bool）を 1 回だけ問い合わせ、
+//   false（既定）ならコストも挙動も変えない。true のときだけ `new Error().stack`（文字列のときのみ・1024 単位で切る）を `timerOrigin` op で渡す。
 // 未実装（REPAIR-3）:
-// - ネイティブ Promise の反応ジョブとの統合（エンジン依存。TASK-30）。
-// - HTML のネスト時 4ms クランプ、文字列ハンドラの評価。
-// - setTimeout が返す ID は正の整数のみ（登録を拒否したときは 0）。
+// - ネイティブ Promise の反応ジョブとの統合（エンジン依存。TASK-30）。HTML のネスト時 4ms クランプ、文字列ハンドラの評価。setTimeout が返す ID は正の整数のみ（登録を拒否したときは 0）。
 (function (global) {
     'use strict';
 

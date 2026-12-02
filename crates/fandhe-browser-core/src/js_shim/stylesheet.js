@@ -1,45 +1,23 @@
 // js_shim/stylesheet.js: `<style>` 要素の `sheet` と `document.styleSheets` の最小の shim
-// （Issue #1202・ビヘイビア JS-5・JS-6・REPAIR-3・SEC-2。TASK-108・TASK-71）。
-//
-// 役割: d3（DemoQA）のバンドル内の emotion（`@emotion/sheet`）が、`<style>` 要素の `sheet` と
-// `document.styleSheets.length` を読み、`sheet.insertRule(rule, sheet.cssRules.length)` で
-// ルールを足す経路（speedy モード）を、例外なしで通すための最小の面を提供する。
-// 呼び出し元: core の `js_shim::install` が style.js の直後に評価する。
-//
+// （ビヘイビア JS-5・JS-6・REPAIR-3・SEC-2。TASK-108・TASK-71）。
+// 役割: emotion（`@emotion/sheet`）が `<style>` 要素の `sheet` と `document.styleSheets.length` を読み、
+// `sheet.insertRule(rule, sheet.cssRules.length)` で
+// ルールを足す経路（speedy モード）を例外なしで通すための最小の面を提供する。呼び出し元: core の `js_shim::install`（style.js の直後に評価）。
 // 設計上の要点:
-// - ノード ID は扱わない。dom.js が install 中だけ公開する一時グローバル
-//   `__fandheDomStyleSheetHandoff`（読んですぐ削除）の窓口 `isHtmlStyleElement` /
-//   `isConnected` を使い、ID は dom.js の内側で解決する。新しい bridge op は足さない。
-// - `Element.prototype.sheet`（getter）: 接続済みの HTML `<style>` は要素ごとに同じ
-//   シートオブジェクトを返し、未接続の HTML `<style>` は null、それ以外の要素は undefined。
-//   HTMLStyleElement の具象サブクラスが無いため Element.prototype に置く（`'sheet' in div` が
-//   true になる点は標準と異なる）。アクセスごとに op を最大 2 回消費する（初回の `htmlLocalName`
-//   と毎回の `isInclusiveAncestor`）。ルールを数万件入れる用途ではページの op 予算を圧迫し得る。
-// - `cssRules` はシートごとに 1 つの持続オブジェクトで、insert / delete で中身を更新する
-//   （emotion は insert のたびに `cssRules.length` を読むため、作り直すと O(N^2) になる）。
-// - `insertRule` は 1 つのルールであることだけを構造的に検査する（引用符・エスケープ・
-//   コメント・括弧を追跡する線形走査。正規表現も eval も使わない）。文字列は保持して読み戻す
-//   だけで、評価・取得（`@import` を含む）はしない。引用符なしの `url(...)` は 1 トークンとして
-//   読み飛ばす（Issue #1208）。
-// - 上限（JS-6）: シートごとのルール数 65536・1 ルール 65536 UTF-16 単位・シートの合計
-//   4 MiB（UTF-16 単位）。超過は成功を装わず `QuotaExceededError`（DOMException）を投げ、
-//   ページごとに 1 回だけ `consoleMessage` op（warn）で通知する。長さは走査より前に判定する。
-// - グローバルの `CSSStyleSheet` / `StyleSheetList` / `CSSRuleList` / `CSSRule` は公開しない
-//   （constructable stylesheet の機能検出を変えない。特定ブラウザに見せかけない。SEC-2）。
-// - ES2015 の範囲に留める（V8 と boa で同一のソース。class / Proxy は使わない）。
-//
+// - ノード ID は扱わない。dom.js が install 中だけ公開する一時グローバル `__fandheDomStyleSheetHandoff`（読んですぐ削除）の窓口 `isHtmlStyleElement` / `isConnected` を使い、
+//   新しい bridge op は足さない。
+// - `Element.prototype.sheet`（getter）: 接続済みの HTML `<style>` は要素ごとに同じシートを返し、未接続の HTML `<style>` は null、それ以外は undefined。具象サブクラスが無いため
+//   Element.prototype に置く（`'sheet' in div` が true になる点は標準と異なる）。アクセスごとに op を最大 2 回消費するので、ルールを数万件入れる用途ではページの op 予算を圧迫し得る。
+// - `cssRules` はシートごとの持続オブジェクトで insert / delete で更新する（作り直すと emotion の読み取りが O(N^2) になる）。
+// - `insertRule` は 1 つのルールであることだけを構造的に検査する（引用符・エスケープ・コメント・括弧を追跡する線形走査。正規表現も eval も使わない）。文字列は保持して読み戻すだけで、評価・取得（`@import` を含む）はしない。
+// - 上限（JS-6）: シートごとのルール数 65536・1 ルール 65536 UTF-16 単位・合計 4 MiB。超過は `QuotaExceededError`（DOMException）を投げ、ページごとに 1 回 `consoleMessage`
+//   op（warn）で通知する。
+// - グローバルの `CSSStyleSheet` / `StyleSheetList` / `CSSRuleList` / `CSSRule` は公開しない（機能検出を変えず、特定ブラウザに見せかけない。SEC-2）。ES2015 の範囲に留める。
 // 未実装（REPAIR-3。黙って成功扱いにはしない）:
-// - エスケープで綴った `url`（`\75 rl(` 等）は url-token として扱わない（従来どおりの走査）。
-// - `cssRules` は空から始まり、`<style>` のテキスト内容・後から追加されたテキストノード・
-//   HTML パーサーで作られた style 要素の内容を反映しない。将来は core の
-//   `cssom::split_rule_blocks` と連携した初期化を検討する。
-// - `insertRule` で入れたルールは core の Rust CSSOM（computed style）にも DOM の直列化にも
-//   反映されない。構文・セレクタ・宣言の妥当性は検証しない（ブラウザなら拒否する入力も通る）。
-// - `<link rel="stylesheet">`・`@import` のシート、SVG の `<style>`、Shadow DOM のシートは
-//   `styleSheets` に含めない。再接続時にシートを作り直さず同じオブジェクトを使い続ける。
-// - `media`・`title`・`disabled` の効果、`rules` / `addRule` / `removeRule`、`replace` /
-//   `replaceSync`、CSSRule の種別ごとの面（`type`・`selectorText`・`style`）、
-//   `adoptedStyleSheets`、live な StyleSheetList（`styleSheets` はアクセスごとの静的な一覧）。
+// - エスケープで綴った `url`（`\75 rl(` 等）は url-token 扱いしない。`cssRules` は空から始まり、`<style>` のテキスト内容や HTML パーサーで作られた内容を反映しない。
+// - `insertRule` のルールは core の Rust CSSOM（computed style）にも DOM の直列化にも反映されず、構文・セレクタ・宣言の妥当性は検証しない。
+// - `<link rel="stylesheet">`・`@import`・SVG の `<style>`・Shadow DOM のシートは `styleSheets` に含めない。`media` / `title` / `disabled`
+//   の効果・`rules` / `addRule` / `removeRule`・`replace` 系・`adoptedStyleSheets`・live な StyleSheetList も未実装。
 (function (global) {
     'use strict';
 

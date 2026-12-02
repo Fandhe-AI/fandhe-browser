@@ -1,36 +1,23 @@
 // js_shim/net.js: fetch / XMLHttpRequest の最小 shim
-// （TASK-111・MS-6・Issue #783・ビヘイビア JS-8・JS-6。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// （TASK-111・MS-6・ビヘイビア JS-8・JS-6。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
 //
-// 役割: ページ JS の GET 取得を「要求の受理（`netRequest` op）→ ランナーが core の Fetcher で取得 →
-// `__fandheNetDeliver(id)` で結果を配送」という経路に限定する。この shim 自身はネットワークへ出ず、
-// 評価中に待機もしない（要求を Rust 側のキューへ積み、Promise / コールバックを保持するだけ）。
-// URL の解決（navigate 先 URL 基準）、scheme / userinfo / メソッド / ボディの検証、件数・累計バイトの
-// 上限、内部アドレス・リダイレクトの検査（SSRF 対策）は core 側（page_net / Fetcher）が行う。
-// 呼び出し元: core の `js_shim::install`（abort.js の後に評価）と、ランナーのイベントループ段。
+// 役割: ページ JS の GET 取得を「要求の受理（`netRequest` op）→ ランナーが core の Fetcher で取得 → `__fandheNetDeliver(id)` で配送」に限定する。shim 自身はネットワークへ出ず評価中に待機もしない。
+// URL の解決・scheme / userinfo / メソッド / ボディの検証、件数・累計バイトの上限、内部アドレス・リダイレクトの検査（SSRF 対策）は core 側（page_net / Fetcher）が行う。呼び出し元: core の
+// `js_shim::install`（abort.js の後）とランナーのイベントループ段。
 //
 // 設計上の要点:
-// - __fandheNetDeliver は `netConsume` op（ランナーが指定した配送中 ID への一回限りの許可）が
-//   0 以上を返したときだけ処理する。ページが直接呼んでも他の要求の本文は読めない。
-// - ディスパッチャーは決して throw しない。コールバックの例外は try/catch で捕捉し、
-//   `netCallbackError` op でメッセージだけ通知する。non-writable / non-configurable で固定し、
-//   再 install 時の差し替えは events.js / timers.js と同じく `lifecycleInstallOpen` が true のときだけ。
-// - fetch の init の headers / credentials / mode 等は送らない（Cookie・認証ヘッダを載せない。
-//   無視した件数だけ `netOptionsIgnored` で通知する）。User-Agent は Fetcher の既定のまま。
-// - 配列メソッドは使わず（ページによる Array.prototype の改変の影響を避ける）、null プロトタイプの
-//   コンテナを使う。ES2015 の範囲に留める（V8 と boa で同一ソース）。
+// - `__fandheNetDeliver` は `netConsume` op（ランナーが指定した配送中 ID への一回限りの許可）が 0 以上を返したときだけ処理する。ページが直接呼んでも他の要求の本文は読めない。
+// - ディスパッチャーは throw しない。コールバックの例外は捕捉して `netCallbackError` op でメッセージだけ通知する。non-writable / non-configurable で固定し、再 install 時の差し替えは
+//   `lifecycleInstallOpen` が true のときだけ。
+// - init の headers / credentials / mode 等は送らず（Cookie・認証ヘッダを載せない）、無視した件数だけ `netOptionsIgnored` で通知する。User-Agent は Fetcher の既定のまま。
+// - 配列メソッドは使わず（Array.prototype の改変の影響を避ける）null プロトタイプのコンテナを使う。ES2015 の範囲に留める（V8 と boa で同一ソース）。
 //
 // 未実装（REPAIR-3）:
-// - GET 以外・要求ボディ・同期 XHR（reject / 例外）。Request / Response.headers /
-//   statusText / blob / arrayBuffer / XHR の responseType / setRequestHeader / addEventListener。
-// - fetch の `signal`（#1150）: 中止済みなら要求を出さずに reason で reject し、要求後の中止は未着手の要求を
-//   `netCancel` で取り除いて reason で reject する。着手済みの要求は取り消せず、応答は届くが pending に無いため
-//   捨てられる（`completed()` は増え得る）。受理件数は中止しても戻らない（連打で上限を回避できない）。
-//   応答取得後の中止（#1162・JS-5・JS-8）: 未読の `text()` / `json()` は読み取り時に signal を問い合わせ、
-//   中止済みなら reason で reject する（bodyUsed は true になり、2 回目は TypeError）。読み取り済みの値は変わらない。
-//   配送後の追従登録は持たない（リスナー上限 JS-6 に影響しない）。
-//   XHR の signal・Request の signal は扱わない。
-// - boa ではネイティブ Promise のジョブが drain されない（js crate が run_jobs を呼ばない。TASK-30）。
-//   そのため boa では fetch の `.then` / await の続きが走らない。XHR（コールバック式）は動く。
+// - GET 以外・要求ボディ・同期 XHR。Request・Response.headers / statusText / blob / arrayBuffer・XHR の responseType / setRequestHeader /
+//   addEventListener。XHR・Request の signal。
+// - fetch の `signal`: 中止済みなら要求を出さず reject し、要求後の中止は未着手の要求を `netCancel` で取り除いて reject する。着手済みの要求は取り消せず応答は捨てられ、受理件数も戻らない（連打で上限を回避できない）。
+//   応答取得後は未読の `text()` / `json()` が読み取り時に signal を問い合わせる（JS-5・JS-8）。
+// - boa ではネイティブ Promise のジョブが drain されない（js crate が run_jobs を呼ばない。TASK-30）ため、fetch の `.then` / await の続きが走らない。XHR（コールバック式）は動く。
 (function (global) {
     'use strict';
 
