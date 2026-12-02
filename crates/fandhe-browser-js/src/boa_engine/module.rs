@@ -1,31 +1,21 @@
-//! boa の ES module 評価を支える部品（`JS-4`・`JS-6`・`REPAIR-3`・Issue #1114。
-//! 設計 `docs/design/es-module-design.md` §5）。
+//! boa の ES module 評価を支える部品（`JS-4`・`JS-6`・`REPAIR-3`。設計 `docs/design/es-module-design.md` §5）。
 //!
-//! 呼び出し元: 親モジュール [`super`]（`BoaEngine` の `compile_module`・
-//! `link_module`・`evaluate_module`）だけ。boa の具象型（`Module`・`Context`）は
-//! `boa_engine` モジュールの外へ出さない（coding-rust.md）。
+//! 呼び出し元: 親モジュール [`super`]（`BoaEngine` の `compile_module`・`link_module`・`evaluate_module`）だけ。
+//! boa の具象型（`Module`・`Context`）は `boa_engine` モジュールの外へ出さない（coding-rust.md）。
 //!
 //! # 構成
 //!
-//! - [`analyze_module_source`]: ソースを別途パースし、依存の specifier を集め、
-//!   動的 `import()`・top-level await（TLA）を compile 時に拒否する
-//! - [`BoaModuleLoader`]: ファイル・ネットワークに触れない map ローダー。親が
-//!   `LINK_MODULE` で渡した compile 済みモジュールしか返さない（boa の既定ローダー
-//!   `SimpleModuleLoader::new(".")` は cwd 起点のファイル読み込みをするため、
-//!   `Context` の生成時に必ずこれへ置き換える。`JS-8`・SSRF/任意ファイル読み込みの防止）
-//! - [`ModuleAwareJobExecutor`]: モジュールのグラフロードが積む `NativeAsyncJob` だけを
-//!   捕まえて走らせる job 実行器。ページ全体の job drain は行わない
+//! - [`analyze_module_source`]: ソースを別途パースし、依存の specifier を集め、動的 `import()`・top-level await（TLA）を compile 時に拒否する
+//! - [`BoaModuleLoader`]: ファイル・ネットワークに触れない map ローダー。親が `LINK_MODULE` で渡した compile 済みモジュールしか返さない
+//!   （boa の既定ローダーは cwd 起点でファイルを読むため、`Context` の生成時に必ずこれへ置き換える。`JS-8`・SSRF/任意ファイル読み込みの防止）
+//! - [`ModuleAwareJobExecutor`]: モジュールのグラフロードが積む `NativeAsyncJob` だけを走らせる job 実行器（ページ全体の job drain は行わない）
 //!
 //! # 既知の制限（実装済みを装わない。REPAIR-3）
 //!
-//! - 動的 `import()`（関数の内側を含む）と TLA を含むモジュールは compile が
-//!   `NotYetImplemented`（`TAKE_DYNAMIC_IMPORTS`・`FINISH_DYNAMIC_IMPORT` も未対応）。
-//!   将来仕様は設計 §8 の動的 import と TLA の対応（boa 側は未着手）
-//! - job はモジュールロード用の `NativeAsyncJob` だけを走らせる。モジュール本体が
-//!   積んだ `PromiseJob`（`Promise.resolve().then(...)` 等）は classic 評価と同じく
-//!   走らない（ページ全体の job drain は TASK-30 の残課題）
-//! - `import.meta.url` は設定しない（`import.meta` は空オブジェクト。V8 側は #1112）
-//! - import attributes（`with { type: "json" }`）を付けた import は拒否する
+//! - 動的 `import()`（関数の内側を含む）と TLA を含むモジュールは compile が `NotYetImplemented`
+//!   （`TAKE_DYNAMIC_IMPORTS`・`FINISH_DYNAMIC_IMPORT` も未対応。将来仕様は設計 §8）
+//! - モジュール本体が積んだ `PromiseJob` は classic 評価と同じく走らない（ページ全体の job drain は TASK-30 の残課題）
+//! - `import.meta.url` は設定しない（`import.meta` は空オブジェクト）。import attributes（`with { type: "json" }`）付きの import は拒否する
 //! - ソースは検出用と本体用の 2 回パースする（入力は 1 MiB 以下）
 
 use std::cell::{Cell, RefCell};
@@ -613,7 +603,7 @@ mod tests {
         Module::parse(Source::from_bytes(source), None, context).expect("module parses")
     }
 
-    /// JS-4・Issue #1114: 依存は出現順・重複なしで集まり、関数内の `await` は
+    /// JS-4: 依存は出現順・重複なしで集まり、関数内の `await` は
     /// TLA と誤検出しない。
     #[test]
     fn js_4_analyze_collects_requests_in_order_without_duplicates() {
@@ -625,7 +615,7 @@ mod tests {
         assert_eq!(requests, vec!["./a.js".to_string(), "./b.js".to_string()]);
     }
 
-    /// JS-4・REPAIR-3・Issue #1114: TLA と動的 import は具体的な未対応エラーになる。
+    /// JS-4・REPAIR-3: TLA と動的 import は具体的な未対応エラーになる。
     #[test]
     fn js_4_analyze_rejects_tla_and_dynamic_import_with_specific_messages() {
         for source in [
@@ -654,7 +644,7 @@ mod tests {
         }
     }
 
-    /// JS-6・Issue #1114: 依存数・specifier 長の上限は ResourceLimitExceeded。
+    /// JS-6: 依存数・specifier 長の上限は ResourceLimitExceeded。
     #[test]
     fn js_6_analyze_enforces_request_count_and_specifier_length() {
         let many: String = (0..=MAX_MODULE_REQUESTS)
@@ -682,7 +672,7 @@ mod tests {
         ));
     }
 
-    /// JS-4・Issue #1114: ローダーの判定。phase の外・未知の referrer・attributes 付き・
+    /// JS-4: ローダーの判定。phase の外・未知の referrer・attributes 付き・
     /// 未 link の specifier はそれぞれ別の理由で拒否し、link 済みなら対象を返す。
     #[test]
     fn js_4_resolve_request_rejects_each_invalid_case_and_resolves_linked() {
@@ -734,7 +724,7 @@ mod tests {
         assert_eq!(resolved, b);
     }
 
-    /// JS-4・Issue #1114: 固定文言に specifier・URL を含めない。
+    /// JS-4: 固定文言に specifier・URL を含めない。
     #[test]
     fn js_4_rejection_messages_are_fixed_strings() {
         for rejection in [

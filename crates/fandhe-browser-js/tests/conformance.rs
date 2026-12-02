@@ -1,111 +1,44 @@
-//! `JsEngine` 実装が満たすべき共通コンフォーマンステスト（TASK-28
-//! （28.4）・Issue #150・ビヘイビア `JS-1`・MS-3）。
+//! `JsEngine` 実装が満たすべき共通コンフォーマンステスト（TASK-28（28.4）・ビヘイビア `JS-1`・MS-3）。
 //!
-//! `docs/spec/04-behavior/js-engine.md`「JS エンジンの切替方式」決定 5 は、
-//! V8・boa が同じ API 形状（[`JsEngine`] トレイト）で差し替え可能である
-//! ことを求める。本ファイルはその「差し替え可能性」を検証する側の入口で
-//! あり、[`bundled_engines`] が返す各エンジン種別に対して同じ検査を流す
-//! （検査内容は `docs/spec/03-poc/js-engine-comparison` の PoC-3 で実測した
-//! `print`・`dom.setText`/`dom.getText`/`dom.count` の形状を下敷きにする）。
-//! TASK-64（コンテナのスモークテスト）は同等の検査をコンテナ内で実行する
-//! 想定であり、本ファイルの検査内容がその受け皿になる。
-//!
-//! ## 構成（PR #427 レビュー指摘への対応。4 回目）
-//!
-//! 1 回目の対応（P0）で「ループが空でも成功扱いになる」問題への手当てを
-//! 入れたが、その手当ては (a) 実処理コンフォーマンス検査
-//! （[`conformance_checks`] モジュール内の `check_*` 一式）から `#[test]`
-//! を外して「まだ配線されていない」状態にする、(b) 既定構成
-//! （`js-v8`/`js-boa` 両 feature 無効）でのみ実行される契約テストは
-//! ループが空のまま無検証で成功する、という 2 つの新しい P1 を生んでいた。
-//! 2 回目の対応は cfg gate で「ループが空になるビルド構成そのものに
-//! テストを存在させない」ことで両方を解消したが、その際に追加した
-//! 既定構成テストの [`IMPLEMENTED_ENGINES`] 空アサーションが、
-//! 「実装済みかどうか」と「現在のビルドに同梱されているかどうか」を
-//! 混同する新たな P1（本コミットの対応対象）を生んでいた。本コミットは
-//! 既定構成テストから [`IMPLEMENTED_ENGINES`] への参照を外し、
-//! `bundled_engines()`/`NotBundled` のみで既定構成の契約を検証する形に
-//! 直す。
-//!
-//! - [`js_1_create_engine_contract_for_bundled_engines`]（`js-v8`/`js-boa`
-//!   のいずれかが有効な構成でのみ存在）は [`bundled_engines`] が非空である
-//!   ことを前提にでき、`create_engine` が [`IMPLEMENTED_ENGINES`] の内容
-//!   どおりに `Ok`/`NotYetImplemented` を返す契約を検証する。
-//! - 既定構成（両 feature 無効）では代わりに
-//!   [`js_1_create_engine_contract_is_empty_by_default`] が存在し、
-//!   `bundled_engines()` が空であること・`create_engine` が V8・Boa
-//!   いずれに対しても具体的に `NotBundled { bundled: [] }` を返すことを、
-//!   値を伴って検証する（coding-rust.md「期待値は具体値で書く」）。
-//!   [`IMPLEMENTED_ENGINES`] は「実装済みかどうか」と「現在のビルドに
-//!   同梱されているかどうか」が独立した情報であるため、この既定構成
-//!   テストでは参照しない（PR #427 レビュー指摘の 2 回目の対応）。
-//! - [`conformance_checks`] モジュール（`check_*` を含む実処理検査一式）
-//!   も同じ cfg gate 配下に置く。`js-v8`/`js-boa` いずれかが有効な限り
-//!   3 関数すべてが `harness = false` の `main` から常に順次呼ばれ、
-//!   [`create_engine`] が `Ok` を返す種別（V8 は TASK-29.6.2 で対応済み。
-//!   boa は TASK-32.2 で対応済み）に対して `check_*` を実行する。実装が入ったのに
-//!   呼び出しを付け忘れる余地を構造上なくす（本 crate の CI は
-//!   `cargo test --all-features` に加え既定 feature 構成・`--features js-v8`
-//!   単独構成（TASK-29.7・Issue #158）も別ジョブで検証する。ci.yml 参照）。
-//! - [`assert_conformance_summary_matches_current_contract`] の
-//!   「検査対象があるのに無検証で成功しない」追加アサーションは、
-//!   `bundled_engines()` と [`IMPLEMENTED_ENGINES`] の積集合
-//!   （`expected_checked`）を基準にする。[`IMPLEMENTED_ENGINES`] 単体の
-//!   非空性を基準にすると、同梱されていない種別しか実装されていない
-//!   ビルド構成（例: `js-boa` のみ有効なのに V8 のみ実装済み）で本来
-//!   `checked == 0` が正しい期待値であるにもかかわらず失敗してしまう
-//!   （PR #427 レビュー指摘（Bugbot）への対応。4 回目）。
-//!
-//! V8 は `create_engine` から子プロセス版として配線済み（TASK-29.6.2・
-//! Issue #548）のため、`js-v8` 有効構成では [`IMPLEMENTED_ENGINES`] に V8 を
-//! 含み、`check_*` が実際にスクリプト評価まで到達する（boa も TASK-32.2・
-//! Issue #166 で同様）。
-//!
-//! 両エンジン同梱構成（`js-v8` + `js-boa`）では、上記に加えて
-//! `js_1_conformance_runs_against_both_engines_when_both_bundled` が、V8・boa の
-//! 双方が実際に検査されたことを具体値で固定する（TASK-32.3・Issue #167）。
-//!
-//! ## `harness = false` の理由（TASK-29.6.2・Issue #548）
-//!
-//! V8 版は子プロセス（このテストバイナリ自身の自己再実行）で評価するため、
-//! `main` の先頭で [`fandhe_browser_js::run_js_worker_if_requested`] を呼ぶ必要が
-//! ある。子プロセス役のときの stdout はプロトコルフレーム専用で、libtest の
-//! 出力が混入するとフレームが壊れる（`v8_worker` 結合テストと同じ作法）。
-//! そのため `Cargo.toml` で `harness = false` とし、下記の `main` が各ケースを
-//! 順に実行する（失敗は panic で非 0 終了。ケース名は stderr に出す）。
+//! `docs/spec/04-behavior/js-engine.md`「JS エンジンの切替方式」決定 5 が求める V8・boa の「差し替え可能性」を検証する入口で、
+//! [`bundled_engines`] が返す各エンジン種別に同じ検査を流す（`docs/spec/03-poc/js-engine-comparison` の PoC-3 の `print`・
+//! `dom.setText`/`dom.getText`/`dom.count` の形状が下敷き。TASK-64 のコンテナのスモークテストの受け皿でもある）。
+//! ## 構成
+//! ループが空のまま無検証で成功しないよう、「ループが空になるビルド構成そのものにテストを存在させない」ことを cfg gate で保証する。
+//! - `js-v8`/`js-boa` のいずれかが有効な構成: [`js_1_create_engine_contract_for_bundled_engines`] が `create_engine` の戻り
+//!   （[`IMPLEMENTED_ENGINES`] どおりの `Ok`/`NotYetImplemented`）を検証し、[`conformance_checks`]（`check_*` の実処理検査）が `main` から
+//!   常に順次呼ばれる（V8 は TASK-29.6.2、boa は TASK-32.2 で対応済み。CI は `--all-features`・既定・`--features js-v8` 単独（TASK-29.7）の別ジョブで検証）
+//! - 既定構成（両 feature 無効）: [`js_1_create_engine_contract_is_empty_by_default`] が `bundled_engines()` が空で `create_engine` が
+//!   V8・Boa いずれにも `NotBundled { bundled: [] }` を返すことを具体値で検証する（「実装済みか」と「同梱されているか」は独立した情報のため
+//!   [`IMPLEMENTED_ENGINES`] を参照しない）
+//! - [`assert_conformance_summary_matches_current_contract`] は `bundled_engines()` と [`IMPLEMENTED_ENGINES`] の積集合（`expected_checked`）を基準にする
+//!   （[`IMPLEMENTED_ENGINES`] 単体の非空性が基準だと、`js-boa` のみ有効で V8 のみ実装済みの構成で本来正しい `checked == 0` が失敗する）。
+//!   両エンジン同梱構成では `js_1_conformance_runs_against_both_engines_when_both_bundled` が V8・boa の双方が検査されたことを固定する（TASK-32.3）
+//! ## `harness = false` の理由（TASK-29.6.2）
+//! V8 版は子プロセス（このテストバイナリ自身の自己再実行）で評価するため、`main` の先頭で [`fandhe_browser_js::run_js_worker_if_requested`] を呼ぶ必要がある。
+//! 子プロセス役のときの stdout はプロトコルフレーム専用で libtest の出力が混入するとフレームが壊れる（`v8_worker` 結合テストと同じ作法）ため、
+//! `harness = false` とし、`main` が各ケースを順に実行する（失敗は panic で非 0 終了。ケース名は stderr に出す）。
 
 use fandhe_browser_js::{CreateEngineError, EngineKind, bundled_engines, create_engine};
 
-/// 具象実装が存在し、[`create_engine`] が `Ok` を返す種別の宣言
-/// （[`EngineKind::V8`] は TASK-29.6.2・Issue #548 で追加済みで、TASK-29.7・
-/// Issue #158 が 3 カテゴリ合格を CI で検証する。[`EngineKind::Boa`] は
-/// TASK-32.2・Issue #166 で追加済み）。
+/// 具象実装が存在し、[`create_engine`] が `Ok` を返す種別の宣言（[`EngineKind::V8`] は TASK-29.6.2 で追加済みで、TASK-29.7 が
+/// 3 カテゴリ合格を CI で検証する。[`EngineKind::Boa`] は TASK-32.2 で追加済み）。
 ///
-/// [`js_1_create_engine_contract_for_bundled_engines`]・
-/// [`conformance_checks`] 内の各ヘルパーが期待値の唯一の情報源として参照
-/// する（既定構成の
-/// [`js_1_create_engine_contract_is_empty_by_default`] はこの定数を
-/// 参照しない。下記参照）。ここに列挙されていない種別が `Ok` を返した
-/// 場合、または列挙されて
-/// いる種別がなお `NotYetImplemented` を返した場合はどちらもテスト失敗に
+/// [`js_1_create_engine_contract_for_bundled_engines`]・[`conformance_checks`] 内の各ヘルパーが期待値の唯一の情報源として参照する。
+/// 列挙されていない種別が `Ok` を返した場合、または列挙されている種別がなお `NotYetImplemented` を返した場合はどちらもテスト失敗に
 /// なる（実装状況とテストの期待値がずれたまま CI を通さない）。
 ///
-/// 「実装済みかどうか」は「現在のビルドに同梱されているかどうか」
-/// （`js-v8`/`js-boa` feature）と独立した情報のため、既定 feature 構成
-/// （両無効）ではこの定数を参照しない（PR #427 レビュー指摘: 既定構成の
-/// テストがこの定数を空であることを要求してしまうと、TASK-29/32 で
-/// 実装済みエンジン種別をここへ追加した瞬間、既定構成（エンジンを同梱
-/// しない契約自体は正しい）のテストが不当に失敗する。既定構成の検証は
-/// [`js_1_create_engine_contract_is_empty_by_default`] が `bundled_engines()`
-/// と `create_engine` の `NotBundled` 応答のみで行う）。そのため `js-v8`/
-/// `js-boa` のいずれかが有効な構成でのみ存在させる。
+/// 「実装済みかどうか」は「現在のビルドに同梱されているかどうか」（`js-v8`/`js-boa` feature）と独立した情報のため、既定 feature 構成
+/// （両無効）ではこの定数を参照しない（空であることを要求すると、実装済み種別を追加した瞬間にエンジンを同梱しない既定構成のテストが
+/// 不当に失敗する。既定構成の検証は [`js_1_create_engine_contract_is_empty_by_default`] が `bundled_engines()` と `create_engine` の
+/// `NotBundled` 応答のみで行う）。そのため `js-v8`/`js-boa` のいずれかが有効な構成でのみ存在させる。
 #[cfg(any(feature = "js-v8", feature = "js-boa"))]
 const IMPLEMENTED_ENGINES: &[EngineKind] = &[
-    // V8 は子プロセス版として配線済み（TASK-29.6.2・Issue #548）。`js-boa` のみ
+    // V8 は子プロセス版として配線済み（TASK-29.6.2）。`js-boa` のみ
     // 有効な構成では V8 は同梱されないため feature で絞る。
     #[cfg(feature = "js-v8")]
     EngineKind::V8,
-    // boa は V8 と同じ子プロセス版として配線済み（TASK-32.2・Issue #166）。
+    // boa は V8 と同じ子プロセス版として配線済み（TASK-32.2）。
     // macOS の boa は確保時に効くメモリ上限を強制できないため無効（create_engine は
     // NotYetImplemented を返す。`tests/boa_worker.rs` が挙動を検証する）。
     #[cfg(all(feature = "js-boa", not(target_os = "macos")))]
@@ -114,12 +47,12 @@ const IMPLEMENTED_ENGINES: &[EngineKind] = &[
 
 /// JS-1: `create_engine` の同梱種別ごとの契約（[`IMPLEMENTED_ENGINES`] に
 /// 含まれるかどうかで `Ok`/`NotYetImplemented` のどちらを返すべきか）を
-/// 検証する（TASK-28.4・Issue #150）。`js-v8`/`js-boa` のいずれかが有効な
+/// 検証する（TASK-28.4）。`js-v8`/`js-boa` のいずれかが有効な
 /// 構成でのみ存在し、[`bundled_engines`] が非空であることを前提にできる
 /// （既定構成の対応する検証は
-/// [`js_1_create_engine_contract_is_empty_by_default`] を参照。PR #427
-/// レビュー指摘: 空のループが無検証で成功しないよう、ループが空になり得る
-/// 構成そのものに本テストを存在させない）。
+/// [`js_1_create_engine_contract_is_empty_by_default`] を参照。空のループが
+/// 無検証で成功しないよう、ループが空になり得る構成そのものに本テストを
+/// 存在させない）。
 #[cfg(any(feature = "js-v8", feature = "js-boa"))]
 fn js_1_create_engine_contract_for_bundled_engines() {
     let engines = bundled_engines();
@@ -151,16 +84,13 @@ fn js_1_create_engine_contract_for_bundled_engines() {
 /// JS-1: 既定 feature 構成（`js-v8`/`js-boa` 両無効）では
 /// `bundled_engines()` が空であること・`create_engine` が V8・Boa
 /// いずれに対しても具体的に `NotBundled { bundled: [] }` を返すことを
-/// 検証する（TASK-28.4・Issue #150。PR #427 レビュー指摘: 既定構成で
-/// 唯一実行される契約テストが空のループのまま無検証で成功していた問題
-/// への対応。coding-rust.md「期待値は具体値で書く」に従い `is_err()`
-/// ではなく具体的な列挙子・フィールド値を比較する）。
+/// 検証する（TASK-28.4。coding-rust.md「期待値は具体値で書く」に従い
+/// `is_err()` ではなく具体的な列挙子・フィールド値を比較する）。
 ///
 /// `IMPLEMENTED_ENGINES`（実装済みエンジン種別の宣言）は検証しない
-/// （PR #427 レビュー指摘の 2 回目の対応: 「実装済みかどうか」と
-/// 「現在のビルドに同梱されているかどうか」は独立した情報であり、
-/// TASK-29/32 で実装済みエンジン種別をそこへ追加しても、既定構成が
-/// エンジンを同梱しないという契約自体は変わらない。両者を混ぜて検証
+/// （「実装済みかどうか」と「現在のビルドに同梱されているかどうか」は
+/// 独立した情報であり、TASK-29/32 で実装済みエンジン種別をそこへ追加しても、
+/// 既定構成がエンジンを同梱しないという契約自体は変わらない。両者を混ぜて検証
 /// すると、実装が進むたびに既定構成のこのテストが不当に失敗する）。
 #[cfg(not(any(feature = "js-v8", feature = "js-boa")))]
 fn js_1_create_engine_contract_is_empty_by_default() {
@@ -198,12 +128,12 @@ fn js_1_create_engine_contract_is_empty_by_default() {
 /// 常に非空になる構成でのみ 3 関数すべてが、`harness = false` の `main` から
 /// 順に呼ばれる（冒頭の「`harness = false` の理由」参照）。`js-v8` 有効時は
 /// V8 に対して `check_*`（実際のスクリプト評価・関数注入・DOM バインディング）
-/// が実行される（TASK-29.7・Issue #158）。boa も [`IMPLEMENTED_ENGINES`] に
+/// が実行される（TASK-29.7）。boa も [`IMPLEMENTED_ENGINES`] に
 /// 追加済み（TASK-32.2）のため同様に `check_*` が実行される。
 /// `run_for_each_bundled_engine`（本モジュール内）が必ず呼ばれるため、
 /// 出力が「pass」でも実際には何も検証していない、という状態にはならない
-/// （PR #427 レビュー指摘への対応。TASK-32 の boa 実装で [`IMPLEMENTED_ENGINES`]
-/// へ追加された種別は、呼び出し側の変更なしに `check_*` の対象になる）。
+/// （[`IMPLEMENTED_ENGINES`] へ追加された種別は、呼び出し側の変更なしに
+/// `check_*` の対象になる。TASK-32）。
 #[cfg(any(feature = "js-v8", feature = "js-boa"))]
 mod conformance_checks {
     use super::IMPLEMENTED_ENGINES;
@@ -284,9 +214,8 @@ mod conformance_checks {
     ///
     /// 期待値はビルド構成に応じて動的に決まる: 同梱されている
     /// （[`bundled_engines`] に含まれる）種別のうち、[`IMPLEMENTED_ENGINES`] に
-    /// 含まれるものは `checked` としてカウントされ、残りは
-    /// `not_yet_implemented` としてカウントされるはずである
-    /// （`IMPLEMENTED_ENGINES` を更新するだけで期待値が自動的に追従する。
+    /// 含まれるものは `checked`、残りは `not_yet_implemented` としてカウントされる
+    /// はずである（`IMPLEMENTED_ENGINES` を更新するだけで期待値が自動的に追従する。
     /// TASK-29/32 完了時にこのヘルパー自体は変更不要）。加えて、
     /// `bundled_engines()` と [`IMPLEMENTED_ENGINES`] の積（`expected_checked`）
     /// が非空であるにもかかわらず `checked == 0` のまま（＝実装済みかつ
@@ -295,10 +224,9 @@ mod conformance_checks {
     /// 明示的な回帰確認）。判定基準を [`IMPLEMENTED_ENGINES`] 単体の非空性
     /// にすると、同梱されていない種別しか実装されていないビルド構成
     /// （`expected_checked == 0` が正しい期待値）で本アサーションが常に
-    /// 失敗してしまうため、必ず両者の積集合（`expected_checked`）を基準に
-    /// する（PR #427 レビュー指摘（Bugbot）への対応）。`expected_checked`
-    /// が 0 の場合はこの追加要求を課さない（モジュール自体は cfg gate に
-    /// より `bundled_engines()` が空にならない構成でのみ実行される。
+    /// 失敗してしまうため、必ず両者の積集合を基準にする。
+    /// `expected_checked` が 0 の場合はこの追加要求を課さない（モジュール自体は
+    /// cfg gate により `bundled_engines()` が空にならない構成でのみ実行される。
     /// モジュールドキュメント参照）。
     fn assert_conformance_summary_matches_current_contract(summary: &ConformanceRunSummary) {
         let expected_checked = bundled_engines()
@@ -325,7 +253,7 @@ mod conformance_checks {
         }
     }
 
-    /// `JS-6`・`TASK-109`・Issue #776: `EvaluateOptions` の上限が、エンジンに
+    /// `JS-6`・`TASK-109`: `EvaluateOptions` の上限が、エンジンに
     /// 依らず同じ種別のエラーになること（エンジン非依存）。
     fn check_evaluate_options(kind: EngineKind, engine: &mut dyn JsEngine) {
         use std::time::{Duration, Instant};
@@ -580,7 +508,7 @@ mod conformance_checks {
     }
 
     /// JS-1: スクリプト評価が、同梱された各エンジンで同じ形状の結果を返すこと
-    /// （TASK-28.4・Issue #150）。`js-v8`/`js-boa` のいずれかが有効な構成
+    /// （TASK-28.4）。`js-v8`/`js-boa` のいずれかが有効な構成
     /// でのみ存在し、[`IMPLEMENTED_ENGINES`] に含まれる種別（V8、および macOS 以外では boa）に
     /// 対して `check_script_evaluation` を実際に呼び出す
     /// （モジュールドキュメント参照）。
@@ -592,7 +520,7 @@ mod conformance_checks {
     }
 
     /// JS-1: グローバル関数注入が、同梱された各エンジンで同じ形状で動作すること
-    /// （TASK-28.4・Issue #150）。`js-v8`/`js-boa` のいずれかが有効な構成
+    /// （TASK-28.4）。`js-v8`/`js-boa` のいずれかが有効な構成
     /// でのみ存在する（モジュールドキュメント参照）。
     pub(super) fn js_1_conformance_global_function_injection_for_each_bundled_engine()
     -> ConformanceRunSummary {
@@ -602,7 +530,7 @@ mod conformance_checks {
     }
 
     /// JS-1: DOM 風オブジェクトへのバインディングが、同梱された各エンジンで
-    /// 同じ形状で動作すること（TASK-28.4・Issue #150）。`js-v8`/`js-boa` の
+    /// 同じ形状で動作すること（TASK-28.4）。`js-v8`/`js-boa` の
     /// いずれかが有効な構成でのみ存在する（モジュールドキュメント参照）。
     pub(super) fn js_1_conformance_dom_like_binding_for_each_bundled_engine()
     -> ConformanceRunSummary {
@@ -612,7 +540,7 @@ mod conformance_checks {
     }
 
     /// JS-1: 両エンジン同梱構成（`js-v8` + `js-boa`）で、共通テストが V8・boa の
-    /// 双方に対して実際に実行されたことを具体値で固定する（TASK-32.3・Issue #167）。
+    /// 双方に対して実際に実行されたことを具体値で固定する（TASK-32.3）。
     ///
     /// 期待件数を [`IMPLEMENTED_ENGINES`] から導出せず `cfg(target_os)` 別の定数で
     /// 書くのは、片方の配線が外れ `IMPLEMENTED_ENGINES` も同時に外された場合に

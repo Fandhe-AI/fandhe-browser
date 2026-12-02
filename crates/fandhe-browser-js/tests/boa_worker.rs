@@ -1,21 +1,16 @@
-//! boa 子プロセス分離（`JS-1`・`TASK-32.2`・Issue #166）の結合テスト。
+//! boa 子プロセス分離（`JS-1`・`TASK-32.2`）の結合テスト。
 //!
-//! codex レビュー指摘（PR #656・AGENTS.md「リソース上限」P0）「boa の実行
-//! 時間・メモリ使用量に上限が無い」への回答として、boa を V8 と同じ子プロセス
-//! 分離基盤の上で動かしたことを、実際の子プロセスで確認する。
+//! AGENTS.md「リソース上限」が求める boa の実行時間・メモリ使用量の上限を、boa を V8 と同じ子プロセス分離基盤の上で動かしたことを
+//! 実際の子プロセスで確認する。
 //!
-//! - 実時間: 正規表現のバックトラッキング（既定 options）や `while (true) {}`
-//!   （`timeout = 200ms`。`JS-6`・`TASK-109`・Issue #776）が親の期限を超え、
-//!   `JsEngineError::Timeout` で呼び出しが戻ること
-//!   （子は kill され、次の評価は新しい子で動くこと）
+//! - 実時間: 正規表現のバックトラッキング（既定 options）や `while (true) {}`（`timeout = 200ms`。`JS-6`・`TASK-109`）が
+//!   親の期限を超え、`JsEngineError::Timeout` で呼び出しが戻ること（子は kill され、次の評価は新しい子で動くこと）
 //! - 結果サイズ上限（`max_result_bytes`）が子プロセス境界を越えて効くこと
-//! - メモリ: 巨大確保が子の中で閉じ、ホストは
-//!   `JsEngineError::ResourceLimitExceeded` を受け取って生き続けること
+//! - メモリ: 巨大確保が子の中で閉じ、ホストは `JsEngineError::ResourceLimitExceeded` を受け取って生き続けること
 //! - 逆方向 RPC（ホスト関数の注入）が子を越えて往復すること
 //!
-//! `harness = false`（`Cargo.toml` 参照）。このバイナリ自身が子プロセス役を
-//! 兼ねるため、`main` の先頭で `run_js_worker_if_requested` を呼ぶ
-//! （`tests/conformance.rs` と同じ作法）。実行コマンド:
+//! `harness = false`（`Cargo.toml` 参照）。このバイナリ自身が子プロセス役を兼ねるため、`main` の先頭で
+//! `run_js_worker_if_requested` を呼ぶ（`tests/conformance.rs` と同じ作法）。実行コマンド:
 //! `cargo test -p fandhe-browser-js --features js-boa --test boa_worker`。
 
 use std::process::ExitCode;
@@ -143,7 +138,7 @@ fn js_1_boa_oversized_buffer_is_rejected_without_killing_the_child() {
     );
 }
 
-/// `JS-6`・`TASK-109`・Issue #776: `timeout = 200ms` の `while (true) {}` が
+/// `JS-6`・`TASK-109`: `timeout = 200ms` の `while (true) {}` が
 /// 2 秒未満で `Timeout` になる（boa は親が子を kill して強制するため Context は
 /// 破棄され、メッセージに "context was discarded" を含む）。次の評価は新しい
 /// 子で成功する。
@@ -257,8 +252,8 @@ fn js_1_boa_native_calls_cross_the_process_boundary() {
 }
 
 /// boa の `ArrayBuffer` 上限の単位（バイト）の固定: 64 MiB は確保でき、
-/// 128 MiB 超は `RangeError` になること（PR #656 レビュー指摘への回答。
-/// `HostHooks::max_buffer_size` はバイト単位）。
+/// 128 MiB 超は `RangeError` になること（`HostHooks::max_buffer_size` は
+/// バイト単位）。
 #[cfg(not(target_os = "macos"))]
 fn js_1_boa_buffer_limit_unit_is_bytes() {
     let mut engine = boa_engine();
@@ -336,7 +331,7 @@ fn compile_cyclic_graph(engine: &mut dyn JsEngine) -> ModuleId {
     root.id()
 }
 
-/// JS-4・Issue #1114: 静的 import のグラフ（循環を含む）が子プロセス境界を越えて
+/// JS-4: 静的 import のグラフ（循環を含む）が子プロセス境界を越えて
 /// 評価され、副作用が classic 評価から具体値で読める。
 #[cfg(not(target_os = "macos"))]
 fn js_4_boa_static_module_graph_crosses_the_process_boundary() {
@@ -354,7 +349,7 @@ fn js_4_boa_static_module_graph_crosses_the_process_boundary() {
     );
 }
 
-/// JS-4・Issue #1114: トップレベルの `this` は `undefined`、strict mode で動き、
+/// JS-4: トップレベルの `this` は `undefined`、strict mode で動き、
 /// 評価中の throw は `Rejected` として往復する。
 #[cfg(not(target_os = "macos"))]
 fn js_4_boa_module_this_is_undefined_and_strict() {
@@ -390,7 +385,7 @@ fn js_4_boa_module_this_is_undefined_and_strict() {
     }
 }
 
-/// JS-4・REPAIR-3・Issue #1114: 動的 `import()`・TLA は compile が
+/// JS-4・REPAIR-3: 動的 `import()`・TLA は compile が
 /// `NotYetImplemented`、動的 import 用の 2 操作も未対応のままで、子は生き続ける。
 #[cfg(not(target_os = "macos"))]
 fn js_4_boa_dynamic_import_and_tla_return_not_yet_implemented() {
@@ -432,7 +427,7 @@ fn js_4_boa_dynamic_import_and_tla_return_not_yet_implemented() {
     );
 }
 
-/// JS-4・Issue #1114: 未 link の specifier や存在しない `ModuleId` は
+/// JS-4: 未 link の specifier や存在しない `ModuleId` は
 /// `ModuleResolutionFailed` で、子は生き続ける。
 #[cfg(not(target_os = "macos"))]
 fn js_4_boa_unlinked_specifier_and_unknown_module_id_are_errors() {

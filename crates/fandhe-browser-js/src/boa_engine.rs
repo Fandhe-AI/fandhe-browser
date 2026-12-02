@@ -1,61 +1,22 @@
-//! boa（`boa_engine`）による [`JsEngine`] 実装（MS-3・TASK-32（32.2）・
-//! ビヘイビア `JS-1`・Issue #166）。
+//! boa（`boa_engine`）による [`JsEngine`] 実装（MS-3・TASK-32（32.2）・ビヘイビア `JS-1`）。
 //!
-//! 呼び出し元: [`crate::boa_worker::BoaChildEngine`] が **子プロセスの中で**
-//! [`BoaEngine::new`] を呼ぶ。ホスト側へは [`crate::engine_trait::create_engine`]
-//! が子プロセス版エンジン（`process_engine`）を返し、本型は直接ホストへ渡らない
-//! （`mod` は非公開。boa の具象型 `Context`・`JsValue` 等も本モジュールの外へ
-//! 出さない。coding-rust.md「V8 / boa の具象型を上位 crate へ漏らさない」）。
-//!
-//! 本型自体は呼び出しスレッド上で同期実行する素の boa ラッパーで、boa に
-//! 中断 API・ヒープ上限 API が無いため、実時間・メモリの上限は **ホストと
-//! 別プロセスで動かすこと** で強制する（AGENTS.md「リソース上限」P0。
-//! 詳細は `boa_worker` のモジュール doc）。`Context` は `!Send` であり、
-//! [`JsEngine`] 自体も `Send` を要求しない。
+//! 呼び出し元: [`crate::boa_worker::BoaChildEngine`] が **子プロセスの中で** [`BoaEngine::new`] を呼ぶ。`mod` は非公開で、
+//! boa の具象型（`Context`・`JsValue` 等）は外へ出さない（coding-rust.md）。呼び出しスレッド上で同期実行する素のラッパーで、
+//! `Context` は `!Send`。boa に中断・ヒープ上限 API が無いため、実時間・メモリは **ホストと別プロセスで動かすこと** で強制する
+//! （AGENTS.md「リソース上限」P0。`boa_worker` 参照）。
 //!
 //! # `unsafe` を使わない設計
-//!
-//! [`NativeFn`] は `Copy` でも boa の `Trace` でもないため、boa のクロージャへ
-//! 直接捕獲できない（捕獲には `unsafe` な API が必要）。そこで [`NativeFn`] は
-//! GC の外にある登録簿（[`NativeRegistry`]。`Context::insert_data` で保持）へ
-//! 置き、boa 側の関数は `Copy` な ID だけを捕獲する
-//! （`NativeFunction::from_copy_closure`。safe API）。
+//! [`NativeFn`] は `Copy` でも boa の `Trace` でもなく、クロージャへ直接捕獲できない。GC の外の登録簿（[`NativeRegistry`]。
+//! `Context::insert_data` で保持）へ置き、boa 側は `Copy` な ID だけを捕獲する（safe API）。
 //!
 //! # 既知の制限（実装済みを装わない。REPAIR-3）
-//!
-//! boa 0.22 は V8 と同等のリソース制御を持たない。本型の中での打ち切りは
-//! 再帰深度・スタックサイズだけで、実時間・ヒープの上限は持たない。実時間と
-//! メモリは本型を子プロセスの中で動かし、親が強制する（`boa_worker`・
-//! `process_engine`・`resource_limits`）。
-//!
-//! - **ループ反復上限は設けない**（`TASK-109`・Issue #776）: 反復上限を
-//!   `EvaluateOptions::timeout` と競合させると `while (true) {}` が
-//!   `Timeout` ではなく `ResourceLimitExceeded` になり、V8 と種別が揃わない。
-//!   実時間は親が子を期限で `kill` して強制する（Context は破棄され、親が
-//!   返す `Timeout` のメッセージに "context was discarded" を含む）
-//! - 再帰・スタックの上限は [`JsEngineError::ResourceLimitExceeded`] として
-//!   区別して返す。コンテキストは残るため、メッセージに
-//!   "context was discarded" は含めない
-//! - タイムアウト 0 は評価せずに `Timeout`、評価完了後に経過時間が
-//!   `options.timeout()` 以上だった場合は結果を捨てて `Timeout`（fail-closed。
-//!   いずれも Context は残る）
-//! - 結果文字列の UTF-8 バイト数上限（`options.max_result_bytes()`）は本型で
-//!   検査する（`JS-6`）
-//! - [`NativeFn`] は本型を動かすプロセスの中で同期実行する。子プロセスでは
-//!   親へ転送するプロキシ関数（`boa_worker`）で、期限は親が掛ける
-//!
-//! # ES module（`JS-4`・`JS-6`・`REPAIR-3`・Issue #1114）
-//!
-//! `compile_module`・`link_module`・`evaluate_module` は静的 import のグラフ
-//! （循環を含む）を評価する。部品・既知の制限は [`module`] のドキュメント参照。
-//! 要点: 動的 `import()`・TLA を含むモジュールは compile が `NotYetImplemented`、
-//! link 時の SyntaxError（存在しない export の import 等）は JS が走っていないため
-//! `EvaluationFailed`（`Rejected` にしない）、評価中に投げた例外は `Rejected`。
-//! モジュール本体が再帰・スタックの上限に当たった場合は `Rejected` に畳まれず
-//! `ResourceLimitExceeded` で返る（実測。classic と同じ。Context は残る）。
-//! トップレベルの `for await` は boa 自身の TLA 判定が見落とすため、compile 時に
-//! 自前の走査で拒否する。`Pending` は TLA を compile 時に拒否しているため通常は
-//! 返らず、`Fulfilled` へ読み替えない。モジュール表は `Context` と同じ寿命（子の再起動で失われる）。
+//! - 本型の打ち切りは再帰・スタックの上限だけで [`JsEngineError::ResourceLimitExceeded`]（"context was discarded" は含めない）
+//! - **ループ反復上限は設けない**（`TASK-109`）: `EvaluateOptions::timeout` と競合し `while (true) {}` が V8 と違い `Timeout` にならない。
+//!   実時間は親が期限で `kill` する（親が返す `Timeout` のメッセージに "context was discarded" を含む）
+//! - タイムアウト 0 は評価せず `Timeout`、評価後の経過が `options.timeout()` 以上なら結果を捨てて `Timeout`（fail-closed）。
+//!   結果文字列の UTF-8 バイト数上限（`options.max_result_bytes()`）は本型で検査する（`JS-6`）
+//! - ES module（`JS-4`・`JS-6`）は静的 import のグラフだけ評価する（部品・詳細は [`module`]）。動的 `import()`・TLA は compile が
+//!   `NotYetImplemented`、link 時の SyntaxError は `EvaluationFailed`、評価中の例外は `Rejected`、`Pending` は返さない
 
 mod module;
 
@@ -156,10 +117,10 @@ pub(crate) struct BoaEngine {
     /// モジュールドキュメント参照）。`RuntimeLimitError::LoopIteration` の
     /// 変換経路をテストするためだけに `Some` を指定できる。
     loop_iteration_limit: Option<u64>,
-    /// ES module のローダー（`Context` と共有。ファイル・ネットワークに触れない。
-    /// Issue #1114）。`Context` 生成前から保持し、生成時に必ず設定する。
+    /// ES module のローダー（`Context` と共有。ファイル・ネットワークに触れない）。
+    /// `Context` 生成前から保持し、生成時に必ず設定する。
     module_loader: Rc<BoaModuleLoader>,
-    /// モジュールのグラフロード用 job だけを捕まえる job 実行器（Issue #1114）。
+    /// モジュールのグラフロード用 job だけを捕まえる job 実行器。
     job_executor: Rc<ModuleAwareJobExecutor>,
     /// 次に払い出す [`ModuleId`] の生値（1 から。`0` は払い出さない）。
     next_module_id: u32,
@@ -195,7 +156,7 @@ impl BoaEngine {
             // `Context::default()` は内部で `expect` するため使わない。
             // 既定のモジュールローダー（`SimpleModuleLoader::new(".")`。cwd 起点の
             // ファイル読み込み）に落ちないよう、ローダーと job 実行器は必ず設定する
-            // （Issue #1114。`JS-8` の取得は core の `Fetcher` に限る）。
+            // （`JS-8` の取得は core の `Fetcher` に限る）。
             let mut context = Context::builder()
                 .host_hooks(Rc::new(BoundedBufferHooks))
                 .module_loader(Rc::clone(&self.module_loader))
@@ -266,7 +227,7 @@ impl JsEngine for BoaEngine {
             )));
         }
         match outcome {
-            // 完了値は変換せず捨てる（`JS-4`・Issue #1134）。
+            // 完了値は変換せず捨てる（`JS-4`）。
             Ok(_) if options.discard_completion_value() => Ok(JsValue::Undefined),
             Ok(value) => from_boa_value_with_limit(&value, Some(options.max_result_bytes()))
                 .map_err(JsEngineError::EvaluationFailed),
@@ -349,7 +310,7 @@ impl JsEngine for BoaEngine {
         Ok(())
     }
 
-    /// 静的 import のモジュールを compile する（`JS-4`・Issue #1114）。
+    /// 静的 import のモジュールを compile する（`JS-4`）。
     ///
     /// 動的 `import()`・TLA を含むモジュールは `NotYetImplemented`（登録せず id も
     /// 払い出さない）。ソースは検出用と本体用に 2 回パースする（入力は 1 MiB 以下）。
@@ -864,7 +825,7 @@ mod tests {
         assert_eq!(eval(&mut e, "1 + 1").unwrap(), JsValue::Number(2.0));
     }
 
-    /// JS-6: 既定 options でも固定の UTF-16 上限（1M 単位）の境界は従来どおり。
+    /// JS-6: 既定 options でも固定の UTF-16 上限（1M 単位）の境界が維持されること。
     #[test]
     fn js_6_boa_result_size_limit_boundary_with_default_options() {
         let mut e = BoaEngine::new();
@@ -878,7 +839,7 @@ mod tests {
         ));
     }
 
-    /// JS-4・Issue #1134: 完了値を捨てると変換できない値でも成功し、構文エラーは残る。
+    /// JS-4: 完了値を捨てると変換できない値でも成功し、構文エラーは残る。
     #[test]
     fn js_4_boa_discard_completion_value() {
         let mut e = BoaEngine::new();
@@ -1127,7 +1088,7 @@ mod tests {
         drop(e);
     }
 
-    // ---- ES module（`JS-4`・`JS-6`・`REPAIR-3`・Issue #1114）----
+    // ---- ES module（`JS-4`・`JS-6`・`REPAIR-3`）----
 
     fn compile(e: &mut BoaEngine, source: &str) -> ModuleId {
         e.compile_module("https://example.test/m.js", source)

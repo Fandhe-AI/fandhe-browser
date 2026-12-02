@@ -1,62 +1,25 @@
-//! JS 評価用子プロセスの **アイドル時** と **評価中** のメモリ量
-//! （RSS/PSS）を実測するベンチ（`TASK-29`・Issue #557・ビヘイビア
-//! `CORE-3`・`PERF-6`・`PERF-7`。親 issue #519。sibling: #555 の
-//! `worker_spawn_latency`）。
-//!
-//! PR #503（#154）で JS 評価を子プロセス（`V8ProcessEngine`）へ分離
-//! した。本ベンチは、その子プロセスが実際にどれだけメモリを使うかを
-//! 実測して記録するためのものであり、目標値との比較・達成可否の判定
-//! は行わない（REPAIR-3「計測結果に達成・未達の判定を入れない」）。
-//! 判定はユーザーが行う。
+//! JS 評価用子プロセスの **アイドル時** と **評価中** のメモリ量（RSS/PSS）を実測するベンチ（`TASK-29`・ビヘイビア `CORE-3`・`PERF-6`・
+//! `PERF-7`。sibling: `worker_spawn_latency`）。子プロセス（`V8ProcessEngine`）が実際に使うメモリを記録するだけで、目標値との比較・
+//! 達成可否の判定は行わない（REPAIR-3「計測結果に達成・未達の判定を入れない」。判定はユーザー）。
 //!
 //! # 計測フェーズの定義
-//!
-//! 1 試行につき、新しい子プロセスを 1 つ起動して次の 3 フェーズを
-//! 順に計測する。
-//!
-//! - **`idleAfterSpawn`**（起動直後のアイドル）: `spawn_worker_for_test`
-//!   完了・定着待ち（[`linux_impl::SETTLE`]）後、子と親の
-//!   `/proc/<pid>/smaps_rollup` を 1 回ずつ読む
-//! - **`evalPeak`**（評価中のピーク）: ワークロード
-//!   （`cpuLoop`・`alloc`）ごとに、別スレッドで
-//!   [`linux_impl::SAMPLE_INTERVAL`] 間隔で子・親の smaps_rollup を
-//!   サンプリングしながら `evaluate_script` を 1 回呼び、子の Rss が
-//!   最大だった時点の値を記録する
-//! - **`idleAfterEval`**（評価後のアイドル）: 定着待ち後、
-//!   `idleAfterSpawn` と同じ方法で読む
-//!
+//! 1 試行につき、新しい子プロセスを 1 つ起動して次の 3 フェーズを順に計測する。
+//! - **`idleAfterSpawn`**（起動直後のアイドル）: `spawn_worker_for_test` 完了・定着待ち（[`linux_impl::SETTLE`]）後、
+//!   子と親の `/proc/<pid>/smaps_rollup` を 1 回ずつ読む
+//! - **`evalPeak`**（評価中のピーク）: ワークロード（`cpuLoop`・`alloc`）ごとに、別スレッドで [`linux_impl::SAMPLE_INTERVAL`]
+//!   間隔で子・親の smaps_rollup をサンプリングしながら `evaluate_script` を 1 回呼び、子の Rss が最大だった時点の値を記録する
+//! - **`idleAfterEval`**（評価後のアイドル）: 定着待ち後、`idleAfterSpawn` と同じ方法で読む
 //! # PSS についての注意
-//!
-//! 親と子は同じバイナリの共有ページ（テキストセグメント等）を持つため、
-//! 単純に Rss を足すと二重に数えてしまう。PSS
-//! （proportional set size）はページをそのページを共有する全プロセス数
-//! で割って按分するため、二重計上を避けられるが、按分の相手はこの 2
-//! プロセスに限らずシステム全体の共有者（libc 等）を含む。したがって
-//! `rssMinusPss`（`sumRss - sumPss`）は「親子間の二重計上分」の
-//! **近似値**であり、厳密な等号ではない。
-//!
-//! # 実行方法
-//!
+//! 親と子は同じバイナリの共有ページを持つため、Rss を単純に足すと二重に数える。PSS は共有する全プロセス数で按分して二重計上を避けられるが、
+//! 按分の相手はこの 2 プロセスに限らずシステム全体の共有者（libc 等）を含む。したがって `rssMinusPss`（`sumRss - sumPss`）は
+//! 「親子間の二重計上分」の**近似値**であり、厳密な等号ではない。
+//! # 実行方法と制約
+//! 試行回数は環境変数 `JS_WORKER_MEMORY_TRIALS`（既定 5・範囲 1〜50）。計測は Linux 限定（`/proc/<pid>/smaps_rollup`。[`linux_impl`]）で、
+//! 他 OS では偽の JSON を出さず非 0 で終了する（REPAIR-3。macOS/Windows には PSS に相当する指標が無い）。
 //! ```text
 //! cargo bench -p fandhe-browser-js --features test-support --bench worker_memory_footprint
 //! ```
-//!
-//! 試行回数は環境変数 `JS_WORKER_MEMORY_TRIALS`（既定 5・範囲 1〜50）で
-//! 指定できる。
-//!
-//! `harness = false`（`Cargo.toml` 参照）: `worker_spawn_latency` と同じ
-//! 作法で、このバイナリ自身が `run_js_worker_if_requested` 経由で子
-//! プロセス役を兼ねる。子プロセス役のときの stdout はプロトコル
-//! フレーム専用のため、libtest/`cargo bench` の既定ハーネスが書く文字列
-//! を混入させられない。
-//!
-//! # Linux 限定
-//!
-//! `/proc/<pid>/smaps_rollup` は Linux 固有のため、本ベンチは
-//! `#[cfg(target_os = "linux")]` の [`linux_impl`] モジュールでのみ計測を
-//! 行う。他 OS では偽の JSON を出さず、非 0 で終了する（実装済みを装わ
-//! ない。REPAIR-3）。macOS/Windows には PSS に相当する指標が無いため、
-//! 将来計測する場合は別 issue で扱う（out-of-scope-tracking.md）。
+//! `harness = false`: `worker_spawn_latency` と同じ作法で、子プロセス役のときの stdout はプロトコルフレーム専用のため libtest の出力を混入させられない。
 
 // `smaps_rollup` パーサ・要約統計（`worker_spawn_latency/stats.rs` と同じ
 // 構成）。ファイルルート（このファイル自身が bench バイナリの crate

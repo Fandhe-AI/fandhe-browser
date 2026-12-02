@@ -1,26 +1,15 @@
-//! JS プロセス分離（`JS-1`・`TASK-29`・Issue #503「JS プロセス分離」設計書
-//! §7 W6）の結合テスト。実際に子プロセスを起動し、`V8ProcessEngine`（親）
-//! と `super::worker`（子。同じテストバイナリの自己再実行）の間で
-//! ハンドシェイク・評価・タイムアウト・OOM・プロトコル違反までを通す。
+//! JS プロセス分離（`JS-1`・`TASK-29`「JS プロセス分離」設計書 §7 W6）の結合テスト。実際に子プロセスを起動し、`V8ProcessEngine`（親）と
+//! `super::worker`（子。同じテストバイナリの自己再実行）の間でハンドシェイク・評価・タイムアウト・OOM・プロトコル違反までを通す。
 //!
-//! `harness = false`（`Cargo.toml` 参照）で独自の `main` を持つ。本 `main`
-//! の**先頭**（他の何よりも前）で
-//! [`fandhe_browser_js::run_js_worker_if_requested`] を呼ぶ。これにより、
-//! このテストバイナリ自身が「子プロセス」役を兼ねる（設計書 §3.1
-//! 「テストでは `current_exe()` が libtest のハーネスを指し、ハーネスは
-//! フックを呼ばない」問題への対処。`crates/fandhe-browser-core` の
-//! `competitor_lightpanda_measure` 結合テストと同じ発想: 対象プロセスを
-//! 模したローカルプロセスを、自分自身の再実行で作る）。
+//! `harness = false`（`Cargo.toml` 参照）で独自の `main` を持ち、その**先頭**（他の何よりも前）で
+//! [`fandhe_browser_js::run_js_worker_if_requested`] を呼ぶ。これにより、このテストバイナリ自身が「子プロセス」役を兼ねる
+//! （設計書 §3.1「テストでは `current_exe()` が libtest のハーネスを指し、ハーネスはフックを呼ばない」問題への対処。
+//! `crates/fandhe-browser-core` の `competitor_lightpanda_measure` 結合テストと同じ発想: 対象プロセスを模したローカルプロセスを、
+//! 自分自身の再実行で作る）。子プロセス役のときの stdout は [`fandhe_browser_js`] のプロトコルフレーム専用で、libtest が書く
+//! "running N tests" 等の文字列が混入すると親側のフレーム読み取りが壊れるため `harness = false` にしている。
 //!
-//! 子プロセス役のときの stdout は [`fandhe_browser_js`] のプロトコル
-//! フレーム専用であり、通常の libtest ハーネスが書く "running N tests"
-//! 等の文字列が混入すると親側のフレーム読み取りが壊れるため、
-//! `harness = false` にしている。
-//!
-//! `process_engine::V8ProcessEngine` のテスト専用入口（`new_for_test` 等）
-//! は feature `test-support` を有効にしたときだけ存在する（Issue #528・
-//! TASK-29・`JS-1`）。実行コマンド:
-//! `cargo test -p fandhe-browser-js --features test-support`。
+//! `process_engine::V8ProcessEngine` のテスト専用入口（`new_for_test` 等）は feature `test-support` を有効にしたときだけ存在する
+//! （TASK-29・`JS-1`）。実行コマンド: `cargo test -p fandhe-browser-js --features test-support`。
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -36,43 +25,30 @@ use fandhe_browser_js::{
 /// `super::v8_engine::SCRIPT_EXECUTION_TIMEOUT`（子の watchdog。`pub(crate)`
 /// で本クレート外からは参照できない）の値を、本結合テストの目的
 /// （watchdog が `NativeCall` の待ち時間も含めて計測することの確認）の
-/// ために手作業で複製した値（`TASK-29`・Issue #526）。変更時は両方を
+/// ために手作業で複製した値（`TASK-29`）。変更時は両方を
 /// 更新すること。
 const CHILD_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 親の評価期限（既定 options での `timeout` + `process_engine::EVALUATE_GRACE`。
 /// `pub(crate)` で本クレート外からは参照できない）の値を手作業で複製した値
-/// （`TASK-29`・Issue #526）。`CHILD_WATCHDOG_TIMEOUT` + 1 秒。変更時は両方を更新
+/// （`TASK-29`）。`CHILD_WATCHDOG_TIMEOUT` + 1 秒。変更時は両方を更新
 /// すること。
 const PARENT_EVALUATE_DEADLINE: Duration = Duration::from_secs(3);
 
-/// テスト用に小さいヒープ上限を渡す（Issue #503 設計書 §7 W6「テスト用に
+/// テスト用に小さいヒープ上限を渡す（設計書 §7 W6「テスト用に
 /// 小さいヒープ上限を渡す経路（テスト専用。本番では無効）」）。本番の
 /// 128 MiB では OOM の再現に長い時間がかかるため、高速化のため縮小する。
 const TEST_HEAP_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 /// テスト用に小さくした親側 RSS 監視のしきい値（バイト。48 MiB）。
 ///
-/// codex レビュー指摘 #503 P0「macOS の JS ワーカーに強制的なメモリ上限
-/// がない」対応で、V8 の `ArrayBuffer` backing store 確保に独自の上限
-/// （`resource_limits::MAX_ARRAY_BUFFER_ALLOCATION_BYTES`。128 MiB）を
-/// 設けたことに伴い、この定数を導入する前に「`ArrayBuffer` を際限なく
-/// 確保して本番の RSS 監視しきい値（320 MiB）に実際に到達させる」ことで
-/// 親側の RSS 監視を検証していた既存のテストが、その手段を失った
-/// （`ArrayBuffer` の確保が 128 MiB で `RangeError` になり、320 MiB には
-/// 決して到達しなくなったため）。
-///
-/// RSS 監視という仕組みそのものの検証を保つため、`ArrayBuffer` の上限を
-/// テストのために引き上げるのではなく（引き上げは、検証したい安全機構
-/// 自体を回避する経路になり得るため避ける。`WorkerSpawnConfigForTest`
-/// の他のテスト専用フィールドと同じ「下げることしかできない」原則を
-/// 保つ）、RSS 監視のしきい値を本番の値より小さくする
-/// （`WorkerSpawnConfigForTest::rss_threshold_bytes_override`）ことで、
-/// `ArrayBuffer` の上限（128 MiB）に到達するよりずっと手前で RSS 監視が
-/// 先に発動するようにする。本モジュールのドキュメントコメントが説明する
-/// 起動直後の RSS 実測値（10〜25 MiB 程度）に対して十分な余裕を持たせ
-/// （通常の評価がこのしきい値に誤って触れないように）、かつ数回の
-/// 10 MiB チャンク確保で確実に超えられる値として 48 MiB を選んだ。
+/// V8 の `ArrayBuffer` backing store 確保には独自の上限（`resource_limits::MAX_ARRAY_BUFFER_ALLOCATION_BYTES`。128 MiB）があり、
+/// `ArrayBuffer` を際限なく確保して本番の RSS 監視しきい値（320 MiB）に到達させる手段は使えない（確保が 128 MiB で `RangeError` になるため）。
+/// そこで、`ArrayBuffer` の上限をテストのために引き上げるのではなく（検証したい安全機構自体を回避する経路になり得る。
+/// `WorkerSpawnConfigForTest` の他のテスト専用フィールドと同じ「下げることしかできない」原則を保つ）、RSS 監視のしきい値を本番より
+/// 小さくする（`WorkerSpawnConfigForTest::rss_threshold_bytes_override`）ことで、上限に到達するよりずっと手前で RSS 監視が先に発動するようにする。
+/// 起動直後の RSS 実測値（10〜25 MiB 程度）に対して通常の評価が誤って触れない余裕を持たせ、かつ数回の 10 MiB チャンク確保で確実に
+/// 超えられる値として 48 MiB を選んだ。
 const TEST_RSS_THRESHOLD_BYTES: u64 = 48 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -250,7 +226,7 @@ fn measure_evaluate_roundtrips(engine: &mut V8ProcessEngine) -> Vec<Duration> {
     samples
 }
 
-/// `JS-6`・`PERF-7`・TASK-113・Issue #905: macOS の V8 ページ JS 実行の往復遅延が
+/// `JS-6`・`PERF-7`・TASK-113: macOS の V8 ページ JS 実行の往復遅延が
 /// 「評価ごとの `ps` 同期起動」に起因するかを切り分ける診断。
 ///
 /// (a) 本番のメモリプローブ、(b) 常に `Some(0)` を返す差し替えプローブ、
@@ -304,7 +280,7 @@ fn perf_7_js_6_roundtrip_attribution_diagnostic() {
     );
 }
 
-/// JS-1・Issue #503 W6 観点 1「通常の評価」: 単純な算術式が期待どおりの
+/// JS-1 W6 観点 1「通常の評価」: 単純な算術式が期待どおりの
 /// [`JsValue::Number`] を返すこと。
 fn js_1_normal_evaluation_returns_expected_value() {
     let mut engine = V8ProcessEngine::new();
@@ -314,26 +290,18 @@ fn js_1_normal_evaluation_returns_expected_value() {
     assert_eq!(result, JsValue::Number(7.0));
 }
 
-/// `JS-1`・`TASK-29`・Issue #520 レビュー指摘対応: 通常の起動経路
-/// （このテスト固有の環境変数上書きは一切使わない）で子プロセスが実際に
-/// [`fandhe_browser_js::process_engine::V8ProcessEngine`] 経由で起動され、
-/// V8 の Platform を `V8PlatformKind::Protected` で初期化したことを検証
-/// する回帰テスト。
+/// `JS-1`・`TASK-29`: 通常の起動経路（このテスト固有の環境変数上書きは一切使わない）で子プロセスが実際に
+/// [`fandhe_browser_js::process_engine::V8ProcessEngine`] 経由で起動され、V8 の Platform を `V8PlatformKind::Protected` で
+/// 初期化したことを検証する回帰テスト。
 ///
-/// `super::worker::worker_main` は実際に選ばれた Platform 種別を
-/// stderr へ `"v8 platform initialized as {:?}"` として常に出力する
-/// （`worker.rs` 参照）。本テストは評価を 1 回成功させたあと
-/// `stderr_tail_for_test` で子の stderr を回収し、この行に `Protected`
+/// `super::worker::worker_main` は実際に選ばれた Platform 種別を stderr へ `"v8 platform initialized as {:?}"` として常に出力する
+/// （`worker.rs` 参照）。本テストは評価を 1 回成功させたあと `stderr_tail_for_test` で子の stderr を回収し、この行に `Protected`
 /// が含まれる（`Unprotected` ではない）ことをアサートする。
 ///
-/// 将来、`worker_main` 内でプロトコルバージョン検証より前・
-/// `enforce_child_memory_limit()` より前に誤って `ensure_v8_initialized`
-/// （Unprotected 版）を呼ぶコードが混入した場合、`V8_PLATFORM` の
-/// `OnceLock` が先に `Unprotected` で確定してしまい、本来の
-/// `ensure_v8_initialized_with(Protected)` 呼び出しは要求どおりの結果を
-/// 得られず `actual_platform` が `Unprotected` のままになる
-/// （`v8_engine.rs` の `ensure_v8_initialized_with` ドキュメントコメント
-/// 参照）。このとき stderr の診断行は `"initialized as Unprotected"` に
+/// 将来、`worker_main` 内でプロトコルバージョン検証より前・`enforce_child_memory_limit()` より前に誤って `ensure_v8_initialized`
+/// （Unprotected 版）を呼ぶコードが混入すると、`V8_PLATFORM` の `OnceLock` が先に `Unprotected` で確定し、本来の
+/// `ensure_v8_initialized_with(Protected)` は要求どおりの結果を得られず `actual_platform` が `Unprotected` のままになる
+/// （`v8_engine.rs` の `ensure_v8_initialized_with` ドキュメントコメント参照）。このとき診断行は `"initialized as Unprotected"` に
 /// なり、本テストはこの回帰を検出して失敗する。
 fn js_1_worker_process_initializes_v8_platform_as_protected() {
     let mut engine = V8ProcessEngine::new();
@@ -355,7 +323,7 @@ fn js_1_worker_process_initializes_v8_platform_as_protected() {
     );
 }
 
-/// JS-1・Issue #503 W6 観点 2「評価をまたいだ状態の保持」: `var` で定義
+/// JS-1 W6 観点 2「評価をまたいだ状態の保持」: `var` で定義
 /// した変数が、子プロセスへの分離後も評価呼び出しをまたいで参照できる
 /// こと（永続 Context が子の寿命で保たれることの確認。設計書 §3.2）。
 fn js_1_state_persists_across_evaluations() {
@@ -369,7 +337,7 @@ fn js_1_state_persists_across_evaluations() {
     assert_eq!(result, JsValue::Number(15.0));
 }
 
-/// JS-1・Issue #503 W6 観点 3「無限ループがタイムアウトしても Context が
+/// JS-1 W6 観点 3「無限ループがタイムアウトしても Context が
 /// 残ること」: 子の監視スレッド（watchdog）による打ち切りでは、子
 /// プロセス自体は生き続け、それ以前に定義したグローバル変数も残る
 /// （設計書 §3.3 の対応表 1 行目。メッセージに "context was discarded"
@@ -398,14 +366,14 @@ fn js_1_infinite_loop_times_out_but_context_survives() {
     assert_eq!(result, JsValue::Number(123.0));
 }
 
-/// JS-1・Issue #503 W6 観点 4「OOM で ResourceLimitExceeded になり、次の
+/// JS-1 W6 観点 4「OOM で ResourceLimitExceeded になり、次の
 /// 評価が成功すること」: ヒープ上限に達しても [`JsEngineError::ResourceLimitExceeded`]
 /// で返り、その後の評価が成功すること。
 ///
-/// Issue #1193 以降、評価中のヒープ上限到達は near-heap-limit コールバックが実行を
+/// 評価中のヒープ上限到達は near-heap-limit コールバックが実行を
 /// 打ち切って回収するため、通常は子が生き残り Context も残る（メッセージは
 /// "heap limit"・"context was discarded" を含まない・`before_oom` が見え続ける）。
-/// 引き上げの天井を超える確保で子が致命的 OOM になった場合は従来どおり Context を
+/// 引き上げの天井を超える確保で子が致命的 OOM になった場合は Context を
 /// 破棄する（メッセージに "context was discarded"・`before_oom` は消える）。どちらの
 /// 分岐でも次の評価が成功することを必須とし、各分岐を具体的に確かめる。
 fn js_1_oom_returns_resource_limit_exceeded_and_next_eval_succeeds() {
@@ -467,7 +435,7 @@ fn js_1_oom_returns_resource_limit_exceeded_and_next_eval_succeeds() {
     }
 }
 
-/// JS-1・Issue #503 W6 観点 5「ハンドシェイクの失敗」: 子が親の期待する
+/// JS-1 W6 観点 5「ハンドシェイクの失敗」: 子が親の期待する
 /// プロトコルバージョンをサポートしない場合、子は `Hello` を送らずに
 /// 終了し、親はこれを [`JsEngineError::EngineUnavailable`] として報告
 /// すること（設計書 §3.1「ハンドシェイク」）。
@@ -490,7 +458,7 @@ fn js_1_handshake_failure_is_engine_unavailable() {
     }
 }
 
-/// JS-4・REPAIR-3・Issue #1110「プロトコル v6」: 親が新しい世代（v5）の子と
+/// JS-4・REPAIR-3「プロトコル v6」: 親が新しい世代（v5）の子と
 /// ハンドシェイクすると、世代の不一致として `EngineUnavailable` で失敗すること。
 fn js_4_handshake_with_protocol_generation_5_fails() {
     let mut engine = V8ProcessEngine::new_for_test(WorkerSpawnConfigForTest {
@@ -509,7 +477,7 @@ fn js_4_handshake_with_protocol_generation_5_fails() {
     }
 }
 
-/// JS-4・REPAIR-3・Issue #1110・#1111: モジュール API の新フレームは現行の子に届いて検証され、
+/// JS-4・REPAIR-3: モジュール API の新フレームは現行の子に届いて検証され、
 /// 静的 import の 3 操作は成功し、動的 import は保留なしの take が空、未知 id の finish が
 /// `ModuleResolutionFailed` になること。子は生き続け
 /// （pid が変わらない）、classic 評価は引き続き動く。また compile の事前検査
@@ -548,7 +516,7 @@ fn js_4_module_frames_dispatch_to_v8_worker_and_dynamic_import_edge_cases_are_sp
         "the child must be running after an evaluation"
     );
 
-    // 静的 import の 3 操作と動的 import の 2 操作は V8 で実装済み（Issue #1111・#1113）。
+    // 静的 import の 3 操作と動的 import の 2 操作は V8 で実装済み。
     let record = engine
         .compile_module("https://example.test/a.js", "export const a = 1;")
         .expect("compile_module must succeed");
@@ -590,7 +558,7 @@ fn js_4_module_frames_dispatch_to_v8_worker_and_dynamic_import_edge_cases_are_sp
     );
 }
 
-/// JS-4・JS-6・Issue #1111 受け入れ条件 1〜6: 実際の V8 子プロセスで、静的 import のグラフ
+/// JS-4・JS-6: 実際の V8 子プロセスで、静的 import のグラフ
 /// （循環を含む）を compile → link → evaluate し、評価結果がグローバルに反映されること。
 /// 未 link・未知 id は `ModuleResolutionFailed`、例外は `Rejected`、無限ループは `Timeout`。
 /// どの失敗でも子（pid）は変わらず、classic 評価と状態を共有する。
@@ -734,7 +702,7 @@ fn js_4_module_graph_roundtrips_through_the_v8_worker() {
     );
 }
 
-/// JS-4・JS-6・Issue #1113: 実際の V8 子プロセスで、動的 `import()` が保留要求として取り出され
+/// JS-4・JS-6: 実際の V8 子プロセスで、動的 `import()` が保留要求として取り出され
 /// （id・referrer・specifier が具体値）、`finish(Ok)` で `then`、`finish(Err)` で `catch` が
 /// 走ること。未知の id は `ModuleResolutionFailed` で、子（pid）は変わらない。
 fn js_4_dynamic_import_roundtrips_through_the_v8_worker() {
@@ -803,7 +771,7 @@ fn js_4_dynamic_import_roundtrips_through_the_v8_worker() {
     );
 }
 
-/// JS-4・JS-6・Issue #1117: 子が完了待ちから id を消費した失敗（残り時間 0 の `Timeout`・結果
+/// JS-4・JS-6: 子が完了待ちから id を消費した失敗（残り時間 0 の `Timeout`・結果
 /// サイズ超過の `EvaluationFailed`）のあとも親の台帳が一致し、後続の take が上限違反にならない。
 /// 未知 id は残り時間 0 でも `ModuleResolutionFailed`。
 fn js_4_dynamic_import_ledgers_stay_in_sync_after_consumed_failures() {
@@ -842,7 +810,7 @@ fn js_4_dynamic_import_ledgers_stay_in_sync_after_consumed_failures() {
     assert_eq!(engine.worker_pid_for_test(), pid);
 }
 
-/// JS-4・Issue #1117: 完了の戻り値が `import()` の Promise の確定結果を表すこと。対象が throw
+/// JS-4: 完了の戻り値が `import()` の Promise の確定結果を表すこと。対象が throw
 /// すれば `Rejected`（通知を受理しただけの成功にならない）、top-level await で未確定なら
 /// `Pending`、正常なら `Fulfilled`。
 fn js_4_dynamic_import_reports_settlement_of_the_import_promise() {
@@ -894,7 +862,7 @@ fn js_4_dynamic_import_reports_settlement_of_the_import_promise() {
     );
 }
 
-/// JS-6・JS-4・Issue #1113: 動的 import の完了が `Timeout` になっても、親子の台帳が揃い
+/// JS-6・JS-4: 動的 import の完了が `Timeout` になっても、親子の台帳が揃い
 /// （直後に 256 件を取り出してもプロトコル違反にならず子は同じ pid）、`import()` の Promise は
 /// reject されて `catch` に届くこと。
 fn js_6_dynamic_import_timeout_keeps_parent_and_child_ledgers_in_sync() {
@@ -918,7 +886,7 @@ fn js_6_dynamic_import_timeout_keeps_parent_and_child_ledgers_in_sync() {
         .compile_module("https://example.test/app/spin.js", "for (;;) {} export {};")
         .expect("compile spin");
     engine.link_module(spin.id(), &[]).expect("link spin");
-    // 呼び出し側が渡した短い残り時間で打ち切られる（固定の既定値ではない。Issue #1117）。
+    // 呼び出し側が渡した短い残り時間で打ち切られる（固定の既定値ではない）。
     let short = EvaluateOptions::default().with_timeout(Duration::from_millis(300));
     let started = Instant::now();
     match engine.finish_dynamic_import(requests[0].id(), Ok(spin.id()), &short) {
@@ -952,7 +920,7 @@ fn js_6_dynamic_import_timeout_keeps_parent_and_child_ledgers_in_sync() {
     assert_eq!(engine.worker_pid_for_test(), pid);
 }
 
-/// JS-6・JS-4・Issue #1193: 動的 import の完了中にヒープ上限で打ち切られ
+/// JS-6・JS-4: 動的 import の完了中にヒープ上限で打ち切られ
 /// `ResourceLimitExceeded`（Context は残る）になっても、親子の台帳が揃い（直後に 256 件を
 /// 取り出してもプロトコル違反にならず子は同じ pid）、保留枠が漏れないこと。
 /// 速い環境では watchdog の `Timeout` が先に届くため、どちらかで止まれば良い。
@@ -1009,7 +977,7 @@ fn js_6_dynamic_import_heap_limit_keeps_parent_and_child_ledgers_in_sync() {
     assert_eq!(engine.worker_pid_for_test(), pid);
 }
 
-/// JS-4・REPAIR-3・Issue #1112: 実際の V8 子プロセスで、静的 import 先を含む
+/// JS-4・REPAIR-3: 実際の V8 子プロセスで、静的 import 先を含む
 /// `import.meta.url` が compile 時の URL と一致し、評価の Promise が `Fulfilled` /
 /// `Pending` / `Rejected` に対応づくこと。評価中に積んだ microtask の効果は戻り時点で
 /// 反映済みで、classic 評価と子（pid）は変わらない。
@@ -1079,8 +1047,7 @@ fn js_4_module_import_meta_url_and_promise_states_through_the_v8_worker() {
     assert_eq!(engine.worker_pid_for_test(), pid, "the child must survive");
 }
 
-/// codex レビュー指摘 #503 P1「Hello のエンジン種別を無視している」の
-/// 結合テスト: 実際の子プロセスに `EngineKind::Boa` を名乗らせると
+/// Hello のエンジン種別の結合テスト: 実際の子プロセスに `EngineKind::Boa` を名乗らせると
 /// （[`WorkerSpawnConfigForTest::hello_wrong_engine_for_test`]。子は
 /// 本物の V8 の Hello・ハンドシェイク手順をそのまま踏んだ上でエンジン
 /// バイトだけを差し替える）、親はこれをハンドシェイク失敗として拒否し、
@@ -1110,8 +1077,7 @@ fn js_1_handshake_rejects_hello_naming_a_different_engine() {
     }
 }
 
-/// codex レビュー指摘 #503 P1「decode_hello が末尾の余分なバイトを
-/// 拒否していない」の結合テスト: 実際の子プロセスが送る `Hello` の末尾
+/// `Hello` の長さ検証の結合テスト: 実際の子プロセスが送る `Hello` の末尾
 /// に余分な 1 バイトを付け足させると（[`WorkerSpawnConfigForTest::hello_extra_byte_for_test`]）、
 /// 親は黙って先頭 3 バイトだけを解釈せず、ハンドシェイク失敗として拒否
 /// して [`JsEngineError::EngineUnavailable`] を返すこと。
@@ -1139,9 +1105,8 @@ fn js_1_handshake_rejects_hello_with_wrong_length() {
     }
 }
 
-/// codex レビュー指摘 #503 P1「親は MAX_FRAME_PAYLOAD_PARENT_TO_CHILD
-/// （1 MiB+64 KiB）まで受け付けるが、子は MAX_SCRIPT_SOURCE_BYTES
-/// （1 MiB）までしか受け付けない」の回帰テスト: 上限を 1 バイト超える
+/// 親は MAX_FRAME_PAYLOAD_PARENT_TO_CHILD（1 MiB+64 KiB）まで受け付けるが、
+/// 子は MAX_SCRIPT_SOURCE_BYTES（1 MiB）までしか受け付けないことの回帰テスト: 上限を 1 バイト超える
 /// スクリプトは、子プロセスを一切起動せずに
 /// [`JsEngineError::EvaluationFailed`] として拒否されること
 /// （`worker_pid_for_test()` が `None` のままであることで、子が
@@ -1178,8 +1143,7 @@ fn js_1_oversized_script_is_rejected_without_spawning_a_child() {
     );
 }
 
-/// codex レビュー指摘 #503 P0「`send_raw_frame_for_test` が `bytes` を
-/// 長さ検証なしで `to_vec()` しており、無制限の確保経路になる」の回帰
+/// `send_raw_frame_for_test` が無制限の確保経路にならないことの回帰
 /// テスト: 上限（[`V8ProcessEngine::max_raw_frame_bytes_for_test`]）を
 /// 1 バイト超える入力は、複製（`to_vec()`）される前に拒否され、子
 /// プロセスも起動されないこと。
@@ -1216,7 +1180,7 @@ fn js_1_send_raw_frame_for_test_rejects_oversized_input() {
     );
 }
 
-/// JS-1・Issue #503 W6 観点 6「プロトコル違反」: 子の stdin へ未知の tag
+/// JS-1 W6 観点 6「プロトコル違反」: 子の stdin へ未知の tag
 /// を持つ生フレームを送り込むと、子はこれを検出して終了し、次の評価は
 /// 親が EOF を検出して [`JsEngineError::EngineUnavailable`]（Context は
 /// 破棄）を返すこと。さらにその次の評価は、新しい子プロセスで成功する
@@ -1256,7 +1220,7 @@ fn js_1_protocol_violation_discards_context_and_recovers() {
     assert_eq!(result, JsValue::Number(42.0));
 }
 
-/// codex レビュー指摘 #503 P0 の回帰テスト観点 1「既定値より大きい値を
+/// 回帰テスト観点 1「既定値より大きい値を
 /// 指定しても、実効の上限が本番の既定値（128 MiB）を超えないこと」:
 /// テスト専用の `heap_limit_bytes` に本番の既定値を大きく上回る値
 /// （`OVERSIZED_TEST_HEAP_LIMIT_BYTES`）を指定しても、
@@ -1293,7 +1257,7 @@ fn js_1_oversized_test_heap_limit_is_clamped_to_the_production_default() {
     let oom_script = "var chunks = []; while (true) { chunks.push(new Array(1e7).fill(0)); }";
     match engine.evaluate_script(oom_script, &EvaluateOptions::default()) {
         Err(JsEngineError::ResourceLimitExceeded(msg)) => {
-            // Issue #1193: 評価中の打ち切りで回収できれば Context は残る。天井を超えて
+            // 評価中の打ち切りで回収できれば Context は残る。天井を超えて
             // 子が致命的 OOM になれば "context was discarded"。どちらもクランプ後の
             // 128 MiB 上限に由来する（Timeout ではない）ことが要点。
             assert!(
@@ -1310,7 +1274,7 @@ fn js_1_oversized_test_heap_limit_is_clamped_to_the_production_default() {
     }
 }
 
-/// codex レビュー指摘 #503 P0 の回帰テスト観点 2「`0` や極端に小さい値は
+/// 回帰テスト観点 2「`0` や極端に小さい値は
 /// 下限まで引き上げられ、無効な値がそのまま子の V8 Isolate へ渡らない
 /// こと」: `heap_limit_bytes: Some(0)` を要求しても、クランプにより
 /// 実用上動作する最小値まで引き上げられ、トリビアルな評価が成功する
@@ -1340,8 +1304,7 @@ fn js_1_undersized_test_heap_limit_is_raised_to_a_working_floor() {
     assert_eq!(result, JsValue::Number(2.0));
 }
 
-/// codex レビュー指摘 #503 P0「macOS の JS ワーカーに強制的なメモリ上限
-/// がない」の回帰テスト観点「上限を超える `ArrayBuffer` は `RangeError`
+/// 回帰テスト観点「上限を超える `ArrayBuffer` は `RangeError`
 /// （`EvaluationFailed`）になり、子プロセスは生きたまま Context も保た
 /// れる（直後の評価が成功する）」:
 /// `resource_limits::MAX_ARRAY_BUFFER_ALLOCATION_BYTES`（128 MiB）を
@@ -1388,8 +1351,7 @@ fn js_1_oversized_array_buffer_is_rejected_as_range_error_without_discarding_con
     assert_eq!(result, JsValue::Number(111.0));
 }
 
-/// codex レビュー指摘 #503 P0「macOS の JS ワーカーに強制的なメモリ上限
-/// がない」の回帰テスト観点「上限以下の確保と解放（GC）を繰り返しても、
+/// 回帰テスト観点「上限以下の確保と解放（GC）を繰り返しても、
 /// カウンタが漏れずに再び確保できる」: `resource_limits::
 /// MAX_ARRAY_BUFFER_ALLOCATION_BYTES`（128 MiB）に対し、1 回 8 MiB の
 /// `ArrayBuffer` を確保しては参照を手放す（`a = null`）ループを、
@@ -1414,8 +1376,7 @@ fn js_1_array_buffer_allocator_counter_does_not_leak_across_repeated_allocate_an
     assert_eq!(result, JsValue::String("done".to_string()));
 }
 
-/// codex レビュー指摘 #503 P0「macOS の JS ワーカーに強制的なメモリ上限
-/// がない」の回帰テスト観点「WebAssembly を無効化する」:
+/// 回帰テスト観点「WebAssembly を無効化する」:
 /// `typeof WebAssembly` が `"undefined"` になること
 /// （`v8_engine::V8Engine::new_with_heap_limit` が Context 生成直後に
 /// `WebAssembly` グローバルを上書きする。詳細は同関数の実装コメント
@@ -1428,8 +1389,7 @@ fn js_1_web_assembly_global_is_undefined() {
     assert_eq!(result, JsValue::String("undefined".to_string()));
 }
 
-/// codex レビュー指摘 #503 P0「ヒープ外メモリが無制限」の回帰テスト
-/// 観点「大きな `ArrayBuffer` を確保して触ると `ResourceLimitExceeded`
+/// 回帰テスト観点「大きな `ArrayBuffer` を確保して触ると `ResourceLimitExceeded`
 /// になり、次の評価が新しい Context で成功すること」: `Uint8Array` の
 /// backing store は V8 のヒープ外（[`v8_engine`] の `MAX_ISOLATE_HEAP_BYTES`。
 /// 本テストは既定値の 128 MiB のまま）に確保されるため、`chunks` 配列
@@ -1437,9 +1397,7 @@ fn js_1_web_assembly_global_is_undefined() {
 ///
 /// **`WorkerSpawnConfigForTest::rss_threshold_bytes_override`
 /// （[`TEST_RSS_THRESHOLD_BYTES`]。48 MiB）を使う**（同定数のドキュメント
-/// コメント参照）: codex レビュー指摘 #503 P0「macOS の JS ワーカーに
-/// 強制的なメモリ上限がない」対応で導入した
-/// `resource_limits::new_bounded_array_buffer_allocator`（128 MiB）が、
+/// コメント参照）: `resource_limits::new_bounded_array_buffer_allocator`（128 MiB）が、
 /// 本番のしきい値（`resource_limits::MAX_CHILD_RSS_BYTES`。320 MiB）へ
 /// 到達するよりずっと手前で `RangeError` を投げてしまうため、本番の
 /// しきい値のままでは際限のない確保を続けさせられない。RSS 監視の
@@ -1499,7 +1457,7 @@ fn js_1_array_buffer_backing_store_exhaustion_is_caught_as_resource_limit_exceed
     }
 }
 
-/// codex レビュー指摘 #503 P0 の回帰テスト観点「Linux では `RLIMIT_DATA`
+/// 回帰テスト観点「Linux では `RLIMIT_DATA`
 /// が実際に設定されていることを確認する」: `/proc/<pid>/limits` の
 /// "Max data size" 行の soft/hard 値が、`resource_limits` モジュールが
 /// 設定する上限（2 GiB＝2,147,483,648 バイト）と一致すること。
@@ -1543,8 +1501,7 @@ fn js_1_linux_child_process_has_rlimit_data_set() {
 }
 
 /// procfs への書き込み可否を、このテストプロセス自身の
-/// `/proc/self/oom_score_adj` で確認する（PR #535 レビュー指摘 P1
-/// 対応。threadId: `PRRT_kwDOUov33c6mqTb_`）。
+/// `/proc/self/oom_score_adj` で確認する。
 ///
 /// `prefer_child_as_oom_victim`（`resource_limits.rs`）は procfs へ
 /// 書き込めない環境（読み取り専用ファイルシステム等）では警告を出して
@@ -1570,35 +1527,20 @@ fn can_write_oom_score_adj_for_self() -> bool {
         .is_ok()
 }
 
-/// `JS-1`・`TASK-29`・Issue #516: 子プロセスが起動直後・V8 初期化前に
-/// `/proc/self/oom_score_adj` へ `1000` を書き込んでいること。親から
-/// `/proc/<pid>/oom_score_adj` を読んで確認する
-/// （`V8ProcessEngine::worker_pid_for_test` 経由。`js_1_linux_child_process_has_rlimit_data_set`
-/// と同じ形）。
+/// `JS-1`・`TASK-29`: 子プロセスが起動直後・V8 初期化前に `/proc/self/oom_score_adj` へ `1000` を書き込んでいること。
+/// 親から `/proc/<pid>/oom_score_adj` を読んで確認する（`V8ProcessEngine::worker_pid_for_test` 経由。
+/// `js_1_linux_child_process_has_rlimit_data_set` と同じ形）。
 ///
-/// 親プロセス自身が既に `oom_score_adj=1000` で動いている環境（この値を
-/// 継承しているだけの可能性がある）では、この結合テストだけでは
-/// 「実際に書き込んだ」ことと「継承しただけ」を区別できない。書き込みの
-/// 仕組みそのもの（既存のファイルへ値を書けること・存在しないパスでは
-/// エラーになること）は `resource_limits` モジュールの単体テスト
-/// （`js_1_write_oom_score_adj_writes_the_value_to_the_given_path` 等）が
-/// 担う。本テストは「子プロセスの実行結果として値が 1000 になっている」
-/// ことを、実際のプロセス起動を通して確認する回帰テストである。
+/// 親プロセス自身が既に `oom_score_adj=1000` で動いている環境では、継承しただけの可能性を区別できない。書き込みの仕組みそのもの
+/// （既存のファイルへ値を書けること・存在しないパスではエラーになること）は `resource_limits` モジュールの単体テスト
+/// （`js_1_write_oom_score_adj_writes_the_value_to_the_given_path` 等）が担い、本テストは子プロセスの実行結果として値が 1000 に
+/// なっていることを実際のプロセス起動を通して確認する。
 ///
-/// procfs への書き込みが許容されない環境（読み取り専用ファイルシステム
-/// 等）では `prefer_child_as_oom_victim` が警告を出して評価を継続する
-/// 契約になっており（`worker.rs`・`resource_limits.rs` 参照）、その場合
-/// 子の `oom_score_adj` は初期値のまま `1000` にならない。この環境要因と
-/// 実装バグを区別するため、値が `1000` でなかった場合は
-/// [`can_write_oom_score_adj_for_self`] でこのテストプロセス自身の
-/// procfs 書き込み可否を確認し、書き込めない環境であればフォールバック
-/// 経路として許容する（書き込める環境なのに `1000` でなければ実装の
-/// 回帰としてテスト失敗のままにする。PR #535 レビュー指摘 P1 対応。
-/// threadId: `PRRT_kwDOUov33c6mqTb_`）。
-///
-/// 実際に OOM killer が発火してこの子が優先的に選ばれることの再現は
-/// 環境依存のため対象外とする（`resource_limits` モジュールのドキュメント
-/// コメント「既知の制限」参照）。
+/// procfs への書き込みが許容されない環境（読み取り専用ファイルシステム等）では `prefer_child_as_oom_victim` が警告を出して評価を
+/// 継続する契約（`worker.rs`・`resource_limits.rs` 参照）で、子の値は `1000` にならない。この環境要因と実装バグを区別するため、
+/// `1000` でなかった場合は [`can_write_oom_score_adj_for_self`] でこのテストプロセス自身の procfs 書き込み可否を確認し、書き込めない環境なら
+/// フォールバック経路として許容する（書き込める環境なのに `1000` でなければ実装の回帰としてテスト失敗のままにする）。
+/// 実際に OOM killer が発火して子が優先的に選ばれることの再現は環境依存のため対象外（`resource_limits` モジュールの「既知の制限」参照）。
 #[cfg(target_os = "linux")]
 fn js_1_linux_child_process_has_oom_score_adj_set() {
     let mut engine = V8ProcessEngine::new();
@@ -1624,9 +1566,8 @@ fn js_1_linux_child_process_has_oom_score_adj_set() {
     );
 }
 
-/// codex・Cursor Bugbot レビュー指摘 #503 P0「短い評価を繰り返して
-/// `ArrayBuffer` をグローバル変数に溜め込むと、上限を超えても検出され
-/// ない」の回帰テスト: 1 回 1 回は小さくすぐ終わる評価
+/// 短い評価を繰り返して `ArrayBuffer` をグローバル変数に溜め込んでも
+/// 上限超過が検出されることの回帰テスト: 1 回 1 回は小さくすぐ終わる評価
 /// （`chunks.push(new Uint8Array(1e7).fill(1))`。無限ループを含まない）
 /// を `evaluate_script` 呼び出しごとに繰り返すと、継続的なメモリ監視
 /// スレッド（応答直後の同期確認・次回呼び出し前の確認を含む）が
@@ -1692,36 +1633,25 @@ fn js_1_repeated_short_evaluations_accumulating_array_buffers_hit_resource_limit
     assert_eq!(result, JsValue::String("undefined".to_string()));
 }
 
-/// codex レビュー指摘 #503 P0「Windows では working set の上限と監視だけ
-/// ではコミット量を制限できない」の回帰テスト観点「Windows で、大きな
-/// `ArrayBuffer` を確保すると `ResourceLimitExceeded` になり、次の評価が
-/// 新しい Context で成功すること」。
+/// 回帰テスト観点「Windows で、大きな `ArrayBuffer` を確保すると `ResourceLimitExceeded` になり、次の評価が新しい Context で
+/// 成功すること」（Windows では working set の上限と監視だけではコミット量を制限できないことへの回帰）。
 ///
-/// 本テストはローカル（開発環境が Windows ではない）では実行されず、
-/// CI の Windows ランナーでの確認を前提とする（`#[cfg(target_os =
-/// "windows")]` かつ `main` から Windows でだけ呼ばれる）。
+/// 本テストはローカル（開発環境が Windows ではない）では実行されず、CI の Windows ランナーでの確認を前提とする
+/// （`#[cfg(target_os = "windows")]` かつ `main` から Windows でだけ呼ばれる）。
 ///
-/// [`js_1_array_buffer_backing_store_exhaustion_is_caught_as_resource_limit_exceeded`]
-/// と同じ理由で `WorkerSpawnConfigForTest::rss_threshold_bytes_override`
-/// （[`TEST_RSS_THRESHOLD_BYTES`]。48 MiB）を使う: codex レビュー指摘
-/// #503 P0「macOS の JS ワーカーに強制的なメモリ上限がない」対応で導入
-/// した `resource_limits::new_bounded_array_buffer_allocator`（128 MiB）
-/// が、Windows の Job Object の `ProcessMemoryLimit`（`resource_limits::
-/// WINDOWS_PROCESS_MEMORY_LIMIT_BYTES`。384 MiB）へ到達するよりずっと
-/// 手前で `RangeError` を投げるようになったため、本番のしきい値のまま
-/// では Job Object のコミット上限に基づく確保失敗（V8 が GC 付きで再試行
-/// したうえで `RangeError` を投げる経路）を再現できない。RSS 監視の
-/// しきい値を下げることで、`ArrayBuffer` の上限（128 MiB）に到達する
-/// よりずっと手前で親側の RSS 監視（`PrivateUsage`）が先に発動するように
-/// する（観測可能な結果としては、他 OS 向けの
-/// `js_1_array_buffer_backing_store_exhaustion_is_caught_as_resource_limit_exceeded`
-/// と同じ `ResourceLimitExceeded` になる）。
+/// [`js_1_array_buffer_backing_store_exhaustion_is_caught_as_resource_limit_exceeded`] と同じ理由で
+/// `WorkerSpawnConfigForTest::rss_threshold_bytes_override`（[`TEST_RSS_THRESHOLD_BYTES`]。48 MiB）を使う:
+/// `resource_limits::new_bounded_array_buffer_allocator`（128 MiB）が Job Object の `ProcessMemoryLimit`
+/// （`resource_limits::WINDOWS_PROCESS_MEMORY_LIMIT_BYTES`。384 MiB）へ到達するよりずっと手前で `RangeError` を投げるため、
+/// 本番のしきい値のままでは Job Object のコミット上限に基づく確保失敗（V8 が GC 付きで再試行したうえで `RangeError` を投げる経路）を
+/// 再現できない。RSS 監視のしきい値を下げ、`ArrayBuffer` の上限に到達するよりずっと手前で親側の RSS 監視（`PrivateUsage`）が
+/// 先に発動するようにする（観測可能な結果は他 OS 向けの
+/// `js_1_array_buffer_backing_store_exhaustion_is_caught_as_resource_limit_exceeded` と同じ `ResourceLimitExceeded`）。
 ///
-/// **本テストは親側の RSS 監視（`PrivateUsage`）が先に発動する構成であり、
-/// Job Object の上限そのものが確保を拒否する経路は検証しない**（テスト名の
-/// `kills` は監視による kill を指す）。その経路は
+/// **本テストは親側の RSS 監視（`PrivateUsage`）が先に発動する構成であり、Job Object の上限そのものが確保を拒否する経路は
+/// 検証しない**（テスト名の `kills` は監視による kill を指す）。その経路は
 /// [`js_1_windows_job_object_process_memory_limit_rejects_commit_beyond_lowered_limit`]
-/// が検証する（Issue #531）。
+/// が検証する。
 #[cfg(target_os = "windows")]
 fn js_1_windows_process_memory_limit_kills_oversized_array_buffer_allocation() {
     let mut engine = V8ProcessEngine::new_for_test(WorkerSpawnConfigForTest {
@@ -1772,7 +1702,7 @@ fn js_1_windows_process_memory_limit_kills_oversized_array_buffer_allocation() {
 }
 /// `new_for_test` で子プロセスの構成を作りつつ、本番の
 /// `inject_global_function` で親側に `NativeFn` を 1 つ注入する
-/// （`TASK-29`・Issue #526、`TASK-29.4`・Issue #155）。
+/// （`TASK-29`、`TASK-29.4`）。
 fn engine_with_one_native_fn_for_test(
     name: &str,
     native_fn: ParentNativeFn,
@@ -1785,7 +1715,7 @@ fn engine_with_one_native_fn_for_test(
     engine
 }
 
-/// `TASK-29`・Issue #526 受け入れ条件 1: 親は `NativeCall` を受け取ると、
+/// `TASK-29`: 親は `NativeCall` を受け取ると、
 /// 対応する `NativeFn` を実行し、結果を `NativeReturn` として子へ返す。
 /// `NativeFn` が受け取った引数（`Arc<Mutex<..>>` で記録）と、JS 側で見える
 /// 戻り値の両方を確認する。
@@ -1821,7 +1751,7 @@ fn js_1_native_call_round_trip_returns_value_and_records_args() {
     );
 }
 
-/// `TASK-29`・Issue #526: `NativeFn` が `Err` を返した場合、JS の
+/// `TASK-29`: `NativeFn` が `Err` を返した場合、JS の
 /// `try`/`catch` で捕捉でき、メッセージが一致し、続く評価で Context
 /// （グローバル変数）が残っていること。
 fn js_1_native_call_err_is_catchable_and_context_survives() {
@@ -1866,7 +1796,7 @@ fn js_1_native_call_err_is_catchable_and_context_survives() {
     assert_eq!(result, JsValue::Number(5.0));
 }
 
-/// `TASK-29`・Issue #526 受け入れ条件 2: `NativeFn` の実行時間が子の
+/// `TASK-29`: `NativeFn` の実行時間が子の
 /// watchdog（`CHILD_WATCHDOG_TIMEOUT`）に含まれること。`NativeFn` を
 /// `CHILD_WATCHDOG_TIMEOUT` より長く（かつ `PARENT_EVALUATE_DEADLINE` より
 /// 短く）ブロックさせ、`Ok` ではなく子の watchdog 由来の `Timeout` になる
@@ -1925,7 +1855,7 @@ fn js_1_native_call_duration_is_included_in_the_watchdog_timeout() {
     assert_eq!(result, JsValue::Number(5.0));
 }
 
-/// `JS-6`・`TASK-109`・Issue #776: 呼び出し側の options が子プロセスへ届く。
+/// `JS-6`・`TASK-109`: 呼び出し側の options が子プロセスへ届く。
 /// `timeout = 200ms` の `while (true) {}` は 2 秒未満で子の watchdog により
 /// `Timeout`（Context は残る）になり、`max_result_bytes(16)` の 17 バイトは
 /// `EvaluationFailed` になる。
@@ -1994,7 +1924,7 @@ fn assert_killed_child_is_gone_and_replaced(engine: &mut V8ProcessEngine, old_pi
     assert_ne!(new_pid, old_pid, "a new child process must be spawned");
 }
 
-/// `JS-6`・`TASK-109`・Issue #776 受け入れ条件 2: 親が期限で子を kill した後、
+/// `JS-6`・`TASK-109`: 親が期限で子を kill した後、
 /// 子プロセスが残らない（reap 済み）。期限内に戻らない `NativeFn` と
 /// `timeout = 200ms` で親の kill を起こす（kill・reap の経路はエンジンに
 /// 依存しない）。
@@ -2064,7 +1994,7 @@ fn js_6_boa_parent_kill_on_timeout_leaves_no_child_process() {
     assert_killed_child_is_gone_and_replaced(&mut engine, old_pid);
 }
 
-/// `TASK-29`・Issue #526: `NativeFn` が `PARENT_EVALUATE_DEADLINE` を
+/// `TASK-29`: `NativeFn` が `PARENT_EVALUATE_DEADLINE` を
 /// 超えてブロックすると、親は `NATIVE_RETURN` を送らずに子を `kill` し、
 /// `Timeout`（"context was discarded" を含む）を返すこと。次の評価は
 /// 新しい子で成功すること（前の状態は消えている）。
@@ -2122,7 +2052,7 @@ fn js_1_native_call_exceeding_evaluate_deadline_discards_context() {
     }
 }
 
-/// `TASK-29`・Issue #526: 子に登録したプロキシの id に対応する `NativeFn`
+/// `TASK-29`: 子に登録したプロキシの id に対応する `NativeFn`
 /// が親に登録されていない場合、`EngineUnavailable`（"context was
 /// discarded" を含む）になり、次の評価は新しい子で回復すること。
 fn js_1_native_call_with_unknown_id_discards_context_and_recovers() {
@@ -2156,7 +2086,7 @@ fn js_1_native_call_with_unknown_id_discards_context_and_recovers() {
     assert_eq!(result, JsValue::Number(2.0));
 }
 
-/// `TASK-29`・Issue #527: 子が破棄されて起動し直されると、ホストが登録した
+/// `TASK-29`: 子が破棄されて起動し直されると、ホストが登録した
 /// 注入関数は新しい子へ登録し直される。スクリプトが作った状態は登録し直され
 /// ない（失われたことがメッセージで明示される）。
 fn js_1_host_registered_native_fn_is_reinstalled_after_worker_respawn() {
@@ -2237,7 +2167,7 @@ fn default_spawn_config() -> WorkerSpawnConfigForTest {
     }
 }
 
-/// `TASK-29.4`・Issue #155 受入基準 1・2: 注入した Rust 関数をグローバル
+/// `TASK-29.4` 受入基準 1・2: 注入した Rust 関数をグローバル
 /// スコープから呼び出せ、戻り値を JS 側で参照できる。子が未起動でも
 /// `V8ProcessEngine::new()` へそのまま注入できる。
 fn js_1_injected_global_function_is_callable_and_returns_value() {
@@ -2282,7 +2212,7 @@ fn js_1_injected_global_function_is_callable_and_returns_value() {
     );
 }
 
-/// `TASK-29.4`・Issue #155: 稼働中の子への注入は即時に有効になり、Context
+/// `TASK-29.4`: 稼働中の子への注入は即時に有効になり、Context
 /// （既存のグローバル変数）と子プロセスは保たれる。
 fn js_1_injecting_into_a_running_worker_installs_immediately() {
     let mut engine = V8ProcessEngine::new();
@@ -2310,7 +2240,7 @@ fn js_1_injecting_into_a_running_worker_installs_immediately() {
     );
 }
 
-/// `TASK-29.4`・Issue #155: non-configurable な名前（`undefined`）の注入は
+/// `TASK-29.4`: non-configurable な名前（`undefined`）の注入は
 /// `BindingFailed` になり、子は残り、失敗した名前は登録簿に残らない
 /// （子を起動し直しても起動に失敗しない）。
 fn js_1_injecting_a_non_configurable_name_is_binding_failed_and_keeps_the_worker() {
@@ -2359,7 +2289,7 @@ fn js_1_injecting_a_non_configurable_name_is_binding_failed_and_keeps_the_worker
     );
 }
 
-/// `TASK-29.4`・Issue #155: 同名の二重注入は `BindingFailed`（既存の登録は
+/// `TASK-29.4`: 同名の二重注入は `BindingFailed`（既存の登録は
 /// そのまま使える）。
 fn js_1_injecting_a_duplicate_name_is_binding_failed() {
     let f: ParentNativeFn =
@@ -2388,7 +2318,7 @@ fn constant_method(value: JsValue) -> DomLikeMemberFn {
     ))
 }
 
-/// `TASK-29.5b`・Issue #525 受入基準 1〜3: bind した DOM 風オブジェクトの
+/// `TASK-29.5b` 受入基準 1〜3: bind した DOM 風オブジェクトの
 /// メソッド呼び出しは引数付きで、getter 参照は引数 `[]` で親の実装へ届き、
 /// 戻り値が JS へ返る。getter は読み取り専用で代入しても値は変わらない。
 fn js_1_dom_like_object_method_and_property_are_callable_from_js() {
@@ -2456,7 +2386,7 @@ fn js_1_dom_like_object_method_and_property_are_callable_from_js() {
     );
 }
 
-/// `TASK-29.5b`・Issue #525: 起動済みの子へ bind しても Context（スクリプトの
+/// `TASK-29.5b`: 起動済みの子へ bind しても Context（スクリプトの
 /// 状態）と子プロセスは保たれる。
 fn js_1_binding_dom_like_object_into_running_worker_keeps_context() {
     let mut engine = V8ProcessEngine::new();
@@ -2481,7 +2411,7 @@ fn js_1_binding_dom_like_object_into_running_worker_keeps_context() {
     );
 }
 
-/// `TASK-29.5b`・Issue #525・`TASK-29`・Issue #527: 子が破棄されて起動し直
+/// `TASK-29.5b`・`TASK-29`: 子が破棄されて起動し直
 /// されると、関数と DOM 風オブジェクトは登録順に新しい子へ登録し直される。
 /// スクリプトが作った状態は戻らない。
 fn js_1_dom_like_object_is_reinstalled_after_worker_respawn() {
@@ -2565,7 +2495,7 @@ fn js_1_dom_like_object_is_reinstalled_after_worker_respawn() {
     }
 }
 
-/// `TASK-29.5b`・Issue #525: 既存のグローバル関数・DOM 風オブジェクトと同名の
+/// `TASK-29.5b`: 既存のグローバル関数・DOM 風オブジェクトと同名の
 /// bind は `BindingFailed`（既存の登録は使えたまま。逆向きの衝突も同様）。
 fn js_1_dom_like_object_name_colliding_with_global_function_is_binding_failed() {
     let f: ParentNativeFn =
@@ -2616,7 +2546,7 @@ fn js_1_dom_like_object_name_colliding_with_global_function_is_binding_failed() 
     }
 }
 
-/// `TASK-29.5b`・Issue #525: non-configurable な名前（`undefined`）の bind は
+/// `TASK-29.5b`: non-configurable な名前（`undefined`）の bind は
 /// `BindingFailed` になり、子は残り、登録簿に残らない（再起動に影響しない）。
 fn js_1_dom_like_object_with_non_configurable_name_is_binding_failed_and_keeps_worker() {
     let mut engine = V8ProcessEngine::new();
@@ -2658,7 +2588,7 @@ fn js_1_dom_like_object_with_non_configurable_name_is_binding_failed_and_keeps_w
     );
 }
 
-/// `TASK-29.5b`・Issue #525: メンバー実装が `Err` を返すと JS で catch でき、
+/// `TASK-29.5b`: メンバー実装が `Err` を返すと JS で catch でき、
 /// Context は保たれる。
 fn js_1_dom_like_member_error_is_catchable_and_keeps_context() {
     let mut engine = V8ProcessEngine::new();
@@ -2709,7 +2639,7 @@ const LOWERED_JOB_LIMIT_BYTES: usize = 112 * 1024 * 1024;
 #[cfg(target_os = "windows")]
 const JOB_LIMIT_TEST_ALLOCATION_BYTES: u64 = 120 * 1024 * 1024;
 
-/// JS-1・TASK-29・Issue #531: Windows の Job Object `ProcessMemoryLimit` を
+/// JS-1・TASK-29: Windows の Job Object `ProcessMemoryLimit` を
 /// 到達可能な値まで下げると、親の RSS 監視（本番しきい値 320 MiB のまま）が
 /// 先に発動することなく、OS が確保を拒否すること。
 ///
@@ -2771,7 +2701,7 @@ fn js_1_windows_job_object_process_memory_limit_rejects_commit_beyond_lowered_li
     assert_eq!(marker, JsValue::Number(531.0));
 }
 
-/// `TASK-29.6.2`・Issue #548: `create_engine(V8)` が返すトレイトオブジェクトへ
+/// `TASK-29.6.2`: `create_engine(V8)` が返すトレイトオブジェクトへ
 /// 注入した `Send` の `NativeFn`（`Arc<AtomicU32>` を捕獲）が実行され、
 /// Rust 側の状態を更新すること。
 fn js_1_create_engine_v8_native_fn_runs_and_mutates_rust_state() {
@@ -2796,7 +2726,7 @@ fn js_1_create_engine_v8_native_fn_runs_and_mutates_rust_state() {
     assert_eq!(counter.load(Ordering::SeqCst), 2);
 }
 
-/// `TASK-29.6.2`・Issue #548（`AGENTS.md`「リソース上限」）: トレイト経由の
+/// `TASK-29.6.2`（`AGENTS.md`「リソース上限」）: トレイト経由の
 /// `NativeFn` が戻らなくても、`evaluate_script` は期限内に `Timeout` で戻り、
 /// 次の評価は新しい Context で成功すること。
 fn js_1_create_engine_v8_blocking_native_fn_times_out_within_deadline() {
@@ -2837,7 +2767,7 @@ fn js_1_create_engine_v8_blocking_native_fn_times_out_within_deadline() {
     assert_eq!(result, JsValue::String("undefined".to_string()));
 }
 
-/// `TASK-29.6.2`・Issue #548: トレイト経由の `bind_dom_like_object` に渡した
+/// `TASK-29.6.2`: トレイト経由の `bind_dom_like_object` に渡した
 /// `Send` のメソッドが実行され、引数を受け取り Rust 側の状態を更新して
 /// 戻り値を返すこと。
 fn js_1_create_engine_v8_dom_like_method_runs() {

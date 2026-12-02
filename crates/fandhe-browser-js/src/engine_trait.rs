@@ -1,28 +1,17 @@
-//! JS エンジン種別の列挙と、同梱エンジン一覧を返す入口（MS-3・TASK-28（28.2）・
-//! ビヘイビア `JS-1`・Issue #148）。
+//! JS エンジン種別の列挙と、同梱エンジン一覧を返す入口（MS-3・TASK-28（28.2）・ビヘイビア `JS-1`）。
 //!
-//! `docs/spec/04-behavior/js-engine.md`「JS エンジンの切替方式」決定 5 は、
-//! js crate が feature の有無に関係なく常に定義するエンジン種別の列挙型
-//! （V8・Boa）と、同梱エンジンの一覧を返す関数を公開する契約を定める。
-//! 本モジュールはその契約の入口のみを提供する。
+//! `docs/spec/04-behavior/js-engine.md`「JS エンジンの切替方式」決定 5 は、js crate が feature の有無に関係なく常に
+//! 定義するエンジン種別の列挙型（V8・Boa）と、同梱エンジンの一覧を返す関数を公開する契約を定める。本モジュールは
+//! その入口に加え、エンジン抽象トレイト本体（[`JsEngine`]。TASK-28.3）と、[`EngineKind`] からトレイトオブジェクトを
+//! 生成する関数（[`create_engine`]。未同梱の種別への `Err` 返却を含む）を提供する。
 //!
-//! 呼び出し元（将来）: `fandhe-browser-core` は TASK-30（Issue #143・
-//! `JS-2`）で `js_stub::execute_js_stub` を実エンジン呼び出しに置換する際、
-//! また TASK-91（設定ファイルの `[js] engine` 解析）は「同梱されている
-//! エンジンは何か」を問い合わせる際に、それぞれ [`bundled_engines`] を
-//! 経由する想定。
+//! 呼び出し元（将来）: `fandhe-browser-core` は TASK-30（`JS-2`）で `js_stub::execute_js_stub` を実エンジン呼び出しに
+//! 置換する際、また TASK-91（設定ファイルの `[js] engine` 解析）は「同梱されているエンジンは何か」を問い合わせる際に、
+//! それぞれ [`bundled_engines`] を経由する想定。
 //!
-//! 本モジュールは TASK-28.3（Issue #149）でさらに、エンジン抽象トレイト
-//! 本体（[`JsEngine`]）・[`EngineKind`] からトレイトオブジェクトを生成する
-//! 関数（[`create_engine`]。未同梱の種別への `Err` 返却を含む）を追加した。
-//!
-//! 両エンジン共通のコンフォーマンステスト（TASK-28.4・Issue #150）は
-//! 本モジュールではなく、crate の `tests/conformance.rs`（結合テスト）に
-//! ある。
-//!
-//! [`EngineKind`] の文字列表現（設定ファイルの `"v8"`/`"boa"` との相互変換・
-//! 対応する Cargo feature 名）は TASK-91（91.2・`MS-3`・Issue #215）で確定し、
-//! [`EngineKind::as_str`]・[`EngineKind::from_config_name`] 等として提供する。
+//! 両エンジン共通のコンフォーマンステスト（TASK-28.4）は本モジュールではなく、crate の `tests/conformance.rs`
+//! （結合テスト）にある。[`EngineKind`] の文字列表現（設定ファイルの `"v8"`/`"boa"` との相互変換・対応する Cargo
+//! feature 名）は TASK-91（91.2・`MS-3`）で確定し、[`EngineKind::as_str`]・[`EngineKind::from_config_name`] 等として提供する。
 
 use std::time::Duration;
 
@@ -93,10 +82,9 @@ const BUNDLED: &[EngineKind] = &[
 /// 順序は `js-engine.md`「(1) 省略」の「同梱エンジンから V8 → boa の優先順で
 /// 選ぶ」という後続契約（TASK-91 が依存）に対応する。
 ///
-/// `js-v8`・`js-boa` はどちらも子プロセス版エンジンへ配線済み（macOS の boa は
-/// 無効で `create_engine` が `NotYetImplemented` を返す）で
-/// （TASK-29.6.2・#548／TASK-32.2・#166）、[`create_engine`] はどちらも `Ok` を
-/// 返す。boa は V8 と同じ子プロセス分離基盤の上で動き、実時間は親の期限 kill、
+/// `js-v8`・`js-boa` はどちらも子プロセス版エンジンへ配線済み（TASK-29.6.2・TASK-32.2。
+/// macOS の boa は無効で `create_engine` が `NotYetImplemented` を返す）で、
+/// [`create_engine`] はどちらも `Ok` を返す。boa は V8 と同じ子プロセス分離基盤の上で動き、実時間は親の期限 kill、
 /// メモリは子の OS 上限と親の RSS 監視で強制する（`boa_worker` モジュール doc）。
 /// [`create_engine`] はこの一覧を「同梱判定」の唯一の情報源として使う。
 /// feature が無効なバリアントはコンパイル自体から除外されるため
@@ -134,8 +122,8 @@ pub enum JsValue {
     Number(f64),
     /// 文字列。
     String(String),
-    /// 親側で bind 済みのオブジェクトへの参照（`JS-1`・`TASK-29.5a`・
-    /// Issue #524）。子プロセス側は実体を持たず、[`ObjectHandle`] の ID
+    /// 親側で bind 済みのオブジェクトへの参照（`JS-1`・`TASK-29.5a`）。
+    /// 子プロセス側は実体を持たず、[`ObjectHandle`] の ID
     /// だけを保持する。
     ///
     /// 簡易実装（REPAIR-3）: 現時点では型とワイヤ表現の定義のみで、V8 の値
@@ -145,8 +133,8 @@ pub enum JsValue {
     ObjectHandle(ObjectHandle),
 }
 
-/// 親側で bind 済みの DOM 風オブジェクトを指す ID（`JS-1`・`TASK-29.5a`・
-/// Issue #524）。[`JsValue::ObjectHandle`] が保持する。
+/// 親側で bind 済みの DOM 風オブジェクトを指す ID（`JS-1`・`TASK-29.5a`）。
+/// [`JsValue::ObjectHandle`] が保持する。
 ///
 /// - handle ID と `NativeCall` の ID（`worker_protocol` の
 ///   `NATIVE_CALL`/`REGISTER_GLOBAL_FUNCTION` が使う `u32`）は **別の名前
@@ -171,7 +159,7 @@ impl ObjectHandle {
 }
 
 /// 子プロセス側のモジュールマップ内で compile 済みの ES module を指す ID
-/// （`JS-4`・Issue #1109・`docs/design/es-module-design.md` §3）。
+/// （`JS-4`・`docs/design/es-module-design.md` §3）。
 ///
 /// - [`ObjectHandle`]・`NativeCall` の ID・[`DynamicImportId`] とは **別の名前
 ///   空間** であり、相互に流用しない
@@ -193,7 +181,7 @@ impl ModuleId {
     }
 }
 
-/// 保留中の動的 `import()` 1 件を指す ID（`JS-4`・Issue #1109）。
+/// 保留中の動的 `import()` 1 件を指す ID（`JS-4`）。
 ///
 /// [`ModuleId`]・[`ObjectHandle`] とは別の名前空間で、相互に流用しない。
 /// 子から届いた値は untrusted で、親は自分が受け取った ID と照合する。
@@ -212,7 +200,7 @@ impl DynamicImportId {
     }
 }
 
-/// モジュールのソースに書かれた依存 1 件（未解決の specifier。`JS-4`・Issue #1109）。
+/// モジュールのソースに書かれた依存 1 件（未解決の specifier。`JS-4`）。
 ///
 /// specifier は untrusted。解決と取得は呼び出し側（将来は core の
 /// `page_runner`）が `Fetcher`（scheme・内部アドレスの検査込み）経由で行う
@@ -235,7 +223,7 @@ impl ModuleRequest {
     }
 }
 
-/// [`JsEngine::compile_module`] の結果（`JS-4`・Issue #1109）。
+/// [`JsEngine::compile_module`] の結果（`JS-4`）。
 ///
 /// compile したモジュールの [`ModuleId`] と、解決・取得が必要な依存の一覧。
 /// 呼び出し側は各依存を取得して compile し、[`JsEngine::link_module`] へ渡す。
@@ -263,7 +251,7 @@ impl ModuleRecord {
     }
 }
 
-/// [`JsEngine::link_module`] に渡す対応表の 1 行（`JS-4`・Issue #1109）。
+/// [`JsEngine::link_module`] に渡す対応表の 1 行（`JS-4`）。
 ///
 /// 親が specifier を解決・取得・compile した結果で、specifier から compile
 /// 済みモジュールへの対応を表す。
@@ -292,7 +280,7 @@ impl ModuleResolution {
 }
 
 /// モジュール内・スクリプト内で呼ばれた動的 `import()` 1 件
-/// （[`JsEngine::take_dynamic_import_requests`] の戻り値。`JS-4`・Issue #1109）。
+/// （[`JsEngine::take_dynamic_import_requests`] の戻り値。`JS-4`）。
 ///
 /// 将来は core の `page_runner` のイベントループの段で取り出され、取得後に
 /// [`JsEngine::finish_dynamic_import`] で完了させる（設計 §8）。
@@ -331,7 +319,7 @@ impl DynamicImportRequest {
     }
 }
 
-/// [`JsEngine::evaluate_module`] の結果（`JS-4`・Issue #1109）。
+/// [`JsEngine::evaluate_module`] の結果（`JS-4`）。
 ///
 /// microtask checkpoint の後の Promise の状態を表す。
 #[derive(Debug, Clone, PartialEq)]
@@ -359,7 +347,7 @@ impl ModuleEvaluation {
 }
 
 /// 親プロセス側 `NativeCall` dispatch が [`super::process_engine::ParentNativeFn`]
-/// へ渡す、呼び出し 1 回に紐づく実行コンテキスト（`TASK-29`・Issue #526）。
+/// へ渡す、呼び出し 1 回に紐づく実行コンテキスト（`TASK-29`）。
 ///
 /// [`NativeFn`]（1 引数・従来の呼び出し規約のまま）とは別の型であり、
 /// 既存の `NativeFn` 利用者には影響しない。親は `ParentNativeFn` を専用
@@ -406,59 +394,41 @@ impl NativeCallContext {
     }
 }
 
-/// [`JsEngine::inject_global_function`]・[`JsEngine::bind_dom_like_object`]
-/// が受け取る Rust ネイティブ関数の型（TASK-28.3・`JS-1`）。
+/// [`JsEngine::inject_global_function`]・[`JsEngine::bind_dom_like_object`] が受け取る Rust ネイティブ関数の型
+/// （TASK-28.3・`JS-1`）。
 ///
-/// 引数・戻り値を [`JsValue`] に統一することで、V8/`boa` どちらの具象実装
-/// からも同じシグネチャで呼び出せる（PoC-3 の `print`/`dom.setText`/
-/// `dom.getText`/`dom.count` 相当）。呼び出し元（将来: `fandhe-browser-core`
-/// の TASK-30）は、この関数へ渡す引数が外部入力（プラグイン入出力・ネット
-/// ワーク取得データ由来）である場合、untrusted な入力として検証する責務を
+/// 引数・戻り値を [`JsValue`] に統一することで、V8/`boa` どちらの具象実装からも同じシグネチャで呼び出せる
+/// （PoC-3 の `print`/`dom.setText`/`dom.getText`/`dom.count` 相当）。呼び出し元（将来: `fandhe-browser-core` の TASK-30）は、
+/// 渡す引数が外部入力（プラグイン入出力・ネットワーク取得データ由来）である場合、untrusted な入力として検証する責務を
 /// 負う（security.md「プラグイン境界」）。
 ///
-/// **panic 禁止（契約）**: 失敗は必ず `Err` で返す。release ビルドは
-/// `panic = "abort"` のため、`catch_unwind` でもスレッド分離でも panic を
-/// 封じ込められず、親プロセス内で実行される `NativeFn`（`process_engine` の
-/// `NativeCall` dispatch。`TASK-29`・Issue #526）が panic するとホスト
-/// プロセス全体が終了する。panic の封じ込めにはプロセス分離が必要で、
-/// 現契約の範囲外（別途設計判断）。
+/// **panic 禁止（契約）**: 失敗は必ず `Err` で返す。release ビルドは `panic = "abort"` のため、`catch_unwind` でもスレッド
+/// 分離でも panic を封じ込められず、親プロセス内で実行される `NativeFn`（`process_engine` の `NativeCall` dispatch。
+/// `TASK-29`）が panic するとホストプロセス全体が終了する。panic の封じ込めにはプロセス分離が必要で、現契約の範囲外。
 ///
-/// **`Send` 境界（`TASK-29.6.2`・Issue #548）**: 子プロセス版エンジンは
-/// 関数を専用スレッドで実行して期限を強制する（AGENTS.md「リソース上限」）ため
-/// `Send` を要求する。`Rc` 等 `!Send` な状態は捕獲できない（`Arc<Mutex<_>>` 等を
-/// 使う）。`Sync` は不要。V8 の `Isolate`/`HandleScope` 自体はスレッド固有だが、
-/// 関数は `JsValue` のみを受け渡すため `Send` 境界と衝突しない。
+/// **`Send` 境界（`TASK-29.6.2`）**: 子プロセス版エンジンは関数を専用スレッドで実行して期限を強制する（AGENTS.md
+/// 「リソース上限」）ため `Send` を要求する。`Rc` 等 `!Send` な状態は捕獲できない（`Arc<Mutex<_>>` 等を使う）。
+/// `Sync` は不要。関数は `JsValue` のみを受け渡すため、V8 の `Isolate`/`HandleScope` のスレッド固有性と衝突しない。
 pub type NativeFn = Box<dyn FnMut(&[JsValue]) -> Result<JsValue, JsEngineError> + Send>;
 
-/// [`JsEngine::evaluate_script`] の実行制御オプション（TASK-28.3・TASK-109・
-/// `JS-1`・`JS-6`）。
+/// [`JsEngine::evaluate_script`] の実行制御オプション（TASK-28.3・TASK-109・`JS-1`・`JS-6`）。
 ///
-/// 評価 1 回ごとの実時間タイムアウトと結果サイズ上限を呼び出し側（後続の
-/// ページスクリプトランナー）が指定するための型。`Default` は従来の固定値
-/// （タイムアウト 2 秒・結果 1M UTF-16 単位）と等価で、指定しなければ挙動は変わらない。
-/// 結果上限は UTF-8 バイトで数えるため、既定値は 1M UTF-16 単位の UTF-8 最大長
-/// （3 バイト/単位）にあたる 3 MiB とする。
+/// 評価 1 回ごとの実時間タイムアウトと結果サイズ上限を呼び出し側（後続のページスクリプトランナー）が指定するための型。
+/// `Default` は固定値（タイムアウト 2 秒・結果 1M UTF-16 単位）と等価。結果上限は UTF-8 バイトで数えるため、
+/// 既定値は 1M UTF-16 単位の UTF-8 最大長（3 バイト/単位）にあたる 3 MiB とする。
 ///
 /// # 適用範囲
-///
-/// - 全構成で強制する: V8・boa の各エンジン本体と、子プロセス経路
-///   （`create_engine` が返すエンジン。options は `Evaluate` フレームのヘッダで
-///   子へ渡す。`TASK-109`・Issue #776）
-/// - タイムアウトは子へ送る際に ms へ切り上げ、最大 1 時間でクランプする。
-///   親の期限は `timeout` + 猶予 1 秒
-/// - 実行中のタイムアウトは、V8 は子の watchdog（Context は残る）、boa は親が
-///   子を kill する（Context は破棄され、メッセージに "context was discarded"
-///   を含む）。いずれも [`JsEngineError::Timeout`]
-/// - 結果サイズ上限は子（エンジン）と親の両方で検査する
+/// - 全構成で強制する: V8・boa の各エンジン本体と、子プロセス経路（`create_engine` が返すエンジン。options は `Evaluate`
+///   フレームのヘッダで子へ渡す。`TASK-109`）
+/// - タイムアウトは子へ送る際に ms へ切り上げ、最大 1 時間でクランプする。親の期限は `timeout` + 猶予 1 秒
+/// - 実行中のタイムアウトは、V8 は子の watchdog（Context は残る）、boa は親が子を kill する（Context は破棄され、
+///   メッセージに "context was discarded" を含む）。いずれも [`JsEngineError::Timeout`]
 ///
 /// # 単位と境界
-///
-/// - `timeout`: 実時間。`Duration::ZERO` はすぐ打ち切る（fail-closed）。
-///   超過時は [`JsEngineError::Timeout`]
-/// - `max_result_bytes`: 文字列結果の UTF-8 バイト数。0 は空でない文字列を
-///   拒否する。超過時は切り詰めず [`JsEngineError::EvaluationFailed`]
-/// - エンジン側の固定上限（V8 の結果文字列は 1M UTF-16 単位）は本値に関係なく
-///   効く。本値で上限を厳しくはできるが、エンジン側の上限より緩くはできない
+/// - `timeout`: 実時間。`Duration::ZERO` はすぐ打ち切る（fail-closed）。超過時は [`JsEngineError::Timeout`]
+/// - `max_result_bytes`: 文字列結果の UTF-8 バイト数（子と親の両方で検査）。0 は空でない文字列を拒否する。
+///   超過時は切り詰めず [`JsEngineError::EvaluationFailed`]
+/// - エンジン側の固定上限（V8 の結果文字列は 1M UTF-16 単位）は本値に関係なく効き、本値で厳しくはできるが緩くはできない
 ///
 /// `#[non_exhaustive]` のためフィールド追加は破壊的変更にならない。
 #[derive(Debug, Clone)]
@@ -472,9 +442,9 @@ pub struct EvaluateOptions {
 impl EvaluateOptions {
     /// 既定の実時間タイムアウト（2 秒）。`shared::SCRIPT_EXECUTION_TIMEOUT` の正本。
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
-    /// 既定の結果サイズ上限（3 MiB = 3,145,728 バイト）。従来の固定上限
+    /// 既定の結果サイズ上限（3 MiB = 3,145,728 バイト）。固定上限
     /// （1M UTF-16 単位）の UTF-8 での最大長（3 バイト/単位）と等価で、
-    /// 日本語など非 ASCII の結果も従来どおり通る。
+    /// 日本語など非 ASCII の結果も通る。
     pub const DEFAULT_MAX_RESULT_BYTES: usize = 3 * 1_048_576;
 
     /// 実時間タイムアウトを指定する。
@@ -492,12 +462,12 @@ impl EvaluateOptions {
     }
 
     /// 評価成功後に完了値を [`JsValue`] へ変換せず捨てる（`true` なら成功時は常に
-    /// [`JsValue::Undefined`]。`JS-4`・Issue #1134）。
+    /// [`JsValue::Undefined`]。`JS-4`）。
     ///
     /// HTML の classic script は完了値を使わない。オブジェクト・配列・関数や上限超過の
     /// 文字列は変換が [`JsEngineError::EvaluationFailed`] になるため、実行済みのスクリプトが
     /// 例外と誤報告されるのを防ぐ。ソースを書き換えないので構文エラーや例外の扱いは
-    /// 変わらない。評価中の例外・タイムアウト・資源上限は従来どおりエラー。
+    /// 変わらない。評価中の例外・タイムアウト・資源上限はエラーになる。
     #[must_use]
     pub fn with_discard_completion_value(mut self, discard: bool) -> Self {
         self.discard_completion_value = discard;
@@ -548,42 +518,26 @@ pub enum JsEngineError {
     EvaluationFailed(String),
     /// グローバル関数・DOM 風オブジェクトの登録に失敗した。
     BindingFailed(String),
-    /// スクリプト評価がリソース上限（現状はヒープ上限）に到達したために
-    /// 打ち切られた（`JS-1`・Issue #506・#508・#509・#503）。
+    /// スクリプト評価がリソース上限（現状はヒープ上限）に到達したために打ち切られた（`JS-1`）。
     ///
-    /// [`EvaluationFailed`](Self::EvaluationFailed)（構文エラー・実行時
-    /// 例外）や [`Timeout`](Self::Timeout)（実行時間の上限）とは別の
-    /// variant にすることで、呼び出し側（core・cdp 等）がヒープ上限到達
-    /// 由来の打ち切りを判別できるようにする（呼び出し側がリトライ・
-    /// エンジン再生成等、他の打ち切り理由とは異なる対応を選べるように
-    /// するため。security.md「偽装・回避機能の禁止」──実際の打ち切り
-    /// 理由をひとまとめにして隠さない）。
+    /// [`EvaluationFailed`](Self::EvaluationFailed)（構文エラー・実行時例外）や [`Timeout`](Self::Timeout)（実行時間の
+    /// 上限）とは別の variant にすることで、呼び出し側（core・cdp 等）がヒープ上限到達由来の打ち切りを判別し、リトライ・
+    /// エンジン再生成等の別の対応を選べるようにする（security.md「偽装・回避機能の禁止」──実際の打ち切り理由を隠さない）。
     ///
-    /// # V8 実装（子プロセス分離後。Issue #503）における意味
+    /// # V8 実装（子プロセス分離後）における意味
     ///
-    /// 以前（案 A・Issue #507）は、同一プロセス内でヒープ上限を一時的に
-    /// 広げて打ち切りを検知し、上限を元に戻して**同じエンジンを使い
-    /// 続けられる**ようにしていた。現在（案 X・Issue #503）は、V8 の
-    /// Isolate を子プロセスの中でだけ生成し、ヒープ上限に達すると
-    /// その子プロセスが V8 の既定の fatal OOM で終了する。親
-    /// （`process_engine.rs`。`js-v8` feature 有効時のみ・非公開）は
-    /// この終了を検出して本 variant へ変換するが、**そのときには子の
-    /// 状態（Context・グローバル変数）は失われている**。呼び出し側は
-    /// 次の評価が新しいコンテキストで行われることを前提にする（メッセージ
-    /// 文言に "context was discarded" を含める。security.md「偽装・
-    /// 回避機能の禁止」──状態が失われたことを隠さない）。「打ち切り後に
-    /// エンジンが使い続けられるかどうかは実装依存」という `JsEngine`
-    /// トレイトの契約自体は変わらないが、V8 実装での具体的な意味は
-    /// 「同じプロセス内で状態が残る」から「新しい子プロセス・新しい
-    /// コンテキストで再開する」へ変わった。
+    /// V8 の Isolate は子プロセスの中でだけ生成する。ヒープ上限に達すると子が V8 の既定の fatal OOM で終了し、親
+    /// （`process_engine.rs`。`js-v8` feature 有効時のみ・非公開）がこの終了を検出して本 variant へ変換する。**そのとき
+    /// 子の状態（Context・グローバル変数）は失われている**ため、呼び出し側は次の評価が新しいコンテキストで行われる
+    /// ことを前提にする（メッセージに "context was discarded" を含める。状態が失われたことを隠さない）。
+    /// 「打ち切り後にエンジンが使い続けられるかどうかは実装依存」という `JsEngine` の契約自体は変わらない。
     ///
-    /// Issue #1193 以降の補足: 評価中のヒープ上限到達は、V8 が near-heap-limit
-    /// コールバックで実行を打ち切って回収できる範囲では**子も Context も残り**、
-    /// メッセージは "heap limit" を含み "context was discarded" を含まない。
-    /// 引き上げ幅を超える単発の巨大確保だけが従来どおり子の終了になる。
+    /// 評価中のヒープ上限到達は、V8 が near-heap-limit コールバックで実行を打ち切って回収できる範囲では**子も Context も残り**、
+    /// メッセージは "heap limit" を含み "context was discarded" を含まない。引き上げ幅を超える単発の巨大確保だけが
+    /// 子の終了になる。
     ResourceLimitExceeded(String),
     /// スクリプト評価が実行時間の上限を超えたために打ち切られた
-    /// （`JS-1`・Issue #503）。
+    /// （`JS-1`）。
     ///
     /// [`EvaluationFailed`](Self::EvaluationFailed)（構文エラー・実行時
     /// 例外）とは別の variant にすることで、呼び出し側がタイムアウトを
@@ -592,7 +546,7 @@ pub enum JsEngineError {
     ///
     /// - 子の監視スレッド（watchdog）による打ち切り（`v8_engine.rs` の
     ///   既定は `EvaluateOptions::DEFAULT_TIMEOUT`）: 子プロセスは生き続け、Context も
-    ///   残る（従来と同じ挙動）
+    ///   残る
     ///   - Context が残る場合、メッセージに "context was discarded" は
     ///     含まれない
     /// - 親が応答待ちの期限切れで子プロセスを `kill` した場合
@@ -601,20 +555,20 @@ pub enum JsEngineError {
     ///   - この場合はメッセージに "context was discarded" を含める
     Timeout(String),
     /// 子プロセスの異常終了・プロトコル違反・起動失敗など、エンジンが
-    /// 一時的に利用できない状態になったことを表す（`JS-1`・Issue #503）。
+    /// 一時的に利用できない状態になったことを表す（`JS-1`）。
     ///
     /// V8 実装（子プロセス分離後）でのみ発生しうる。子プロセスの
     /// クラッシュ・プロトコル違反を検出した場合、コンテキストは失われ、
     /// 次回の評価で新しい子プロセスが自動的に起動される（メッセージに
     /// "context was discarded" を含める）。
     EngineUnavailable(String),
-    /// モジュールの解決・link に失敗した（`JS-4`・Issue #1109）。未解決の
+    /// モジュールの解決・link に失敗した（`JS-4`）。未解決の
     /// specifier が残る状態での評価、未知の [`ModuleId`] の参照、link の不整合。
     ///
     /// メッセージには specifier や URL（トークンを含み得る）を入れず、失敗の
     /// 種別だけを入れる（設計 §6）。
     ModuleResolutionFailed(String),
-    /// このエンジンがまだ対応していない操作（`JS-4`・`REPAIR-3`・Issue #1109）。
+    /// このエンジンがまだ対応していない操作（`JS-4`・`REPAIR-3`）。
     /// メッセージは操作名を含む固定の英語文言。モジュール API の既定実装が
     /// 成功を装わずに返す。
     NotYetImplemented(String),
@@ -644,41 +598,24 @@ impl std::error::Error for JsEngineError {}
 
 /// JS エンジンをトレイト越しに扱うための抽象境界（TASK-28.3・`JS-1`）。
 ///
-/// `docs/spec/04-behavior/js-engine.md`「JS エンジンの切替方式」決定 5 が
-/// 定める、V8（TASK-29）・`boa`（TASK-32）を差し替え可能にする契約の中核。
-/// 呼び出し元（将来）: `fandhe-browser-core`（TASK-30）が
-/// `js_stub::execute_js_stub` を実エンジン呼び出しに置換する際、本トレイト
-/// 越しにスクリプト評価・関数注入・オブジェクトバインディングを行う。
+/// `docs/spec/04-behavior/js-engine.md`「JS エンジンの切替方式」決定 5 が定める、V8（TASK-29）・`boa`（TASK-32）を
+/// 差し替え可能にする契約の中核。呼び出し元（将来）: `fandhe-browser-core`（TASK-30）が `js_stub::execute_js_stub` を
+/// 実エンジン呼び出しに置換する際、本トレイト越しにスクリプト評価・関数注入・オブジェクトバインディングを行う。
 ///
-/// `Box<dyn JsEngine>` として扱えるよう object-safe に保つ（ジェネリック
-/// メソッド・`impl Trait` 戻り値を持たない）。本 crate の型のみに依存し、
-/// `fandhe-browser-core` の型（実 DOM 型等）を一切参照しない（依存方向は
-/// js → core ではなく core → js。self-repair-design.md「crate 間の依存
-/// 方向」）。[`bind_dom_like_object`](Self::bind_dom_like_object) の
-/// 「DOM 風」は「複数のネイティブメソッドを持つ名前付きオブジェクト」と
-/// いう形状の抽象に過ぎず、core の実 DOM 型を渡すものではない（core 側の
-/// 橋渡しは TASK-30 で実装する）。
+/// `Box<dyn JsEngine>` として扱えるよう object-safe に保つ。本 crate の型のみに依存し、`fandhe-browser-core` の型
+/// （実 DOM 型等）を参照しない（依存方向は core → js。self-repair-design.md「crate 間の依存方向」）。
+/// [`bind_dom_like_object`](Self::bind_dom_like_object) の「DOM 風」は名前付きオブジェクトの形状の抽象で、橋渡しは TASK-30。
+/// 実装は単一スレッドでの利用を前提としてよい（`Send`/`Sync` 境界は付けない。V8 の `Isolate` がスレッド固有のため）。
+/// 登録する [`NativeFn`] のみ `Send` を要求する。
 ///
-/// スレッド安全性: 実装は単一スレッドでの利用を前提としてよい（本トレイト
-/// に `Send`/`Sync` 境界は付けない。V8 の `Isolate` がスレッド固有のため）。
-/// 登録する [`NativeFn`] のみ `Send` を要求する（[`NativeFn`] 参照）。
+/// # モジュール評価 API（`JS-4`。設計 `es-module-design.md` §3）
 ///
-/// # モジュール評価 API（`JS-4`・Issue #1109・設計 `es-module-design.md` §3）
-///
-/// `compile_module`・`link_module`・`evaluate_module`・
-/// `take_dynamic_import_requests`・`finish_dynamic_import` は、core 側の async な
-/// 取得を呼び出しの間に挟めるよう段階的に呼ぶ同期 API である。将来は core の
-/// `page_runner` が compile → 依存の取得と compile → link → evaluate の順に呼ぶ。
-/// 既定実装は [`JsEngineError::NotYetImplemented`] を返し、成功を装わない
-/// （`REPAIR-3`）。実装は後続 issue で行う。`JS-4` の現行挙動（module は実行せず
-/// 診断を出す）は本 API の追加では変わらない。
-///
-/// モジュールマップは子プロセスの中にあり、子が再起動されると失われる
-/// ("context was discarded")。[`inject_global_function`](Self::inject_global_function)・
-/// [`bind_dom_like_object`](Self::bind_dom_like_object) の登録分とは違い **再登録は
-/// しない**（スクリプトが作った状態と同じ扱い）。再起動後に古い [`ModuleId`] を
-/// 使うと失敗する。request 数・specifier 長・モジュール数の上限は実装側が
-/// アロケーション前に検査する（`JS-6`）。
+/// `compile_module`・`link_module`・`evaluate_module`・`take_dynamic_import_requests`・`finish_dynamic_import` は、
+/// core 側の async な取得を呼び出しの間に挟めるよう段階的に呼ぶ同期 API（呼び出し順は compile → 依存の取得と compile →
+/// link → evaluate）。既定実装は [`JsEngineError::NotYetImplemented`] を返し、成功を装わない（`REPAIR-3`）。
+/// モジュールマップは子プロセスの中にあり、子が再起動されると失われる（"context was discarded"）。登録済みの関数・
+/// オブジェクトと違い **再登録はせず**、再起動後に古い [`ModuleId`] を使うと失敗する。request 数・specifier 長・
+/// モジュール数の上限は実装側がアロケーション前に検査する（`JS-6`）。
 pub trait JsEngine {
     /// スクリプトを評価し、結果を [`JsValue`] で返す（`JS-1`「スクリプト
     /// 評価」）。
@@ -693,13 +630,13 @@ pub trait JsEngine {
     ///
     /// 子プロセス版の実装では、子が破棄されて起動し直された際にホストが
     /// 登録した分は新しい子へ登録し直される。スクリプトが作った状態は
-    /// 失われる（`JS-1`・`TASK-29`・Issue #527）。
+    /// 失われる（`JS-1`・`TASK-29`）。
     ///
-    /// 子プロセス版（`TASK-29.4`・Issue #155）は登録フレームで子へ即時に
+    /// 子プロセス版（`TASK-29.4`）は登録フレームで子へ即時に
     /// 登録し、子が登録を拒否した場合（`undefined` 等 non-configurable な名前・
     /// 重複・件数上限）は [`JsEngineError::BindingFailed`] を返す。
     ///
-    /// 子プロセス版（`TASK-29.6.2`・Issue #548）は `func` を専用スレッドで
+    /// 子プロセス版（`TASK-29.6.2`）は `func` を専用スレッドで
     /// 実行し、期限まで待つ。戻らない関数があっても `evaluate_script` は期限内に
     /// `Timeout` で戻る（放棄されたスレッドは戻るかプロセス終了まで残る。
     /// 生存数は上限あり）。期限・取り消しの通知（`NativeCallContext`）は
@@ -716,7 +653,7 @@ pub trait JsEngine {
     /// 子プロセス版は子の再起動時に登録順どおり再登録する
     /// （`TASK-29.5b`）。全メソッドを [`inject_global_function`]
     /// （Self::inject_global_function）と同じく専用スレッドで期限付きで実行する
-    /// （`TASK-29.6.2`・Issue #548）。`NativeCallContext` が渡らない・panic の
+    /// （`TASK-29.6.2`）。`NativeCallContext` が渡らない・panic の
     /// 扱いも同じ。
     fn bind_dom_like_object(
         &mut self,
@@ -724,7 +661,7 @@ pub trait JsEngine {
         methods: Vec<(String, NativeFn)>,
     ) -> Result<(), JsEngineError>;
 
-    /// ES module のソースを compile し、依存の一覧を返す（`JS-4`・Issue #1109）。
+    /// ES module のソースを compile し、依存の一覧を返す（`JS-4`）。
     ///
     /// `url` はモジュールの絶対 URL、`source` はソース。いずれも評価文字列や
     /// シェルへ連結せず compile API へ直接渡す。呼び出し元は将来の core の
@@ -733,7 +670,7 @@ pub trait JsEngine {
         Err(module_api_not_yet_implemented("compile_module"))
     }
 
-    /// `referrer` の依存を対応表どおりに link する（`JS-4`・Issue #1109）。
+    /// `referrer` の依存を対応表どおりに link する（`JS-4`）。
     ///
     /// 呼び出し順は compile → 依存先を compile → link → evaluate。未解決が
     /// 残る状態や未知の [`ModuleId`] は [`JsEngineError::ModuleResolutionFailed`]。
@@ -747,7 +684,7 @@ pub trait JsEngine {
     }
 
     /// link 済みの `root` を instantiate・evaluate し、microtask checkpoint
-    /// 後の状態を返す（`JS-4`・Issue #1109）。
+    /// 後の状態を返す（`JS-4`）。
     ///
     /// `options.timeout()` は instantiate・evaluate・checkpoint 全体にかかり、
     /// `options.max_result_bytes()` は [`ModuleEvaluation::Rejected`] のメッセージ
@@ -760,7 +697,7 @@ pub trait JsEngine {
         Err(module_api_not_yet_implemented("evaluate_module"))
     }
 
-    /// 保留中の動的 `import()` を取り出す（`JS-4`・Issue #1109）。
+    /// 保留中の動的 `import()` を取り出す（`JS-4`）。
     ///
     /// 将来は core のイベントループの段から呼ばれる（設計 §8）。既定は
     /// [`JsEngineError::NotYetImplemented`]。
@@ -771,7 +708,7 @@ pub trait JsEngine {
     }
 
     /// 動的 `import()` を完了させ、`import()` の Promise の確定結果を返す
-    /// （`JS-4`・`JS-6`・Issue #1109・#1117）。`Ok` は compile・link 済みの対象、
+    /// （`JS-4`・`JS-6`）。`Ok` は compile・link 済みの対象、
     /// `Err(String)` は親が付ける失敗の種別（URL を含めない）。
     ///
     /// 評価と microtask checkpoint（利用者の `then`・`catch`）の実行時間は
@@ -809,8 +746,8 @@ pub enum CreateEngineError {
         /// このバイナリに実際に同梱されている種別の一覧。
         bundled: &'static [EngineKind],
     },
-    /// 指定した種別が現在の環境では利用できない。V8（TASK-29.6.2・#548）・boa
-    /// （TASK-32.2・#166）とも配線済みだが、macOS の boa は確保時に効くメモリ
+    /// 指定した種別が現在の環境では利用できない。V8（TASK-29.6.2）・boa
+    /// （TASK-32.2）とも配線済みだが、macOS の boa は確保時に効くメモリ
     /// 上限を OS で強制できないため無効にしており、この値を返す（成功を
     /// 装わない。REPAIR-3）。feature 無効側の防御的分岐でも使う。
     NotYetImplemented {
@@ -851,38 +788,26 @@ impl std::fmt::Display for CreateEngineError {
 
 impl std::error::Error for CreateEngineError {}
 
-/// [`EngineKind`] から [`JsEngine`] トレイトオブジェクトを生成する
-/// （`js-engine.md` 決定5「種別からトレイトオブジェクトを生成する関数」。
-/// TASK-28.3・`JS-1`）。
+/// [`EngineKind`] から [`JsEngine`] トレイトオブジェクトを生成する（`js-engine.md` 決定5。TASK-28.3・`JS-1`）。
+/// 呼び出し元（将来）: `fandhe-browser-core` が `TASK-30`（`MS-3`）で、設定（`[js] engine`）が選んだ種別から得る際に使う。
 ///
-/// 呼び出し元（将来）: `fandhe-browser-core` が `TASK-30`（`MS-3`）で設定
-/// （`[js] engine`）が選択した種別からトレイトオブジェクトを得る際に使う。
+/// - 契約: 同梱していない種別（[`bundled_engines`] に含まれない）は [`CreateEngineError::NotBundled`] を返し、フォールバックしない
+/// - 戻り値: V8・boa（macOS を除く。macOS の boa は `NotYetImplemented`）とも子プロセス版エンジン
+///   （`process_engine::V8ProcessEngine`。boa は `EngineKind::Boa` で生成。`TASK-32.2`）を `Ok` で返す。boa は中断・ヒープ上限
+///   API が無いため、プロセス境界で実時間（親の期限 kill）とメモリ（子の OS 上限・親の RSS 監視）を強制する
 ///
-/// **契約**: 同梱していない種別（[`bundled_engines`] に含まれない）には
-/// [`CreateEngineError::NotBundled`] を返し、別エンジンへのフォールバックは
-/// しない。V8・boa（macOS を除く。macOS の boa は `NotYetImplemented`）とも子プロセス版エンジン（`process_engine::V8ProcessEngine`。
-/// boa は `EngineKind::Boa` を指定して生成。`TASK-32.2`・#166）を `Ok` で返す。
-/// boa には中断 API・ヒープ上限 API が無いため、プロセス境界で実時間（親の
-/// 期限 kill）とメモリ（子の OS 上限・親の RSS 監視）を強制する。
+/// # 起動タイミングと失敗の現れ方（`TASK-29.6.2`。`PERF-6`・`PERF-7`・`CORE-3`）
 ///
-/// # 起動タイミングと失敗の現れ方（`TASK-29.6.2`・#548。`PERF-6`・`PERF-7`・`CORE-3`）
+/// V8 版・boa 版とも**遅延起動**で、本関数は I/O を行わず子を起動しない。子が起動するのは `evaluate_script`・
+/// `inject_global_function`・`bind_dom_like_object` のうち最初に呼ばれたもので、起動・ハンドシェイクの失敗は
+/// `CreateEngineError` ではなく、その呼び出しが返す [`JsEngineError::EngineUnavailable`] として現れる。
 ///
-/// V8 版・boa 版とも**遅延起動**で、本関数は I/O を行わず子プロセスを起動しない。子が
-/// 起動するのは `evaluate_script`・`inject_global_function`・
-/// `bind_dom_like_object` のうち最初に呼ばれたもので、起動・ハンドシェイクの
-/// 失敗は `CreateEngineError` ではなく、その呼び出しが返す
-/// [`JsEngineError::EngineUnavailable`] として現れる。
+/// **ホストの義務**: 子は同じ実行ファイルの自己再実行なので、ホストのバイナリは `main` の先頭で
+/// [`crate::run_js_worker_if_requested`] を呼ぶこと。呼ばないと、子として再実行されたホストが通常の `main` を実行し、
+/// ハンドシェイクの期限（5 秒）後に初回呼び出しが `EngineUnavailable` で失敗する。
 ///
-/// **ホストの義務**: 子は同じ実行ファイルの自己再実行なので、ホストの
-/// バイナリは `main` の先頭で [`crate::run_js_worker_if_requested`] を呼ぶこと。
-/// 呼ばないと、子として再実行されたホストが通常の `main` を実行してしまい、
-/// ハンドシェイクの期限（5 秒）後に初回呼び出しが `EngineUnavailable` で
-/// 失敗する。
-///
-/// 同梱判定は [`bundled_engines`] を再利用し、本関数内で独自の feature 分岐
-/// を持たない。`match kind { .. }` に `#[cfg(feature = ...)]` を付けない
-/// ことで、両 feature 同時有効時に `_` 分岐が `unreachable_patterns` になる
-/// 事故を避ける（V8 の生成部分だけを `#[cfg]` 付きの関数へ出している）。
+/// 同梱判定は [`bundled_engines`] を再利用し、`match kind` に `#[cfg(feature = ...)]` を付けない（両 feature 同時有効時に
+/// `_` 分岐が `unreachable_patterns` になるため）。
 pub fn create_engine(kind: EngineKind) -> Result<Box<dyn JsEngine>, CreateEngineError> {
     if !bundled_engines().contains(&kind) {
         return Err(CreateEngineError::NotBundled {
@@ -899,7 +824,7 @@ pub fn create_engine(kind: EngineKind) -> Result<Box<dyn JsEngine>, CreateEngine
 /// boa の子プロセス版エンジンを生成する（[`create_engine`] から呼ばれる。
 /// 子は最初の操作まで起動しない）。
 ///
-/// macOS では boa を無効にする（fail-closed。`JS-1`・`TASK-32.2`・Issue #166・
+/// macOS では boa を無効にする（fail-closed。`JS-1`・`TASK-32.2`・
 /// AGENTS.md「リソース上限」P0）。boa にはヒープ上限 API が無く、macOS の子
 /// プロセスには確保時に効く OS 側のメモリ上限が無い（`resource_limits` の
 /// モジュール doc。`setrlimit` が `EINVAL`）ため、親の事後 RSS 監視だけでは
@@ -986,7 +911,7 @@ mod tests {
         }
     }
 
-    /// `JS-4`・`REPAIR-3`・Issue #1109: 既定実装は object-safe で、未対応の `Err` を返す。
+    /// `JS-4`・`REPAIR-3`: 既定実装は object-safe で、未対応の `Err` を返す。
     #[test]
     fn js_4_module_api_is_object_safe_and_defaults_to_not_yet_implemented() {
         let mut engine: Box<dyn JsEngine> = Box::new(DefaultOnlyEngine);
@@ -1012,7 +937,7 @@ mod tests {
         );
     }
 
-    /// `JS-4`・Issue #1109: 新 variant の Display。
+    /// `JS-4`: 新 variant の Display。
     #[test]
     fn js_4_module_error_variants_display() {
         assert_eq!(
@@ -1025,7 +950,7 @@ mod tests {
         );
     }
 
-    /// `JS-4`・Issue #1109: 値型の往復。
+    /// `JS-4`: 値型の往復。
     #[test]
     fn js_4_module_value_types_round_trip() {
         assert_eq!(ModuleId::from_raw(7).raw(), 7);
@@ -1051,7 +976,7 @@ mod tests {
         assert_eq!(m.referrer(), Some(ModuleId::from_raw(5)));
     }
 
-    /// TASK-109・`JS-6`: 既定値は従来の固定値（2 秒・1M UTF-16 単位 = UTF-8 で 3 MiB）と等価。
+    /// TASK-109・`JS-6`: 既定値は固定値（2 秒・1M UTF-16 単位 = UTF-8 で 3 MiB）と等価。
     #[test]
     fn js_6_evaluate_options_default_values() {
         let options = EvaluateOptions::default();
@@ -1143,7 +1068,7 @@ mod tests {
 
     /// JS-1: 既定ビルド（feature 無し）では `create_engine` が V8・Boa
     /// いずれに対しても `NotBundled`（`bundled` は空スライス）を返すこと
-    /// （受け入れ条件「生成関数が同梱していない種別に Err を返す」の本体）。
+    /// （「生成関数が同梱していない種別に Err を返す」ことの本体）。
     #[test]
     #[cfg(not(any(feature = "js-v8", feature = "js-boa")))]
     fn js_1_create_engine_returns_not_bundled_err_by_default() {
