@@ -1,27 +1,22 @@
-//! 全コマンド共通のプロファイル保管場所指定 `--profile-dir <PATH>`（TASK-47.6・Issue #287・`CLI-1`・MS-5）。
+//! 全コマンド共通のプロファイル保管場所指定 `--profile-dir <PATH>`（TASK-47.6・`CLI-1`・MS-5）。
 //!
-//! `launch`・`navigate`・`query`・`screenshot` が同じ解析ヘルパ [`take_profile_dir`] を通り、
-//! 4 コマンドで同一書式（サブコマンド名の後ろ・別引数の値）を受け付ける。パスの検証と保管は
-//! profile crate に委譲し、cli では自作しない（`PROF-1`・`PROF-4`）。
+//! `launch`・`navigate`・`query`・`screenshot` が同じ解析ヘルパ [`take_profile_dir`] を通り、4 コマンドで同一書式
+//! （サブコマンド名の後ろ・別引数の値）を受け付ける。パスの検証と保管は profile crate に委譲し、cli では自作しない（`PROF-1`・`PROF-4`）。
 //!
 //! - 字句検証（空・`..` 畳み込み後のファイルシステムルート・symlink の後の `..`・既存の共有ディレクトリ）は
 //!   `ExplicitStore::new` が副作用の前に行う。[`ProfileOptionError::InvalidPath`]（終了コード 2）
 //! - 祖先 symlink の拒否・排他ロック・0700・Windows の `%LOCALAPPDATA%` 限定は `Profile::open` が行う。
 //!   [`ProfileOptionError::Open`]（終了コード 1）
 //!
-//! 名前は `--profile` でなく `--profile-dir` とした。core の `cssom_profile`（`PLUG-8`・TASK-100）が
-//! ブラウザ挙動プロファイルの `--profile chrome|safari` を cli の契約として予約しているため。
-//! `--profile` は未知のオプションのまま残す。
-//!
+//! 名前は `--profile` でなく `--profile-dir`。core の `cssom_profile`（`PLUG-8`・TASK-100）がブラウザ挙動プロファイルの
+//! `--profile chrome|safari` を cli の契約として予約しているため、`--profile` は未知のオプションのまま残す。
 //! one-shot コマンドは指定があるときだけ [`open_explicit`] でプロファイルを開き、コマンド終了まで
 //! `profile.lock` を保持する。指定が無ければ OS 既定のプロファイルにも触れない。
 //!
 //! # スタブについて（REPAIR-3）
 //!
-//! - one-shot コマンドでのプロファイルデータ（Cookie 等）の実利用は TASK-116・`PROF-7`。現状は
-//!   検証・レイアウト作成・ロック保持のみ
-//! - 設定ファイルの `[profile] root` は未配線（`startup_config` が拒否）。優先順位は
-//!   `--profile-dir` > 設定 > OS 既定の予定（TASK-60.4）
+//! - one-shot コマンドでのプロファイルデータ（Cookie 等）の実利用は TASK-116・`PROF-7`（現状は検証・レイアウト作成・ロック保持のみ）
+//! - 設定ファイルの `[profile] root` は未配線（`startup_config` が拒否）。優先順位は `--profile-dir` > 設定 > OS 既定の予定（TASK-60.4）
 //! - 名前によるプロファイル選択は `XOS-9`・TASK-62
 
 use std::fmt;

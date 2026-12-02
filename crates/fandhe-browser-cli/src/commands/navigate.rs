@@ -1,25 +1,21 @@
-//! ナビゲーションコマンド `navigate`（TASK-47.3・Issue #284・`CLI-1`・MS-5）。
+//! ナビゲーションコマンド `navigate`（TASK-47.3・`CLI-1`・MS-5）。
 //!
-//! `navigate <URL>` はプロセス内で core の [`Fetcher`] を構築して URL を 1 回取得し、最終 URL と
-//! ステータスを stdout に 1 行出して終了する（one-shot）。実行中の `launch` インスタンスへ接続する
-//! 方式は採らない（ai に `/ai/navigate` が無く、CDP クライアントには新規依存が要るため。#281 で依存追加は禁止）。
-//! そのため後続の query（#285）・screenshot（#286）は「直前の CLI 呼び出しで開いたページ」を参照できない。
-//! 取得の中核 [`fetch_page`] を `pub(crate)` で置き、query が再利用できるようにしている
-//! （URL 長検査・SSRF 検証を経由しない取得経路を作らないため、取得はここに一本化する）。
-//! screenshot は描画ホストが自分で取得するため `fetch_page` を使わず、URL 検査は core の
-//! `check_network_target_url` と `HostRenderer` で行う。
+//! `navigate <URL>` はプロセス内で core の [`Fetcher`] により URL を 1 回取得し、最終 URL と
+//! ステータスを stdout に 1 行出して終了する（one-shot）。実行中の `launch` インスタンスへは接続しない
+//! （ai に `/ai/navigate` が無く、CDP クライアントに新規依存が要るため）ので、query・screenshot は
+//! 直前の CLI 呼び出しで開いたページを参照できない。
+//! 取得の中核 [`fetch_page`] は `pub(crate)` で query が再利用する（URL 長検査・SSRF 検証を経由しない取得経路を作らないため
+//! 取得はここに一本化する）。screenshot は描画ホストが取得するので使わず、URL 検査は `check_network_target_url` と `HostRenderer`。
 //!
 //! `cfg(target_os)` 分岐は置かず 3 OS で同一の引数体系・挙動とする（`CLI-1`）。
 //! 取得は `FetchOptions::default()`（ループバック・プライベートアドレスを拒否する SSRF 安全側の既定）で行い、
 //! 緩和オプションは提供しない。4xx/5xx は CDP の `Page.navigate` と同じく完了したナビゲーションとして
 //! ステータス付きで成功終了する。接続・DNS・タイムアウト等の失敗は `Result` のエラー（終了コード 1）。
 //!
-//! # スタブについて
-//!
-//! 以下は未実装・暫定で、実装済みを装わない（REPAIR-3）。
+//! # スタブについて（REPAIR-3）
 //!
 //! - 出力形式 `status=<code> url=<final_url>` は暫定。`CLI-3` の出力形式の確定と合わせて見直す
-//! - `--profile-dir`（TASK-47.6・#287）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
+//! - `--profile-dir`（TASK-47.6）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
 //! - ページ JS の実行（`[js] execute_page_scripts`）: 未対応（HTML 本文も出力しない）
 //! - `navigate --help`: ハンドラは出力先を受け取らないため未対応（トップレベルの `--help` には載る）
 

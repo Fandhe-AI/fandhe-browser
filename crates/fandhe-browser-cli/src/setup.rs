@@ -1,27 +1,21 @@
-//! OS 固有ビルド前提条件の検出（TASK-48.1・Issue #290・`CLI-2`・`XOS-6`・MS-5）。
+//! OS 固有ビルド前提条件の検出（TASK-48.1・`CLI-2`・`XOS-6`・MS-5）。
 //!
-//! 役割: Windows で Servo ホスト（`servo-host/`。別 workspace）をソースからビルドするために
-//! 必要な前提（Windows SDK・MSVC v143・v143 向け C++ ATL・Python・`uv`）が揃っているかを、
-//! 読み取り専用で検出して [`SetupReport`] にまとめる。CLI バイナリ自体は Servo をコンパイルしない
-//! ため、これらは日常操作コマンド（launch・navigate・query・screenshot・`--profile-dir`）の実行には
-//! 不要で、`CLI-2` に従いセットアップ専用の `setup` コマンド（`commands::setup`）からだけ呼ぶ。
-//! 日常操作コマンドの経路からは呼ばない（構造テスト `cli2_daily_command_sources_*` で固定）。
+//! Windows で Servo ホスト（`servo-host/`。別 workspace）をソースからビルドするために必要な前提（Windows SDK・MSVC v143・
+//! v143 向け C++ ATL・Python・`uv`）が揃っているかを、読み取り専用で検出して [`SetupReport`] にまとめる。
+//! CLI 自体は Servo をコンパイルしないため日常操作コマンド（launch・navigate・query・screenshot・`--profile-dir`）には不要で、
+//! `CLI-2` に従いセットアップ専用の `setup` コマンド（`commands::setup`）からだけ呼ぶ（構造テスト `cli2_daily_command_sources_*` で固定）。
 //!
-//! 検出は外部プロセスを起動せず（`vswhere`・`python --version` も使わない）、ディレクトリ列挙と
-//! `is_file` / `is_dir` だけで行う。標準パス以外の Visual Studio は、環境変数 `VSINSTALLDIR` と
-//! Visual Studio Installer の状態ファイル（`%ProgramData%\Microsoft\VisualStudio\Packages\_Instances\*\state.json`
-//! の `installationPath`）を読み取って探索対象に加える。SDK・MSVC は版名のディレクトリだけでなく
-//! 必須ヘッダー・ライブラリ・`cl.exe` の実体まで確認する。そのため既知の限界がある。Microsoft Store の App Execution Alias
-//! （`WindowsApps` 配下のスタブ）を実体と区別できず、Python・`uv` の版の下限も検査しない。
+//! 検出は外部プロセスを起動せず（`vswhere`・`python --version` も使わない）、ディレクトリ列挙と `is_file` / `is_dir` だけで行う。
+//! 標準パス以外の Visual Studio は、環境変数 `VSINSTALLDIR` と Visual Studio Installer の状態ファイル
+//! （`%ProgramData%\Microsoft\VisualStudio\Packages\_Instances\*\state.json` の `installationPath`）から探索対象に加える。
+//! SDK・MSVC は版名のディレクトリだけでなく必須ヘッダー・ライブラリ・`cl.exe` の実体まで確認する。既知の限界: Microsoft Store の
+//! App Execution Alias（`WindowsApps` 配下のスタブ）を実体と区別できず、Python・`uv` の版の下限も検査しない。
+//! 閾値の同期点: `.github/workflows/ci.yml` の `servo-host-windows` ジョブ（前提検証のステップ）と `docs/setup/windows.md`。
 //!
-//! 閾値の同期点: `.github/workflows/ci.yml` の `servo-host-windows` ジョブ（前提検証のステップ）と
-//! `docs/setup/windows.md`。
+//! # スタブについて（REPAIR-3）
 //!
-//! # スタブについて
-//!
-//! Windows 以外の OS では検査項目が空の [`SetupReport`] を返す（合格を装わず「検査していない」ことを
-//! 出力側で示す。REPAIR-3）。Linux・macOS の Servo ホストのビルド前提の検査は将来仕様
-//! （`CLI-2`・`XOS-6`）。`cfg(target_os)` による分岐は [`detect_current`] だけに局所化する。
+//! Windows 以外の OS では検査項目が空の [`SetupReport`] を返す（合格を装わず「検査していない」ことを出力側で示す）。
+//! Linux・macOS の Servo ホストのビルド前提の検査は将来仕様（`CLI-2`・`XOS-6`）。`cfg(target_os)` による分岐は [`detect_current`] だけに局所化する。
 
 use std::fmt;
 use std::path::{Path, PathBuf};

@@ -1,45 +1,23 @@
-//! スクリーンショット取得コマンド `screenshot`（TASK-47.5・Issue #286・`CLI-1`・MS-5）。
+//! スクリーンショット取得コマンド `screenshot`（TASK-47.5・`CLI-1`・MS-5）。
 //!
 //! `screenshot [--full-page | --selector <CSS>] [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
-//! `HostRenderer`）へ URL を 1 回読み込ませ、PNG を `OUTPUT` に書いて 1 行を stdout へ出し終了する
-//! （one-shot）。実行中の `launch` インスタンスや直前の `navigate` で開いたページは参照できない
-//! （navigate.rs と同じ理由。ai に `/ai/navigate` が無く、CDP クライアントには新規依存が要るため）。
-//! 取得は描画ホストが自分で行うため、`navigate::fetch_page` は使わず二重取得しない。
+//! `HostRenderer`）へ URL を 1 回読み込ませ、PNG を `OUTPUT` に書いて 1 行を stdout へ出し終了する（one-shot。理由は navigate.rs と同じで
+//! 実行中の `launch` や直前の `navigate` のページは参照できない）。取得は描画ホストが行うので `navigate::fetch_page` は使わない（`CLI-1`。`cfg(target_os)` 分岐は置かない）。
 //!
-//! 処理順は fail-fast で副作用を最後に置く: 引数解析 → 出力先パス検証（ファイルは作らない）→
-//! URL の事前検証（SSRF 含む）→ レンダラー解決 → load → capture → 排他的書き込み。
-//! 出力先の誤りは描画ホストの有無によらず決定的に失敗させるため、ホスト起動より前に検証する。
-//! 上書きは拒否する（`create_new` = O_EXCL / CREATE_NEW）。検証と書き込みの間の競合や
-//! シンボリックリンク経由の既存ファイル破壊を、Linux・macOS・Windows で同じく防ぐ安全側の判断。
-//! `--timeout <SECONDS>`（#1301）はページ読み込み（`load`）の上限を 1〜60 秒の 10 進整数で指定する。
-//! 未指定はホスト既定（30 秒）。効くのは `load` だけで、スクリーンショットの段階の上限（20 秒）・
-//! ホスト起動の `hello` 待ち（10 秒）は変えない。上限を超える値は丸めず usage エラーで拒否する。
-//! `--timeout` が上限を延ばすのは遅いページ（react.dev 等）が既定の 30 秒を超えるときのためで、
-//! 上限の最大は render プロトコルの `MAX_LOAD_TIMEOUT_MS`（60 秒。`RENDER-4`・設計 §2.4）に揃える。
-//! 出力は常に PNG で、拡張子は強制しない。`cfg(target_os)` 分岐は置かず 3 OS で同一挙動（`CLI-1`）。
+//! 副作用を最後に置く fail-fast の順に処理する（引数解析 → 出力先検証 → URL の事前検証〔SSRF 含む〕→ レンダラー解決 → load → capture → 排他的書き込み）。
+//! 上書きは拒否する（`create_new` = O_EXCL / CREATE_NEW）。検証と書き込みの間の競合やシンボリックリンク経由の既存ファイル破壊を 3 OS で同じく防ぐ。
+//! `--timeout` は `load` の上限だけを 1〜60 秒の 10 進整数で指定する（既定はホストの 30 秒。上限超過は丸めず usage エラー。`RENDER-4`・設計 §2.4）。
 //!
-//! # スタブについて
+//! # スタブについて（REPAIR-3）
 //!
-//! 以下は未実装・暫定で、実装済みを装わない（REPAIR-3）。
-//!
-//! - 出力形式 `width=<W> height=<H> bytes=<N> url=<final_url>` は暫定。`CLI-3` の確定と合わせて見直す
-//! - `--profile-dir`（TASK-47.6・#287）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
-//! - `--full-page`（`RENDER-9`・TASK-134・MS-12・#1624）: 指定したときだけページ全体を撮る。既定はビューポートだけ。
-//!   幅は描画の幅のまま、高さを文書の高さまで伸ばす（横にはみ出した部分は写らない。設計 `servo-host-design.md` §2.3）。
-//!   上限（高さ 16384・総画素数 33,554,432）を超える文書は切り詰めず失敗する。`hello` に `screenshot.full_page` を
-//!   載せない旧ホストではビューポートで代わりに撮らず失敗する。one-shot は常に静的モードのため、出力行に
-//!   モードを載せない（`RENDER-9` のモードの表示は撮影の HTTP の口で扱う）
-//! - `--selector <CSS>`（`RENDER-9`・TASK-134・MS-12・#1624）: 最初の一致要素の境界ボックスだけを撮る。`--full-page` とは
-//!   同時に使えない（usage エラー）。セレクタは untrusted で、長さ 1〜1024 バイトを解析時に確かめ、表示に含めない。
-//!   `-` で始まる値は他のオプションと同じく値の欠落として断る。左・右・上へはみ出した部分は写らない（ホストが
-//!   スクロールしない。設計 `servo-host-design.md` §2.3）。誤りは一致なし・写る部分なし・上限超えを分けて表示する。
-//!   `hello` に `screenshot.element` を載せない旧ホストではページ全体などで代わりに撮らず失敗する
-//! - `--timeout` は `load` のみ。スクリーンショット段階・ホスト起動の上限は固定のまま（設定化は未定）。
-//!   `--timeout=<N>` 形式は未対応（`--profile-dir`・`--port` と同じく別引数の値だけ受け付ける）
-//! - 上書きオプション・stdout への出力（`-`）・クリップやスケールの指定は未対応
-//! - `screenshot --help`: ハンドラは出力先を受け取らないため未対応（トップレベルの `--help` には載る）
-//! - DNS 名がプライベート IP へ解決される場合とリバインディングは `HostRenderer` の既知の制約
-//!   （設計 `servo-host-design.md` §2.5・§13 のオーナー判断待ち）
+//! - 出力形式 `width=<W> height=<H> bytes=<N> url=<final_url>` は暫定（`CLI-3` の確定と合わせて見直す）。
+//!   `--profile-dir`（TASK-47.6）はプロファイルを開いて `profile.lock` を保持するだけで、Cookie 連携は TASK-116・`PROF-7`
+//! - `--full-page`（`RENDER-9`・TASK-134・MS-12）: ページ全体を撮る（既定はビューポート）。横にはみ出した部分は写らず、
+//!   上限（高さ 16384・総画素数 33,554,432）超えは切り詰めず失敗する（設計 `servo-host-design.md` §2.3）
+//! - `--selector <CSS>`（`RENDER-9`・TASK-134・MS-12）: 最初の一致要素の境界ボックスだけを撮る（`--full-page` とは排他）。
+//!   セレクタは untrusted で、長さ 1〜1024 バイトを解析時に確かめ、表示に含めない。ホストが `hello` で対応を示さなければ代わりに撮らず失敗する
+//! - 未対応: `--timeout=<N>` 形式・上書きオプション・stdout への出力（`-`）・クリップやスケール・`screenshot --help`
+//! - DNS 名がプライベート IP へ解決される場合とリバインディングは `HostRenderer` の既知の制約（設計 `servo-host-design.md` §2.5・§13）
 
 use std::fmt;
 use std::fs::OpenOptions;
