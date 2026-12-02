@@ -1,151 +1,23 @@
-//! V8（`rusty_v8` = crates.io の `v8` crate `=152.2.0`）の Platform 初期化と
-//! Isolate 生成を受け持つ、feature `js-v8` 配下の非公開モジュール
-//! （`JS-1`・TASK-29（29.2）・MS-3・Issue #153）。
+//! V8（`rusty_v8` = crates.io の `v8` crate `=152.2.0`）の Platform 初期化と Isolate 生成を受け持つ、feature `js-v8` 配下の非公開モジュール
+//! （`JS-1`・TASK-29（29.2）・MS-3）。AC-2: `pub` を付けず crate 内に閉じ、上位 crate（core・TASK-30）は [`super::engine_trait::JsEngine`] 越しにだけ使う。
 //!
-//! 呼び出し元（将来）: [`super::engine_trait::create_engine`] の
-//! `EngineKind::V8` 分岐（TASK-29.6.2・Issue #548 で配線する。§スタブについて）。
-//! 上位 crate（core・TASK-30）は [`super::engine_trait::JsEngine`]
-//! トレイト越しにだけ使い、本モジュールの型を直接見ない
-//! （`pub` を付けず crate 内に閉じる。AC-2）。
+//! - スタブについて（REPAIR-3）: 実装済みは評価（`TASK-29.3`）・リソース上限・`NativeCall`・グローバル関数注入（`TASK-29.4`）・
+//!   DOM 風プロキシ（`TASK-29.5`）・ES module と動的 `import()`（`JS-4`・`JS-6`・`JS-8`）。未実装は `JsEngine` への集約と `create_engine` への
+//!   配線（`TASK-29.6.2`。共有 impl の編集競合を避け、いまは inherent メソッドに留める）、import attributes、DOM 風 handle の往復変換と setter、
+//!   入力・ヒープ上限の呼び出し側調整（`TASK-109`: 実時間・結果サイズだけ `EvaluateOptions` で指定可）。
+//! - プロセス全体の初期化: [`ensure_v8_initialized`] の結果はプロセス生存中有効にし、`v8::V8::dispose()`・`dispose_platform()` は呼ばない（UB・再初期化不可）。
+//! - `unsafe`: `v8::callback_scope!(unsafe ...)` の 2 か所だけ（オーナー承認済み。不変条件は `// SAFETY:`）。ES module の resolve callback と
+//!   `import.meta` の初期化 callback で、値を捕捉できない callback 内で scope を作る安全な API が無いため（`JS-4`）。新たに必要なら実装を止めて報告する。
 //!
-//! # スタブについて
-//!
-//! 本モジュールは Platform/Isolate の初期化（29.2）に加え、[`V8Engine`] の
-//! 永続 Context を使ったスクリプト評価（[`V8Engine::evaluate_script`]。
-//! `TASK-29.3`・Issue #154）と、実行時間・入力サイズ・結果サイズ・
-//! ヒープサイズのリソース上限（AGENTS.md「リソース上限」P0・codex レビュー
-//! 指摘 #154・#503 対応。ヒープ上限到達時の `Err` 化は Issue #506・#508・
-//! #509・#510）に加え、逆方向 RPC（`NativeCall`）の**子側**（プロキシ関数の
-//! 生成・呼び出し・fatal 時の打ち切り。`TASK-29`・Issue #511）に加え、
-//! 親側の `NativeCall` dispatch（`NativeFn` の実行・`NativeReturn` の
-//! 返信。`super::process_engine::dispatch_native_call`・`TASK-29`・
-//! Issue #526）と、ES module の静的 import グラフの compile・link・evaluate
-//! （[`V8Engine::compile_module`]・[`V8Engine::link_module`]・
-//! [`V8Engine::evaluate_module`]。`JS-4`・Issue #1111）と、動的 `import()` の保留
-//! キューと完了（[`V8Engine::take_dynamic_import_requests`]・
-//! [`V8Engine::finish_dynamic_import`]。`JS-4`・`JS-6`・`JS-8`・Issue #1113。
-//! 取得は親が行い、子はネットワークに出ない。子を再起動すると保留は失われ、再登録しない）
-//! を実装済みである。以下は未実装（実装済みを装わない。REPAIR-3）。
-//!
-//! - ES module の import attributes（動的 `import()` の第 2 引数を含む。即時 reject する）
-//!
-//! なお ES module の `import.meta.url`・top-level await・Promise の
-//! `Fulfilled` / `Pending` / `Rejected` の分類・評価後の microtask checkpoint は
-//! 実装済みである（`JS-4`・`REPAIR-3`・Issue #1112）。
-//!
-//! - [`super::engine_trait::JsEngine`] トレイトへの集約（`TASK-29.6.2`・Issue #548）。
-//!   本モジュールは同トレイトと同じシグネチャの inherent メソッドとして
-//!   `evaluate_script` を提供するに留め、`impl JsEngine for V8Engine` は
-//!   まだ書かない（29.4「グローバル関数注入」・29.5「DOM 風バインディング」
-//!   と並行して進めるため、共有の impl ブロックを編集し合うコンフリクトを
-//!   避ける）
-//! - DOM 風オブジェクトの handle を JS 値として往復させる変換
-//!   （オブジェクト自体を引数・戻り値にする。`JsValue::ObjectHandle` の
-//!   プロキシ化。`TASK-29.5`・Issue #156 の後続）は未実装で、setter
-//!   （書き込み可能プロパティ）も未対応である
-//!
-//! DOM 風オブジェクトのプロキシ生成（[`V8Engine::install_dom_like_object`]）と
-//! 親側の dispatch は実装済み（`TASK-29.5b`・Issue #525）。
-//!
-//! なお、親→子の登録フレーム（`REGISTER_GLOBAL_FUNCTION`）による
-//! **グローバル関数注入**（`TASK-29.4`・Issue #155）は実装済みで、
-//! [`super::worker`] が受け取って [`V8Engine::install_native_proxy_global`]
-//! を呼ぶ。
-//!
-//! 引き続き未実装:
-//!
-//! - `create_engine`（`engine_trait.rs`）への配線（`TASK-29.6.2`・Issue #548）。
-//!   配線すると `tests/conformance.rs` の同梱エンジン向けコンフォーマンス
-//!   テスト（注入・バインディングの契約検証を含む）が V8 に対しても走る
-//!   ため、29.5 の完了を待つ
-//! - 入力サイズ・ヒープサイズの上限値を呼び出し側から調整する経路
-//!   （本モジュールの定数で固定。実時間と結果サイズは TASK-109 で
-//!   [`super::engine_trait::EvaluateOptions`] から指定可能。子プロセス経路へは
-//!   `Evaluate` フレームのヘッダで渡す。`TASK-109`・Issue #776）
-//!
-//! # エラー変換（`JS-1`・`TASK-29.6.1`・Issue #547）
-//!
-//! V8 の API 由来の失敗は非公開の `V8Failure` に分類し、共通エラー型
-//! [`JsEngineError`] への変換を `impl From<V8Failure> for JsEngineError` の
-//! 1 か所に集約している。V8 を呼ぶ前の自前検証（長さ・件数の上限）は
-//! `V8Failure` を経由せず [`JsEngineError`] を直接構築する。エラーが
-//! 子プロセスから親へ届くまでの全体対応表は次のとおり。
-//!
-//! | V8 側の失敗（`V8Failure`） | 子側 [`JsEngineError`] | ワイヤ `ErrorKind` | 親側 [`JsEngineError`] |
-//! | --- | --- | --- | --- |
-//! | `IsolateAlreadyActive` / `ContextSetup` / `BindingSetup` | `BindingFailed` | `Binding` | `BindingFailed` |
-//! | `Allocation` / `Threw` / `ResultConversion` / `ResultTooLarge` | `EvaluationFailed` | `Evaluation` | `EvaluationFailed` |
-//! | `Terminated` | `Timeout` | `Timeout` | `Timeout`（接頭辞付き） |
-//! | `NativeCallFatal` | `EngineUnavailable` | `Evaluation`（畳まれる） | `EvaluationFailed` |
-//! | `HeapLimitReached`（評価中のヒープ上限到達。JS-6・Issue #1193） | `ResourceLimitExceeded` | `ResourceLimit` | `ResourceLimitExceeded`（Context は残る） |
-//! | （boa のループ・再帰・スタック上限。V8 では発生しない） | `ResourceLimitExceeded` | `ResourceLimit` | `ResourceLimitExceeded`（Context は残る） |
-//! | （ES module 用フレームへの未対応応答。プロトコル v6。`JS-4`・Issue #1110） | `NotYetImplemented` | `NotYetImplemented`（4） | `NotYetImplemented`（Context は残る） |
-//! | モジュールの未 link・未知の id・不正な link 表（`link_module`・`evaluate_module` が V8 を呼ぶ前に返す。`JS-4`・Issue #1111） | `ModuleResolutionFailed` | `ModuleResolution`（5） | `ModuleResolutionFailed`（Context は残る） |
-//!
-//! ワイヤ変換は `super::worker` の `classify_evaluation_error`、親側の逆変換は
-//! `super::process_engine::error_frame_to_js_engine_error`。
-//!
-//! # プロセス全体の初期化について
-//!
-//! V8 の初期化（[`ensure_v8_initialized`]）はプロセスの生存期間中ずっと
-//! 有効なままにし、`v8::V8::dispose()` / `v8::V8::dispose_platform()` は
-//! 呼ばない。理由:
-//!
-//! - `v8::V8::dispose()` は `unsafe fn` であり、生きている [`v8::Isolate`]
-//!   があれば未定義動作になりうる。呼び出しタイミングを安全に保証する
-//!   仕組みがこのモジュールには無い
-//! - dispose 後は再初期化できない（v8 152.2.0 の制約）ため、テストや
-//!   将来の複数回利用（cli の再起動なしの再初期化等）と相性が悪い
-//!
-//! `dispose` に関する `unsafe` は本モジュールでは使わない。本モジュールの
-//! `unsafe` は、次の 2 か所の `v8::callback_scope!(unsafe ...)` だけである
-//! （動的 `import()` の host callback〔`dynamic_import_callback`。Issue #1113〕は、
-//! v8 crate が scope を渡す安全な `fn` 形式を使うため `unsafe` を足さない）。
-//!
-//! 1. ES module の resolve callback（`resolve_module_callback`。`JS-4`・Issue #1111。
-//!    リポジトリオーナー承認 2026-10-18。
-//!    <https://github.com/Fandhe-AI/fandhe-browser/issues/1111#issuecomment-6248402182>）。
-//!    v8 152.2.0 の `instantiate_module` に渡せる callback は値を捕捉できない `fn`
-//!    で、依存先の `Local<Module>` を返すには callback の中で scope を作る必要があり、
-//!    それを安全に行う API が無いため
-//! 2. `import.meta` の初期化 callback（`import_meta_callback`。`JS-4`・Issue #1112。
-//!    リポジトリオーナー承認。
-//!    <https://github.com/Fandhe-AI/fandhe-browser/issues/1112#issuecomment-6248402334>）。
-//!    `HostInitializeImportMetaObjectCallback` も `Local` だけを受け取る
-//!    `extern "C" fn` で、`import.meta` へ `url` を設定するには callback の中で scope を
-//!    作る必要があるため
-//!
-//! いずれも `// SAFETY:` に不変条件（呼び出し中のみ・scope と `Local` を持ち出さない・
-//! JS を実行しない）を明記している。microtask checkpoint と Promise 状態の取得は
-//! `unsafe` を使わない。それ以外では `unsafe` を使わない（TASK-29・Issue #503・JS プロセス分離の設計書
-//! §5「案 X」。以前存在した `near_heap_limit_callback`〔Issue #507 で承認
-//! した `unsafe`〕は削除した。この Isolate は子プロセス（`super::worker`）の
-//! 中でだけ生成されるため、fatal OOM で終了してもホストプロセスは道連れに
-//! ならない。これが最終防衛線である。その手前の多層防御として、`unsafe` なしの
-//! near-heap-limit コールバックを 2 か所に限り使う: 評価中は実行を打ち切って
-//! `ResourceLimitExceeded` で返し（JS-6・Issue #1193。`V8Engine::guarded`）、
-//! `Drop for V8Engine` は破棄中に限り上限を一時的に引き上げる（JS-6・Issue #1161）。
-//! 完全な防止ではなく、引き上げ幅を超える単発の確保は従来どおり fatal OOM になる
-//! （REPAIR-3）。新たに
-//! `unsafe` が必要になった場合は実装を止めてユーザーへ報告する
-//! （security.md「`unsafe` の新規追加はユーザー承認を得る」）。
-//!
-//! # スレッド安全性
-//!
-//! [`V8Engine`] は内部に `v8::OwnedIsolate` を持つため `!Send` である。
-//! Isolate は生成したスレッドの中だけで使う。v8 152.2.0 の
-//! `OwnedIsolate::Drop` は、同じスレッドに 2 つ以上の `OwnedIsolate` が
-//! 存在する場合に「生成と逆の順序」以外で drop されると `assert!` で
-//! panic する（呼び出し側が破棄順序を守ることを前提にした挙動）。
-//! ライブラリコードは呼び出し側の作法に依存して panic してはならない
-//! （[coding-rust.md](../../../.claude/rules/coding-rust.md)）ため、
-//! 本モジュールは [`V8_ISOLATE_ACTIVE`] というスレッドローカルな
-//! フラグで「同一スレッドで `V8Engine` を同時に 2 つ以上生成できない」
-//! ことを構造的に強制する。同時に 1 つしか存在し得なければ、逆順制約が
-//! 問題になる状況自体が発生しない。既に 1 つ存在するスレッドで
-//! [`V8Engine::new`] を呼んだ場合は panic ではなく
-//! [`JsEngineError::BindingFailed`]（[`IsolateAlreadyActiveOnThread`] の
-//! メッセージを含む）エラーを返す。
+//! # エラー変換（`JS-1`・`TASK-29.6.1`）: V8 失敗 → 子側 [`JsEngineError`] → ワイヤ `ErrorKind` → 親側の全体対応表
+//! - `IsolateAlreadyActive` / `ContextSetup` / `BindingSetup` → `BindingFailed` → `Binding` → `BindingFailed`
+//! - `Allocation` / `Threw` / `ResultConversion` / `ResultTooLarge` → `EvaluationFailed` → `Evaluation` → `EvaluationFailed`
+//! - `Terminated` → `Timeout` → `Timeout` → `Timeout`（接頭辞付き）
+//! - `NativeCallFatal` → `EngineUnavailable` → `Evaluation`（畳まれる）→ `EvaluationFailed`
+//! - `HeapLimitReached`（JS-6）・boa のループ・再帰・スタック上限 → `ResourceLimitExceeded` → `ResourceLimit` → `ResourceLimitExceeded`（Context は残る）
+//! - ES module 用フレームへの未対応応答（プロトコル v6。`JS-4`）→ `NotYetImplemented` → `NotYetImplemented`（4）→ `NotYetImplemented`（Context は残る）
+//! - `link_module`・`evaluate_module` が V8 を呼ぶ前に返す未 link・未知の id・不正な link 表（`JS-4`）
+//!   → `ModuleResolutionFailed` → `ModuleResolution`（5）→ `ModuleResolutionFailed`（Context は残る）
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -225,56 +97,26 @@ const MAX_ERROR_MESSAGE_EXTRACT_BYTES: usize = MAX_ERROR_MESSAGE_CHARS * 4;
 /// （OWASP A04「不安全な設計」対策。security.md）。
 pub(crate) const MAX_SCRIPT_SOURCE_BYTES: usize = super::shared::MAX_SCRIPT_SOURCE_BYTES;
 
-/// [`V8Engine::new`] が生成する Isolate に設定するヒープサイズの上限
-/// （バイト。`JS-1`・codex レビュー指摘 #154 P0 対応・Issue #503 JS
-/// プロセス分離の設計書 §5「案 X」）。
+/// [`V8Engine::new`] が生成する Isolate に設定するヒープサイズの上限（バイト。`JS-1`）。
 ///
-/// `v8::CreateParams::heap_limits` で V8 に伝える実効的な上限。これにより
-/// 1 つの Isolate が確保できるヒープが際限なく増え続けることはなくなる
-/// （OWASP A04「不安全な設計」対策）。
+/// `v8::CreateParams::heap_limits` で V8 に伝える実効的な上限で、ヒープが際限なく増え続けることを防ぐ（OWASP A04「不安全な設計」対策）。
 ///
-/// # ヒープ上限到達時の挙動（子プロセスへの分離。Issue #503・#506）
-///
-/// 以前（案 A・Issue #507）は `near_heap_limit_callback` で上限到達を
-/// 打ち切りに変換し、同じプロセス内でエンジンを使い続けられるようにして
-/// いた。この方式は、単発の巨大確保（`Array.prototype.fill` 等、割り込み
-/// チェックを挟まない 1 回のネイティブ呼び出しで完結する確保）に対しては
-/// V8 がコールバックを呼ぶ機会が 1 回の GC シリーズあたり高々 2 回しか
-/// なく、際限のない拡張を避けようとすると `FatalProcessOutOfMemory` に
-/// よるプロセス全体の abort を防ぎきれない（codex レビューの P0 指摘）。
-///
-/// そこで本 crate は、[`V8Engine`] を子プロセス（`super::worker`）の中
-/// でだけ生成する構成に変更した。これが最終防衛線で、その手前に Issue #1193 で
-/// 評価中の safe な near-heap-limit コールバック（[`terminate_on_heap_limit`]。
-/// 1 回目の通知は少し引き上げるだけ、2 回目で実行を打ち切り、
-/// [`EVALUATION_HEAP_LIMIT_CAP_BYTES`] まで引き上げる）を足した。無限 microtask の鎖
-/// のように少しずつ増えるスクリプトは `ResourceLimitExceeded`（Context は残る）で
-/// 止まる。引き上げ幅を超える単発の確保など、コールバックで防げなかったときは
-/// V8 の既定の挙動どおり
-/// `Fatal JavaScript out of memory: Reached heap limit` を stderr に
-/// 出して、その子プロセスだけが異常終了する（正規の挙動）。ホスト
-/// プロセスは Isolate を直接持たないため、この終了に巻き込まれない。
-/// 親（`super::process_engine`）は子の異常終了と stderr の内容を検出し、
-/// [`JsEngineError::ResourceLimitExceeded`] へ変換したうえで、次回の
-/// 評価から新しい子プロセス（＝新しい `V8Engine`）を自動的に起動し直す
-/// （状態は失われる。詳細は `super::process_engine` のドキュメント
-/// コメントを参照）。
+/// # ヒープ上限到達時の挙動（子プロセスへの分離）
+/// near-heap-limit コールバックだけでは、割り込みチェックを挟まない単発の巨大確保（`Array.prototype.fill` 等）に対して V8 が
+/// コールバックを呼ぶ機会が 1 回の GC シリーズあたり高々 2 回で、`FatalProcessOutOfMemory` によるプロセス全体の abort を
+/// 防ぎきれない。そこで [`V8Engine`] は子プロセス（`super::worker`）の中でだけ生成する。これが最終防衛線で、ホストは Isolate を
+/// 直接持たないため子の異常終了に巻き込まれない。手前の多層防御として、評価中の safe なコールバック（[`terminate_on_heap_limit`]。
+/// 1 回目の通知は少し引き上げ、2 回目で実行を打ち切る。上限は [`EVALUATION_HEAP_LIMIT_CAP_BYTES`]。JS-6）が、無限 microtask の鎖の
+/// ように少しずつ増えるスクリプトを `ResourceLimitExceeded`（Context は残る）で止める。引き上げ幅を超える単発の確保などで防げなかった
+/// ときは、V8 の既定どおり `Fatal JavaScript out of memory: Reached heap limit` を stderr に出してその子だけが異常終了する
+/// （正規の挙動）。親（`super::process_engine`）はこれを [`JsEngineError::ResourceLimitExceeded`] へ変換し、次回の評価から
+/// 新しい子プロセス（状態は失われる）を自動的に起動し直す。
 ///
 /// # 残る既知の制限（実装済みを装わない。REPAIR-3）
-///
-/// - この上限は V8 が管理するヒープだけに効く。`ArrayBuffer` の
-///   backing store 等、ヒープ外のメモリ確保は本上限の対象外であり、
-///   無制限ではない（後述のとおり `ArrayBuffer` 確保上限・OS 側の上限・
-///   親側の RSS 監視という多層防御の対象になる）。詳細・具体的な値・
-///   OS ごとの強制の強さは [`crate::resource_limits`] のモジュール
-///   ドキュメントコメント（「OS ごとの強制の強さ」「既知の制限」節）を
-///   正とする（本コメントでの重複記載はしない。codex レビュー指摘
-///   #503 P0 対応）
-/// - 1 つの評価の中で、割り込みチェックを挟まずに複数回の大きな確保を
-///   連続して行うコードが、ヒープ上限をどれだけ超過してから
-///   `FatalProcessOutOfMemory` に至るかは本 crate 側では制御できない。
-///   子プロセスへの分離は「その超過分がホストへ波及しない」ことを保証
-///   するものであり、「子プロセス自身の異常終了を防ぐ」ものではない
+/// - V8 管理のヒープだけに効く。`ArrayBuffer` の backing store 等ヒープ外の確保は対象外で、`ArrayBuffer` 確保上限・OS 側の上限・
+///   親側の RSS 監視で防ぐ（具体値と OS ごとの強制の強さは [`crate::resource_limits`] の「OS ごとの強制の強さ」「既知の制限」節が正）
+/// - 割り込みチェックを挟まない複数回の大きな確保が、上限をどれだけ超えてから fatal に至るかは本 crate では制御できない。
+///   子プロセスへの分離は「超過分がホストへ波及しない」ことを保証するもので、子自身の異常終了を防ぐものではない
 pub(crate) const MAX_ISOLATE_HEAP_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 
 /// 破棄時（[`V8Engine`] の `Drop`）だけ許す一時的なヒープ上限の天井。
@@ -446,43 +288,23 @@ pub(crate) fn clamp_test_heap_limit_bytes(requested_bytes: usize) -> usize {
 /// （security.md「偽装・回避機能の禁止」）。
 const MAX_RESULT_STRING_UTF16_UNITS: usize = 1_048_576; // 約 1M 文字（2 MiB 相当）
 
-/// スクリプト評価（コンパイル・実行の両方）に許容する時間の上限
-/// （`JS-1`・codex レビュー指摘 #154 P0 対応・PR #503 レビュー指摘 P1
-/// 対応）。
+/// スクリプト評価（コンパイル・実行の両方）に許容する時間の上限（`JS-1`）。
 ///
-/// [`V8Engine::evaluate_script`] は `v8::Script::compile` を呼ぶ**前**に
-/// 監視用スレッドを起動し、この時間内にコンパイル・実行が完了しなければ
-/// `v8::IsolateHandle::terminate_execution`（他スレッドから安全に呼べる
-/// API）で強制終了する。`while (true) {}` のような無限ループを渡されても
-/// 呼び出しスレッドが戻らなくなることを防ぐ（AGENTS.md「リソース上限」
-/// P0・OWASP A04「不安全な設計」対策）。
+/// [`V8Engine::evaluate_script`] は `v8::Script::compile` を呼ぶ**前**に監視用スレッドを起動し、この時間内にコンパイル・実行が
+/// 完了しなければ `v8::IsolateHandle::terminate_execution`（他スレッドから安全に呼べる）で強制終了する。`while (true) {}` のような
+/// 無限ループでも呼び出しスレッドが戻らなくなることを防ぐ（AGENTS.md「リソース上限」P0・OWASP A04「不安全な設計」対策）。
 ///
 /// # コンパイル自体は打ち切られない場合がある（実装済みを装わない。REPAIR-3）
+/// V8 の `TerminateExecution` はスタックガードの割り込み要求で、JS の実行中のチェックポイントで効く。パーサは別の上限
+/// （割り込みで書き換わらない `real_climit`）を参照するため、`v8::Script::compile` 自体はこの割り込みでは中断されない可能性が高い。
+/// 手元検証（`v8_engine::tests::js_1_v8_pending_termination_before_compile_is_handled`・
+/// `js_1_v8_pending_termination_before_compile_of_max_sized_script_is_handled`）では、compile の前に同期的に `terminate_execution` を
+/// 呼んで「開始時点で終了要求が保留済み」を決定的に再現し、[`MAX_SCRIPT_SOURCE_BYTES`] 相当（1 MiB）のスクリプトで確かめた。
+/// compile は打ち切られず完了し、保留の終了要求は直後の `compiled.run` の開始時点で効いた（エラーは "execution exceeded ... timeout"）。
+/// 構文解析自体に極端に時間がかかる入力は作れておらず、その実時間ベースの打ち切りは未検証。
 ///
-/// V8 の `TerminateExecution` は「スタックガードの割り込み要求」であり、
-/// JS の実行（バイトコード実行）中のチェックポイントで効く。パーサは
-/// 別の上限（割り込みで書き換わらない `real_climit`）を参照するため、
-/// `v8::Script::compile` 自体はこの割り込みでは中断されない可能性が高い。
-///
-/// 本 crate の手元検証（`v8_engine::tests::js_1_v8_pending_termination_before_compile_is_handled`・
-/// `js_1_v8_pending_termination_before_compile_of_max_sized_script_is_handled`）
-/// では、監視スレッドとの実時間のレースに頼る代わりに、
-/// `v8::Script::compile` を呼ぶ**前**に同期的に `terminate_execution` を
-/// 呼んでおき（＝「コンパイル開始時点で既に終了要求が保留されている」
-/// 状況を決定的に再現し）、[`MAX_SCRIPT_SOURCE_BYTES`] 相当（1 MiB）まで
-/// の大きさのスクリプトで検証した。結果は一貫して、コンパイルは打ち切
-/// られずに完了し、保留されていた終了要求はその後の `compiled.run` の
-/// 開始時点で効いた（[`V8Engine::evaluate_script`] が返すエラーメッセー
-/// ジが "execution exceeded ... timeout" になり、"compilation exceeded"
-/// にはならなかった）。「コンパイル処理そのものに極端に時間がかかる
-/// 入力」（構文解析自体が長時間かかるスクリプト）は本 crate では作れて
-/// おらず、そのような入力に対する実時間ベースでの打ち切りは未検証。
-///
-/// したがって本定数が保証するのは「監視の起点をコンパイル開始前に
-/// 早めたことで、コンパイルに要する時間もタイムアウト計測の対象時間に
-/// 含まれる」ことであり、「コンパイル処理自体を強制的に打ち切れる」こと
-/// ではない。[`MAX_SCRIPT_SOURCE_BYTES`] による入力サイズ上限が、
-/// コンパイル時間そのものに対する現状の主な緩和策である。
+/// したがって本定数が保証するのは、監視の起点を compile 開始前にしたことで「コンパイルの時間もタイムアウト計測に含まれる」ことで、
+/// 「コンパイル自体を強制的に打ち切れる」ことではない。現状の主な緩和策は [`MAX_SCRIPT_SOURCE_BYTES`] による入力サイズ上限である。
 // TASK-109: 実行時の期限は `EvaluateOptions::timeout()` を使う。本定数は既定値の
 // 参照点（ドキュメント・テスト）として残す。
 #[cfg_attr(not(test), allow(dead_code))]
@@ -509,11 +331,11 @@ pub(crate) enum V8PlatformKind {
 static V8_PLATFORM: OnceLock<V8PlatformKind> = OnceLock::new();
 
 thread_local! {
-    /// このスレッド上に生存中の [`V8Engine`]（＝`v8::OwnedIsolate`）が
-    /// 既にあるかどうか。[`V8Engine::new`] で確保し [`V8Engine`] の
-    /// `Drop` で解放することで、同一スレッドでの `OwnedIsolate` の
-    /// 同時複数保持を防ぎ、破棄順序の `assert!` panic を型・構造レベルで
-    /// 起こり得なくする（本モジュール冒頭「スレッド安全性」節）。
+    /// このスレッド上に生存中の [`V8Engine`]（＝`v8::OwnedIsolate`）が既にあるかどうか。[`V8Engine::new`] で確保し
+    /// [`V8Engine`] の `Drop` で解放することで、同一スレッドでの `OwnedIsolate` の同時複数保持を防ぎ、破棄順序の
+    /// `assert!` panic（v8 152.2.0 の `OwnedIsolate::Drop` は逆順以外の drop で panic する）を構造的に起こり得なくする。
+    /// 2 つ目の [`V8Engine::new`] は panic ではなく [`IsolateAlreadyActiveOnThread`] を含む [`JsEngineError::BindingFailed`] を返す
+    /// （ライブラリコードは呼び出し側の作法に依存して panic しない。coding-rust.md）。`V8Engine` は `OwnedIsolate` を持つため `!Send`。
     static V8_ISOLATE_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -530,53 +352,24 @@ pub(crate) fn ensure_v8_initialized() {
     ensure_v8_initialized_with(V8PlatformKind::Unprotected);
 }
 
-/// V8 の Platform 初期化を冪等に行い、実際に選ばれた [`V8PlatformKind`]
-/// を返す（`JS-1`・`TASK-29`・Issue #520。AC-1: 何度呼んでも panic しない）。
+/// V8 の Platform 初期化を冪等に行い、実際に選ばれた [`V8PlatformKind`] を返す（`JS-1`・`TASK-29`。AC-1: 何度呼んでも panic しない）。
 ///
-/// [`std::sync::OnceLock::get_or_init`] により、同一プロセス内で実際に
-/// 初期化処理を実行するのは最初の 1 回だけで、以後の呼び出しはその
-/// 呼び出しが返した種別をそのまま返す（**先に呼んだ側が要求した種別が
-/// プロセス全体で確定する**。`requested` を渡しても、既に別の種別で
-/// 初期化済みなら戻り値はその既存の種別になる。呼び出し元は戻り値を
-/// 見て「要求どおりになったか」を確認すること。REPAIR-4: 真偽値や `()`
-/// でなく、実際の状態を伝える列挙型を返す）。
-///
-/// `get_or_init` のクロージャ内で v8 初期化 API が panic した場合、
-/// `OnceLock` は `Once` と異なり *poison しない*。未初期化のまま残り、
-/// 次の呼び出しで再度初期化を試みる（`std::sync::OnceLock` のドキュメント
-/// 参照）。本関数はここでしか初期化処理を呼ばず、かつ呼び出し順序
-/// （`initialize_platform` → `initialize`）を守っているため、通常の
-/// 実行経路では panic しない。
+/// [`std::sync::OnceLock::get_or_init`] により初期化処理を実行するのは同一プロセス内で最初の 1 回だけで、以後は最初の呼び出しが
+/// 返した種別をそのまま返す（**先に呼んだ側が要求した種別がプロセス全体で確定する**ので、呼び出し元は戻り値で「要求どおりに
+/// なったか」を確認すること。REPAIR-4: 真偽値や `()` でなく実際の状態を伝える列挙型を返す）。クロージャ内で v8 初期化 API が
+/// panic しても `OnceLock` は poison せず、次の呼び出しで再度初期化を試みる。呼び出し順序（`initialize_platform` → `initialize`）は
+/// 守っているため、通常の経路では panic しない。
 ///
 /// # Platform の選択（呼び出し元ごとに種別を分ける理由）
+/// v8 152.2.0 の protected 版（`new_default_platform`）は、PKU を持つ x86-64 Linux で `V8::initialize()` を呼んだスレッドの
+/// **子孫でない**スレッドが Isolate に入ると `SIGSEGV`（`SEGV_PKUERR`）になりうる。
 ///
-/// v8 152.2.0 の `new_default_platform`（protected 版）のドキュメントに
-/// よれば、PKU（メモリ保護キー）を持つ x86-64 Linux では、
-/// `V8::initialize()` を呼んだスレッドの**子孫でない**スレッドが
-/// Isolate に入ると `SIGSEGV`（`SEGV_PKUERR`）になりうる。
-///
-/// **本 crate の呼び出し元（テストプロセス内）ではスレッドの生成順を
-/// 保証できない。** `cargo test` のテストハーネスはテスト本体より前に
-/// テストスレッドを作り、結合テスト（`tests/conformance.rs`）は
-/// `cfg(test)` を付けずに lib をビルドする。こうした経路は常に
-/// [`V8PlatformKind::Unprotected`]（[`ensure_v8_initialized`] 経由）を
-/// 要求する。**呼んではならない**: テストプロセス内のテスト（本モジュール
-/// の `#[test]`・`tests/conformance.rs` 等）から本関数へ
-/// [`V8PlatformKind::Protected`] を渡すこと。一度 protected で初期化
-/// されると、そのプロセスの他のテストスレッドが PKU ホストで
-/// `SEGV_PKUERR` になりうる不安定なテストになる（実装者への注意。
-/// Issue #520 実装計画）。
-///
-/// 一方、**子プロセス**（`super::worker::worker_main`）は自分の
-/// スレッド構成を完全に制御できる: `main` の先頭
-/// （[`super::run_js_worker_if_requested`]）から `worker_main` まで
-/// 単一スレッドで直線的に進み、V8 初期化も Isolate 生成も同じスレッドで
-/// 行う（`super::worker` のモジュールドキュメント・
-/// [`super::run_js_worker_if_requested`] の契約ドキュメント参照）。
-/// この前提が保たれる限り protected 版を要求しても
-/// `SIGSEGV` にならないため、`worker_main` は
-/// [`V8PlatformKind::Protected`] を要求し、thread-isolated allocation
-/// による多層防御を得る。
+/// - テストプロセス内（`cargo test` のハーネスはテスト本体より前にテストスレッドを作り、`tests/conformance.rs` は `cfg(test)` なしで
+///   lib をビルドする）ではスレッドの生成順を保証できないため、常に [`V8PlatformKind::Unprotected`]（[`ensure_v8_initialized`] 経由）を
+///   要求する。**テストから [`V8PlatformKind::Protected`] を渡してはならない**（他のテストスレッドが PKU ホストで不安定になる）
+/// - 子プロセス（`super::worker::worker_main`）は `main` の先頭（[`super::run_js_worker_if_requested`]）から単一スレッドで直線的に進み、
+///   V8 初期化も Isolate 生成も同じスレッドで行うため、[`V8PlatformKind::Protected`] を要求して thread-isolated allocation の
+///   多層防御を得る
 pub(crate) fn ensure_v8_initialized_with(requested: V8PlatformKind) -> V8PlatformKind {
     *V8_PLATFORM.get_or_init(|| {
         // フラグは Platform 初期化より前にしか反映されないため、
@@ -731,38 +524,23 @@ impl From<V8Failure> for JsEngineError {
 }
 
 impl V8Engine {
-    /// V8 の初期化（[`ensure_v8_initialized`]）を確実に行ったうえで、
-    /// 新しい Isolate を生成する。
+    /// V8 の初期化（[`ensure_v8_initialized`]）を確実に行ったうえで、新しい Isolate を生成する。
     ///
-    /// `v8::Isolate::new` には失敗を返す経路が無い（内部で V8 が
-    /// 未初期化だと panic するのみ）ため、本関数を経由すれば
-    /// 呼び出し前に必ず初期化が済んでいる。エンジン生成時のエラー変換
-    /// （[`super::engine_trait::CreateEngineError`] との対応）は
+    /// `v8::Isolate::new` には失敗を返す経路が無い（V8 が未初期化だと panic するのみ）ため、本関数を経由すれば
+    /// 呼び出し前に必ず初期化が済んでいる。エンジン生成時のエラー変換（[`super::engine_trait::CreateEngineError`] との対応）は
     /// `create_engine` への配線（`TASK-29.6`）で扱う。
     ///
-    /// 同一スレッドで既に別の `V8Engine` が生存している場合は
-    /// [`IsolateAlreadyActiveOnThread`] を返す（`OwnedIsolate` の
-    /// drop 順序制約による panic を防ぐため。本モジュール冒頭
-    /// 「スレッド安全性」節）。
+    /// 同一スレッドで既に別の `V8Engine` が生存している場合は [`IsolateAlreadyActiveOnThread`] を返す
+    /// （`OwnedIsolate` の drop 順序制約による panic を防ぐ。[`V8_ISOLATE_ACTIVE`] 参照）。Isolate の生成に続けて、
+    /// [`evaluate_script`](Self::evaluate_script) 等が使い回す永続 Context を 1 つ生成し、`v8::Global` へ昇格して保持する
+    /// （`V8Engine::context` 参照）。
     ///
-    /// Isolate の生成に続けて、[`evaluate_script`](Self::evaluate_script)
-    /// 等が使い回す永続 Context を 1 つ生成し、`v8::Global` へ昇格して
-    /// 保持する（`V8Engine::context` のドキュメントコメント参照）。
+    /// Isolate には [`MAX_ISOLATE_HEAP_BYTES`] をヒープ上限として設定し（`JS-1`。上限到達時の挙動は同定数のドキュメント）、
+    /// `ArrayBuffer` の backing store 確保量に独自の上限を課すアロケータも設定する
+    /// （`super::resource_limits::new_bounded_array_buffer_allocator`）。
     ///
-    /// Isolate には [`MAX_ISOLATE_HEAP_BYTES`] をヒープ上限として設定する
-    /// （`JS-1`・codex レビュー指摘 #154 P0 対応。上限到達時の挙動は同定数の
-    /// ドキュメントコメントを参照）。加えて、`ArrayBuffer` の backing
-    /// store 確保量に独自の上限を課すアロケータを設定する（codex レビュー
-    /// 指摘 #503 P0「macOS の JS ワーカーに強制的なメモリ上限がない」
-    /// 対応。`super::resource_limits::new_bounded_array_buffer_allocator`
-    /// のドキュメントコメント参照）。
-    ///
-    /// 戻り値のエラー型が [`JsEngineError`] である理由:
-    /// [`IsolateAlreadyActiveOnThread`]（同一スレッドでの二重生成）に
-    /// 加えて、WebAssembly の無効化検証に失敗した場合
-    /// （[`JsEngineError::BindingFailed`]。codex レビュー指摘 #503 P1
-    /// 「WebAssembly の無効化失敗を見逃している」対応）もこの関数の
-    /// 呼び出し元へ伝える必要があるため。
+    /// 戻り値のエラー型が [`JsEngineError`] なのは、[`IsolateAlreadyActiveOnThread`]（同一スレッドでの二重生成）に加えて、
+    /// WebAssembly の無効化検証に失敗した場合（[`JsEngineError::BindingFailed`]）も呼び出し元へ伝える必要があるため。
     pub(crate) fn new() -> Result<Self, JsEngineError> {
         Self::new_with_heap_limit(MAX_ISOLATE_HEAP_BYTES)
     }
@@ -932,56 +710,25 @@ impl V8Engine {
         self.isolate.thread_safe_handle()
     }
 
-    /// スクリプトを評価し、結果を [`JsValue`] で返す（`JS-1`「スクリプト
-    /// 評価」・`TASK-29.3`・Issue #154）。
+    /// スクリプトを評価し、結果を [`JsValue`] で返す（`JS-1`「スクリプト評価」・`TASK-29.3`）。
     ///
-    /// [`super::engine_trait::JsEngine::evaluate_script`] と同じシグネチャの
-    /// inherent メソッドとして実装する（モジュール冒頭「スタブについて」。
-    /// トレイト実装への集約は `TASK-29.6`）。呼び出しのたびに
-    /// [`V8Engine::context`]（永続 Context）へ入り直すため、`var`/グローバル
-    /// 変数などのスクリプト間状態は評価をまたいで引き継がれる。
+    /// [`super::engine_trait::JsEngine::evaluate_script`] と同じシグネチャの inherent メソッド（モジュール冒頭
+    /// 「スタブについて」。トレイト実装への集約は `TASK-29.6`）。呼び出しのたびに永続 Context（[`V8Engine::context`]）へ
+    /// 入り直すため、`var`/グローバル変数などのスクリプト間状態は評価をまたいで引き継がれる。タイムアウトは
+    /// `options.timeout()`、結果サイズ上限は `options.max_result_bytes()` を使う（TASK-109・`JS-6`）。
     ///
-    /// タイムアウトは `options.timeout()`、結果サイズ上限は
-    /// `options.max_result_bytes()` を使う（TASK-109・`JS-6`）。
-    ///
-    /// # リソース上限（AGENTS.md「リソース上限」P0。codex レビュー指摘
-    /// #154 対応）
-    ///
-    /// - 入力サイズ: [`MAX_SCRIPT_SOURCE_BYTES`] を超えるスクリプト文字列
-    ///   は評価前に `Err` を返す
-    /// - ヒープサイズ: Isolate 生成時（[`V8Engine::new`]）に
-    ///   [`MAX_ISOLATE_HEAP_BYTES`] を上限として設定する。上限に達すると
-    ///   本メソッドは `Err` を返さず、V8 の既定の挙動どおりこの
-    ///   （子）プロセスが fatal OOM で終了する。この Isolate が子プロセス
-    ///   の中でだけ生成される前提（`super::worker`）のもと、ホスト
-    ///   プロセスへの分離・`Err` への変換は呼び出し元の
-    ///   `super::process_engine` が担う（挙動の詳細は同定数のドキュメント
-    ///   コメントを参照。Issue #503・#506）
-    /// - 実行時間: 監視は `v8::Script::compile` の**前**から始まり、
-    ///   `options.timeout()`（既定 [`SCRIPT_EXECUTION_TIMEOUT`]）を超えると
-    ///   `v8::IsolateHandle::terminate_execution` で打ち切って `Err` を
-    ///   返す。ただし打ち切りが実際に効くのは `compiled.run`（実行）段階
-    ///   であり、`v8::Script::compile` 自体は中断されない（1 MiB までの
-    ///   スクリプトで実測。詳細は [`SCRIPT_EXECUTION_TIMEOUT`] のドキュメ
-    ///   ントコメントを参照）。`while (true) {}` のような無限ループでも
-    ///   呼び出しスレッドは戻る
-    /// - 結果サイズ: 文字列型の評価結果は [`MAX_RESULT_STRING_UTF16_UNITS`]
-    ///   または `options.max_result_bytes()`（UTF-8 バイト）を超える場合、
-    ///   変換前に `Err` を返す（[`value_to_js_value`]）
-    ///
-    /// 実時間と結果サイズは `options`（[`EvaluateOptions`]）で指定できる。
-    /// 入力サイズ・ヒープサイズは本モジュールの定数で固定のまま。
+    /// # リソース上限（AGENTS.md「リソース上限」P0）
+    /// - 入力サイズ: [`MAX_SCRIPT_SOURCE_BYTES`] を超えるスクリプト文字列は評価前に `Err`
+    /// - ヒープサイズ: 上限は [`MAX_ISOLATE_HEAP_BYTES`]。到達しても `Err` は返さず、この（子）プロセスが fatal OOM で終了する
+    ///   （ホストへの分離と `Err` への変換は `super::process_engine` が担う。詳細は同定数のドキュメント）
+    /// - 実行時間: 監視は `v8::Script::compile` の**前**から始まり、`options.timeout()`（既定 [`SCRIPT_EXECUTION_TIMEOUT`]）超過で
+    ///   `terminate_execution` して `Err`。効くのは実行段階で、compile 自体は中断されない（詳細は同定数のドキュメント）
+    /// - 結果サイズ: 文字列結果が [`MAX_RESULT_STRING_UTF16_UNITS`] または `options.max_result_bytes()`（UTF-8 バイト）超なら変換前に `Err`
     ///
     /// # 現在の制限（実装済みを装わない。REPAIR-3）
-    ///
-    /// - microtask checkpoint は行わない（`Promise` を使うスクリプトの
-    ///   挙動は未定義。`TASK-30` 以降で扱う）
-    /// - 評価結果が [`JsValue`] の variant で表現できない場合（object・
-    ///   array・function・symbol・bigint 等）は `Err` を返す。文字列化して
-    ///   成功したかのように返す（例: `[object Object]`）ことはしない
-    ///   （security.md「偽装・回避機能の禁止」）。`JsValue` は
-    ///   `#[non_exhaustive]` であり、必要になった時点で variant を追加する
-    ///   （`TASK-29.7`/`TASK-30`）
+    /// - microtask checkpoint は行わない（`Promise` を使うスクリプトの挙動は未定義。`TASK-30` 以降で扱う）
+    /// - 表現できない結果（object・array・function・symbol・bigint 等）は文字列化せず `Err`（security.md「偽装・回避機能の禁止」）。
+    ///   `JsValue` は `#[non_exhaustive]` で、必要になれば variant を追加する（`TASK-29.7`/`TASK-30`）
     pub(crate) fn evaluate_script(
         &mut self,
         script: &str,
@@ -1093,30 +840,20 @@ impl V8Engine {
             .and_then(|bridge| bridge.fatal.take())
     }
 
-    /// 永続 Context のグローバルスコープへ、逆方向 RPC のプロキシ関数を
-    /// `name` という名前で登録する（`JS-1`・`TASK-29`・Issue #511）。
+    /// 永続 Context のグローバルスコープへ、逆方向 RPC のプロキシ関数を `name` という名前で登録する（`JS-1`・`TASK-29`）。
     ///
-    /// 呼び出し元: 親からの登録フレーム（`REGISTER_GLOBAL_FUNCTION`。
-    /// `TASK-29.4`・Issue #155）を受け取った [`super::worker`] が、親の
-    /// 割り当てた `id` で呼ぶ（`test-support` ビルドでは起動時の事前登録
-    /// フックからも呼ばれる）。
+    /// 呼び出し元: 親からの登録フレーム（`REGISTER_GLOBAL_FUNCTION`。`TASK-29.4`）を受け取った [`super::worker`] が、
+    /// 親の割り当てた `id` で呼ぶ（`test-support` ビルドでは起動時の事前登録フックからも呼ばれる）。
     ///
-    /// `name` は外部入力（親からの登録フレーム由来）として検証する:
-    /// 空文字列・[`MAX_NATIVE_PROXY_NAME_BYTES`] 超過はいずれも `Err` にする
-    /// （coding-rust.md「外部入力」節）。
+    /// `name` は外部入力（親からの登録フレーム由来）として検証する: 空文字列・[`MAX_NATIVE_PROXY_NAME_BYTES`] 超過は
+    /// いずれも `Err` にする（coding-rust.md「外部入力」節）。
     ///
-    /// グローバルへの登録には `Object::set`（ECMA-262 の `[[Set]]`）ではなく
-    /// `Object::create_data_property`（`[[DefineOwnProperty]]`）を使う。
-    /// 永続 Context は登録時点で既にページの JS を実行済みの可能性があり、
-    /// `name` と同名のアクセサプロパティ（`set` だけ持ち、代入を握りつぶす
-    /// もの）が `globalThis` 上に存在しうる。`Object::set` はその setter を
-    /// 実行したうえで戻り値 `Some(true)`（代入操作自体の成功）を返すため、
-    /// setter が値を保存しなくても「登録成功」に見えてしまう
-    /// （codex レビュー指摘 P1・PR #533）。`create_data_property` は
-    /// アクセサを経由せず直接データプロパティを定義する（対象が
-    /// non-configurable なアクセサの場合は `Some(false)` を返し失敗する）
-    /// ため、setter を実行してしまう余地も、登録に失敗したのに成功したと
-    /// 装う余地もない（security.md「偽装・回避機能の禁止」）。
+    /// グローバルへの登録には `Object::set`（`[[Set]]`）ではなく `Object::create_data_property`（`[[DefineOwnProperty]]`）を使う。
+    /// 永続 Context は登録時点で既にページの JS を実行済みの可能性があり、同名のアクセサプロパティ（`set` だけ持ち
+    /// 代入を握りつぶすもの）が `globalThis` 上に存在しうる。`Object::set` はその setter を実行したうえで `Some(true)` を
+    /// 返すため、setter が値を保存しなくても「登録成功」に見えてしまう。`create_data_property` はアクセサを経由せず
+    /// データプロパティを定義し（対象が non-configurable なアクセサなら `Some(false)` で失敗する）、setter を実行する余地も、
+    /// 失敗したのに成功したと装う余地もない（security.md「偽装・回避機能の禁止」）。
     pub(crate) fn install_native_proxy_global(
         &mut self,
         name: &str,
@@ -1164,34 +901,26 @@ impl V8Engine {
         Ok(())
     }
 
-    /// 永続 Context のグローバルスコープへ、DOM 風オブジェクトのプロキシを
-    /// `binding.name` という名前で登録する（`JS-1`・`TASK-29.5b`・Issue #525）。
+    /// 永続 Context のグローバルスコープへ、DOM 風オブジェクトのプロキシを `binding.name` という名前で登録する
+    /// （`JS-1`・`TASK-29.5b`）。
     ///
-    /// 呼び出し元: 親からの `BIND_DOM_LIKE_OBJECT` フレームを受け取った
-    /// [`super::worker`] が、デコード済みの [`worker_protocol::DomLikeObjectBinding`]
-    /// を渡して呼ぶ。親側の対は `V8ProcessEngine::bind_dom_like_object`。
+    /// 呼び出し元: 親からの `BIND_DOM_LIKE_OBJECT` フレームを受け取った [`super::worker`] が、デコード済みの
+    /// [`worker_protocol::DomLikeObjectBinding`] を渡して呼ぶ。親側の対は `V8ProcessEngine::bind_dom_like_object`。
     ///
-    /// 各メンバーは [`new_native_proxy_function`] が作る関数で、`native_call_id`
-    /// を `NativeCall` の `id` として親へ送る（[`native_proxy_callback`] を
-    /// そのまま再利用する。専用のコールバックは持たない）。
+    /// 各メンバーは [`new_native_proxy_function`] が作る関数で、`native_call_id` を `NativeCall` の `id` として親へ送る
+    /// （[`native_proxy_callback`] を再利用し、専用のコールバックは持たない。`this` を見ないため
+    /// `const f = dom.setText; f('x')` も同じ `NativeCall` になる）。
     ///
     /// - Method: 関数を `create_data_property` で設定する。
-    /// - Property: 関数を getter とするアクセサ（enumerable・non-configurable・
-    ///   setter なし）として `define_property` する。参照ごとに引数 0 個の
-    ///   `NativeCall` になる。setter が無いため、代入は sloppy mode では無視され
-    ///   strict mode では `TypeError` になる（読み取り専用）。
+    /// - Property: 関数を getter とするアクセサ（enumerable・non-configurable・setter なし）として `define_property` する。
+    ///   参照ごとに引数 0 個の `NativeCall` になり、代入は sloppy mode では無視、strict mode では `TypeError`（読み取り専用）。
     ///
-    /// オブジェクトは完全に組み立ててからグローバルへ付けるので、途中で
-    /// 失敗しても中途半端なグローバルは残らない。名前は JS ソースへ連結せず
-    /// プロパティキーとしてだけ使う（インジェクション対策）。グローバルへは
-    /// [`Self::install_native_proxy_global`] と同じ理由で `set` ではなく
-    /// `create_data_property` を使い、`Some(true)` 以外は登録失敗にする。
+    /// オブジェクトは完全に組み立ててからグローバルへ付けるので、途中で失敗しても中途半端なグローバルは残らない。
+    /// 名前は JS ソースへ連結せずプロパティキーとしてだけ使う（インジェクション対策）。グローバルへは
+    /// [`Self::install_native_proxy_global`] と同じ理由で `set` ではなく `create_data_property` を使い、
+    /// `Some(true)` 以外は登録失敗にする。
     ///
-    /// `native_proxy_callback` は `this` を見ないため、
-    /// `const f = dom.setText; f('x')` も同じ `NativeCall` になる（意図した挙動）。
-    ///
-    /// 未実装（REPAIR-3）: setter・handle を JS 値として往復させる変換
-    /// （オブジェクト自体を引数・戻り値にする）。
+    /// 未実装（REPAIR-3）: setter・handle を JS 値として往復させる変換（オブジェクト自体を引数・戻り値にする）。
     pub(crate) fn install_dom_like_object(
         &mut self,
         binding: &worker_protocol::DomLikeObjectBinding,
@@ -1327,48 +1056,21 @@ impl V8Engine {
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let tc = tc.init();
 
-        // JS-1: `tc` の例外情報から、切り詰め済みのエラーメッセージ文字列を
-        // 作る。コンパイル失敗・実行失敗の両方の分岐から呼ぶため、`tc` を
-        // 参照キャプチャするクロージャにする（`tc` の具象型は v8 crate 側の
-        // 多重の生存期間パラメータを持ち、フリー関数として書き下すよりも
-        // 呼び出し側での型推論に任せた方が単純になる）。
-        // codex レビュー指摘 #154 P1: 例外全文を `to_rust_string_lossy` で
-        // 複製してから切り詰めるのではなく、`v8_string_prefix_lossy` で
-        // 取り出しの段階から [`MAX_ERROR_MESSAGE_EXTRACT_BYTES`] までしか
-        // V8 側の文字列を複製しないようにする。
+        // JS-1: `tc` の例外情報から、切り詰め済みのエラーメッセージ文字列を作る。コンパイル失敗・実行失敗の両分岐から
+        // 呼ぶため、`tc` を参照キャプチャするクロージャにする（`tc` の具象型は v8 crate 側の多重の生存期間パラメータを
+        // 持つので、フリー関数として書き下すより呼び出し側の型推論に任せた方が単純）。例外全文は複製せず、
+        // `v8_string_prefix_lossy` で [`MAX_ERROR_MESSAGE_EXTRACT_BYTES`] までしか V8 側の文字列を取り出さない。
         //
-        // codex 再指摘 P0 対応（PR #503）: `throw { toString() { while
-        // (true) {} } }` のように、投げられた値のユーザー定義
-        // `toString`/getter/`Symbol.toPrimitive` が無限ループになりうる。
-        // 本クロージャはユーザー定義コードを一切実行しない経路だけを使う:
+        // `throw { toString() { while (true) {} } }` のように、投げられた値のユーザー定義
+        // `toString`/getter/`Symbol.toPrimitive` が無限ループになりうるため、ユーザー定義コードを実行しない経路だけを使う:
+        // - `tc.message()` は V8 内部でスクリプト実行を許さないスコープを通る（v8 152.2.0 の `src/api/api.cc` で確認済み。
+        //   スロー時に組み立て済みの表示用文字列を読むだけ。いずれも呼ばれないことを実機で確認済み。回帰テスト参照）
+        // - `tc.exception()` しか無い場合、投げられた値が `is_object()` なら `to_string` を呼ばない（ToPrimitive 経由で
+        //   ユーザー定義の `toString`/`valueOf`/`Symbol.toPrimitive` を呼びうる）。オブジェクト以外は組み込み操作だけなので安全
         //
-        // - `tc.message()`（`v8::Message::Get`/`GetLineNumber`）は V8
-        //   内部で `EnterV8NoScriptNoExceptionScope` を通る（v8 152.2.0
-        //   の `src/api/api.cc` で確認済み。スクリプト実行を許さない
-        //   スコープ）ため、呼び出し時点でユーザーコードを実行しない。
-        //   スロー時に副作用なしで組み立てられた表示用文字列を読み出す
-        //   だけである（実機検証で `toString`/getter/`Symbol.toPrimitive`
-        //   のいずれも呼ばれないことを確認済み。回帰テスト参照）
-        // - `tc.exception()` しか無い場合、投げられた値がオブジェクト
-        //   （`is_object()`）であれば `to_string`（ECMA-262 の ToString
-        //   抽象操作）を呼ばない。オブジェクトの ToString は
-        //   ToPrimitive 経由でユーザー定義の `toString`/`valueOf`/
-        //   `Symbol.toPrimitive` を呼びうるため。オブジェクトでない
-        //   場合（文字列・数値・真偽値・`null`・`undefined`）は
-        //   ToString がユーザーコードを経由しない組み込み操作のため
-        //   安全に呼べる
-        //
-        // 実装済みを装わない（REPAIR-3）: 手元検証では、本モジュールの
-        // `TryCatch` は既定で `capture_message` が有効（v8 152.2.0
-        // `TryCatch` のコンストラクタで既定 `true`）であるため、
-        // `tc.message()` は本 crate が実際に評価するどの入力に対しても
-        // 常に `Some` を返し、`tc.exception()` 側の分岐（この
-        // `is_object()` によるガード）に到達するケースを実際には再現
-        // できなかった。したがって、この分岐の修正は主に「将来
-        // `tc.message()` が `None` になる経路が生じた場合の防御」であり、
-        // 本 PR の時点で実際に到達可能な脆弱性を塞いだことを示す再現
-        // テストは書けていない（回帰テストは「ハングしない」ことを
-        // 確認するに留まる。詳細は同テストのドキュメントコメント参照）
+        // 実装済みを装わない（REPAIR-3）: `TryCatch` は既定で `capture_message` が有効なため、`tc.message()` は評価する
+        // どの入力に対しても常に `Some` で、`tc.exception()` 側の分岐に到達する入力は再現できなかった。この分岐は
+        // 将来 `tc.message()` が `None` になる経路への防御で、回帰テストは「ハングしない」ことの確認に留まる。
         let extract_message = || -> String { failure_message(&tc, tc.message(), tc.exception()) };
 
         // PR #503 レビュー指摘 P1: 監視スレッドをコンパイル開始「前」に
@@ -1380,28 +1082,16 @@ impl V8Engine {
         // 発火する（同定数のドキュメントコメント「コンパイル自体は打ち
         // 切られない場合がある」も参照）。
         let watchdog = Watchdog::start(isolate_handle, timeout);
-        // 監視スレッドへ完了を伝えて join し、`terminate_execution` が
-        // 発火していたかどうかを読み取ってから解除する。コンパイル失敗・
-        // 実行失敗のどちらの打ち切りでも同じ手順（送信 → join →
-        // `has_terminated` → `cancel_terminate_execution`）を踏む必要が
-        // あるため、`done_tx`/`watchdog` を消費するクロージャにまとめる
-        // （呼び出しは高々 1 回。`tc` は共有参照でキャプチャする）。
-        // `cancel_terminate_execution` を呼ぶと `has_terminated` が false に
-        // 戻ってしまうため、解除より先に判定結果を読み取る。監視スレッドを
-        // 生存させたまま関数を抜けると、次回の呼び出し中に前回のタイム
-        // アウトが誤発火しうるため、打ち切り・非打ち切りのどちらの経路
-        // でも必ず呼ぶ。
+        // 監視スレッドへ完了を伝えて join し、`terminate_execution` が発火していたかを読み取ってから解除する。
+        // コンパイル失敗・実行失敗のどちらの打ち切りでも同じ手順（送信 → join → `has_terminated` →
+        // `cancel_terminate_execution`）を踏むため、`done_tx`/`watchdog` を消費するクロージャにまとめる
+        // （呼び出しは高々 1 回。`tc` は共有参照でキャプチャする）。`cancel_terminate_execution` は `has_terminated` を
+        // false に戻すので、判定結果を解除より先に読む。監視スレッドを生存させたまま関数を抜けると次回の呼び出し中に
+        // 前回のタイムアウトが誤発火しうるため、打ち切り・非打ち切りのどちらの経路でも必ず呼ぶ。
         //
-        // codex 再指摘 P0 対応（PR #503）: コンパイル・実行が失敗した
-        // 分岐では、本関数は `extract_message()` の呼び出しが終わった
-        // 「後」に呼ぶ（呼び出し順序を変えた。以前は `finish_watchdog` を
-        // 先に呼んでから `extract_message()` を呼んでいたため、監視
-        // スレッドが既に停止した状態で `extract_message()` がユーザー
-        // コードを実行すると `SCRIPT_EXECUTION_TIMEOUT` の打ち切りが
-        // 効かなくなっていた）。`extract_message` はユーザー定義コードを
-        // 実行しない設計にしている（同クロージャのコメント参照）が、
-        // 万一その前提が崩れていても、監視スレッドがまだ生きていれば
-        // `terminate_execution` で打ち切れるようにする多重の安全策。
+        // コンパイル・実行が失敗した分岐では `extract_message()` の呼び出しが終わった「後」に呼ぶ。`extract_message` は
+        // ユーザー定義コードを実行しない設計（同クロージャのコメント参照）だが、万一その前提が崩れても、監視スレッドが
+        // まだ生きていれば `terminate_execution` で打ち切れる多重の安全策になる。
         let finish_watchdog = |watchdog: Watchdog| -> bool {
             watchdog.stop();
             let was_terminated = tc.has_terminated();
@@ -1713,32 +1403,20 @@ fn new_native_proxy_function<'s>(
         .build(scope)
 }
 
-/// [`native_proxy_callback`] が引数列の合計エンコード後サイズを見積もる
-/// ための補助関数（`JS-1`・Issue #511・codex レビュー指摘 #533 P0）。
+/// [`native_proxy_callback`] が引数列の合計エンコード後サイズを見積もるための補助関数（`JS-1`）。
 ///
-/// [`value_to_js_value`] は文字列を [`v8::String::to_rust_string_lossy`]
-/// で Rust の `String` へ複製する。最大 [`worker_protocol::MAX_NATIVE_CALL_ARGS`]
-/// （64）個の引数それぞれが最大 [`MAX_RESULT_STRING_UTF16_UNITS`] 相当の
-/// 文字列でありうるため、合計サイズを検証する前に全件を複製すると、
-/// [`worker_protocol::encode_native_call`] が合計サイズ超過を検出する前に
-/// 大量のプロセスメモリを確保してしまう
-/// （security.md「外部入力は長さ・件数を上限検証してからアロケーションに
-/// 使う」）。本関数は [`v8::String::utf8_length`]（文字列内容の複製を
-/// 伴わない問い合わせ）だけを使って、[`worker_protocol::encode_js_value`]
-/// が実際に書き込むバイト数（タグ 1 バイト＋種別ごとの値）を見積もる。
+/// [`value_to_js_value`] は文字列を Rust の `String` へ複製する。最大 [`worker_protocol::MAX_NATIVE_CALL_ARGS`]（64）個の
+/// 引数が各々最大 [`MAX_RESULT_STRING_UTF16_UNITS`] 相当でありうるため、合計サイズの検証前に全件を複製すると
+/// [`worker_protocol::encode_native_call`] が超過を検出する前に大量のメモリを確保してしまう
+/// （security.md「外部入力は長さ・件数を上限検証してからアロケーションに使う」）。本関数は内容を複製しない
+/// [`v8::String::utf8_length`] だけで、[`worker_protocol::encode_js_value`] が書き込むバイト数（タグ 1 バイト＋種別ごとの値）を見積もる。
 ///
-/// 表現形式は [`worker_protocol::encoded_js_value_len`] と手作業で
-/// 同期する必要がある（変更時は両方を更新すること）。V8 の値からは現時点で
-/// handle は生じない。handle を引数として送れるようにする際は
-/// `encoded_js_value_len` の 5 バイト（タグ 1＋`u32` ID）と同期すること。
-/// `js_1_native_proxy_function_rejects_oversized_argument_payload_without_calling_transport`
-/// が、複数引数の合計サイズが上限を超えるケースで transport が呼ばれない
-/// ことを確認している。
-///
-/// 表現できない値（object・function 等）は `0` を返す。そうした値は
-/// 呼び出し元（[`native_proxy_callback`]）の後段で必ず [`value_to_js_value`]
-/// が `Err`（変換不可）にし、transport を呼ぶ前に弾くため、サイズ見積もりに
-/// 含めなくても DoS 対策としては安全である。
+/// - 同期: 表現形式は [`worker_protocol::encoded_js_value_len`] と手作業で揃える（変更時は両方を更新する。
+///   handle を引数として送れるようにする際は、その 5 バイト〔タグ 1＋`u32` ID〕に合わせる）
+/// - 検証: `js_1_native_proxy_function_rejects_oversized_argument_payload_without_calling_transport` が、
+///   複数引数の合計サイズが上限を超えるとき transport が呼ばれないことを確認する
+/// - 表現できない値（object・function 等）は `0`: 後段で [`value_to_js_value`] が必ず `Err`（変換不可）にし
+///   transport を呼ぶ前に弾くため、サイズ見積もりに含めなくても DoS 対策としては安全である
 fn native_call_arg_encoded_len(scope: &v8::PinScope<'_, '_>, value: v8::Local<v8::Value>) -> usize {
     if value.is_undefined() || value.is_null() {
         1
@@ -1761,32 +1439,21 @@ fn native_call_arg_encoded_len(scope: &v8::PinScope<'_, '_>, value: v8::Local<v8
     }
 }
 
-/// [`new_native_proxy_function`] が生成する関数の本体（`JS-1`・
-/// Issue #511）。
-///
-/// JS からこの関数が呼ばれるたびに、次の手順を踏む:
+/// [`new_native_proxy_function`] が生成する関数の本体（`JS-1`）。JS から呼ばれるたびに次を行う:
 ///
 /// 1. `data()` から `id`（`u32`）を取り出す（数値以外なら `TypeError`）
-/// 2. 引数の個数が [`worker_protocol::MAX_NATIVE_CALL_ARGS`] を超える場合は
-///    transport を呼ばずに `RangeError` を投げる
-/// 3. 各引数を [`super::v8_engine::value_to_js_value`] 相当の変換で
-///    [`JsValue`] へ変換する（表現できない値は `TypeError`。文字列化して
-///    送らない。security.md「偽装・回避機能の禁止」）
-/// 4. Isolate スロットの [`NativeCallBridge`] を取り、`fatal` が既にあれば
-///    `terminate_execution` して打ち切る。無ければ transport を呼ぶ
-///    （可変借用は呼び出しの間だけに限定し、その後 V8 の値を作る前に
-///    解放する）
-/// 5. 結果を JS の戻り値・例外へ変換する（[`NativeCallFailure::Fatal`] は
-///    `bridge.fatal` に記録したうえで `terminate_execution` する。この
-///    終了要求は JS の `try`/`catch` では捕捉できない）
+/// 2. 引数が [`worker_protocol::MAX_NATIVE_CALL_ARGS`] 個を超えれば transport を呼ばずに `RangeError` を投げる
+/// 3. 各引数を `value_to_js_value` 相当の変換で [`JsValue`] へ変換する（表現できない値は `TypeError`。
+///    文字列化して送らない。security.md「偽装・回避機能の禁止」）
+/// 4. Isolate スロットの [`NativeCallBridge`] を取り、`fatal` が既にあれば `terminate_execution` して打ち切り、
+///    無ければ transport を呼ぶ（可変借用は呼び出しの間だけに限定し、V8 の値を作る前に解放する）
+/// 5. 結果を JS の戻り値・例外へ変換する（[`NativeCallFailure::Fatal`] は `bridge.fatal` に記録して
+///    `terminate_execution` する。この終了要求は JS の `try`/`catch` では捕捉できない）
 ///
 /// # watchdog との関係
 ///
-/// 本コールバックでブロックしている時間も
-/// [`SCRIPT_EXECUTION_TIMEOUT`] に含まれる（`evaluate_in_isolate` の
-/// 監視スレッドは呼び出し元のスタックを区別しない）。ネイティブ呼び出し
-/// 中に watchdog が発火した場合は、本コールバックから戻った時点で V8 が
-/// 打ち切る。
+/// 本コールバックでブロックしている時間も [`SCRIPT_EXECUTION_TIMEOUT`] に含まれる（`evaluate_in_isolate` の
+/// 監視スレッドは呼び出し元のスタックを区別しない）。ネイティブ呼び出し中に発火した場合は、戻った時点で V8 が打ち切る。
 fn native_proxy_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
