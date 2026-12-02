@@ -2,8 +2,21 @@
 //!
 //! [`super::HostProcess`] がホストを起動するたびに 1 つ作り、子の `current_dir` と
 //! `HOME`・`TMPDIR` 等の指し先にする。0700（Unix）で排他作成し、終了時に削除する。
-//! プロファイル名などの外部文字列はパスに入れない。Windows の ACL は既定
-//! （ユーザーの `%TEMP%` 配下）のままで、範囲外・未確認。
+//! プロファイル名などの外部文字列はパスに入れない。
+//!
+//! Windows は ACL を明示せず、親（既定はユーザーの `%TEMP%`）の ACL を継ぐ。既定では
+//! SYSTEM・Administrators・本人だけがフルコントロールで、管理者でない別ユーザーは一覧・
+//! 読み・書きのどれもできないことを windows-latest で確認した（2026-12-02・#1565。
+//! <https://github.com/Fandhe-AI/fandhe-browser/actions/runs/46860330211>・
+//! <https://github.com/Fandhe-AI/fandhe-browser/actions/runs/46860558241>）。
+//! 既知の制約（Windows は Servo ホストの公開対象外のため直さない。2026-12-02 判断）:
+//!
+//! - [`super::HostProcess::with_temp_root`] で共有のディレクトリを指すと、
+//!   その ACL を継ぐため Unix の 0700 より緩くなる。今は試験からしか指定しない
+//! - SYSTEM で動かすと、子に `TMP`・`TEMP` を渡しても `std::env::temp_dir()` が
+//!   `C:\Windows\SystemTemp\` を返し、一時ディレクトリは WorkDir の外にできる。
+//!   SystemTemp は SYSTEM・Administrators しか入れず名前も乱数のため他のユーザーへは
+//!   漏れないが、ホストが kill されると残る
 
 use std::fs::DirBuilder;
 use std::path::{Path, PathBuf};
