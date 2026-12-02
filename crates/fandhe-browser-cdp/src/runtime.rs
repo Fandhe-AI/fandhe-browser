@@ -1,51 +1,23 @@
 //! 実行コンテキストの表と `Runtime.executionContextCreated`・`Page.createIsolatedWorld`
-//! （TASK-44.6・#1217、ビヘイビア `CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・MS-4）。
+//! （ビヘイビア `CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・MS-4）。
 //!
-//! Playwright は `Runtime.enable` 後に届く `Runtime.executionContextCreated` で main world と utility
-//! world（`Page.createIsolatedWorld` / `Page.addScriptToEvaluateOnNewDocument` の `worldName`）を
-//! 把握し、揃うまで `selector` 段階を待つ。本モジュールは、その contextId の表
-//! （[`ExecutionContextTable`]）・イベントの組み立て（[`context_created_event`]・
-//! [`contexts_cleared_event`]）・`Page.createIsolatedWorld` ハンドラを持つ。評価系の
-//! `Runtime.evaluate`・`Runtime.releaseObject`（TASK-44.7・#1218）は子モジュール `evaluate` が持ち、
-//! contextId の照合（[`ExecutionContextTable::resolve`]）・評価ヘルパーの注入記録（epoch）・失効を本表が提供する。
-//! `Runtime.callFunctionOn` と `awaitPromise`（TASK-44.8・#1219）も同じ子モジュールが持つ。
+//! Playwright は `Runtime.enable` 後の `Runtime.executionContextCreated` で main world と utility world を把握する。
+//! 本モジュールは contextId の表（[`ExecutionContextTable`]）・イベントの組み立て（[`context_created_event`]・
+//! [`contexts_cleared_event`]）・`Page.createIsolatedWorld` を持つ。評価系は子モジュール `evaluate` が持ち、本表は
+//! contextId の照合（[`ExecutionContextTable::resolve`]）・ヘルパー注入の記録（epoch）・失効を提供する。
 //!
-//! # 構成と呼び出し元
-//!
-//! - 表は [`crate::target::TargetRegistry`] の内部状態（`Tables`）に 1 つ埋め込む（単一 Mutex で保護）。
-//!   エントリは必ず「あるセッション」に属するため、セッションの削除（detach・close・dispose・接続解放）と
-//!   同じ 1 か所（`drop_session_state`）で消える（`CDP-7`）。本モジュールの表自体はロックを持たない。
-//! - `Page.navigate`（[`crate::page`]）の確定、`Runtime.enable`・`Runtime.runIfWaitingForDebugger`
-//!   （[`crate::playwright_compat`]）が表へ登録し、イベントを同伴させる。
-//! - 評価器（core の `ScriptContextHandle`）が無効なときは、どの経路もエントリを作らず
-//!   イベントも送らない（偽の `context.id` を見せない。`SEC-2`・43.3j の方針）。
-//!
-//! # ID と上限（`CDP-7`）
-//!
-//! - contextId は registry 全体で 1 から増やし、再利用しない。JS の安全整数 2^53−1
-//!   （[`MAX_CONTEXT_ID`]）を超える前に checked 演算で検査し、枯渇したら `SERVER_ERROR`（wrap しない）。
-//! - 文書 × セッションあたりの isolated world は [`MAX_ISOLATED_WORLDS_PER_DOCUMENT_SESSION`] まで。
-//!   同じ名前の `Page.createIsolatedWorld` は既存の contextId を返し、イベントは再送しない。
-//! - `uniqueId` は contextId から作る不透明な文字列（`ctx-<id>`）で、Chrome の書式を模さない（`SEC-2`）。
-//! - `origin` は確定 URL から導いた実値（`about:blank` 等の不透明・解析失敗は空文字。core の `url_origin`）。
-//!
-//! # 差異・スタブ（`REPAIR-3`）
-//!
-//! - main world への評価（`Runtime.evaluate` の `contextId` 省略・main の contextId、`Runtime.callFunctionOn`、
-//!   `Runtime.releaseObject`）は段階 1（#1347）で、isolated world と同じく core が確定 HTML を再パースしたコンテキストで
-//!   行う。ページ JS のヒープは持たないため、ページのグローバルの参照は `exceptionDetails`（`ReferenceError` 等）に出る
-//!   （偽の値は返さない）。core の上限は scope あたり 4 コンテキストで、main と utility の 2 つを使うため 2 セッションで届き得る。
-//!   設計は `docs/design/main-world-evaluation.md`。
-//! - 評価の再起動（boa のタイムアウト・子プロセスの異常終了等で core が `EngineRestarted` を返したとき）は
-//!   隠さず、その contextId を表から失効させて固定文言のエラーを返す（黙って再注入しない。`objectId` は
-//!   `<contextId>.<n>` でハンドル番号が 1 から振り直されるため、同じ contextId で作り直すと古い `objectId`
-//!   が別の値を指してしまう）。回復は次の遷移または `Page.createIsolatedWorld`（新しい id）。
-//!   `Runtime.executionContextDestroyed` は送らない。失効させた contextId の core 側コンテキストは、
-//!   世代が替わるまで scope あたり 4 枠の 1 つを占め得る（上限到達時は `EVALUATION_RESOURCE_LIMIT`）。
-//! - `Runtime.executionContextDestroyed` は送らず、遷移時は `Runtime.executionContextsCleared` で代える。
-//! - イベントは要求したセッションにだけ送る（`Page.frameNavigated` と同じ）。同じターゲットの他セッションには
-//!   届かず、そのセッションの古い世代のエントリは遷移の確定時に表から消える。
-//! - `Page.createIsolatedWorld` の `grantUniveralAccess`（Chrome の綴りのまま）は受け入れるが効果は無い。
+//! - 構成: 表は [`crate::target::TargetRegistry`] の内部状態（`Tables`、単一 Mutex）に 1 つ埋め込み、エントリは
+//!   必ずセッションに属して `drop_session_state` の 1 か所で消える（`CDP-7`）。登録元は `Page.navigate`
+//!   （[`crate::page`]）の確定と `Runtime.enable` 等（[`crate::playwright_compat`]）。評価器が無効なときは
+//!   エントリもイベントも作らない（偽の id を見せない。`SEC-2`）。
+//! - 上限（`CDP-7`）: contextId は registry 全体で 1 から増やし再利用しない。[`MAX_CONTEXT_ID`] を超える前に
+//!   checked 演算で検査し、枯渇は `SERVER_ERROR`。isolated world は文書 × セッションあたり
+//!   [`MAX_ISOLATED_WORLDS_PER_DOCUMENT_SESSION`] まで。同名の `Page.createIsolatedWorld` は既存 id を返しイベントを再送しない。
+//! - 差異（`REPAIR-3`）: main world の評価は core が確定 HTML を再パースしたコンテキストで行い、ページ JS のヒープは
+//!   持たない（偽の値は返さず `exceptionDetails`。`execute_page_scripts = false` では元の HTML。`JS-4`。設計は `docs/design/main-world-evaluation.md`）。評価の再起動
+//!   （core の `EngineRestarted`）は contextId を失効させて固定文言のエラーを返す（`objectId` のハンドル番号が
+//!   振り直されるので再注入しない。回復は次の遷移か `Page.createIsolatedWorld`）。
+//!   `executionContextDestroyed` は送らず `executionContextsCleared` で代える。イベントは要求したセッションにだけ送る。
 
 use std::collections::BTreeMap;
 

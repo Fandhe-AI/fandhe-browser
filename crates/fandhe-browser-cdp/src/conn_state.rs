@@ -1,32 +1,23 @@
-//! WebSocket 接続スコープの CDP 状態（`Target.setAutoAttach` の自動 attach セッション所有と
-//! `Browser.setDownloadBehavior` の設定。TASK-43.3c・#908、ビヘイビア `CDP-2`・`CDP-7`・MS-4）。
+//! WebSocket 接続スコープの CDP 状態（`Target.setAutoAttach` の自動 attach セッション所有、
+//! `Browser.setDownloadBehavior` の設定、`disposeOnDetach` の browser context。ビヘイビア `CDP-2`・`CDP-7`・MS-4）。
 //!
-//! `CdpState`（`server.rs`）が 1 つ内包し、`playwright_compat` のハンドラが読み書きする。
-//! 接続の開始・終了は `crate::ws` が `CdpState::open_connection` / `release_connection` で通知する。
-//! 構造は `dom::IssuedDocuments` と同じく「生存中の接続のみ記録を受け付ける」表で、切断との競合で
-//! 閉じた接続の状態が残らないようにする。
-//!
-//! `Target.createBrowserContext`（`disposeOnDetach:true`。TASK-43.3d・#909）で作った browser context も
-//! 接続が所有し、切断で [`ConnectionScoped::release`] が返す ID を呼び出し側が
-//! `TargetRegistry::dispose_browser_context` して破棄する（永続 context は `Target.disposeBrowserContext`
-//! 未実装のため作らせない。`CDP-7`）。
+//! `CdpState` が内包し、`playwright_compat` が読み書きする。接続の開始・終了は `crate::ws` が
+//! `open_connection` / `release_connection` で通知し、生存中の接続のみ記録を受け付ける（切断との競合対策）。
 //!
 //! # 資源の所有と解放（`CDP-7`）
 //!
-//! [`crate::target::TargetRegistry`] のセッション表は全接続共有で [`crate::target::MAX_SESSIONS`] 件の
-//! 上限を持つ。自動 attach で払い出したセッションは本表が接続ごとに所有し、切断で
-//! [`ConnectionScoped::release`] が返す ID を呼び出し側が `detach` して必ず解放する
-//! （解放漏れはセッション枠の枯渇、すなわち DoS になる）。ロック順序は常に「本表 → registry」。
-//! Puppeteer 経路（#1334・`CDP-3`）では、ページの代わりに tab 擬似ターゲットのセッションと、その子のページの
-//! セッションを同じ規則で所有する（切断では子 → tab の順で解放し、消失は 子 → tab の順で通知する）。
+//! [`crate::target::TargetRegistry`] のセッション表は全接続共有で [`crate::target::MAX_SESSIONS`] 件の上限を持つ。
+//! 自動 attach のセッションと `disposeOnDetach:true` の browser context は本表が接続ごとに所有し、切断で
+//! [`ConnectionScoped::release`] が返す ID を呼び出し側が `detach` / `TargetRegistry::dispose_browser_context` して
+//! 必ず解放する（解放漏れはセッション枠の枯渇、すなわち DoS）。ロック順序は常に「本表 → registry」。
+//! 永続 context は `Target.disposeBrowserContext` 未実装のため作らせない。Puppeteer 経路（`CDP-3`）の tab 擬似
+//! ターゲットとその子ページのセッションも同じ規則で所有する（解放・消失の通知は子 → tab の順）。
 //!
-//! # スタブについて（実装済みを装わない。`REPAIR-3`）
+//! # スタブについて（`REPAIR-3`）
 //!
-//! ダウンロード設定は検証して保持するだけ（受理は `deny` と `default` のみ。`deny` では
-//! `downloadPath` を保持しない）で、保存処理・`Browser.downloadWillBegin` 等の送出は
-//! 未実装（将来 `CDP-2` の実行系で参照する）。サーバーは `downloadPath` に対して一切の
-//! ファイル操作をしない。実行系で書き込む際は、プロファイル境界（`PROF`）を踏まえた別途の
-//! セキュリティ設計を要する。
+//! ダウンロード設定は検証して保持するだけ（受理は `deny` と `default` のみ。`deny` では `downloadPath` を保持しない）。
+//! 保存処理・`Browser.downloadWillBegin` の送出は未実装で、`downloadPath` には一切のファイル操作をしない
+//! （実行系で書き込むには、プロファイル境界〔`PROF`〕を踏まえた別途のセキュリティ設計を要する）。
 
 use std::collections::HashMap;
 use std::fmt;

@@ -1,46 +1,23 @@
-//! `Runtime.callFunctionOn`（TASK-44.8・#1219、ビヘイビア `CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・MS-4）。
+//! `Runtime.callFunctionOn`（ビヘイビア `CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・MS-4）。
 //!
-//! 親モジュール [`super`]（`evaluate.rs`）の評価経路（ヘルパー注入・評価・封筒の変換・`awaitPromise` の決着）を
-//! 共有する子モジュール。Playwright は utility world の操作を本メソッドで行う。utility script のハンドルを
-//! `objectId` にして `this` に置き、`arguments` に `{objectId: utilityScript}` と `value` 4 件
-//! （isFunction・returnByValue・expression・argCount）とユーザー引数を並べ、`returnByValue: true`・
-//! `awaitPromise: true`・`userGesture: true` を付ける。Puppeteer の `page.$`（`QueryHandler.queryOne`）は
-//! `objectId` を使わず `executionContextId` で world を指す（#1345。設計 `docs/design/main-world-evaluation.md` §4）。
-//! 呼び出し元はディスパッチャ（`protocol::builtin_handlers_with`）で、cli への配線と Playwright の実測は #1220。
+//! 親 [`super`]（`evaluate.rs`）の評価経路（ヘルパー注入・評価・封筒の変換・`awaitPromise` の決着）を共有する。
+//! Playwright は utility world の操作を本メソッドで行い、Puppeteer の `page.$` は `objectId` を使わず
+//! `executionContextId` で world を指す（設計 `docs/design/main-world-evaluation.md` §4）。
+//! 検証順は親の「検証順」を参照。呼び出し元は `protocol::builtin_handlers_with`。
 //!
-//! # 仕組み
-//!
-//! 引数の検証（件数・要素の形・`unserializableValue` の書式・`objectId` の書式と contextId の一致）は
-//! Rust 側の純関数 [`parse_call_arguments`] が行い、検証済みの引数をペイロードの JSON にして
-//! ヘルパーの `callFunctionOn` へ渡す。ソースへ可変データを連結しない（`SEC-2`。親モジュール参照）。
-//! `this` と引数のハンドルはヘルパーがユーザーコードを動かす前にすべて解決し、1 つでも無ければ
-//! 何も実行せず `REMOTE_OBJECT_NOT_FOUND` にする。呼び出し対象は [`CallTarget`] で、`objectId`（`this` あり）か
-//! `executionContextId`（`this` は undefined）のどちらか一方を必ず指定する（排他。両方・どちらも無しは `INVALID_PARAMS`）。
-//!
-//! # 検証順
-//!
-//! 親モジュールのドキュメント「検証順」の `Runtime.callFunctionOn` を参照。
-//!
-//! # 差異・スタブ（`REPAIR-3`）
-//!
-//! - `userGesture` は受け入れるが効果は無い（ユーザー活性化の概念を持たない）。`silent` も同様。型（bool）だけ検査する。
-//! - `executionContextId`（Puppeteer の経路。#1345）は main・isolated world の contextId を受理し（main は確定 DOM の
-//!   再パースで評価する段階 1。#1347。ページ JS のヒープは無い）、`this` は undefined
-//!   （ヘルパーが `Reflect.apply` の thisArgument に undefined を渡す。`functionDeclaration` が sloppy mode の関数なら
-//!   JS の仕様どおり `this` は `globalThis` に置き換わる。Chromium と同じ）。未知・他セッションの contextId は
-//!   `INVALID_PARAMS`（存在を区別しない）、世代違いは `EXECUTION_CONTEXT_STALE`。この経路はヘルパー未注入でも
-//!   注入して評価する（引数にハンドルがあれば存在し得ないので `REMOTE_OBJECT_NOT_FOUND`）。
-//! - `objectGroup`・`generatePreview`・`throwOnSideEffect`・`uniqueContextId`・`serializationOptions` 等は
-//!   `UNSUPPORTED_PARAMS`（成功を装わない。`CDP-6`）。
-//! - `arguments` は 64 件まで（`CDP-7`）。`unserializableValue` は `NaN`・`±Infinity`・`-0`・bigint の書式だけを許す。
-//! - `functionDeclaration` は間接 eval（グローバルスコープ）で関数に評価する。関数でなければ `NOT_A_FUNCTION`。
-//!   これは `Runtime.evaluate` と同じ world・同じ評価権限の範囲で、新しい能力は足さない。
-//! - `awaitPromise` の checkpoint は 1 回。native Promise の反応ジョブを流せるかはエンジンで異なる:
-//!   V8 は評価の終わりに microtask が流れ、`Promise.resolve(42)`・reject・`then` 経由の resolve が
-//!   決着する（実測）。boa は js crate が native Promise のジョブ（`run_jobs`）を呼ばないため、同じ 3 件が
-//!   すべて `PROMISE_NOT_SETTLED` になる（実測。偽の値は返さない。js crate 側の対応は別 Issue）。結果は結合テスト
-//!   （`tests/support/runtime_evaluate_cases.rs`）に具体値で記録している。
-//! - 待機を伴う呼び出しは評価を最大 3 回（本体・checkpoint・決着）行うため、所要時間は `timeout` の最大 3 倍になり得る。
+//! - 引数の検証（件数・要素の形・`unserializableValue` の書式・`objectId` の書式と contextId の一致）は純関数
+//!   [`parse_call_arguments`] が行い、検証済みの引数を JSON ペイロードにしてヘルパーへ渡す（ソースへ可変データを連結しない。`SEC-2`）。
+//!   `this` と引数のハンドルはユーザーコードの前にすべて解決し、1 つでも無ければ何も実行せず `REMOTE_OBJECT_NOT_FOUND`。
+//! - 呼び出し対象 [`CallTarget`] は `objectId`（`this` あり）か `executionContextId`（`this` は undefined）の排他。
+//!   `executionContextId` は main・isolated world を受理し、未知・他セッションは `INVALID_PARAMS`、世代違いは
+//!   `EXECUTION_CONTEXT_STALE`。ヘルパー未注入でも注入して評価する（引数にハンドルがあれば `REMOTE_OBJECT_NOT_FOUND`）。
+//! - `functionDeclaration` は間接 eval で関数に評価し（関数でなければ `NOT_A_FUNCTION`）、sloppy mode なら `this` は
+//!   JS の仕様どおり `globalThis` になる（Chromium と同じ）。`Runtime.evaluate` と同じ権限の範囲で、新しい能力は足さない。
+//! - 差異（`REPAIR-3`）: `userGesture`・`silent` は型（bool）だけ検査し効果は無い。`objectGroup`・`generatePreview`・
+//!   `throwOnSideEffect` 等は `UNSUPPORTED_PARAMS`（`CDP-6`）。`arguments` は 64 件まで（`CDP-7`）。
+//!   `awaitPromise` の checkpoint は 1 回で、native Promise の反応ジョブを流せるかはエンジン依存（V8 は流れ、boa は
+//!   js crate が `run_jobs` を呼ばないため `PROMISE_NOT_SETTLED`。偽の値は返さない。具体値は
+//!   `tests/support/runtime_evaluate_cases.rs`）。待機を伴う呼び出しは評価が最大 3 回で `timeout` の最大 3 倍になり得る。
 
 use serde_json::{Map, Value, json};
 

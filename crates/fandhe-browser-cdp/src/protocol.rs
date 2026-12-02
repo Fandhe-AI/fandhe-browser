@@ -1,50 +1,20 @@
-//! CDP の JSON-RPC メッセージ型とメソッドディスパッチャ
-//! （TASK-42（42.1）・#239、ビヘイビア `CDP-1`・`CDP-5`・`CDP-6`・`SEC-2`・MS-4）。
+//! CDP の JSON-RPC メッセージ型とメソッドディスパッチャ（`CDP-1`・`CDP-5`・`CDP-6`・`SEC-2`・MS-4）。
 //!
-//! `crate::ws::BrowserSessionHandler` が受信した WebSocket テキストフレームを
-//! [`Dispatcher::dispatch`] へ渡し、返ってきた [`DispatchOutcome`]（レスポンス 1 件と
-//! イベント列）を JSON 文字列へ直列化して送り返す。本モジュールはトランスポート
-//! （WebSocket・HTTP）の型を一切参照せず、フレームとの変換は ws.rs の責務とする。
+//! `crate::ws::BrowserSessionHandler` が受けた WS テキストフレームを [`Dispatcher::dispatch`] へ渡し、
+//! 返った [`DispatchOutcome`]（レスポンス 1 件とイベント列）を JSON 文字列にして送り返す。
+//! トランスポートの型は参照しない（フレームとの変換は ws.rs）。メソッドは [`builtin_handlers`] に登録する。
 //!
-//! 公開入口は無く crate 内部専用。後続タスクは [`builtin_handlers`] へメソッドを
-//! 追加するだけでよい（`Page.navigate` は 42.2 で登録済み、イベント送出は 42.3 で実装済み、
-//! `DOM.getDocument`・`DOM.querySelector` は 42.4・42.5、`DOM.requestChildNodes` は #657、`Browser.getVersion` は TASK-43.3a、`Target.getTargetInfo` は TASK-43.3b、`Target.setAutoAttach`・`Browser.setDownloadBehavior` は TASK-43.3c、`Target.createBrowserContext` は TASK-43.3d、`Target.getBrowserContexts` は #1323、`Target.setDiscoverTargets` は #1324、`Target.closeTarget` は TASK-43.3h、`Target.createTarget`・`Runtime.runIfWaitingForDebugger` は TASK-43.3e、`Page.enable`・`Page.getFrameTree` は TASK-43.3i、`Log.enable`・`Runtime.enable`・`Network.enable` は TASK-43.3j、`Performance.enable`・`Audits.enable` は #1326、`Page.setLifecycleEventsEnabled` は TASK-43.3k、`Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia` は TASK-43.3m、`Emulation.setDeviceMetricsOverride`・`clearDeviceMetricsOverride`・`setTouchEmulationEnabled` は TASK-133（#1623）、`Page.createIsolatedWorld` は TASK-44.6（#1217）で登録済み）。
-//!
-//! # 入力の扱い
-//!
-//! 受信メッセージは untrusted。`serde` の derive は使わず `serde_json::Value` を
-//! `get()` / `as_*()` で明示的に検査し（添字・`unwrap` 不使用）、応答へ反映してよいのは
-//! 整数として検証済みの `id` と [`SessionId::parse`] 検証済みの `sessionId` のみ。
-//! エラー文言は固定文言（[`CdpError`]）で method 名などの入力値をエコーしない。
-//! メッセージ全体のサイズ上限は core の WebSocket 既定値に任せ、ここでは再実装しない。
-//!
-//! # 未実装メソッドの応答方針（`CDP-6`・`SEC-2`・TASK-42.6・#244）
-//!
-//! [`builtin_handlers`] には `Page.navigate`（TASK-42.2）・`DOM.getDocument`（TASK-42.4）・
-//! `DOM.querySelector`（TASK-42.5）・`DOM.requestChildNodes`（#657）・
-//! `Browser.getVersion`（TASK-43.3a・`CDP-2`）・`Target.getTargetInfo`（TASK-43.3b・`CDP-2`）・`Target.setAutoAttach`・`Browser.setDownloadBehavior`（TASK-43.3c・`CDP-2`）・`Target.createBrowserContext`（TASK-43.3d・`CDP-2`）・`Target.getBrowserContexts`（#1323・`CDP-3`）・`Target.setDiscoverTargets`（#1324・`CDP-3`）・`Target.closeTarget`（TASK-43.3h・`CDP-2`）・`Target.createTarget`・`Runtime.runIfWaitingForDebugger`（TASK-43.3e・#910・`CDP-2`）・`Page.enable`・`Page.getFrameTree`（TASK-43.3i・#1037・`CDP-2`）・`Log.enable`・`Runtime.enable`・`Network.enable`（TASK-43.3j・#1038・`CDP-2`）・`Performance.enable`・`Audits.enable`（#1326・`CDP-3`）・`Page.setLifecycleEventsEnabled`（TASK-43.3k・#1039・`CDP-2`）・`Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia`（TASK-43.3m・#1041・`CDP-2`）・`Emulation.setDeviceMetricsOverride`・`clearDeviceMetricsOverride`・`setTouchEmulationEnabled`（TASK-133・#1623・`RENDER-8`。既定の 2 組のみ）・`Page.createIsolatedWorld`（TASK-44.6・#1217・`CDP-2`）・`Runtime.evaluate`・`Runtime.releaseObject`（TASK-44.7・#1218・`CDP-2`）のみ登録済みで、
-//! それ以外のメソッドは JSON-RPC の「method not implemented」（`-32601`）エラーを返す。
-//! 汎用の空 success フォールバック（PoC-5 の暫定挙動）は採らない。理由は次のとおり。
-//!
-//! - `SEC-2`・security.md「偽装・回避機能の禁止」: 何にでも `{}` を成功で返すと、
-//!   `Emulation.setUserAgentOverride`・`Network.setUserAgentOverride`・
-//!   `Page.addScriptToEvaluateOnNewDocument` など stealth 系が使う呼び出しが、効いていないのに
-//!   成功したように見える。これは検出回避・偽装と同じ形の挙動になるため採らない（レビュー確認済み）
-//! - `REPAIR-3`: 実装済みを装わない。呼び出し側が未対応を検知して迂回・報告できるようにする
-//! - PoC-5 のフォールバックは必須メソッドを実測で洗い出す一時手段だった。その目的は
-//!   下記の受信ログが引き継ぐため、フォールバックは不要
-//! - Chromium は `'X' wasn't found` とメソッド名を返すが、本 crate は 42.1 の方針（固定文言・
-//!   入力値を応答へ反映しない）を守る意図的な差異とする
-//! - 今後、何もしないと分かっているメソッドへ成功を返す必要が出たら、`builtin_handlers` へ
-//!   メソッド単位で個別登録し `SEC-2` の観点でレビューする。汎用フォールバック・前方一致での
-//!   一括成功は追加しない。Playwright 互換（`CDP-2`）のための no-op の要否は TASK-43 で判断する
-//!
-//! # 受信ログ（`CDP-6`）
-//!
-//! パースと名前検証を通ったリクエストのメソッド名と件数を `CdpState` の受信ログ
-//! （[`CdpState::received_methods`]）へ記録する（`id`・`sessionId`・`params` は記録しない。
-//! 未実装名の保持数に上限あり。`crate::method_log`）。未実装メソッドは名前の初出時に 1 回だけ
-//! stderr へ 1 行出す（保持上限到達後も一定件数までは出す）。本番の出力先は #221（TASK-10.3）で決める。
+//! - 入力: 受信メッセージは untrusted。`serde` の derive は使わず `Value` を `get()` / `as_*()` で明示検査し
+//!   （添字・`unwrap` 不使用）、応答へ反映するのは検証済みの `id` と [`SessionId::parse`] 済みの `sessionId` のみ。
+//!   エラー文言は固定（[`CdpError`]）で method 名などをエコーしない（Chromium は名前を返すが意図的に変える）。
+//!   サイズ上限は core の WS 既定値に任せる。
+//! - 未実装メソッド（`CDP-6`・`SEC-2`・`REPAIR-3`）: 未登録は `-32601`（method not implemented）を返す。
+//!   汎用の空 success フォールバックは採らない。何にでも `{}` を返すと `Emulation.setUserAgentOverride` 等の
+//!   stealth 系呼び出しが効いていないのに成功に見え、検出回避・偽装と同じ形になるため。
+//!   no-op の成功が要るメソッドは個別登録して `SEC-2` の観点でレビューする（前方一致の一括成功は不可）。
+//! - 受信ログ（`CDP-6`）: 検証を通ったリクエストのメソッド名と件数を [`CdpState::received_methods`] へ記録する
+//!   （`id`・`sessionId`・`params` は記録しない。未実装名の保持数に上限あり。`crate::method_log`）。
+//!   未実装名は初出時に 1 回だけ stderr へ 1 行出す（上限到達後も一定件数まで）。
 
 use std::collections::HashMap;
 use std::fmt;

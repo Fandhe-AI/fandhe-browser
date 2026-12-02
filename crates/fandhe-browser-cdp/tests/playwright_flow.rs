@@ -1,28 +1,23 @@
-//! Playwright 接続試験の実行基盤の自己テスト（TASK-44.1・#476、ビヘイビア `CDP-2`・MS-4）。
+//! Playwright 接続試験の実行基盤の自己テスト（ビヘイビア `CDP-2`・MS-4）。
 //!
-//! 共有基盤 `script_harness`（TASK-45.1・#480）に HTTP エンドポイントの受け渡し・ローカル
-//! fixture サーバー・Playwright 用 preflight を足した部分の検証。偽スクリプトはテストバイナリ
-//! 自身の再実行で実現する（`puppeteer_connect.rs` と同じ流儀）ため、通常の
-//! `cargo test --workspace` では Node も Playwright も要らない。
+//! 共有基盤 `script_harness` に HTTP エンドポイントの受け渡し・ローカル fixture サーバー・Playwright 用
+//! preflight を足した部分を検証する。偽スクリプトはテストバイナリ自身の再実行で実現する
+//! （`puppeteer_connect.rs` と同じ流儀）ため、通常の `cargo test --workspace` では Node も Playwright も要らない。
 //!
-//! 実 Playwright を使う `cdp2_real_playwright_goto_and_selector`（TASK-44.3・#478。
-//! connect → newContext → newPage → goto → selector の 5 段階。feature `test-support` 限定で、
-//! ループバック fixture への `Page.navigate` を許す入口を使う）は導入が必要なため、引数に
-//! ケース名を渡したときだけ実行する。`make test-playwright-connect`
-//! （`harness/playwright-connect/run.sh`）が `--features test-support,js-v8` で明示実行し、
-//! 成功時の完了マーカー行 [`REAL_CASE_MARKER`] が 1 件でなければ失敗とする（0 件実行は失敗）。
-//! 未導入での実行は skip せず [`HarnessError::ToolUnavailable`] で panic する（成功を装わない）。
+//! 実 Playwright を使う `cdp2_real_playwright_goto_and_selector`（connect → newContext → newPage → goto →
+//! selector の 5 段階。feature `test-support` 限定で、ループバック fixture への `Page.navigate` を許す入口を使う）は
+//! 導入が必要なため、引数にケース名を渡したときだけ実行する。`make test-playwright-connect`
+//! （`harness/playwright-connect/run.sh`）が `--features test-support,js-v8` で明示実行し、成功時の
+//! 完了マーカー行 [`REAL_CASE_MARKER`] が 1 件でなければ失敗とする。未導入での実行は skip せず
+//! [`HarnessError::ToolUnavailable`] で panic する（成功を装わない）。
 //!
-//! 独自 `main`（`harness = false`）である理由（TASK-44.9・#1220）: 実ケースは評価コンテキスト
-//! （`ScriptContextHandle`。cli 本番と同じ配線）を有効にするため、V8 の JS ワーカー役を兼ねる必要が
-//! あり、`main` の先頭で `run_js_worker_if_requested` を呼ぶ。引数の契約は、ケース名
-//! `cdp2_real_playwright_goto_and_selector` があれば実ケースのみ、無ければ自己テスト群
-//! （`--ignored`・`--exact` 等の libtest 由来の引数は無視）。環境変数 `FANDHE_FAKE_PLAYWRIGHT_MODE` が
-//! あれば偽スクリプトの子として振る舞う。
-//! セレクタ段階の期待値（テキスト・属性）は `harness/playwright-connect/stages.mjs` の
-//! `FIXTURE_EXPECT` と同じ値で、不一致は JS 側の `SelectorMismatch` として段階失敗になる。
-//!
-//! `Profile::open` は Windows でも `%LOCALAPPDATA%` 配下なら成功するため 3 OS 共通（Issue #955）。
+//! 独自 `main`（`harness = false`）の理由: 実ケースは評価コンテキスト（`ScriptContextHandle`。cli 本番と同じ配線）を
+//! 有効にするため V8 の JS ワーカー役を兼ね、`main` の先頭で `run_js_worker_if_requested` を呼ぶ。
+//! 引数の契約は、ケース名 `cdp2_real_playwright_goto_and_selector` があれば実ケースのみ、無ければ自己テスト群
+//! （libtest 由来の引数は無視）。環境変数 `FANDHE_FAKE_PLAYWRIGHT_MODE` があれば偽スクリプトの子として振る舞う。
+//! セレクタ段階の期待値は `harness/playwright-connect/stages.mjs` の `FIXTURE_EXPECT` と同じ値で、
+//! 不一致は JS 側の `SelectorMismatch` として段階失敗になる。`Profile::open` は Windows でも
+//! `%LOCALAPPDATA%` 配下なら成功するため 3 OS 共通。
 
 mod script_harness;
 

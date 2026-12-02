@@ -1,28 +1,20 @@
-//! V8 / boa 共通の「ページ JS 実行の結合テストと上限検証」ケース（TASK-113・Issue #786・
-//! ビヘイビア `JS-4`・`JS-5`・`JS-6`・`JS-7`・`JS-8`・`JS-1`・`PERF-7`）。
+//! V8 / boa 共通の「ページ JS 実行の結合テストと上限検証」ケース
+//! （ビヘイビア `JS-4`・`JS-5`・`JS-6`・`JS-7`・`JS-8`・`JS-1`・`PERF-7`）。
 //!
 //! `tests/page_js_limits_v8.rs` と `tests/page_js_limits_boa.rs` が `#[path]` で取り込む。
 //! 外部ネットワークは使わず、`127.0.0.1` のローカル HTTP フィクスチャだけを相手にする。
-//!
-//! # 二層で検証する
-//!
-//! - **CDP 層（全 OS）**: `test_support::LoopbackDispatcher` で `Page.navigate` → `DOM.*` を
-//!   実行し、イベント列・DOM・所要時間・フィクスチャの到達数を検証する。`Profile::open` は
-//!   Windows では `%LOCALAPPDATA%` 配下のルートに限り成功する（Issue #928）ため、一時ディレクトリは
-//!   `fandhe_browser_profile::test_base_dir()`（Windows は `%LOCALAPPDATA%` 配下）に作る。配下でない環境では `Profile::open` が `Unsupported` で失敗し、
-//!   テストも失敗する（skip しない）。
-//! - **アクター層（全 OS）**: 同じフィクスチャ HTML・同じハンドル構成で `PageScriptHandle` を直接
-//!   呼び、CDP 経路が捨てる診断（`PageRunOutput` の打ち切り種別・スクリプト別結果・
-//!   `net_rejections`）を具体値で検証する。
-//!
-//! # 未検証の経路
-//!
-//! 「許可された初回ホップ → 内部アドレスへのリダイレクト」を `src` で拒否する経路は、Fetcher の
-//! 内部アドレス許可が全許可 / 全拒否の 2 値のためオフラインでは再現できない（core `tests/fetch.rs`
-//! 冒頭に既知の未検証経路として記載済み）。ここでは初回ホップ自体の拒否（既定ハンドル）と、
-//! XHR / fetch / `src` のリダイレクト先に接続が出ないこと（許可ハンドル）までを検証する。
-//!
 //! 期待値は具体値で書く。ケースは時間アサーションの安定を優先して直列に実行する。
+//!
+//! - CDP 層（全 OS）: `test_support::LoopbackDispatcher` で `Page.navigate` → `DOM.*` を実行し、イベント列・
+//!   DOM・所要時間・フィクスチャの到達数を検証する。一時ディレクトリは `fandhe_browser_profile::test_base_dir()`
+//!   （Windows は `%LOCALAPPDATA%` 配下）に作る。配下でない環境では `Profile::open` が `Unsupported` で失敗し、
+//!   テストも失敗する（skip しない）。
+//! - アクター層（全 OS）: 同じフィクスチャ HTML・同じハンドル構成で `PageScriptHandle` を直接呼び、CDP 経路が
+//!   捨てる診断（`PageRunOutput` の打ち切り種別・スクリプト別結果・`net_rejections`）を具体値で検証する。
+//! - 未検証の経路: 「許可された初回ホップ → 内部アドレスへのリダイレクト」を `src` で拒否する経路は、Fetcher の
+//!   内部アドレス許可が全許可 / 全拒否の 2 値のためオフラインでは再現できない（core `tests/fetch.rs` 冒頭に記載）。
+//!   ここでは初回ホップ自体の拒否（既定ハンドル）と、XHR / fetch / `src` のリダイレクト先に接続が出ないこと
+//!   （許可ハンドル）までを検証する。
 
 use std::future::Future;
 use std::io::{Read, Write};
