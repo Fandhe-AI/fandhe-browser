@@ -1,26 +1,21 @@
-//! `isFocusable` op の実体: 要素が `focus()` でフォーカスできるかの簡略判定
-//! （TASK-108・Issue #1185・ビヘイビア `JS-5`・`JS-6`・`REPAIR-3`）。
+//! `isFocusable` op の実体: 要素が `focus()` でフォーカスできるかの簡略判定（TASK-108・ビヘイビア `JS-5`・`JS-6`・`REPAIR-3`）。
 //!
-//! 呼び出し元は [`super`]（`dom_bridge` の `execute` の `isFocusable` 分岐）で、shim の `dom.js` が
-//! `Element.prototype.focus()` の可否と `document.activeElement` の再確認（切り離し・`disabled` 付与・
-//! `tabindex` 除去の検出）に使う。`Document` を読むだけで状態を変えず、診断も記録しない。
+//! 呼び出し元は [`super`]（`dom_bridge` の `execute` の `isFocusable` 分岐）で、shim の `dom.js` が `Element.prototype.focus()` の可否と
+//! `document.activeElement` の再確認（切り離し・`disabled` 付与・`tabindex` 除去の検出）に使う。`Document` を読むだけで状態を変えず、診断も記録しない。
 //!
 //! # 判定（HTML の「focusable area」の一部）
 //!
-//! 要素であり文書に接続していて、さらに次のいずれかに当たれば true。
+//! 要素であり文書に接続していて、さらに次のいずれかに当たれば true。disabled のフォームコントロールは `tabindex` があっても false。
 //!
-//! - HTML 名前空間の `button` / `select` / `textarea`（`disabled` なし）、`input`（`disabled` なし・
-//!   `type` が `hidden` でない）、`a` / `area`（`href` あり）、`iframe`
+//! - HTML 名前空間の `button` / `select` / `textarea`（`disabled` なし）、`input`（`disabled` なし・`type` が `hidden` でない）、
+//!   `a` / `area`（`href` あり）、`iframe`
 //! - `contenteditable` が空文字・`true`・`plaintext-only`（ASCII 大文字小文字を区別しない）
 //! - `tabindex` が HTML の「valid integer」として解釈できる（負値も可。`focus()` は負値でも成功する）
 //!
-//! disabled のフォームコントロールは `tabindex` があっても false。
-//!
 //! # 未判定（REPAIR-3）
 //!
-//! レンダリングに基づく判定（`display:none`・`hidden`・`inert`）、祖先の `fieldset[disabled]`、
-//! `summary`、`controls` 付きの `audio` / `video`、SVG の `a[href]`、`autofocus`。将来は
-//! レンダリング層と連動して判定する。
+//! レンダリングに基づく判定（`display:none`・`hidden`・`inert`）、祖先の `fieldset[disabled]`、`summary`、`controls` 付きの
+//! `audio` / `video`、SVG の `a[href]`、`autofocus`。将来はレンダリング層と連動して判定する。
 
 use crate::dom::{Document, HTML_NAMESPACE_URI, NodeId};
 

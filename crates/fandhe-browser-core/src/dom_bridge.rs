@@ -1,83 +1,21 @@
-//! ページ内 JS から core の [`Document`] を操作する DOM ブリッジ（TASK-108・Issue #777・
-//! ビヘイビア `JS-5`・`JS-6`。SSOT: `js-engine.md`「ページ内 JS 実行の設計制約」決定 3）。
-//!
-//! JS 側 shim（`document` / `Node`。#778・#779 の担当）はノード ID（数値）だけを持ち、
-//! 少数のネイティブ関数 `__dom.op(opName, ...args)` で本モジュールへ転送する
-//! （`ObjectHandle` の往復は使わない）。呼び出し元は JS エンジン（`dyn JsEngine` 経由）と、
-//! `Document` を取り付け・取り出すページ実行ランナー（TASK-109・TASK-112）。
-//! JS からの引数はすべて untrusted として検証し、不正値で DOM を壊さず panic もしない。
-//!
-//! # 呼び出し規約
-//!
-//! - `__dom.op(opName, arg1, arg2, ...)` の可変長スカラー引数。`JsValue` は配列を持てず、
-//!   core に JSON 依存も無いため。戻り値も単一スカラー（`querySelectorAll` は ID の
-//!   10 進カンマ区切り文字列。空なら `""`）。
-//! - 登録は `bind_dom_like_object("__dom", [("op", f)])`（[`DomBridge::register`]）。
-//!   `inject_global_function("__dom.op", f)` はドット入りの名前のグローバルを作るだけで
-//!   JS の `__dom.op(...)` 構文では呼べないため採用しない。
-//! - 許可リスト外の操作名・引数の過不足・型不一致・文字列長超過は `Err`（JS 側では例外）。
-//!
-//! # ノード ID
-//!
-//! JS へ渡す数値は `generation * 2^32 + index`（`generation` は 1 以上 2^21 未満、
-//! `index` は arena 添字）で、`2^53` 未満のため `f64` に正確に載る。世代は
-//! [`DomBridge::attach`] ごとに増え、別ページ・破棄済み文書の ID や、世代 0 の生の添字は
-//! 世代不一致で拒否する。世代が枯渇（2^21 回の `attach`）した後の `attach` は `Err`
-//! （fail-closed。新しい [`DomBridge`] を作る）。
-//!
-//! # 初期の文書順番号（#1346・`CDP-2`・`CDP-3`・`CDP-6`・`CDP-7`）
-//!
-//! [`DomBridge::attach`] は取り付け時点の文書順（root を 1 とし `descendants(root)` の前順。cdp の
-//! `dom.rs` の `number_nodes` と同じ走査）で「番号 ⇔ ノード」の表を作る。cdp の
-//! `backendNodeId` は `base + 番号`（`base` は cdp 側の `IssuedDocuments` が持ち、core は扱わない）。
-//! [`DomBridge::initial_order`] / [`DomBridge::node_by_initial_order`] で引く。
-//!
-//! - 表はアタッチ時のスナップショットで、ノードを移動・削除しても番号は変わらない（arena 添字が不変）。
-//! - アタッチ後に作ったノード、`<template>` の template contents のような木に属さない初期ノード、
-//!   範囲外の番号は固定文言の [`DomBridgeError::InitialOrderUnavailable`] で、別のノードへは解決しない。
-//! - 表の長さはアタッチ時のノード数で、パース時の `ParseOptions::max_nodes` で上限が決まる
-//!   （コンテキストでは既定 1,000,000 ノード・約 8 MB）。アタッチ後は増えない
-//!   （アタッチ後の増加は [`crate::DomLimits::max_nodes`] が縛る）。新しい上限値は足さない。
-//! - JS からは `__dom.op` の `initialOrder` / `nodeByInitialOrder`（引数 1 個）で届く。いずれも
-//!   O(1) の読み取りでアロケーションも DOM の変更も無いため、`max_ops_per_page` を消費しない
-//!   （連打は評価のタイムアウトで縛られる）。引数の検証は通常の op と同じく行う。
-//!
-//! # 上限（`JS-6`）
-//!
-//! [`DomBridgeLimits`]: 文字列引数のバイト数・1 操作の応答バイト数・ページ単位の操作回数。
-//! 操作回数は検証より前に数え、超過後は同じページで拒否し続ける。ノード数・属性値長等は
-//! `Document` 側の [`crate::DomLimits`] が効く。
-//!
-//! # ページの状態（`readyState` / `currentScript`）
-//!
-//! `document.readyState` と `document.currentScript` は shim（JS 側）ではなく本ブリッジが
-//! Rust 側で保持する。ページ JS から書き換えられないようにするためで、ページ実行ランナー
-//! （TASK-109）が [`DomBridge::set_ready_state`]・[`DomBridge::set_current_script`] で更新し、
-//! shim は引数 0 個の `readyState` / `currentScript` 操作で読む。
-//!
-//! # ページの状態（`location`・診断。#779）
-//!
-//! `window.location` の実体も Rust 側が持つ。ランナー（TASK-109・TASK-112）が
-//! [`DomBridge::set_location`] へ取得結果の最終 URL を渡し（http / https のみ・userinfo 除去。
-//! 未設定は `about:blank`）、shim は `getLocation` を毎回 op で読む。ページ JS が変えられるのは
-//! `hash`（`setLocationHash`）と、`history.pushState` / `replaceState` による同一オリジン内の
-//! URL 書き換え（`historySetUrl`。同一オリジンの検査は Rust 側。#1171）だけで、それ以外の遷移系の
-//! 代入・呼び出し（`history.back` / `forward` / `go` を含む）は実行せず
-//! `ignoreLocationChange` として診断に記録する（`JS-5`）。`console` のメッセージも
-//! `consoleMessage` で診断に溜める。診断は [`DomBridge::take_diagnostics`] で回収し、
-//! `attach` ごとに空へ戻る。診断に URL 本文は保存しない（種別と長さのみ）。
-//! `navigatorUserAgent` は [`crate::fetch::USER_AGENT`] を返し、実ブラウザを装わない（`SEC-2`）。
-//!
-//! `isFocusable`（引数 1 個: ノード ID）は要素が `focus()` でフォーカスできるかを返す読み取り専用 op
-//! （`document.activeElement` の追跡用。判定は `focus.rs`。#1185）。
-//!
-//! # 未実装（REPAIR-3）
-//!
-//! - `hashchange` イベントの発火と `location` 代入による実際の遷移は未実装（後続 issue）。
-//!   `history.back` / `forward` / `go` によるページ内履歴の移動と `popstate` の配送は shim 内で
-//!   実装済み（#1177・`JS-5`。取得・遷移はしない）。`go(0)`（再読み込み）と、移動を実行できなかった
-//!   場合だけが `ignoreLocationChange` で診断に残る。
-//! - #771 のスパイクで判明する追加操作は後続 issue で足す（`parentNode`・子 / 兄弟の走査は追加済み。#1203・#1241）。
+//! ページ内 JS から core の [`Document`] を操作する DOM ブリッジ（TASK-108・ビヘイビア `JS-5`・`JS-6`。SSOT: `js-engine.md`「ページ内 JS 実行の設計制約」決定 3）。JS
+//! 側 shim はノード ID（数値）だけを持ち、`__dom.op(opName, ...args)` で本モジュールへ転送する。呼び出し元は JS エンジンと、`Document`
+//! を取り付け・取り出すページ実行ランナー（TASK-109・TASK-112）。JS からの引数はすべて untrusted として検証し、不正値で DOM を壊さず panic もしない。
+//! - 呼び出し規約: 可変長スカラー引数・単一スカラーの戻り値（`querySelectorAll` は ID の 10 進カンマ区切り、空なら `""`）。登録は
+//!   `bind_dom_like_object("__dom", [("op", f)])`（[`DomBridge::register`]）。許可リスト外の操作名・引数の過不足・型不一致・文字列長超過は `Err`（JS 側では例外）。
+//! - ノード ID: `generation * 2^32 + index`（`generation` は 1 以上 2^21 未満、`index` は arena 添字）で `f64` に正確に載る。世代は
+//!   [`DomBridge::attach`] ごとに増え、別ページ・破棄済み文書の ID と世代 0 の生の添字は拒否する（枯渇後の `attach` は `Err`。fail-closed）。
+//! - 初期の文書順番号（`CDP-2`・`CDP-3`・`CDP-6`・`CDP-7`）: `attach` 時点の文書順（root が 1。cdp `dom.rs` の `number_nodes` と同じ走査）の不変な表（長さは
+//!   `ParseOptions::max_nodes` で決まりアタッチ後は増えない）を [`DomBridge::initial_order`] / [`DomBridge::node_by_initial_order`] で引く。
+//!   アタッチ後のノード・木に属さない初期ノード・範囲外は [`DomBridgeError::InitialOrderUnavailable`] で、別のノードへは解決しない。O(1) の読み取りなので `max_ops_per_page`
+//!   を消費しない（引数検証は通常の op と同じ）。
+//! - 上限（`JS-6`）: [`DomBridgeLimits`] が文字列引数・1 操作の応答のバイト数とページ単位の操作回数を縛る（回数は検証より前に数え、超過後は拒否し続ける）。ノード数・属性値長は
+//!   [`crate::DomLimits`]。
+//! - ページの状態: `readyState` / `currentScript` / `window.location`（http / https のみ・userinfo 除去・未設定は `about:blank`）は、ページ JS
+//!   から書き換えられないよう Rust 側が保持し、ランナー（TASK-109・TASK-112）が `set_*` で更新する。JS が変えられるのは `hash` と `pushState` / `replaceState`
+//!   の同一オリジン内 URL（検査は Rust 側）だけで、他の遷移系は `ignoreLocationChange` として診断（[`DomBridge::take_diagnostics`]。URL 本文は残さず `attach`
+//!   ごとに空へ戻る）に記録する（`JS-5`）。`navigatorUserAgent` は [`crate::fetch::USER_AGENT`]（`SEC-2`）。未実装（`REPAIR-3`）: `hashchange` の発火と
+//!   `location` 代入による実際の遷移。
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

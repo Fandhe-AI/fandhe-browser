@@ -1,54 +1,21 @@
-//! ES module のグラフ解決: 静的 `import` の依存を [`Fetcher`] 経由で取得し、上限と MIME を検査して
-//! compile → link → evaluate する（`JS-4`・`JS-6`・`JS-8`・`SEC-2`・`COMPAT-1`・MS-6・Issue #1116。
-//! 設計 `docs/design/es-module-design.md` §6・§7・§8）。
-//!
-//! 呼び出し元は [`super::execute`] の実行ループ。`type=module` のエントリ
-//! （[`crate::page_script::ScriptCollectionOptions::with_execute_modules`] が有効なときだけ収集される）を
-//! [`run_module_entry`] に渡す。gate が無効なら module のエントリは存在せず、この経路は通らない。
-//!
-//! # 処理の流れ
-//!
-//! 1. entry を compile する（inline は本文、`src` は取得した本文）。`ModuleRecord` の依存
-//!    （specifier）を referrer の URL に対して解決する（[`resolve_specifier`]）。
-//! 2. 未取得の依存を BFS で取得して compile する。取得は `Fetcher::get_for_module` のみ
-//!    （`validate_url` → 同一オリジン確認 → 取得 → `final_url` の再確認 → ステータス → MIME →
-//!    バイト数）。解決後の URL をキーとするモジュールマップで重複を除き、循環は同じ id を返して許容する。
-//!    失敗した URL もキャッシュし、再取得しない。
-//! 3. 取得したグラフの未 link のモジュールを link する（全員が compile 済みなので循環も解決できる）。
-//! 4. root を evaluate し、結果を [`ScriptOutcome`] に写す。
-//!
-//! # 上限と打ち切り（`JS-6`）
-//!
-//! 件数（`PageRunOptions::max_modules`）・深さ（[`super::MAX_MODULE_GRAPH_DEPTH`]）・
-//! バイト数（`src` 1 件と総量。classic と総量を共有）・実時間（取得待ちはページの残り時間、評価は
-//! スクリプト単位とページ全体）はすべて fail-closed で、取得・確保の前に判定する。超過は既存の
-//! [`AbortKind`] に写し、原因の entry を `Aborted`、以降を `NotExecuted` にする（classic と同じ単位）。
-//! 診断に URL・クエリは残さない。
-//!
-//! # 動的 `import()`（Issue #1117）
-//!
-//! イベントループ段が [`pump_one_dynamic_import`] を 1 件ずつ呼ぶ。specifier を referrer の URL に
-//! 対して解決し、静的 import と同じ経路（`Fetcher`・MIME・同一オリジン・重複排除・上限）で対象を
-//! 取得・compile・link して `finish_dynamic_import` で完了させる。完了にはページの残り時間を渡し、
-//! 戻り値の `import()` の Promise の確定結果（resolve・reject・未確定）で件数を数える。失敗は `Err` で reject し、
-//! メッセージは固定文字列 `dynamic import failed: <種別>` だけ（URL・specifier を含めない）。
-//! 件数・総バイト・深さ・実時間の超過は reject したうえで `AbortKind` に写してページを打ち切る。
-//!
-//! # スタブ・簡易実装の残り（REPAIR-3）
-//!
-//! - 同一オリジンの module だけを取得する（設計 §6 の案 (a)）。別オリジンを許す案 (b)・(c) と
-//!   `Origin` ヘッダの扱いは未対応。別オリジンは [`SrcFetchErrorKind::CrossOrigin`]。
-//! - 応答の MIME は JavaScript MIME type の essence に限る（Content-Type が無い応答も拒否）。
-//!   classic の `src` が Content-Type を検査しないこととの差異は意図的（module は MIME 検査が必須）。
-//! - `compile_module` は期限を引数に取れない（エンジンの既定値）。compile の前後でページ時計を確認する。
-//! - 動的 `import()`: `referrer=None`（classic スクリプトからの呼び出し）は外部スクリプトの URL では
-//!   なく文書の base URL を基準に解決する近似。動的 import の対象は新しい root（深さ 0）として扱い、
-//!   連鎖は `max_modules` と [`super::MAX_PAGE_DYNAMIC_IMPORTS`] で抑える。V8 の
-//!   `finish_dynamic_import` は内部で microtask checkpoint を回すため、上限で打ち切る場合も
-//!   `catch` ハンドラが 1 回だけ走り得る（実行時間は残り時間で打ち切る）。評価済み entry の `ScriptOutcome::ModulePending` は
-//!   動的 import の完了後に遡って更新しない。
-//! - module の評価中は `document.currentScript` を設定しない（WHATWG では module は null）。
-//!   実行順は classic と同じ文書順（`async` / `defer` の順序近似は行わない）。
+//! ES module のグラフ解決: 静的 `import` の依存を [`Fetcher`] 経由で取得し、上限と MIME を検査して compile → link → evaluate
+//! する（`JS-4`・`JS-6`・`JS-8`・`SEC-2`・`COMPAT-1`・MS-6。設計 `docs/design/es-module-design.md` §6・§7・§8）。呼び出し元は [`super::execute`]
+//! の実行ループで、`type=module` のエントリ（[`crate::page_script::ScriptCollectionOptions::with_execute_modules`] が有効なときだけ収集）を
+//! [`run_module_entry`] に渡す。
+//! - 流れ: entry を compile し、依存 specifier を referrer の URL に対して解決する（[`resolve_specifier`]）→ 未取得の依存を BFS で取得・compile する → 未
+//!   link のモジュールを link する → root を evaluate して [`ScriptOutcome`] に写す。取得は `Fetcher::get_for_module` のみ（`validate_url` →
+//!   同一オリジン確認 → 取得 → `final_url` の再確認 → ステータス → MIME → バイト数）。解決後の URL をキーとするモジュールマップで重複を除き、循環は同じ id を返して許容し、失敗した URL
+//!   もキャッシュする。
+//! - 上限と打ち切り（`JS-6`）: 件数（`PageRunOptions::max_modules`）・深さ（[`super::MAX_MODULE_GRAPH_DEPTH`]）・バイト数（`src` 1 件と総量。classic と共有）
+//!   ・実時間は fail-closed で、取得・確保の前に判定する。超過は [`AbortKind`] に写し、原因の entry を `Aborted`、以降を `NotExecuted` にする。診断に URL・クエリは残さない。
+//! - 動的 `import()`: [`pump_one_dynamic_import`] が 1 件ずつ、静的 import と同じ経路（`Fetcher`・MIME・同一オリジン・重複排除・上限）で取得・compile・link し、
+//!   `finish_dynamic_import` で完了させる。失敗は reject し、メッセージは固定文字列 `dynamic import failed: <種別>` だけ（URL・specifier を含めない）。上限超過は
+//!   reject したうえで `AbortKind` に写して打ち切る。
+//! - 残り（REPAIR-3）: 同一オリジンの module だけを取得する（別オリジンは [`SrcFetchErrorKind::CrossOrigin`]。設計 §6 の案 (b)・(c) と `Origin` ヘッダは未対応）。
+//!   MIME は JavaScript MIME type の essence に限る（classic の `src` が Content-Type を検査しないこととの差異は意図的）。`compile_module`
+//!   は期限を取れないため前後でページ時計を確認する。動的 import の `referrer=None` は文書の base URL を基準にする近似で、対象は新しい root（深さ 0）、連鎖は `max_modules` と
+//!   [`super::MAX_PAGE_DYNAMIC_IMPORTS`] で抑える。V8 の `finish_dynamic_import` は microtask checkpoint を回すため、上限打ち切りでも `catch`
+//!   ハンドラが 1 回走り得る。module の評価中は `document.currentScript` を設定せず、実行順は文書順。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
