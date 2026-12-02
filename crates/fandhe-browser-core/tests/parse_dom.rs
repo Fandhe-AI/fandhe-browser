@@ -1,28 +1,15 @@
-//! `parse`（TASK-24.4・#38）→ `dom`（TASK-24.5・#39）の結合を、crate 外から
-//! 代表的な HTML 断片の**具体値**で検証する結合テスト（TASK-24.6・#40・
-//! ビヘイビア `CORE-1`・MS-1）。
+//! `parse`（TASK-24.4）→ `dom`（TASK-24.5）の結合を、crate 外から代表的な HTML 断片の**具体値**で検証する結合テスト（TASK-24.6・ビヘイビア `CORE-1`・MS-1）。
 //!
-//! `tests/parse.rs`（`parse_document`/`parse_document_bytes` の `Ok`/`Err`
-//! 契約）・`tests/dom.rs`（走査 API を crate 外から呼べることの最小確認）に
-//! 続き、本ファイルは PoC-2（`docs/spec/03-poc/non-rendering-core/core-proto`）の
-//! parse/dom テストが検証していた観点（代表的な HTML パターンごとの DOM 構造・
-//! 属性・テキストの具体値）を本 crate の公開 API 越しに移植・拡充する。
+//! `tests/parse.rs`（`parse_document`/`parse_document_bytes` の `Ok`/`Err` 契約）・`tests/dom.rs`（走査 API を crate 外から呼べることの最小確認）に続き、
+//! PoC-2（`docs/spec/03-poc/non-rendering-core/core-proto`）の parse/dom テストが検証していた観点（代表的な HTML パターンごとの DOM 構造・属性・テキストの具体値）を公開 API 越しに移植・拡充する。
 //!
 //! # スコープ外
 //!
-//! セレクタ照合（`query_selector(_all)` 相当）・PoC の `get_text`/
-//! `get_all_texts`/`get_attr`/`build_form_values` のような高レベル helper は
-//! `selector`（TASK-24.7・#41・実装済み）を使った `query`（TASK-24.10・#418）・
-//! `fandhe-browser-ai` 側の簡約 DOM 生成（#42）が担当するスコープであり、本
-//! ファイルでは扱わない。ここでは `dom` の走査 API（`descendants`・
-//! `children`・`local_name`・`attribute`・`class_names`・`text_content`・
-//! `parent`/`ancestors`）のみで同等の観点を検証する。
+//! セレクタ照合（`query_selector(_all)` 相当）・PoC の `get_text`/`get_all_texts`/`get_attr`/`build_form_values` のような高レベル helper は、`selector`（TASK-24.7）を使った `query`（TASK-24.10）・
+//! `fandhe-browser-ai` 側の簡約 DOM 生成が担当するため本ファイルでは扱わず、`dom` の走査 API（`descendants`・`children`・`local_name`・`attribute`・`class_names`・`text_content`・`parent`/`ancestors`）のみで同等の観点を検証する。
 //!
-//! フィクスチャは PoC-2 の `core-proto/fixtures/NN-*.html` 由来（プロジェクト
-//! 自作コンテンツでありサードパーティ資産ではないため `NOTICE` 追記は不要）。
-//! `.html` ファイルとして追加せず、テスト内の `const` raw 文字列として
-//! インライン化する（パス・OS 差異吸収が不要になり、`harness/compat_fixtures/`
-//! （TASK-26.1・#136）との配置衝突も避けられる）。
+//! フィクスチャは PoC-2 の `core-proto/fixtures/NN-*.html` 由来（プロジェクト自作コンテンツでサードパーティ資産ではないため `NOTICE` 追記は不要）。
+//! `.html` ファイルとして追加せず、テスト内の `const` raw 文字列としてインライン化する（パス・OS 差異吸収が不要になり、`harness/compat_fixtures/`（TASK-26.1）との配置衝突も避けられる）。
 
 use fandhe_browser_core::{
     Document, Error, NodeData, NodeId, ParseError, ParseErrorPolicy, ParseOptions, QuirksMode,

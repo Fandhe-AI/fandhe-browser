@@ -1,42 +1,17 @@
 //! `fandhe-browser-core` 全体で共有するエラー型。
 //!
-//! `fetch`（TASK-24.2・#36）・`parse`（TASK-24.4・#38）・`dom`（TASK-24.5・#39）・
-//! `selector`（TASK-24.7・#41）・`query`（TASK-24.10・#418）の各モジュールは、
-//! 本モジュールが定義する [`Error`] / [`Result`] を戻り値の共通土台として
-//! 使う想定（TASK-24（24.1）・ビヘイビア `CORE-1`）。`unsafe` は使わず、
-//! `thiserror`/`anyhow` 等の外部依存も追加しない（dependency-policy.md の
-//! 依存最小方針）。`Cargo.toml` の `[dependencies]` には `parse` が使う
-//! `html5ever = "=0.40.1"`（TASK-24.4・#38）と、`fetch` 本実装（TASK-24.2・
-//! #36）に伴う `reqwest`・`rustls`（いずれも Issue #35 で採用承認済み）が
-//! あり、`selector`・`query`（TASK-24.7/24.10・#41/#418）は追加依存なしで
-//! 実装する。本モジュール（[`Error`] / [`ParseError`]）はそれらの型を
-//! バリアントの内部表現に漏らさず、汎用的な variant へ写像する（coding-rust.md
-//! 「JS エンジンはトレイト抽象越しに」と同様、外部クレートの具象型を上位 crate へ
-//! 漏らさない方針を fetch/parse のエラー表現にも適用する）。`dom`（TASK-24.5・
-//! #39）は arena の型定義として `html5ever::QualName` 等を公開しており、この方針
-//! の対象外（本モジュールのエラー型には限らない）。
-//!
-//! 呼び出し元は `fandhe-browser-ai`・`fandhe-browser-cdp` 等の上位 crate（本
-//! crate から一方向に依存される）や、本 crate 内の各モジュール（`js_stub` を
-//! 含む。TASK-24（24.9）・#43）を想定する。
-//!
-//! バリアントは現時点では汎用的なものに留め、fetch/parse/dom/selector/query
-//! の各実装（#36/#38/#39/#41/#418）が固有のケース（HTTP ステータス・パース
-//! エラー位置等）を追加できるよう `#[non_exhaustive]` にしてある
-//! （REPAIR-4: 戻り値は将来拡張できる構造にする）。
-//!
-//! `dom` の変更 API（TASK-107・Issue #772・`JS-5`/`JS-6`）は [`Error::Dom`] を追加し、
-//! [`DomError`] を payload として保持する。payload にはインデックス・長さ・上限値・
-//! 静的な理由文字列だけを入れ、入力された名前・値の本文は反響しない（security.md）。
-//!
-//! `config`（TASK-91（91.1）・Issue #214）は [`Error::Config`] を追加し、
-//! [`crate::config::ConfigError`] を payload として保持する（`Parse`/
-//! `ParseError` と同じ「専用エラー型を variant に包む」方式）。
-//!
-//! `cssom_profile`（TASK-100.3・Issue #267・`PLUG-8`）は [`Error::BrowserProfileLoad`]
-//! （埋め込みデータ不正）と [`Error::BrowserProfileName`]（未知のプロファイル名）を
-//! 追加する。CLI が variant で分岐して固定文言・終了コードへ写像できるようにするため、
-//! `InvalidInput` へ潰さず専用エラー型を保持する。
+//! `fetch`（TASK-24.2）・`parse`（TASK-24.4）・`dom`（TASK-24.5）・`selector`（TASK-24.7）・`query`（TASK-24.10）の各モジュールは、
+//! 本モジュールの [`Error`] / [`Result`] を戻り値の共通土台として使う（TASK-24（24.1）・ビヘイビア `CORE-1`）。
+//! - 呼び出し元: `fandhe-browser-ai`・`fandhe-browser-cdp` 等の上位 crate（本 crate から一方向に依存される）と、本 crate 内の各モジュール（`js_stub`〔TASK-24（24.9）〕を含む）。
+//! - `unsafe` は使わず、`thiserror`/`anyhow` 等の外部依存も追加しない（dependency-policy.md の依存最小方針）。外部依存は `html5ever = "=0.40.1"`（TASK-24.4）と
+//!   `reqwest`・`rustls`（TASK-24.2）のみで、`selector`・`query`（TASK-24.7/24.10）は追加依存なし。
+//! - [`Error`] / [`ParseError`] は外部クレートの具象型を variant の内部表現に漏らさず、汎用的な variant へ写像する（coding-rust.md「JS エンジンはトレイト抽象越しに」と同様）。
+//!   `dom` が arena の型として公開する `html5ever::QualName` 等はこの方針の対象外（エラー型には限らない）。
+//! - 汎用的な variant に留め、各モジュールが固有のケース（HTTP ステータス・パースエラー位置等）を足せるよう `#[non_exhaustive]` にする（REPAIR-4: 戻り値は将来拡張できる構造にする）。
+//! - `dom` の変更 API（TASK-107・`JS-5`/`JS-6`）は [`Error::Dom`] で [`DomError`] を保持する。payload はインデックス・長さ・上限値・静的な理由文字列だけで、入力された名前・値の本文は反響しない（security.md）。
+//! - `config`（TASK-91（91.1））は [`Error::Config`] で [`crate::config::ConfigError`] を保持する（`Parse`/`ParseError` と同じ「専用エラー型を variant に包む」方式）。
+//! - `cssom_profile`（TASK-100.3・`PLUG-8`）は [`Error::BrowserProfileLoad`]（埋め込みデータ不正）と [`Error::BrowserProfileName`]（未知のプロファイル名）を追加する。
+//!   CLI が variant で分岐して固定文言・終了コードへ写像できるよう、`InvalidInput` へ潰さず専用エラー型を保持する。
 
 use std::fmt;
 use std::time::Duration;
@@ -145,8 +120,7 @@ pub enum Error {
     /// 達しているときに返す。`fetch::SafeResolver::resolve` は名前解決の
     /// たびに専用の OS スレッドを生成するため、外部から多数の異なる URL を
     /// 取得させられる経路では、上限を設けないと DNS 応答遅延に比例して
-    /// スレッド・メモリが無制限に増える（security.md「不安全な設計」。
-    /// PR #430 コードレビュー指摘 P0）。
+    /// スレッド・メモリが無制限に増える（security.md「不安全な設計」）。
     TooManyConcurrentDnsResolutions {
         /// 許可した同時実行数の上限。
         limit: usize,
@@ -467,8 +441,7 @@ pub enum ParseError {
     ///
     /// arena は `Document` ルート用に最低 1 ノードを要するため `0` は
     /// 構築不能であり、黙って `1` へ引き上げる（公開 API が受け取った上限と
-    /// 実際に適用される上限が乖離する）代わりに明示的に拒否する
-    /// （REPAIR-6 P1 レビュー指摘）。
+    /// 実際に適用される上限が乖離する）代わりに明示的に拒否する。
     InvalidMaxNodes {
         /// 呼び出し元が指定した値（常に `0`）。
         requested: usize,

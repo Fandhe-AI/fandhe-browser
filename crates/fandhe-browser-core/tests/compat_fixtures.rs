@@ -187,7 +187,7 @@ fn core_1_expected_non_empty_matches_any_non_empty_outcome() {
     assert_eq!(judge(&empty, Expected::NonEmpty), Status::UnexpectedEmpty);
 }
 
-/// CORE-1・TASK-26（26.1）・PR #458 レビュー指摘（P1）の回帰: 要素数だけで
+/// CORE-1・TASK-26（26.1）の回帰: 要素数だけで
 /// `Expected::NonEmpty` を判定すると、見出しなどが空文字・空白のみでも
 /// `Status::Ok` になり成功率を過大評価してしまう。正規化後に内容のある値が
 /// 1 件も無い `Values` は `Status::UnexpectedEmpty` になることを確認する。
@@ -206,7 +206,7 @@ fn core_1_expected_non_empty_rejects_whitespace_only_outcome() {
     );
 }
 
-/// CORE-1・TASK-26（26.1）・PR #458 レビュー指摘（P1・Bugbot）の回帰:
+/// CORE-1・TASK-26（26.1）の回帰:
 /// `Pairs`（`Form` タスク）で value の非空を要求すると、実サイトのログイン
 /// フォームに典型的な「name はあるが value が空のデフォルト値を持つ
 /// named field」の抽出成功が `Status::UnexpectedEmpty` に誤判定され、
@@ -258,7 +258,7 @@ fn core_1_category_and_status_labels_format_for_cli_output() {
 
 /// CORE-1・TASK-26（26.1）: `ParseError`/`QueryError` は HTML の取得自体には
 /// 成功しているため `is_reachable` は true とし、成功率の分母（reachable）に
-/// 含めたうえで失敗として計上する（PR #458 レビュー指摘。取得失敗
+/// 含めたうえで失敗として計上する（取得失敗
 /// （`Http`/`FetchError`）と同様に分母から除外すると、core 自体のパース・
 /// 照合失敗が CORE-1 の失敗件数から漏れ、成功率を過大評価してしまう）。
 #[test]

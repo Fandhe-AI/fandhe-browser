@@ -1,125 +1,23 @@
 //! query: `dom` が保持する木構造に対する CSS セレクタ問い合わせを担うモジュール。
 //!
-//! `dom` モジュール（TASK-24.5・#39）の走査 API と `selector` モジュール
-//! （TASK-24.7・#41）が解析する `SelectorList` を組み合わせ、
-//! `Element.matches()` / `querySelector` / `querySelectorAll` 相当の API を
-//! 提供する（TASK-24（24.10）・ビヘイビア `CORE-1`・Issue #418）。`cdp`
-//! （`DOM.querySelector` 系ハンドラ）・`ai`（簡約 DOM 抽出）・`cssom::match_rules`
-//! （TASK-105.5・#259。crate 内ヘルパー `matching_selector_indices` 経由）から呼ばれる想定で、
-//! 戻り値は要素の要約（tag・text・attrs 等）ではなく [`crate::dom::NodeId`] に
-//! 留める。呼び出し側が `dom` のアクセサ（`local_name`・`attributes`・
-//! `text_content`）で必要な要約を組み立てる（REPAIR-4: 戻り値は将来拡張できる
-//! 構造にする。PoC-2 の `ElementInfo` 相当の高レベル helper は本モジュールの
-//! スコープ外。dom.rs モジュール doc の方針と揃える）。
-//!
-//! # scope の意味論
-//!
-//! 候補は [`Document::descendants`]`(scope)` のうち [`Document::is_element`]
-//! を満たすノードのみとし、`scope` 自身は候補に含めない（DOM の
-//! `querySelectorAll` と同じ）。`descendants` はもともと `<template>` の
-//! template contents を辿らないため、template contents 配下を検索したい
-//! 場合は呼び出し側が [`Document::template_contents`] を `scope` に渡す
-//! （`DocumentFragment` も `scope` にできる）。
-//!
-//! 結合子（子孫・子）の祖先照合は `scope` より上の祖先まで辿る。これは DOM
-//! 仕様どおりの挙動で `:scope` 相対ではない（例: `scope` が `<span>` の親
-//! `<p>` でも、`div span` は `<p>` の外側にある `<div>` によって一致し得る）。
-//!
-//! `scope` が範囲外の [`crate::dom::NodeId`] やテキストノードの場合は、
-//! 候補となる子孫要素が存在しないため空の結果になる（panic しない）。
-//! 文書全体を対象にする場合は [`Document::root`] を `scope` に渡す。
-//!
-//! # 照合規則
-//!
-//! - 要素以外のノードは常に不一致（[`Document::is_element`] で判定）。
-//! - 全称セレクタ（[`crate::selector::CompoundSelector::is_universal`]・Issue #1237）は
-//!   型名なしと同じく任意の要素に一致する（要素以外には一致しない）。
-//! - 型名（[`crate::selector::CompoundSelector::type_name`]）: HTML 名前空間
-//!   の要素なら [`crate::selector::html_local_name_eq`]（ASCII 大文字小文字
-//!   を無視）、それ以外（SVG・MathML 等）は完全一致（`==`）で比較する
-//!   （`selector` モジュール doc の照合契約と `dom::Document::attribute` の
-//!   規則に揃える）。HTML 名前空間かどうかは `dom::Document::namespace_url`
-//!   が返す名前空間 URI で判定する。
-//! - ID・クラス: [`Document::attribute`]・[`Document::class_names`] を使う。
-//!   `dom::Document::quirks_mode` が `Quirks` の場合、Selectors 仕様に従い
-//!   ASCII 大文字小文字を無視して比較する。`NoQuirks`/`LimitedQuirks` では
-//!   完全一致にする。
-//! - 属性（[`crate::selector::AttributeSelector`]）: [`Document::attribute`]
-//!   を使う（名前空間なしの属性に限定。HTML 名前空間の要素なら属性名は
-//!   大文字小文字を無視して照合する。`Document::attribute` の契約どおり）。
-//!   `Exists` は値の有無、`Equals` は値の完全一致（大文字小文字を区別する）、
-//!   `Prefix` は前方一致（大文字小文字を区別し、空文字列は常に不一致。
-//!   Selectors 仕様・TASK-71.6・#760）で判定する。HTML 仕様の「値を大文字小文字無視で比較する属性」
-//!   （`type`・`lang` 等）への対応は本モジュールの範囲外（下記「本モジュールの
-//!   範囲外」節を参照）。
-//!
-//! # 文書順・重複排除
-//!
-//! [`Document::descendants`] を 1 回だけ走査し、各要素がリスト中いずれかの
-//! `ComplexSelector` に一致するかを判定する。この方式により文書順の保持と
-//! 重複排除が同時に満たされる（arena のインデックスは foster parenting・
-//! adoption agency により文書順と一致しないため、セレクタごとに結果を集めて
-//! マージ・ソートする方式は採らない）。
-//!
-//! # 計算量・DoS 対策
-//!
-//! 複雑セレクタの照合は右から左へバックトラックしながら行う（右端の複合
-//! セレクタから照合し、子結合子は親を辿り、子孫結合子は祖先を順に試す）。
-//! 再帰は複合セレクタのインデックス方向のみに限り（最大
-//! [`crate::selector::MAX_COMPOUNDS_PER_COMPLEX`] 段）、祖先方向は
-//! [`any_ancestor_matches`] が [`Document::ancestors`] を用いて反復
-//! （非再帰）で走査するため、文書の深さに対する再帰は積まない（壊れた
-//! arena・深いネストでもスタックオーバーフローせず必ず停止する。
-//! security.md「不安全な設計」対策）。`Document::ancestors` は `parent`
-//! リンクが循環していても [`Document::node_count`] 歩で打ち切る契約を
-//! 持つため、本モジュール側で手動の祖先ループを実装し直さず、その契約を
-//! そのまま継承する（PR #439 レビュー指摘・Cursor Bugbot: 手動ループでは
-//! `node_count` 上限を持たず、循環・破損 arena で無限ループ・無制限
-//! アロケーションになり得た）。
-//!
-//! 子孫結合子は複数の祖先を試すバックトラックを伴うため、単純に毎回祖先を
-//! 辿り直すと、深いネストに `a b c d ...` のように子孫結合子を連ねた
-//! セレクタを左端で不一致にした場合、祖先の組み合わせ数に対して指数的に
-//! 探索が膨れる（PR #439 レビュー指摘・discussion_r4111107367）。これを
-//! 避けるため [`MatchCache`] で `(selector_idx, ノード, up_to)` 単位の
-//! 部分問題をメモ化し、[`query_selector_all`]・[`query_selector`] は
-//! すべての候補要素にわたって 1 つの `MatchCache` を共有する（候補ごとに
-//! 使い捨てると祖先の判定結果を候補数だけ再計算してしまうため）。
-//! これにより最悪計算量は O(候補要素数 × セレクタ内の複合セレクタ数) に
-//! 収まり、文書の深さに対して指数的には増えない。
-//!
-//! `MatchCache` のエントリ数は理論上、候補要素数（`ParseOptions::max_nodes`。
-//! 既定 100 万）× セレクタ数（[`crate::selector::MAX_SELECTORS_PER_LIST`]。
-//! 64）× 複合セレクタ数（[`crate::selector::MAX_COMPOUNDS_PER_COMPLEX`]。
-//! 32）に縛られるが、この理論上限は実効的なメモリ上限としては大きすぎる
-//! （PR #439 レビュー指摘 P0: `max_nodes`・セレクタ上限の範囲内でもキャッシュ
-//! だけでメモリを使い尽くせる）。そのため [`MAX_MATCH_CACHE_ENTRIES`] を
-//! 独立した実効上限として設け、`MatchCache` へのエントリ追加がこれを超える
-//! 場合は [`crate::error::Error::MatchCacheLimitExceeded`] を明示的な API
-//! エラーとして返す（一律 `false`/空の結果へフォールバックしない。誤った
-//! 照合結果を「一致なし」として返すと呼び出し側の判断を誤らせるため）。
-//! [`element_matches`]・[`query_selector_all`]・[`query_selector`] は
-//! いずれもこのエラーを伝播する。
-//!
-//! # 可観測性（`REPAIR-9`・`TASK-10.2.2`・Issue #550）
-//!
-//! 公開関数 1 回の呼び出しにつき [`OperationKind::Query`] のレコードをちょうど
-//! 1 件記録する。recorder は照合対象の [`Document`] が保持するもの
-//! （`ParseOptions::with_recorder` からの引き継ぎ、または
-//! [`Document::set_recorder`] による後付け）を使い、未設定なら何も記録しない。
-//! `*_str` 版は selector 解析エラー（`InvalidInput`・`Unsupported`）も含めて 1 件の
-//! 失敗として記録し、内部で呼ぶ非 `_str` 版による二重記録は起こさない
-//! （`*_inner` を [`instrumented`] で 1 回だけ包む構造）。レコードには selector
-//! 文字列を含めない（固定 enum と数値のみ）。
-//!
-//! 対応 ID: `CORE-1`・`REPAIR-9`・TASK-24（24.10）・TASK-10（10.2.2）・MS-1。
-//!
-//! ## 本モジュールの範囲外（将来仕様。REPAIR-3: 実装済みを装わない）
-//!
-//! - HTML 仕様の「値を大文字小文字無視で比較する属性」（`type`・`lang` 等）
-//!   への対応（ビヘイビア `CORE-1`。対応 TASK・MS 未定・spec 側で未割当）
-//! - bloom filter 等によるさらなる高速化（ビヘイビア `CORE-1`。
-//!   対応 TASK・MS 未定・spec 側で未割当）
+//! `dom`（TASK-24.5）の走査 API と `selector`（TASK-24.7）の `SelectorList` を組み合わせ、`Element.matches()` / `querySelector` / `querySelectorAll` 相当の API を提供する（TASK-24（24.10）・ビヘイビア `CORE-1`）。
+//! `cdp`（`DOM.querySelector` 系）・`ai`（簡約 DOM 抽出）・`cssom::match_rules`（TASK-105.5。crate 内ヘルパー `matching_selector_indices` 経由）から呼ばれる。
+//! 戻り値は要素の要約ではなく [`crate::dom::NodeId`] に留め、要約は呼び出し側が `dom` のアクセサで組み立てる（REPAIR-4: 戻り値は将来拡張できる構造にする。PoC-2 の `ElementInfo` 相当の helper は範囲外）。
+//! - scope: 候補は [`Document::descendants`]`(scope)` のうち [`Document::is_element`] を満たすノードのみで `scope` 自身は含めない（DOM の `querySelectorAll` と同じ）。template contents 配下は呼び出し側が
+//!   [`Document::template_contents`] を `scope` に渡す。範囲外の [`crate::dom::NodeId`]・テキストノードは空の結果（panic しない）。結合子の祖先照合は `scope` より上の祖先まで辿る（DOM 仕様どおりで `:scope` 相対ではない）。
+//! - 照合規則: 要素以外は常に不一致。全称セレクタ（[`crate::selector::CompoundSelector::is_universal`]）は任意の要素に一致。型名（[`crate::selector::CompoundSelector::type_name`]）は HTML 名前空間
+//!   （`dom::Document::namespace_url` で判定）の要素なら [`crate::selector::html_local_name_eq`]（ASCII 大文字小文字を無視）、それ以外（SVG・MathML 等）は完全一致。ID・クラスは [`Document::attribute`]・
+//!   [`Document::class_names`] を使い、`dom::Document::quirks_mode` が `Quirks` なら ASCII 大文字小文字を無視、それ以外は完全一致。属性（[`crate::selector::AttributeSelector`]）は名前空間なしの属性に限り（HTML 名前空間の要素の属性名は
+//!   大文字小文字を無視）、`Exists` は値の有無、`Equals` は完全一致、`Prefix` は前方一致（空文字列は常に不一致。Selectors 仕様・TASK-71.6）で、値は大文字小文字を区別する。
+//! - 文書順・重複排除: [`Document::descendants`] を 1 回だけ走査し、各要素がいずれかの `ComplexSelector` に一致するかを判定する（arena のインデックスは foster parenting 等で文書順と一致しないため、セレクタごとの結果をマージ・ソートしない）。
+//! - 計算量・DoS 対策: 複雑セレクタは右から左へバックトラックで照合する。再帰は複合セレクタ方向のみ（最大 [`crate::selector::MAX_COMPOUNDS_PER_COMPLEX`] 段）で、祖先方向は [`any_ancestor_matches`] が [`Document::ancestors`] で反復走査するため、
+//!   深いネスト・壊れた arena でも必ず停止する（security.md「不安全な設計」）。`Document::ancestors` は循環しても [`Document::node_count`] 歩で打ち切る契約なので、手動の祖先ループは書かずその契約を継承する。子孫結合子の連なりでの指数的な探索を避けるため
+//!   [`MatchCache`] で `(selector_idx, ノード, up_to)` をメモ化し、[`query_selector_all`]・[`query_selector`] は全候補で 1 つを共有する（最悪 O(候補要素数 × セレクタ内の複合セレクタ数)）。エントリ数の理論上限（`ParseOptions::max_nodes` 既定 100 万 ×
+//!   [`crate::selector::MAX_SELECTORS_PER_LIST`] 64 × `MAX_COMPOUNDS_PER_COMPLEX` 32）はメモリ上限として大きすぎるため [`MAX_MATCH_CACHE_ENTRIES`] を独立した上限とし、超過時は [`crate::error::Error::MatchCacheLimitExceeded`] を返す
+//!   （「一致なし」へ倒すと呼び出し側の判断を誤らせる）。[`element_matches`]・[`query_selector_all`]・[`query_selector`] はこのエラーを伝播する。
+//! - 可観測性（`REPAIR-9`・`TASK-10.2.2`）: 公開関数 1 回につき [`OperationKind::Query`] のレコードをちょうど 1 件記録する（recorder は [`Document`] が保持するもの。未設定なら記録しない）。`*_str` 版は selector 解析エラーも 1 件の失敗として記録し、
+//!   二重記録しない（`*_inner` を [`instrumented`] で 1 回だけ包む）。レコードに selector 文字列は含めない。
+//! - 範囲外（REPAIR-3: 実装済みを装わない）: HTML 仕様の値を大文字小文字無視で比較する属性（`type`・`lang` 等）・bloom filter 等によるさらなる高速化（いずれも `CORE-1`・対応 TASK・MS 未割当）。対応 ID: `CORE-1`・`REPAIR-9`・TASK-24（24.10）・TASK-10（10.2.2）・MS-1。
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -136,7 +34,7 @@ use crate::selector::{
 ///
 /// ノード数×セレクタ数×複合セレクタ数の理論上限（モジュール doc 参照）は
 /// 実用上のメモリ上限としては大きすぎるため、独立した固定値でメモリ使用量を
-/// 抑える（PR #439 レビュー指摘 P0）。超過時は
+/// 抑える。超過時は
 /// [`crate::error::Error::MatchCacheLimitExceeded`] を返す。
 pub const MAX_MATCH_CACHE_ENTRIES: usize = 1_000_000;
 
@@ -232,28 +130,16 @@ fn match_attribute(
     }
 }
 
-/// 子孫結合子（[`Combinator::Descendant`]）の祖先バックトラックを
-/// メモ化するためのキャッシュ（DoS 対策。モジュール doc 参照）。1 回の
-/// `query_selector_all` / `query_selector` / `element_matches` 呼び出しの
-/// 間だけ生存し、呼び出しをまたいで再利用しない（`Document` の変更を
-/// 考慮しなくてよいようにするため）。
+/// 子孫結合子（[`Combinator::Descendant`]）の祖先バックトラックをメモ化するキャッシュ（DoS 対策。モジュール doc 参照）。
+/// 1 回の `query_selector_all` / `query_selector` / `element_matches` 呼び出しの間だけ生存し、呼び出しをまたいで再利用しない（`Document` の変更を考慮しなくてよいようにするため）。
 ///
-/// - `chain`: `(selector_idx, node のインデックス, up_to)` →
-///   「`node` 自身が `up_to` から左側の連鎖に一致するか」の判定結果
-///   （[`matches_compound_chain`]）。
-/// - `ancestor`: `(selector_idx, node のインデックス, up_to)` →
-///   「`node` の祖先（要素のみ）のいずれかが `up_to` から左側の連鎖に
-///   一致するか」の判定結果（[`any_ancestor_matches`]）。
+/// - `chain`: `(selector_idx, node のインデックス, up_to)` → 「`node` 自身が `up_to` から左側の連鎖に一致するか」（[`matches_compound_chain`]）。
+/// - `ancestor`: 同じキー → 「`node` の祖先（要素のみ）のいずれかが `up_to` から左側の連鎖に一致するか」（[`any_ancestor_matches`]）。
 ///
-/// `selector_idx` は `SelectorList::selectors()` 内での位置で、複合セレクタ
-/// の構造（`rest` の中身）はセレクタごとに異なるため、添字だけでは
-/// 異なるセレクタ間でキーが衝突しうる（`up_to` はあくまで添字であって
-/// 複合セレクタの内容そのものではない）。`selector_idx` をキーに含めて
-/// セレクタ単位で名前空間を分けることでこれを避ける。
+/// `selector_idx` は `SelectorList::selectors()` 内の位置。`up_to` は添字であって複合セレクタの内容ではなく、セレクタごとに `rest` の構造が異なるため、
+/// `selector_idx` をキーに含めてセレクタ単位で名前空間を分けないとキーが衝突しうる。
 ///
-/// 挿入は [`MatchCache::insert_chain`]/[`MatchCache::insert_ancestor`] を
-/// 経由し、合計エントリ数が [`MAX_MATCH_CACHE_ENTRIES`] を超える新規キーの
-/// 追加を拒否する（メモリ使用量の実効上限。モジュール doc 参照）。
+/// 挿入は [`MatchCache::insert_chain`]/[`MatchCache::insert_ancestor`] を経由し、合計エントリ数が [`MAX_MATCH_CACHE_ENTRIES`] を超える新規キーの追加を拒否する（メモリ使用量の実効上限）。
 struct MatchCache {
     chain: HashMap<(usize, usize, Option<usize>), bool>,
     ancestor: HashMap<(usize, usize, Option<usize>), bool>,
@@ -409,39 +295,19 @@ fn matches_compound_chain_uncached(
     }
 }
 
-/// `node` の祖先（[`Document::is_element`] を満たすもののみ）のいずれかが、
-/// `up_to` から左側の複合セレクタ連鎖に一致するかを判定する
-/// （[`Combinator::Descendant`] の照合本体）。
+/// `node` の祖先（[`Document::is_element`] を満たすもののみ）のいずれかが、`up_to` から左側の複合セレクタ連鎖に一致するかを判定する（[`Combinator::Descendant`] の照合本体）。
 ///
-/// 素朴な実装（各祖先ごとに [`matches_compound_chain`] を再帰的に試す）は、
-/// 深くネストした文書に子孫結合子を連ねたセレクタ（例:
-/// `.missing div div div ...`）を照合すると、祖先の組み合わせを指数的に
-/// 探索してしまう（security.md「不安全な設計」・AGENTS.md
-/// 「リソース上限」対策）。本関数は代わりに [`Document::ancestors`] で
-/// 祖先の並びを 1 度だけ反復で遡り、各ノードでの判定結果を
-/// `cache.ancestor` に記録することで、同一 `(selector_idx, ノード, up_to)`
-/// の部分問題を高々 1 回しか計算しない。`Document::ancestors` は `parent`
-/// リンクが循環・破損していても [`Document::node_count`] 歩で必ず打ち切る
-/// 契約を持つため、本関数を含め祖先方向の走査全体がその保証を継承する
-/// （手動ループを独自実装しない。PR #439 レビュー指摘・Cursor Bugbot:
-/// 独自ループは `node_count` 上限を持たず循環 arena で無限ループし得た）。
+/// 素朴な実装（各祖先ごとに [`matches_compound_chain`] を再帰で試す）は、深くネストした文書に子孫結合子を連ねたセレクタ（例: `.missing div div div ...`）で
+/// 祖先の組み合わせを指数的に探索してしまう（security.md「不安全な設計」・AGENTS.md「リソース上限」）。本関数は [`Document::ancestors`] で祖先を 1 度だけ反復で遡り、
+/// 各ノードの判定結果を `cache.ancestor` に記録して、同一 `(selector_idx, ノード, up_to)` の部分問題を高々 1 回しか計算しない。
+/// `Document::ancestors` は `parent` リンクが循環・破損していても [`Document::node_count`] 歩で必ず打ち切る契約を持つため、祖先方向の走査全体がその保証を継承する
+/// （手動ループを独自実装しない。`node_count` 上限のないループは循環 arena で無限ループし得る）。
+/// 計算量は 1 回あたり O(文書のノード数 × セレクタ内の複合セレクタ数) で、反復（非再帰）のため深いネストでもスタックオーバーフローしない。
 ///
-/// これにより `element_matches` / `query_selector_all` 1 回あたりの
-/// 計算量は O(文書のノード数 × セレクタ内の複合セレクタ数) に収まり、
-/// 文書の深さに対して指数的には増えない。反復（非再帰）で遡るため、
-/// 文書がどれだけ深くネストしていてもスタックオーバーフローしない。
-///
-/// 漸化式: `any_ancestor_matches(X) = matches_compound_chain(parent(X))
-/// || any_ancestor_matches(parent(X))`。各祖先 `parent` について、まず
-/// `matches_compound_chain(parent)`（`parent` 自身が一致するか）を必ず
-/// 先に確認してから `cache.ancestor`（`parent` の「さらに祖先」が一致
-/// するか）を参照する。この順序を逆にすると、`parent` 自身の一致を
-/// 確認しないまま `cache.ancestor` の既知の値（多くは他ノードの探索で
-/// 先に確定した `false`）だけで打ち切ってしまい、本来一致するはずの
-/// 深いノードを誤って不一致と判定する（`matches_compound_chain` 自身も
-/// `cache.chain` でメモ化されているため、この呼び出し自体のコストは
-/// 償却 O(1)）。キャッシュが [`MAX_MATCH_CACHE_ENTRIES`] に達している
-/// 場合は [`Error::MatchCacheLimitExceeded`] を返す。
+/// 漸化式: `any_ancestor_matches(X) = matches_compound_chain(parent(X)) || any_ancestor_matches(parent(X))`。各祖先 `parent` について、まず
+/// `matches_compound_chain(parent)`（`parent` 自身が一致するか）を必ず先に確認してから `cache.ancestor`（`parent` のさらに祖先が一致するか）を参照する。
+/// 順序を逆にすると、`parent` 自身の一致を確認しないまま `cache.ancestor` の既知の値（多くは他ノードの探索で先に確定した `false`）だけで打ち切り、本来一致する深いノードを誤って不一致と判定する
+/// （`matches_compound_chain` も `cache.chain` でメモ化されるため償却 O(1)）。キャッシュが [`MAX_MATCH_CACHE_ENTRIES`] に達している場合は [`Error::MatchCacheLimitExceeded`] を返す。
 fn any_ancestor_matches(
     document: &Document,
     node: NodeId,
@@ -1126,10 +992,8 @@ mod tests {
     /// CORE-1: `parent` リンクが循環している壊れた arena に対して照合しても、
     /// 無限ループに陥らず必ず終了する（[`Document::ancestors`] の
     /// `node_count` 上限打ち切りを [`any_ancestor_matches`] が継承すること
-    /// の回帰テスト。Cursor Bugbot 指摘: 手動ループでは `node_count` 上限が
-    /// なく循環 arena で無限ループし得た。レビュー指摘: PR #439
-    /// discussion_r4111177871 — 以前の実装は循環を実際には構築せず通常の
-    /// `parse` 結果を照合するだけだったため、この回帰を検出できなかった）。
+    /// の回帰テスト。手動ループでは `node_count` 上限がなく
+    /// 循環 arena で無限ループし得る）。
     ///
     /// `parse_document` は循環を作らないため、通常の HTML 文書を構築した
     /// 後で `Document::nodes`（`pub(crate)`。同一 crate の `dom.rs` の
@@ -1161,9 +1025,8 @@ mod tests {
     /// [`crate::selector::MAX_COMPOUNDS_PER_COMPLEX`] まで連ねたセレクタを
     /// 深くネストした（かつ左端で必ず不一致になる）文書に照合しても、
     /// `matches_compound_chain` のメモ化により祖先の組み合わせを
-    /// 指数的に探索せず短時間で完了する（DoS 対策の回帰テスト。
-    /// レビュー指摘: PR #439 discussion_r4111107367）。メモ化なしの実装では
-    /// この規模でも実用的な時間内に終わらない。
+    /// 指数的に探索せず短時間で完了する（DoS 対策の回帰テスト）。
+    /// メモ化なしの実装ではこの規模でも実用的な時間内に終わらない。
     #[test]
     fn core_1_descendant_backtracking_does_not_explode_with_deep_nesting() {
         const DEPTH: usize = 2_000;
@@ -1210,8 +1073,8 @@ mod tests {
 
     /// CORE-1: `MatchCache` の合計エントリ数が [`MAX_MATCH_CACHE_ENTRIES`]
     /// を超える場合、`query_selector_all` は一律 `false`/空へフォールバック
-    /// せず `Error::MatchCacheLimitExceeded` を返す（PR #439 レビュー指摘
-    /// P0: メモリ使用量に実効上限がなかった）。テストを高速に保つため、
+    /// せず `Error::MatchCacheLimitExceeded` を返す（メモリ使用量の
+    /// 実効上限）。テストを高速に保つため、
     /// 一時的に極端に小さい上限（`test_with_max_cache_entries`）で判定条件
     /// のみを検証する。
     #[test]

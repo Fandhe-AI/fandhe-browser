@@ -111,8 +111,8 @@ fn task_91_1_relative_root_is_resolved_against_config_parent_dir() {
 
 /// TASK-91（91.1）: `path` 自体を相対パス（`fandhe-browser.toml` のような
 /// ファイル名のみ）で `Config::load` へ渡した場合でも、解決後の
-/// `profile.root` は絶対パスになる（Issue #538 P1 レビュー指摘の回帰防止。
-/// 相対 `path` の親ディレクトリをそのまま `join` すると解決結果も相対の
+/// `profile.root` は絶対パスになる
+/// （相対 `path` の親ディレクトリをそのまま `join` すると解決結果も相対の
 /// ままになり、`Config::load` 完了後に呼び出し元が CWD を変更すると
 /// `Profile::open` が別の場所を開いてしまう）。
 #[test]
@@ -135,7 +135,7 @@ fn task_91_1_load_with_relative_path_resolves_root_to_absolute() {
 
     // 期待する祖先ディレクトリ（設定ファイルの親＝一時ディレクトリ自体。
     // 実在するので `canonicalize()` できる）を、`dir.path()` を
-    // `canonicalize()` した上で組み立てる（Bugbot 指摘の回帰防止）。
+    // `canonicalize()` した上で組み立てる。
     // `"profiles/default"` サブディレクトリ自体は作成していないため
     // 実在せず、`root` 全体は `canonicalize()` できない。実装側
     // （`Config::load`）は基準ディレクトリの絶対化に
@@ -290,8 +290,8 @@ fn task_91_1_oversized_file_is_too_large_error() {
 }
 
 /// TASK-91（91.1）・PROF-6: `root = "."` は設定ファイルの親ディレクトリ
-/// 自体を指すため `Config::load` でも拒否される（Issue #538 レビュー指摘の
-/// 回帰防止。`Profile::open`（TASK-50）が解決後のルートへ権限変更・子
+/// 自体を指すため `Config::load` でも拒否される
+/// （`Profile::open`（TASK-50）が解決後のルートへ権限変更・子
 /// ディレクトリ作成・ロック取得を行う契約のため、設定ファイルを置いた
 /// ディレクトリへの意図しない副作用を防ぐ）。
 #[test]
@@ -311,8 +311,7 @@ fn task_91_1_load_rejects_root_pointing_to_config_dir() {
 }
 
 /// TASK-91（91.1）・PROF-6: `root = "profiles/.."` は正規化すると設定
-/// ファイルの親ディレクトリ自体を指すため `Config::load` でも拒否される
-/// （Issue #538 レビュー指摘の回帰防止）。
+/// ファイルの親ディレクトリ自体を指すため `Config::load` でも拒否される。
 #[test]
 fn task_91_1_load_rejects_root_normalizing_to_config_dir() {
     let dir = TempDir::new();
@@ -332,7 +331,7 @@ fn task_91_1_load_rejects_root_normalizing_to_config_dir() {
 
 /// TASK-91（91.1）・PROF-6: 設定ファイルの親ディレクトリ配下を指す絶対
 /// `root` は受理される（`task_91_1_absolute_root_is_used_as_is` の境界検証
-/// 追加後の回帰防止。Issue #538 P0 レビュー指摘対応）。
+/// 追加後の回帰防止）。
 #[test]
 fn task_91_1_absolute_root_under_config_dir_is_accepted() {
     let dir = TempDir::new();
@@ -355,9 +354,8 @@ fn task_91_1_absolute_root_under_config_dir_is_accepted() {
 }
 
 /// TASK-91（91.1）・PROF-6: 設定ファイルのディレクトリ**外**を指す絶対 `root`
-/// は拒否される（Issue #538 P0 レビュー指摘: `resolves_to_zero_depth`
-/// 相当の検証は絶対パスを対象外にしていたため、`root = "/任意の既存
-/// ディレクトリ"` が受理されてしまっていた）。
+/// は拒否される（`resolves_to_zero_depth` 相当の検証は
+/// 絶対パスを対象外とするため、`root = "/任意の既存ディレクトリ"` を別途拒否する）。
 #[test]
 fn task_91_1_absolute_root_outside_config_dir_is_rejected() {
     let dir = TempDir::new();
@@ -379,7 +377,7 @@ fn task_91_1_absolute_root_outside_config_dir_is_rejected() {
 
 /// TASK-91（91.1）・PROF-6: 絶対 `root` が設定ファイルのディレクトリ自体と
 /// 完全一致する場合も拒否される（`root = "."` の相対版に相当する絶対パスの
-/// 抜け穴。Issue #538 P0 レビュー指摘対応）。
+/// 抜け穴）。
 #[test]
 fn task_91_1_absolute_root_equal_to_config_dir_is_rejected() {
     let dir = TempDir::new();
@@ -412,8 +410,8 @@ fn task_91_1_non_utf8_file_is_invalid_utf8_error() {
 
 /// TASK-91（91.1）: `root = "a/../profiles"` は基準ディレクトリより上位へ
 /// 脱出しないため受理されるが、返される `profile.root` は字句正規化済み
-/// （`a` を含まない）でなければならない（Issue #538 P1 レビュー指摘の回帰
-/// 防止。期待値を canonicalize する理由は
+/// （`a` を含まない）でなければならない
+/// （期待値を canonicalize する理由は
 /// `task_91_1_load_reads_profile_root_and_isolation` 参照）。
 #[test]
 fn task_91_1_relative_root_with_dot_dot_is_normalized_before_return() {

@@ -1,144 +1,23 @@
-//! config: `fandhe-browser.toml`（TOML）を読み込み、プロファイル保存先・
-//! 分離強度などブラウザ全体の設定を解釈するモジュール（TASK-91（91.1）・
-//! Issue #214。対象ビヘイビアなし・基盤タスク。MS-3）。
+//! config: `fandhe-browser.toml`（TOML）を読み込み、プロファイル保存先・分離強度などブラウザ全体の設定を解釈する（TASK-91（91.1）。基盤タスク。MS-3）。
 //!
-//! # 呼び出し文脈
-//!
-//! `fandhe-browser-cli` が起動時に、環境変数 `FANDHE_BROWSER_CONFIG` で指定されたときだけ
-//! [`Config::load`] で設定ファイルを読み込む（TASK-30.5・#163。暫定。`profile.root` の配線は
-//! 未実施で cli 側が拒否する）。将来は得られた [`ProfileConfig`] を
-//! `fandhe-browser-profile::Profile::open`（TASK-50・#177）へ渡す想定
-//! （設計時点の申し送り。cli crate 側の配線は別 Issue）。
-//!
-//! # スコープ（91.1〜91.3 の範囲）
-//!
-//! 読めるのは `[profile]`（保存先 `root`・分離強度 `isolation`。TASK-91（91.1）・
-//! Issue #214）、`[js]`（`engine`。TASK-91（91.2）・Issue #215）、`[rendering]`
-//! （`enabled`。TASK-91（91.3）・Issue #216。`egress_isolation` は Servo ホストの egress 隔離の
-//! 要求水準 `best-effort`（既定）/ `required`。`RENDER-3`・TASK-38・#1436。`interactive` は操作モードを許すか
-//! 〔既定 `false`〕。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11・#1620）。リポジトリ直下の
-//! `fandhe-browser.toml` は全セクションを説明した設定サンプルである。
-//!
-//! トップレベル・各セクションとも未知キーを `deny_unknown_fields` で拒否する
-//! （タイプミスを黙って無視しない fail-closed 方針。security.md「不安全な
-//! 設計」）。未知のキー・セクションは [`ConfigError::Syntax`] になる。
-//!
-//! # `[rendering] enabled` の解決規則（暫定・RENDER-1・TASK-91.3）
-//!
-//! 1. 省略・`enabled = false`: レンダリング層は無効（エラーではない）
-//! 2. `enabled = true` かつレンダリング層を同梱したビルド: 有効
-//! 3. `enabled = true` かつ未同梱のビルド: [`ConfigError::RenderingNotCompiled`]
-//!    （無視して無効のまま成功させない。JS エンジン未同梱と同じ fail-closed）
-//!
-//! 3 は暫定挙動であり、最終仕様は `rendering-layer.md` と合わせて決める
-//! （spec TASK-91 の記述。Issue #216 の範囲外）。現時点ではレンダリング層を
-//! リンクしたビルドが存在しない（render crate は骨組みで Servo 未リンク、cli は `rendering` feature を持つが core へ転送していない）ため、
-//! `enabled = true` は常に 3 になる。
-//!
-//! # `[js] engine` の解決規則（JS-1・TASK-91.2）
-//!
-//! 同梱エンジン（Cargo feature `js-v8`/`js-boa`。`fandhe_browser_js::
-//! bundled_engines`）と設定値を照合し、設定の読み込み時に選択を確定する。
-//!
-//! 1. 省略: 同梱エンジンから V8 → boa の優先順で選ぶ。1 つも同梱されていない
-//!    ときは「エンジンなし（JS 無効）」（[`JsConfig::engine`] が `None`）で、
-//!    エラーではない
-//! 2. 同梱エンジンを指定: そのエンジンを選ぶ（V8 が同梱でも boa 指定を上書きしない）
-//! 3. 未同梱のエンジンを指定: [`ConfigError::JsEngineNotCompiled`]
-//!    （別エンジンへフォールバックしない）
-//! 4. 未知の値（大文字小文字違い含む）: [`ConfigError::UnknownJsEngine`]
-//!
-//! 同梱判定は設定読み込み時と `fandhe_browser_js::create_engine` の 2 箇所で
-//! 二重に行われる（後者は設定を経由しない呼び出しへの防御）。
-//!
-//! # `[js] execute_page_scripts` の解決規則（JS-1・JS-4・TASK-112）
-//!
-//! ページ内 `<script>` の実行（専用スレッドのアクター。`page_actor`）を有効にするか。
-//!
-//! 1. 省略・`false`: 無効（既定。`true` を既定にしない）
-//! 2. `true` かつエンジンあり: 有効
-//! 3. `true` かつエンジンなし（エンジンなしビルド）: [`ConfigError::PageScriptsRequireJsEngine`]
-//! 4. 真偽値以外（文字列・数値）: [`ConfigError::Syntax`]
-//!
-//! # `[js] execute_modules` の解決規則（JS-4・Issue #1118）
-//!
-//! ページ内 `<script type=module>` の実行（core の `page_runner` の module グラフ取得・評価）を
-//! 有効にするか。`execute_page_scripts` が真のときだけ効く（REPAIR-3: 単独では何も実行しない）。
-//!
-//! 1. 省略・`false`: 無効（既定。module は `SkippedModule` 診断のまま）
-//! 2. `true` かつエンジンなし: [`ConfigError::ModulesRequireJsEngine`]
-//! 3. `true` かつエンジンあり・`execute_page_scripts = false`: 受理するが実効値は `false`
-//! 4. `true` かつエンジンあり・`execute_page_scripts = true`: 有効
-//! 5. 真偽値以外（文字列・数値）: [`ConfigError::Syntax`]
-//!
-//! module の取得は同一オリジンのみ・件数 / 深さ / バイト数 / 実時間に上限あり（超過は fail-closed）。
-//! 設計は `docs/design/es-module-design.md` §8・§9。
-//!
-//! # serde/toml を公開 API に漏らさない方針
-//!
-//! `error.rs` が `reqwest`/`html5ever` の具象型を公開 API に漏らさない方針と
-//! 同様に、本モジュールの公開型（[`Config`]・[`ProfileConfig`]・
-//! [`IsolationStrength`]・[`ConfigError`]）は serde/toml の derive・型を持たない。
-//! `#[derive(serde::Deserialize)]` を持つのは非公開の `RawConfig`/`RawProfile`
-//! のみで、[`Config::from_toml_str`] 内で検証しながら公開型へ変換する
-//! （coding-rust.md「JS エンジンはトレイト抽象越しに」と同じ考え方を
-//! 外部クレートの derive 型にも適用する）。
-//!
-//! # パス解決
-//!
-//! [`ProfileConfig::root`] は `PathBuf` で保持し、文字列連結ではなく
-//! `Path::join` のみで組み立てる（coding-rust.md クロスプラットフォーム）。
-//! [`Config::load`] は `root` が相対パスの場合、設定ファイルの**親ディレクトリ**
-//! を基準に解決する（CWD 依存を避けるため）。`~` 展開・環境変数展開は行わない。
-//!
-//! `profile.root` は設定ファイルの親ディレクトリ配下に限定する（Issue #538 P0
-//! レビュー指摘: `fandhe-browser-profile::Profile::open` は渡された `root` の
-//! 許容範囲を検証せず、そのまま権限変更・ロックファイル作成・子ディレクトリ
-//! 作成を行う契約であり〔`Profile::open` の doc 参照〕、字句上の脱出防止を
-//! 同関数へ委ねる従来の想定は誤りだった）。検証は 2 段構成で、いずれも
-//! 副作用が起きる前（[`Config::load`] が `Config` を返すより前）に行う。
-//!
-//! 1. 相対パスの字句上の脱出（`..`・`profiles/..`・`.` 等、途中で深さが
-//!    負になる場合も含む）を [`ProfileConfig::from_raw`]（文字列のみを扱う
-//!    [`Config::from_toml_str`] からも呼ばれるため、ファイルパスなしで判定
-//!    できる範囲に限る）で拒否する
-//! 2. 絶対パスを設定ファイルの親ディレクトリ配下に限定する検証を
-//!    [`Config::load`] で行う（ファイルパスを知っているのは `load` のみの
-//!    ため）
-//!
-//! 基準ディレクトリ（設定ファイルの親ディレクトリ）は `std::fs::canonicalize`
-//! で symlink 解決済みの実所在まで求めてから比較する（Issue #538 P0 再指摘:
-//! 本関数はこの直前で `File::open(path)` により設定ファイルを開いており、
-//! `File::open` は symlink を解決する。判定側だけが `path.parent()` の字句
-//! 正規化に留まっていると、`path` 自体や親ディレクトリが symlink を経由する
-//! 場合に、実際に開かれた設定ファイルの所在と判定基準が食い違い、実際の
-//! 設定ディレクトリ外を指す `root` を誤って受理し得る。`File::open` が
-//! 成功した直後の呼び出しであり対象ファイルは実在するため、`canonicalize`
-//! はこの時点まで先送りしても安全に呼べる）。
-//!
-//! 絶対 `root` 側も、基準ディレクトリと桁を揃えて比較するため
-//! [`resolve_physical_prefix`] で実在する最長の祖先まで `canonicalize` する
-//! （`root` 全体は `Profile::open` 呼び出し前は実在するとは限らないため
-//! 全体を `canonicalize` できない）。祖先を物理パスへ解決しないまま
-//! `base_abs`（symlink 解決済み）とだけ字句比較すると、symlink を経由する
-//! 環境（例: macOS の `/var` → `/private/var`）で正当な `root` まで誤って
-//! 境界外と判定してしまう（P0 修正時に見つかった副作用）。実在しない末尾の
-//! 要素は字句のまま残す（まだ存在しないため symlink になり得ない）。
-//!
-//! `root` の実在する部分に含まれる symlink はこの物理解決で境界比較に
-//! 反映されるが、「symlink を積極的に拒否する」防御そのものはこの層では
-//! 行わない。`fandhe-browser-profile::Profile::open`（TASK-50・#177）が担う
-//! ハンドル基準（`openat` + `NOFOLLOW`）の走査に委ねる（二重実装しない）。
-//! つまり
-//! 「（symlink 解決済みの）許容範囲内かどうか」は config クレートが、
-//! 「範囲内の各要素が symlink でないか」は profile クレートが受け持つ、
-//! という役割分担になる。
-//!
-//! # リソース上限
-//!
-//! 外部入力（設定ファイル）を無制限にアロケーションへ使わないよう、
-//! [`MAX_CONFIG_BYTES`] で読み込みサイズを事前検証する（security.md
-//! 「不安全な設計」: 巨大ファイルによる DoS を防ぐ）。
+//! - 呼び出し: cli が `FANDHE_BROWSER_CONFIG` 指定時だけ [`Config::load`] で読む（TASK-30.5。暫定で `profile.root` は cli 側が拒否）。将来は
+//!   [`ProfileConfig`] を `fandhe-browser-profile::Profile::open`（TASK-50）へ渡す。全項目の例はリポジトリ直下の `fandhe-browser.toml`。
+//! - セクション（TASK-91）: `[profile]`（`root`・`isolation`。TASK-91.1）・`[js]`（`engine`〔TASK-91.2〕・`execute_page_scripts`〔TASK-112〕・`execute_modules`）・`[rendering]`
+//!   （`enabled`〔TASK-91.3〕・`egress_isolation` = `best-effort`（既定）/ `required`〔`RENDER-3`・TASK-38〕・`interactive` 既定 `false`〔`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11〕）。
+//! - 未知キー・セクションは `deny_unknown_fields` で [`ConfigError::Syntax`]（黙って無視しない fail-closed。security.md「不安全な設計」）。公開型は serde/toml の型を持たず、
+//!   非公開の `RawConfig`/`RawProfile` から [`Config::from_toml_str`] 内で検証して変換する。
+//! - `[rendering] enabled`（RENDER-1・TASK-91.3。暫定で、最終仕様は `rendering-layer.md` と合わせて決める）: 省略・`false` は無効、`true` は同梱ビルドで有効・未同梱は [`ConfigError::RenderingNotCompiled`]
+//!   （無効のまま成功させない）。現状は同梱ビルドが無く `true` は常にエラー。
+//! - `[js] engine`（JS-1・91.2）: 同梱エンジン（`js-v8`/`js-boa`）と読み込み時に照合する。省略は V8 → boa の優先順（同梱ゼロは `None` = JS 無効でエラーではない）、
+//!   未同梱の指定は [`ConfigError::JsEngineNotCompiled`]（フォールバックしない）、未知値（大文字小文字違い含む）は [`ConfigError::UnknownJsEngine`]。`create_engine` でも二重に判定する。
+//! - `[js] execute_page_scripts`（JS-1・JS-4・TASK-112）: 省略・`false` は無効（既定）、`true` はエンジンありで有効・なしは [`ConfigError::PageScriptsRequireJsEngine`]、非真偽値は `Syntax`。
+//! - `[js] execute_modules`（JS-4）: `<script type=module>` の実行で、`execute_page_scripts` が真のときだけ効く（REPAIR-3）。省略・`false` は無効、`true` でエンジンなしは
+//!   [`ConfigError::ModulesRequireJsEngine`]、`execute_page_scripts = false` なら受理するが実効値は `false`。取得は同一オリジンのみ・件数 / 深さ / バイト数 / 実時間に上限（`docs/design/es-module-design.md` §8・§9）。
+//! - パス: [`ProfileConfig::root`] は `Path::join` のみで組み立て、相対 `root` は設定ファイルの親ディレクトリ基準（CWD 非依存）。`~`・環境変数は展開しない。
+//! - `profile.root` は親ディレクトリ配下に限る（`Profile::open` は `root` を検証せず権限変更・ロック作成を行うため、副作用の前に検査）。相対パスの字句上の脱出（`..`・途中で深さが負）は
+//!   [`ProfileConfig::from_raw`]、絶対パスは [`Config::load`]（ファイルパスを知るのは `load` だけ）で拒否。比較は物理パスで行う（基準は `canonicalize`、`root` は実在する最長の祖先まで
+//!   [`resolve_physical_prefix`]。実在しない末尾は字句のまま。解決しないと macOS の `/var` → `/private/var` で正当な `root` を誤拒否）。`root` 内 symlink の拒否は `Profile::open` の `openat` + `NOFOLLOW` 走査に委ねる。
+//! - リソース上限: [`MAX_CONFIG_BYTES`] で読み込みサイズを事前検証する（security.md「不安全な設計」: 巨大ファイルによる DoS を防ぐ）。
 
 use crate::error::{Error, Result};
 pub use fandhe_browser_js::{EngineKind, bundled_engines};
@@ -190,8 +69,8 @@ impl Config {
     ///
     /// `allow_absolute_root` は絶対 `profile.root` を受理するか。基準ディレクトリ
     /// （設定ファイルの親）を知らない [`Config::from_toml_str`] は `false`、境界検証を
-    /// 続けて行う [`Config::load`] のみ `true` を渡す（Issue #538 P0 指摘: 公開 API
-    /// から絶対 `root` の境界検証を迂回させない）。
+    /// 続けて行う [`Config::load`] のみ `true` を渡す（公開 API から絶対 `root` の
+    /// 境界検証を迂回させない）。
     fn parse_toml(input: &str, allow_absolute_root: bool) -> Result<Config> {
         let raw: RawConfig = toml::from_str(input)
             .map_err(|source| Error::from(ConfigError::from_toml_de_error(input, &source)))?;
@@ -234,8 +113,8 @@ impl Config {
     /// `[profile] root` が相対パスの場合、`path` の親ディレクトリを基準に
     /// [`Path::join`] で解決する（呼び出し元の CWD に依存させないため）。
     pub fn load(path: &Path) -> Result<Config> {
-        // 境界検証の基準と実際に読むファイルを結び付ける（Issue #538 P0 指摘:
-        // `File::open(path)` の後に同じ `path` を再度 `canonicalize` すると、
+        // 境界検証の基準と実際に読むファイルを結び付ける
+        // （`File::open(path)` の後に同じ `path` を再度 `canonicalize` すると、
         // その間の symlink 差し替えで読んだ設定と基準ディレクトリがずれる）。
         // 先に実所在（symlink 解決済み）を求め、その実所在を開いて、
         // 開いたハンドルが実所在と同一ファイルであることを確認する。
@@ -274,13 +153,13 @@ impl Config {
 
         if let Some(root) = config.profile.root.take() {
             // 設定ファイルの親ディレクトリを symlink 解決済みの実所在まで
-            // 求める（Issue #538 P0 再指摘）。直前の `File::open(path)` が
+            // 求める。直前の `File::open(path)` が
             // 成功しているため対象ファイルは実在し、ここで `canonicalize`
             // を呼んでも「ファイルシステムに触れない」という
             // `ProfileConfig::from_raw` の字句判定（文字列のみを扱う）との
             // 分担は崩れない。絶対パス・相対パスいずれの分岐でも、この
             // symlink 解決済みの `base_abs` を基準に検証・結合する
-            // （モジュール doc「パス解決」参照）。
+            // （モジュール doc の `profile.root` の項を参照）。
             let base_abs = canonical_config_file
                 .parent()
                 .map(Path::to_path_buf)
@@ -295,7 +174,7 @@ impl Config {
 
             // 絶対パスはそのまま、相対パスは設定ファイルの親ディレクトリ基準
             // （CWD 非依存）で結合してから、両分岐とも同じ境界検証を通す
-            // （Issue #538 再指摘: 相対分岐にも検証を適用し、絶対・相対で
+            // （相対分岐にも検証を適用し、絶対・相対で
             // symlink・Windows の `RootDir` のみ / `Prefix` のみのパスの扱いを
             // 揃える）。Windows では `/outside`・`C:outside` は
             // `Path::is_absolute()` が false のため相対分岐に入るが、
@@ -625,7 +504,7 @@ impl ProfileConfig {
                     }));
                 }
                 let candidate = PathBuf::from(&root);
-                // ルート・ドライブを含むパスの扱い（Issue #538 P0・P1 指摘）。
+                // ルート・ドライブを含むパスの扱い。
                 // 完全な絶対パスは基準ディレクトリを知る `Config::load` のみが
                 // 境界検証つきで受理する。Windows のドライブ相対（`C:foo`）・
                 // ルート相対（`/foo`）は `is_absolute()` が false でも通常の
@@ -665,15 +544,13 @@ impl ProfileConfig {
                 // （ファイルシステムに触れず）正規化した結果、設定ファイルの
                 // 親ディレクトリ自体を指す（深さ 0。`.`・`profiles/..` 等）か、
                 // それより上位へ脱出する（深さが負になる。`..`・`a/../..` 等）
-                // 値は拒否する（Issue #538: 当初は上位への脱出自体の検証を
-                // 二重実装せず `Profile::open` のハンドル基準検証に委ねる
-                // 想定だったが、`Profile::open` は `root` の許容範囲を検証
+                // 値は拒否する（`Profile::open` は `root` の許容範囲を検証
                 // しない契約〔同関数の doc 参照〕であるため、ここで拒否しないと
                 // 検証されないまま `Profile::open` の副作用（権限変更・子
                 // ディレクトリ作成・ロック取得）に渡ってしまう。security.md
                 // 「不安全な設計」・プロファイル境界。絶対パスの限定は
                 // ファイルパスを知っている `Config::load` 側で行う。モジュール
-                // doc「パス解決」参照）。
+                // doc の `profile.root` の項を参照）。
                 // 絶対パスは `Config::load` が境界検証するため深さ判定は相対のみ。
                 if !has_root_or_prefix && resolves_outside_or_at_base_dir(&candidate) {
                     return Err(Error::from(ConfigError::InvalidValue {
@@ -753,7 +630,7 @@ impl IsolationStrength {
 
 /// `path` が字句上（ファイルシステムへ触れずコンポーネント解析のみで）
 /// 基準ディレクトリ自体（深さ 0）、またはそれより上位（深さが途中で負に
-/// なる）に正規化されるかを判定する（Issue #538 P0 レビュー指摘対応）。
+/// なる）に正規化されるかを判定する。
 ///
 /// `.`（`CurDir` のみ）や `profiles/..`（`Normal` 1 個と `ParentDir` 1 個が
 /// 相殺）のように基準ディレクトリそのものを指す値、および `".."`・
@@ -761,7 +638,7 @@ impl IsolationStrength {
 /// ために `ProfileConfig::from_raw` から呼ばれる。絶対パス（`RootDir`/
 /// `Prefix` を含む）は対象外として `false` を返す（このパスパターンには
 /// 「基準ディレクトリ相対の深さ」という概念が適用できないため。絶対パスの
-/// 限定は `Config::load` が別途行う。モジュール doc「パス解決」参照）。
+/// 限定は `Config::load` が別途行う。モジュール doc の `profile.root` の項を参照）。
 fn resolves_outside_or_at_base_dir(path: &Path) -> bool {
     use std::path::Component;
 
@@ -782,7 +659,7 @@ fn resolves_outside_or_at_base_dir(path: &Path) -> bool {
 
 /// 開いたハンドル `file` が `canonical`（`canonicalize` 済みの実所在）と
 /// 同一ファイルであることを確認する（open と canonicalize の間の symlink
-/// 差し替え検出。Issue #538 P0 指摘）。
+/// 差し替え検出）。
 ///
 /// unix では `dev`/`ino` を比較する。それ以外の OS では `path` を再度
 /// `canonicalize` した結果が `canonical` と一致することで差し替えを検出する
@@ -826,15 +703,15 @@ fn verify_same_file(file: &File, canonical: &Path, path: &Path) -> Result<()> {
 ///
 /// [`Config::load`] が絶対 `root`（`fandhe-browser-profile::Profile::open`
 /// 呼び出し前は実在するとは限らない）を、symlink 解決済みの設定ディレクトリ
-/// （`canonicalize` 済みの `base_abs`）と桁を揃えて比較するために使う
-/// （Issue #538 P0 再指摘）。`..` は解決済みの物理パスに対して親へ戻すため、
+/// （`canonicalize` 済みの `base_abs`）と桁を揃えて比較するために使う。
+/// `..` は解決済みの物理パスに対して親へ戻すため、
 /// symlink の後ろの `..` が symlink 解決前に相殺されて実到達先とずれる
-/// ことがない（Issue #538 P1 再指摘。例: `link` が外部ディレクトリを指す場合の
+/// ことがない（例: `link` が外部ディレクトリを指す場合の
 /// `link/../profiles` は外部ディレクトリの親配下として判定される）。
 /// 要素が実在するのに `canonicalize` できない場合（dangling symlink・
 /// 権限不足等）は fail-closed で [`ConfigError::Io`] を返す。
 /// `root` の実在する部分に symlink 自体があるかどうかを積極的に拒否する検査は
-/// ここでは行わない（モジュール doc「パス解決」参照。`Profile::open` の責務）。
+/// ここでは行わない（モジュール doc の `profile.root` の項を参照。`Profile::open` の責務）。
 fn resolve_physical_prefix(path: &Path) -> Result<PathBuf> {
     use std::path::Component;
 
@@ -884,7 +761,7 @@ fn resolve_physical_prefix(path: &Path) -> Result<PathBuf> {
 /// 絶対パス）の配下（`base` 自身は含まない）にあるかを字句上で判定する。
 ///
 /// [`Config::load`] が絶対 `root` を設定ファイルの親ディレクトリ配下に
-/// 限定する検証（Issue #538 P0 レビュー指摘）で使う。
+/// 限定する検証で使う。
 /// `fandhe-browser-profile::assert_within_root` と同じ判定方針（`base` 自身
 /// は許可しない・残りのコンポーネントがすべて `Normal` であること）だが、
 /// crate 間の依存方向（core は profile に依存してよいが、本チェックは
@@ -1210,7 +1087,7 @@ mod tests {
     }
 
     /// TASK-91（91.1）・PROF-6: `root = "."` は設定ファイルの親ディレクトリ
-    /// 自体を指すため拒否される（Issue #538 レビュー指摘の回帰防止）。
+    /// 自体を指すため拒否される。
     #[test]
     fn task_91_1_root_current_dir_is_rejected() {
         let err = Config::from_toml_str("[profile]\nroot = '.'\n")
@@ -1225,8 +1102,7 @@ mod tests {
     }
 
     /// TASK-91（91.1）・PROF-6: `root = "profiles/.."` は正規化すると
-    /// 設定ファイルの親ディレクトリ自体を指すため拒否される
-    /// （Issue #538 レビュー指摘の回帰防止）。
+    /// 設定ファイルの親ディレクトリ自体を指すため拒否される。
     #[test]
     fn task_91_1_root_normalizing_to_current_dir_is_rejected() {
         let err = Config::from_toml_str("[profile]\nroot = 'profiles/..'\n")
@@ -1241,9 +1117,8 @@ mod tests {
     }
 
     /// TASK-91（91.1）・PROF-6: 基準より上位へ脱出する値（`".."`）は拒否
-    /// される（Issue #538 P0 レビュー指摘の回帰防止。当初は `Profile::open`
-    /// への委譲を想定していたが、同関数は `root` の許容範囲を検証しない
-    /// 契約のためここで拒否する）。
+    /// される（`Profile::open` は `root` の許容範囲を検証しない契約のため
+    /// ここで拒否する）。
     #[test]
     fn task_91_1_root_parent_traversal_is_rejected() {
         let err = Config::from_toml_str("[profile]\nroot = '..'\n")
@@ -1258,7 +1133,7 @@ mod tests {
     }
 
     /// TASK-91（91.1）・PROF-6: 途中で深さが負になる値（`"a/../.."`）も
-    /// 拒否される（Issue #538 P0 レビュー指摘の回帰防止）。
+    /// 拒否される。
     #[test]
     fn task_91_1_root_negative_depth_midway_is_rejected() {
         let err = Config::from_toml_str("[profile]\nroot = 'a/../..'\n")

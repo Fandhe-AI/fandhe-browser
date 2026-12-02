@@ -1,25 +1,15 @@
 //! compat_tasks: ローカルフィクスチャに対する代表タスク実行・判定ロジック。
 //!
-//! `examples/compat_tasks/main.rs`（CLI 本体。ローカル/実サイトモードの
-//! 分岐・出力）と `tests/compat_fixtures.rs`（結合テスト。
-//! `#[path = "../examples/compat_tasks/tasks.rs"] mod tasks;` で本ファイルを
-//! 取り込む）の双方から使われる共有ロジックのみをここへ置く。実サイト用の
-//! タスク表・fetch ループ・CLI 引数解析は `main.rs`側に置く（`clippy
-//! --all-targets -D warnings` がどちらか一方だけで使う項目を dead_code
-//! として検出するため。本ファイルに置く項目は example とテストの両方が
-//! 使うものに限る）。
+//! `examples/compat_tasks/main.rs`（CLI 本体）と `tests/compat_fixtures.rs`（`#[path]` で本ファイルを取り込む結合テスト）の
+//! 双方から使われる共有ロジックだけを置く。実サイト用のタスク表・fetch ループ・CLI 引数解析は `main.rs` 側に置く
+//! （`clippy --all-targets -D warnings` がどちらか一方だけで使う項目を dead_code として検出するため）。
 //!
-//! CORE-1（`core-dom.md`）の期待値「代表タスクの成功率 70% 以上」を、
-//! 本実装の core crate で再測定するための道具立て（TASK-26（26.1）・
-//! Issue #136・MS-3）。成功率の測定・レポート化そのものは TASK-26.2
-//! （Issue #137）が本モジュールを呼び出して行う。
+//! CORE-1（`core-dom.md`）の期待値「代表タスクの成功率 70% 以上」を、本実装の core crate で再測定するための道具立て
+//! （TASK-26（26.1）・MS-3）。成功率の測定・レポート化そのものは TASK-26.2 が本モジュールを呼び出して行う。
 //!
-//! フォーム値の組み立て（[`collect_form_values`]）は core の公開 API では
-//! ない、計測専用の補助関数である。core には `<form>` の送信値を組み立てる
-//! API が無く（`dom-api-scope.md` CORE-5 (4)。未判定）、本モジュールは
-//! `dom::Document` の既存アクセサ（`attributes`・`local_name`・
-//! `text_content`）だけを使って計測用途に限定した簡易実装を行う
-//! （REPAIR-3: 実装済みを装わない。`<select>` は対象外）。
+//! [`collect_form_values`] は core の公開 API ではない計測専用の補助関数。core には `<form>` の送信値を組み立てる API が無く
+//! （`dom-api-scope.md` CORE-5 (4)。未判定）、`dom::Document` の既存アクセサ（`attributes`・`local_name`・`text_content`）
+//! だけで計測用途に限った簡易実装を行う（REPAIR-3: 実装済みを装わない。`<select>` は対象外）。
 
 use fandhe_browser_core::dom::{Document, NodeId};
 use fandhe_browser_core::{Error, ParseOptions, parse_document_bytes, query_selector_all_str};
@@ -163,8 +153,7 @@ impl Status {
     /// CORE-1 の失敗として扱う必要があるため reachable に含める（分母に
     /// 算入したうえで `is_success` が false になり失敗として計上される）。
     /// ここを取得失敗と同様に除外すると、成功率の分母からパース・照合の
-    /// 失敗が抜け落ち、成功率を過大評価してしまう
-    /// （PR #458 レビュー指摘 <https://github.com/Fandhe-AI/fandhe-browser/pull/458#discussion_r4111863572>）。
+    /// 失敗が抜け落ち、成功率を過大評価してしまう。
     pub fn is_reachable(&self) -> bool {
         !matches!(self, Status::Http(_) | Status::FetchError(_))
     }

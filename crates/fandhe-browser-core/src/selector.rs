@@ -1,52 +1,15 @@
 //! selector: CSS セレクタ文字列を AST（構文木）へ解析するモジュール。
-//!
-//! 役割: `query`（TASK-24.10・Issue #418）が自作 DOM（TASK-24.5・#39）へ
-//! 照合する前段として、セレクタ文字列を型付きの AST に変換する。DOM への
-//! 照合そのもの・`query_selector` / `query_selector_all` 相当の API は
-//! 本モジュールの対象外であり、`query` モジュール（[`crate::query`]）が
-//! 本モジュールの出力を入力として使う。
-//! 将来は `cdp`（`DOM.querySelector` 系）・`ai`（簡約 DOM 抽出）からも
-//! 間接的に使われる想定である。
-//!
-//! 自作する理由: PoC-2 の core-proto は `scraper`（内部で `selectors` /
-//! `cssparser` に依存）を使っていたが、それらは MPL-2.0 を引き込むため
-//! Issue #35 の依存承認判断で不採用となった。本モジュールは stdlib のみで
-//! セレクタ解析を実装する（dependency-policy.md）。
-//!
-//! 対応する構文（サブセット）: 型セレクタ（`div`）・全称セレクタ（`*`・
-//! Issue #1237）・ID（`#id`）・
-//! クラス（`.class`）・属性の存在（`[a]`）・属性の完全一致
-//! （`[a=v]` / `[a="v"]` / `[a='v']`）・属性の前方一致（`[a^=v]`・
-//! TASK-71.6・#760）・`:not()`（引数は複合セレクタのリスト・入れ子可・
-//! Issue #1184）・子孫結合子（空白）・子結合子（`>`）・
-//! カンマ区切りのセレクタリスト。
-//!
-//! 照合契約（TASK-24.10・`#418`・[`crate::query`] が実装する）: AST（[`CompoundSelector::type_name`]・
-//! [`AttributeSelector::name`]）には入力の表記をそのまま保持し、本モジュールでは
-//! 大文字小文字の正規化を行わない。`dom::Data::Element` は html5ever の
-//! `QualName` を保持するため、SVG の `foreignObject`・`viewBox` のような
-//! 大文字小文字混在の名前は元の表記のままでないと復元できない。照合時は
-//! HTML 名前空間の要素・属性に限り ASCII 大文字小文字を区別せず、それ以外
-//! （SVG・MathML 等）の名前空間では区別する（[`html_local_name_eq`] 参照）。
-//!
-//! 対応 ID: `CORE-1`・TASK-24（24.7）・MS-1。
-//!
-//! ## 本モジュールの範囲外（将来仕様。REPAIR-3: 実装済みを装わない）
-//!
-//! - 対象外の構文（`Error::Unsupported` を返す。サブセット実装）:
-//!   `:not()` 以外の疑似クラス / 疑似要素（`:`・`::`）・
-//!   `:not()` 内の複雑セレクタ（結合子を含むもの）・隣接 / 一般兄弟
-//!   結合子（`+` / `~`）・名前空間（`|`）・`=` `^=` 以外の属性演算子（`~=` `|=`
-//!   `$=` `*=`）・属性フラグ（`i` / `s`）・エスケープ（`\`）・
-//!   入れ子（`&`）。実需が出た段階で拡張する（各 enum は
-//!   `#[non_exhaustive]` のため非破壊で追加できる。対応 TASK・MS 未定・
-//!   spec 側で未割当）
-//!
-//! ## 詳細度
-//!
-//! 詳細度（specificity）は本モジュールの AST から [`crate::cssom::specificity`]
-//! （ビヘイビア `CORE-5`・`TASK-105`（105.3・#257）・`MS-8`）が計算する。
-//! 本モジュールのパーサーは詳細度のために変更していない。
+//! - 役割: `query`（TASK-24.10）が自作 DOM（TASK-24.5）へ照合する前段として、セレクタ文字列を型付きの AST に変換する。DOM への照合そのもの・`query_selector` 系の API は対象外で、
+//!   [`crate::query`] が本モジュールの出力を入力に使う。将来は `cdp`（`DOM.querySelector` 系）・`ai`（簡約 DOM 抽出）からも間接的に使われる想定。
+//! - 自作する理由: PoC-2 の core-proto が使った `scraper`（内部で `selectors` / `cssparser` に依存）は MPL-2.0 を引き込むため不採用で、stdlib のみで実装する（dependency-policy.md）。
+//! - 対応する構文（サブセット）: 型セレクタ（`div`）・全称セレクタ（`*`）・ID（`#id`）・クラス（`.class`）・属性の存在（`[a]`）・完全一致（`[a=v]` / `[a="v"]` / `[a='v']`）・前方一致（`[a^=v]`。TASK-71.6）・
+//!   `:not()`（引数は複合セレクタのリスト・入れ子可）・子孫結合子（空白）・子結合子（`>`）・カンマ区切りのセレクタリスト。
+//! - 照合契約（TASK-24.10。[`crate::query`] が実装する）: AST（[`CompoundSelector::type_name`]・[`AttributeSelector::name`]）には入力の表記をそのまま保持し、大文字小文字の正規化は行わない
+//!   （`dom::Data::Element` は html5ever の `QualName` を保持し、SVG の `foreignObject`・`viewBox` のような大文字小文字混在の名前は元の表記でないと復元できないため）。
+//!   照合時は HTML 名前空間の要素・属性に限り ASCII 大文字小文字を区別せず、それ以外（SVG・MathML 等）では区別する（[`html_local_name_eq`] 参照）。
+//! - 対応 ID: `CORE-1`・TASK-24（24.7）・MS-1。詳細度は本 AST から [`crate::cssom::specificity`]（`CORE-5`・`TASK-105`（105.3）・`MS-8`）が計算する（パーサーは詳細度のために変更していない）。
+//! - 範囲外（将来仕様。REPAIR-3: 実装済みを装わない。対応 TASK・MS 未割当）: `Error::Unsupported` を返す対象外の構文は、`:not()` 以外の疑似クラス / 疑似要素（`:`・`::`）・`:not()` 内の複雑セレクタ（結合子を含むもの）・
+//!   隣接 / 一般兄弟結合子（`+` / `~`）・名前空間（`|`）・`=` `^=` 以外の属性演算子（`~=` `|=` `$=` `*=`）・属性フラグ（`i` / `s`）・エスケープ（`\`）・入れ子（`&`）。実需が出た段階で拡張する（各 enum は `#[non_exhaustive]` のため非破壊で追加できる）。
 
 use crate::error::{Error, Result};
 
@@ -364,8 +327,7 @@ fn parse_ident(cursor: &mut Cursor<'_>) -> Result<String> {
             // `-\...` はハイフンで始まるエスケープ済み識別子として文法上は
             // 正当だが、本モジュールはエスケープ全般を未対応としている
             // （モジュール doc）。他のエスケープ経路（先頭・継続ループの
-            // `\`）と同じく `Unsupported` にして契約を統一する
-            // （PR #432 レビュー指摘）。
+            // `\`）と同じく `Unsupported` にして契約を統一する。
             Some('\\') => return Err(unsupported_at(next_offset, "escape")),
             Some(c) if is_ident_start_or_hyphen(c) => {}
             _ => return Err(invalid_input_at(start_offset, "invalid identifier")),
@@ -1154,7 +1116,7 @@ mod tests {
 
     /// CORE-1: SVG の `foreignObject`（型名）・`viewBox`（属性名）のような
     /// 大文字小文字混在の名前が、そのままの表記で AST に保持される
-    /// （PR #432 レビュー指摘: html5ever の `QualName` からの復元に必要）。
+    /// （html5ever の `QualName` からの復元に必要）。
     #[test]
     fn core_1_preserves_svg_mixed_case_names() {
         let list = parse_selector_list("foreignObject[viewBox]")
@@ -1296,9 +1258,8 @@ mod tests {
             ".a\\:b",
             "&",
             // ハイフンで始まるエスケープ済み識別子（文法上は正当だが、本
-            // モジュールはエスケープ全般を未対応としている。PR #432
-            // レビュー指摘: 先頭・継続ループの `\` と同じ Unsupported に
-            // すること）。
+            // モジュールはエスケープ全般を未対応としている。先頭・継続ループの
+            // `\` と同じ Unsupported にすること）。
             "-\\a",
             ".-\\a",
         ];

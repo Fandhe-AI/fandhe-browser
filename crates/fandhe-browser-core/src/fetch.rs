@@ -1,49 +1,22 @@
 //! fetch: URL からの HTTP/HTTPS 取得を担うモジュール。
 //!
-//! `cdp`（`Page.navigate` 等）や将来の CLI から呼ばれ、取得した生のバイト列を
-//! `parse` モジュール（TASK-24.4・#38）へ渡す下位レイヤー（TASK-24.2・
-//! ビヘイビア `CORE-1`）。ネットワーク応答は信頼できない外部入力として扱い、
-//! 次の方針を徹底する（coding-rust.md「エラーハンドリング」・security.md
-//! 「不安全な設計」「SSRF」）:
+//! `cdp`（`Page.navigate` 等）や将来の CLI から呼ばれ、取得した生のバイト列を `parse`（TASK-24.4）へ渡す下位レイヤー（TASK-24.2・ビヘイビア `CORE-1`）。
+//! ネットワーク応答は信頼できない外部入力として扱い、次を徹底する（coding-rust.md「エラーハンドリング」・security.md「不安全な設計」「SSRF」）:
 //!
-//! - 全体タイムアウト・接続タイムアウト・リダイレクト回数・レスポンス本文の
-//!   各上限を [`FetchOptions`] で設定し、超過時は `panic` せず [`crate::Error`]
-//!   を返す
-//! - `http`/`https` 以外の scheme（`file:` 等）は要求前・リダイレクト先の
-//!   両方で拒否する
-//! - 取得先の接続先アドレス（初回リクエスト・各リダイレクト先の双方、かつ
-//!   DNS 解決結果・IP リテラル host の双方）がループバック・プライベート
-//!   アドレス等の内部アドレスである場合、
-//!   [`FetchOptions::allow_private_network_access`] が `false`（既定）なら
-//!   拒否する（DNS 名は [`SafeResolver`]、IP リテラル host は
-//!   [`reject_disallowed_address`]。IP リテラルは hyper-util が DNS 解決を
-//!   経由せず直接使うため `SafeResolver` だけでは検出できない。
-//!   security.md「SSRF」）。ブラウザでは `localhost` への到達も正当な用途が
-//!   あるため、呼び出し側が明示的に opt-in できるようにする
-//! - 外部入力の経路（レスポンスヘッダ・本文）で `unwrap`/`expect`/添字アクセス
-//!   を使わない
-//! - DNS 解決（[`SafeResolver`]）は名前解決のたびに専用の OS スレッドを
-//!   生成するため、同時実行数に [`MAX_CONCURRENT_DNS_RESOLUTIONS`] の上限を
-//!   設け、上限到達時は新規スレッドを生成せず
-//!   [`crate::Error::TooManyConcurrentDnsResolutions`] を返す（PR #430
-//!   コードレビュー指摘 P0: 無制限なスレッド生成による DoS を防ぐ）
+//! - 全体タイムアウト・接続タイムアウト・リダイレクト回数・レスポンス本文の各上限を [`FetchOptions`] で設定し、超過時は `panic` せず [`crate::Error`] を返す。
+//! - `http`/`https` 以外の scheme（`file:` 等）は要求前・リダイレクト先の両方で拒否する。
+//! - 接続先アドレス（初回・各リダイレクト先の双方、DNS 解決結果・IP リテラル host の双方）がループバック・プライベート等の内部アドレスなら、
+//!   [`FetchOptions::allow_private_network_access`] が `false`（既定）のとき拒否する（DNS 名は [`SafeResolver`]、IP リテラルは [`reject_disallowed_address`]。
+//!   IP リテラルは hyper-util が DNS 解決を経由せず直接使うため `SafeResolver` だけでは検出できない）。`localhost` への到達に正当な用途があるため、呼び出し側が明示的に opt-in できる。
+//! - 外部入力の経路（レスポンスヘッダ・本文）で `unwrap`/`expect`/添字アクセスを使わない。
+//! - DNS 解決（[`SafeResolver`]）は名前解決のたびに専用の OS スレッドを生成するため、同時実行数に [`MAX_CONCURRENT_DNS_RESOLUTIONS`] の上限を設け、
+//!   上限到達時は新規スレッドを生成せず [`crate::Error::TooManyConcurrentDnsResolutions`] を返す（無制限なスレッド生成による DoS を防ぐ）。
 //!
-//! 本実装は async API（[`Fetcher::get`]）のみを提供し、`reqwest::blocking` は
-//! 使わない（tokio ランタイム内から呼ぶと panic するため。CDP サーバー
-//! （TASK-41・#171）は tokio 前提の想定で、この制約と衝突する）。
-//!
-//! ## 本 Issue（#36）の範囲外（将来仕様。REPAIR-3: 実装済みを装わない）
-//!
-//! - ローカルファイル（`file:`）の取得: 受け入れ基準外のため対応しない
-//!   （対応 TASK・MS 未定・spec 側で未割当）
-//! - DNS リバインディング対策の強化（TOCTOU）: [`SafeResolver`] は解決の
-//!   都度アドレスを検証するため多くのケースは防げるが、解決結果と実際の
-//!   TCP 接続確立の間に別 IP へ切り替わる極端な race までは保証しない
-//!   （対応 TASK・MS 未定・spec 側で未割当）
-//! - Cookie セッション維持（ビヘイビア `CORE-5` (8)・`TASK-25`・`MS-3`）
-//! - 文字コード判定（ビヘイビア `CORE-5` (7)・`TASK-25`・`MS-3`）: 本文は常にバイト列で返す
-//! - gzip 等の展開・HTTP/2・プロキシ設定: 挙動の決定性を優先し、`no_proxy()`
-//!   で環境変数のプロキシ設定を無視する（対応 TASK・MS 未定・spec 側で未割当）
+//! async API（[`Fetcher::get`]）のみを提供し、`reqwest::blocking` は使わない（tokio ランタイム内から呼ぶと panic するため。CDP サーバー（TASK-41）は tokio 前提）。
+//! # 範囲外（将来仕様。REPAIR-3: 実装済みを装わない。いずれも対応 TASK・MS は未割当）
+//! - `file:` の取得。DNS リバインディング対策の強化（TOCTOU: [`SafeResolver`] は解決の都度検証するが、解決と TCP 接続確立の間に別 IP へ切り替わる極端な race までは保証しない）。
+//! - Cookie セッション維持（ビヘイビア `CORE-5` (8)・`TASK-25`・`MS-3`）・文字コード判定（`CORE-5` (7)・`TASK-25`・`MS-3`。本文は常にバイト列で返す）。
+//! - gzip 等の展開・HTTP/2・プロキシ設定（挙動の決定性を優先し、`no_proxy()` で環境変数のプロキシ設定を無視する）。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -295,8 +268,8 @@ struct DisallowedAddressMarker {
 /// 都度専用の OS スレッドを新規生成する。外部から多数の異なる URL を
 /// 取得させられる経路（`cdp` の `Page.navigate` 等）では、DNS 応答が
 /// 遅延・停止してもこの同期呼び出しは中断されないため、上限を設けないと
-/// スレッド・メモリが無制限に増える（security.md「不安全な設計」。
-/// PR #430 コードレビュー指摘 P0）。値はプロセス全体で共有するリソース
+/// スレッド・メモリが無制限に増える（security.md「不安全な設計」）。
+/// 値はプロセス全体で共有するリソース
 /// 上限の経験則的な固定値であり、`FetchOptions` のフィールドにはしない
 /// （`Fetcher` インスタンスごとに変えられると、複数の `Fetcher` を生成
 /// された場合に上限の意味が失われるため）。
@@ -342,7 +315,7 @@ fn release_dns_resolution_slot() {
 /// （[`MAX_CONCURRENT_DNS_RESOLUTIONS`]）に達したときに埋め込む非公開
 /// マーカー。`DisallowedAddressMarker` と同じ downcast の仕組み
 /// （[`map_reqwest_error`]）で [`Error::TooManyConcurrentDnsResolutions`]
-/// へ書き換える（PR #430 コードレビュー指摘 P0）。
+/// へ書き換える。
 #[derive(Debug)]
 struct TooManyDnsResolutionsMarker;
 
@@ -402,33 +375,25 @@ fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
 /// 判定する。`std::net::Ipv6Addr` にはこの判定の安定 API が無い
 /// （`is_unique_local` は現行の `fc00::/7` のみを対象とし `fec0::/10` を
 /// カバーしない）ため、先頭 10 ビット（`segments()[0] & 0xffc0 == 0xfec0`）
-/// を直接検査する（CORE-1。#36 PR #430 コードレビュー指摘）。
+/// を直接検査する（CORE-1）。
 fn is_ipv6_site_local(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xffc0) == 0xfec0
 }
 
 /// IPv6 アドレスに埋め込まれた IPv4 が拒否対象か（曖昧で拒否する場合を含む）を返す
-/// （CORE-1・RENDER-3・#1443。[`is_disallowed_address`] から呼ばれ、fetch と
-/// render の egress プロキシの双方に効く）。取り出し位置は形式ごとに次のとおり。
-/// - v4-mapped `::ffff:0:0/96`・IPv4 互換 `::/96`（RFC 4291）・NAT64 既知
-///   `64:ff9b::/96`（RFC 6052）: 末尾 32 ビット
-/// - IPv4-translated `::ffff:0:0:0/96`（RFC 2765・RFC 6145 の SIIT）: 末尾 32 ビット
-///   （#1449。`::ffff:0:7f00:1` は 127.0.0.1 として拒否する）
+/// （CORE-1・RENDER-3。[`is_disallowed_address`] から呼ばれ、fetch と render の egress プロキシの双方に効く）。取り出し位置は形式ごとに次のとおり。
+/// - v4-mapped `::ffff:0:0/96`・IPv4 互換 `::/96`（RFC 4291）・NAT64 既知 `64:ff9b::/96`（RFC 6052）: 末尾 32 ビット
+/// - IPv4-translated `::ffff:0:0:0/96`（RFC 2765・RFC 6145 の SIIT）: 末尾 32 ビット（`::ffff:0:7f00:1` は 127.0.0.1 として拒否する）
 /// - 6to4 `2002::/16`（RFC 3056）: ビット 16〜47
-/// - Teredo `2001::/32`（RFC 4380）: サーバー（ビット 32〜63）と、反転された
-///   クライアント（末尾 32 ビット）の両方。どちらかが拒否対象なら拒否する
-/// - NAT64 ローカル用 `64:ff9b:1::/48`（RFC 8215）: 運用者が /48〜/96 のどの長さでも
-///   使え IPv4 の位置がアドレスだけでは決まらない（`64:ff9b:1::800:0` は /96 なら
-///   公開 8.0.0.0、/64 なら内部 0.0.0.8）ため、/48 全体を fail-closed で拒否する
+/// - Teredo `2001::/32`（RFC 4380）: サーバー（ビット 32〜63）と、反転されたクライアント（末尾 32 ビット）の両方。どちらかが拒否対象なら拒否する
+/// - NAT64 ローカル用 `64:ff9b:1::/48`（RFC 8215）: 運用者が /48〜/96 のどの長さでも使え IPv4 の位置がアドレスだけでは決まらない
+///   （`64:ff9b:1::800:0` は /96 なら公開 8.0.0.0、/64 なら内部 0.0.0.8）ため、/48 全体を fail-closed で拒否する
 ///
-/// 判定しないもの（残余リスク。CORE-1・RENDER-3・#1449）:
-/// - 運用者が独自に決めた NAT64 プレフィクス（RFC 6052 §2.2 の /32〜/64 を含むネットワーク
-///   固有プレフィクス。例: `2001:db8:64::/96`）: プレフィクス長と IPv4 の位置がアドレス
-///   だけでは決まらずコードでは判別できない。独自プレフィクスで DNS64/NAT64 を運用する環境では、
-///   内部 IPv4 宛ての合成アドレスが許可されうる。egress は netns 隔離（RENDER-3）など
-///   別の層でも抑える前提とする
-/// - ISATAP（`…:0:5efe:a.b.c.d`）: ISATAP ルーター宛ての通信で、埋め込まれた IPv4 へ
-///   直接は届かないため対象外
+/// 判定しないもの（残余リスク。CORE-1・RENDER-3）:
+/// - 運用者が独自に決めた NAT64 プレフィクス（RFC 6052 §2.2 の /32〜/64 を含むネットワーク固有プレフィクス。例: `2001:db8:64::/96`）: プレフィクス長と
+///   IPv4 の位置がアドレスだけでは決まらずコードでは判別できない。独自プレフィクスで DNS64/NAT64 を運用する環境では、内部 IPv4 宛ての合成アドレスが許可されうる。
+///   egress は netns 隔離（RENDER-3）など別の層でも抑える前提とする
+/// - ISATAP（`…:0:5efe:a.b.c.d`）: ISATAP ルーター宛ての通信で、埋め込まれた IPv4 へ直接は届かないため対象外
 fn is_disallowed_embedded_ipv4(v6: Ipv6Addr) -> bool {
     let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
     let v4 = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
@@ -437,7 +402,7 @@ fn is_disallowed_embedded_ipv4(v6: Ipv6Addr) -> bool {
         return is_disallowed_ipv4(v4(s6, s7));
     }
     if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0 {
-        // IPv4-translated `::ffff:0:0:0/96`（RFC 2765・RFC 6145。#1449）
+        // IPv4-translated `::ffff:0:0:0/96`（RFC 2765・RFC 6145）
         return is_disallowed_ipv4(v4(s6, s7));
     }
     if s0 == 0x0064 && s1 == 0xff9b {
@@ -494,25 +459,15 @@ pub fn is_disallowed_address(ip: IpAddr) -> bool {
 
 /// [`Fetcher::new`] が `ClientBuilder::dns_resolver` へ渡すカスタムリゾルバ。
 ///
-/// `http`/`https` の全接続（初回リクエスト・リダイレクト先の双方）は必ず
-/// このリゾルバの [`Resolve::resolve`] を経由するため、`Policy::custom`
-/// （scheme 検査）と異なりリダイレクト先ごとの個別配線を要さず、ここ 1 箇所
-/// で「取得先とリダイレクト先の内部アドレスを検証する」（security.md
-/// 「SSRF」）を満たす。host が IP リテラルの場合は DNS を介さずそのまま
-/// 検証される（`std::net::ToSocketAddrs` が IP リテラルをそのまま返すため）。
+/// `http`/`https` の全接続（初回・リダイレクト先の双方）は必ず [`Resolve::resolve`] を経由するため、`Policy::custom`（scheme 検査）と異なり
+/// リダイレクト先ごとの個別配線を要さず、ここ 1 箇所で「取得先とリダイレクト先の内部アドレスを検証する」（security.md「SSRF」）を満たす。
+/// host が IP リテラルの場合は DNS を介さずそのまま検証される（`std::net::ToSocketAddrs` が IP リテラルをそのまま返すため）。
 ///
-/// DNS 解決は `std::net::ToSocketAddrs`（システムの getaddrinfo）を使うが、
-/// これは同期 API であるため、そのまま非同期ブロック内で直接呼び出すと
-/// DNS が遅延・停止した際に呼び出し元の tokio ワーカースレッドを占有し、
-/// 他タスクの実行や `FetchOptions::connect_timeout`/`timeout` の計時までも
-/// 止めてしまう（security.md「不安全な設計」）。本 crate は tokio を直接の
-/// 依存に持たない契約（`fandhe-browser-core/Cargo.toml`: tokio は結合テスト用の
-/// dev-dependency のみ。dependency-policy.md によりユーザー承認なしに
-/// ランタイム依存へ昇格できない）ため、`tokio::task::spawn_blocking` は
-/// 使えない。代わりに [`resolve_blocking`] が `std::thread::spawn` で
-/// 解決専用の OS スレッドへオフロードし、[`BlockingDnsFuture`]（`std` のみで
-/// 組んだ最小限の oneshot future）で非同期に結果を受け取ることで、
-/// 呼び出し元の非同期ランタイムのスレッドをブロックしない。
+/// DNS 解決は同期 API の `std::net::ToSocketAddrs`（getaddrinfo）なので、非同期ブロック内で直接呼ぶと DNS 遅延時に tokio ワーカースレッドを占有し、
+/// 他タスクや `FetchOptions::connect_timeout`/`timeout` の計時まで止める（security.md「不安全な設計」）。本 crate は tokio を直接の依存に持たない契約
+/// （`Cargo.toml`: tokio は結合テスト用の dev-dependency のみ。dependency-policy.md によりユーザー承認なしにランタイム依存へ昇格できない）ため `spawn_blocking` は使えない。
+/// 代わりに [`resolve_blocking`] が `std::thread::spawn` の専用 OS スレッドへオフロードし、[`BlockingDnsFuture`]（`std` のみの最小限の oneshot future）で
+/// 非同期に結果を受け取り、呼び出し元の非同期ランタイムのスレッドをブロックしない。
 struct SafeResolver {
     allow_private_network_access: bool,
 }
@@ -578,12 +533,11 @@ impl std::future::Future for BlockingDnsFuture {
 ///   空文字列に対して `Err` を返すが、Windows は同じ空文字列に対して
 ///   ローカルインターフェースのアドレス群を返す（`Err` にならない）ため、
 ///   OS の解決結果に処理を委ねると 3 OS で挙動が食い違う（CI 実測。
-///   PR #430・ci.md「3 OS 一級対応」）。OS の意味論差を吸収し、3 OS で
+///   ci.md「3 OS 一級対応」）。OS の意味論差を吸収し、3 OS で
 ///   同一の `Err` 挙動にするため、スレッド生成前にここで判定する
 /// - 同時実行の DNS 解決スレッド数が [`MAX_CONCURRENT_DNS_RESOLUTIONS`]
 ///   に達している場合、新規スレッドを生成せず [`TooManyDnsResolutionsMarker`]
-///   を伴う `Err` を返す（PR #430 コードレビュー指摘 P0。security.md
-///   「不安全な設計」）
+///   を伴う `Err` を返す（security.md「不安全な設計」）
 fn resolve_blocking(host: String) -> BlockingDnsFuture {
     let state = Arc::new(std::sync::Mutex::new(BlockingDnsInner {
         result: None,
@@ -731,26 +685,15 @@ impl Fetcher {
 
     /// `url` を GET で取得する。
     ///
-    /// 呼び出し元との契約: 本メソッドはランタイムを内蔵しない async fn だが、
-    /// 内部の `reqwest::Client`（hyper 経由）は tokio 前提であり、呼び出し元
-    /// （`cdp` の `Page.navigate` ハンドラ・将来の CLI 等）が tokio ランタイム
-    /// 上で await する必要がある（tokio ランタイムの外で呼ぶと失敗する）。
+    /// 呼び出し元との契約: ランタイムを内蔵しない async fn だが、内部の `reqwest::Client`（hyper 経由）は tokio 前提のため、
+    /// 呼び出し元（`cdp` の `Page.navigate` ハンドラ・将来の CLI 等）が tokio ランタイム上で await する（外で呼ぶと失敗する）。
     ///
-    /// - `url` を [`reqwest::Url`] として解析し、`http`/`https` 以外の
-    ///   scheme（`file:`・`data:` 等）は送信前に [`Error::DisallowedScheme`]
-    ///   として拒否する（解析失敗は [`Error::InvalidInput`]）
-    /// - `url` の host が IP リテラルで、かつ
-    ///   `FetchOptions::allow_private_network_access` が `false`（既定）の
-    ///   ときループバック・プライベートアドレス等であれば、送信前に
-    ///   [`Error::DisallowedAddress`] として拒否する
-    ///   （[`reject_disallowed_address`]。security.md「SSRF」）
-    /// - `Content-Length` ヘッダが `max_body_bytes` を超える場合は本文を
-    ///   読まずに [`Error::ResponseTooLarge`] を返す（(a) 事前検査）
-    /// - ヘッダが無い・嘘の値でも、`chunk()` による逐次読み込み中に蓄積
-    ///   サイズを `checked_add` で検査し、上限超過時点で同じエラーを返す
-    ///   （(b) ストリーミング検査）
-    /// - 4xx/5xx は `Err` にせず `Ok` で返す（404 ページ等もパース対象に
-    ///   なり得るため、判断は呼び出し側に委ねる）
+    /// - `http`/`https` 以外の scheme（`file:`・`data:` 等）は送信前に [`Error::DisallowedScheme`] で拒否する（`url` の解析失敗は [`Error::InvalidInput`]）
+    /// - host が IP リテラルで `FetchOptions::allow_private_network_access` が `false`（既定）のとき、ループバック・プライベートアドレス等なら送信前に
+    ///   [`Error::DisallowedAddress`] で拒否する（[`reject_disallowed_address`]。security.md「SSRF」）
+    /// - `Content-Length` が `max_body_bytes` を超えるなら本文を読まずに [`Error::ResponseTooLarge`]（(a) 事前検査）。ヘッダが無い・嘘の値でも、
+    ///   `chunk()` による逐次読み込み中に蓄積サイズを `checked_add` で検査し、上限超過時点で同じエラーを返す（(b) ストリーミング検査）
+    /// - 4xx/5xx は `Err` にせず `Ok` で返す（404 ページ等もパース対象になり得るため、判断は呼び出し側に委ねる）
     pub async fn get(&self, url: &str) -> Result<FetchResponse> {
         // 無効時は Instant::now() も呼ばない。
         let start = self.options.recorder.is_enabled().then(Instant::now);
@@ -810,7 +753,7 @@ impl Fetcher {
     }
 
     /// ES module のグラフ取得用の取得（`JS-8`・`JS-6`・`SEC-2`。呼び出し元は `page_runner` の
-    /// module グラフ解決。Issue #1116）。
+    /// module グラフ解決）。
     ///
     /// [`Fetcher::get_for_page_net`] と同じく同一オリジンのリダイレクトだけを許し（別オリジンへの
     /// リダイレクトは送信前に [`Error::CrossOriginRedirect`]）、`deadline`（ページの残り実時間）を
@@ -1136,28 +1079,14 @@ fn reject_unresolved_disallowed_redirect(response: &reqwest::Response) -> Result
 
 /// `reqwest::Error` を [`Error`] へ写像する。
 ///
-/// - タイムアウト（`is_timeout()`）は [`Error::Timeout`] にする。全体
-///   タイムアウトと接続タイムアウトを reqwest 側は区別しないため、
-///   `options.timeout` を代表値として使う
-/// - リダイレクト起因のエラーは、`source()` を辿って [`RedirectMarker`] へ
-///   `downcast_ref` できればそれを対応する `Error` に写像する。マーカーが
-///   見つからない場合（`RedirectMarker` を判別できないリダイレクトエラー）は
-///   `TooManyRedirects` へ憶測で丸めず、以下の `Network` 経路へ流す
-///   （`TooManyRedirects`/`DisallowedScheme` は `Policy::custom`
-///   （[`RedirectMarker`] downcast 経路）からしか出さないことで、レビューで
-///   両者を区別できるようにする）
-/// - [`SafeResolver`] が内部アドレスを検出したエラーは、同じ `source()` 走査
-///   で [`DisallowedAddressMarker`] へ `downcast_ref` できれば
-///   [`Error::DisallowedAddress`] に写像する（`reqwest` は DNS リゾルバの
-///   エラーを `DnsError`（`source()` で内側のエラーへ連鎖する）でラップして
-///   返すため、`RedirectMarker` と同じ走査ループで検出できる）
-/// - [`resolve_blocking`] が同時実行の DNS 解決スレッド上限に達したエラーは、
-///   同じ走査で [`TooManyDnsResolutionsMarker`] へ `downcast_ref` できれば
-///   [`Error::TooManyConcurrentDnsResolutions`] に写像する（PR #430
-///   コードレビュー指摘 P0）
-/// - それ以外は `without_url()` で URL（userinfo・クエリを含み得る）を
-///   取り除いたメッセージを [`Error::Network`] に詰める（外部型
-///   `reqwest::Error` 自体は保持しない）
+/// - タイムアウト（`is_timeout()`）は [`Error::Timeout`]。全体と接続のタイムアウトを reqwest 側は区別しないため `options.timeout` を代表値にする
+/// - リダイレクト起因のエラーは、`source()` を辿って [`RedirectMarker`] へ `downcast_ref` できれば対応する `Error` に写像する。マーカーが見つからない場合は
+///   `TooManyRedirects` へ憶測で丸めず `Network` 経路へ流す（`TooManyRedirects`/`DisallowedScheme` は `Policy::custom`（[`RedirectMarker`] downcast 経路）からしか出さない）
+/// - [`SafeResolver`] が内部アドレスを検出したエラーは、同じ `source()` 走査で [`DisallowedAddressMarker`] へ `downcast_ref` できれば [`Error::DisallowedAddress`] に写像する
+///   （`reqwest` は DNS リゾルバのエラーを `DnsError`（`source()` で内側へ連鎖する）でラップして返すため、`RedirectMarker` と同じ走査ループで検出できる）
+/// - [`resolve_blocking`] が同時実行の DNS 解決スレッド上限に達したエラーは、同じ走査で [`TooManyDnsResolutionsMarker`] へ `downcast_ref` できれば
+///   [`Error::TooManyConcurrentDnsResolutions`] に写像する
+/// - それ以外は `without_url()` で URL（userinfo・クエリを含み得る）を取り除いたメッセージを [`Error::Network`] に詰める（外部型 `reqwest::Error` 自体は保持しない）
 fn map_reqwest_error(source: reqwest::Error, options: &FetchOptions) -> Error {
     if source.is_timeout() {
         return Error::Timeout {
@@ -1287,11 +1216,10 @@ mod tests {
     /// 依存するテスト同士を直列化するためのテスト専用ロック。`cargo test`
     /// は同一バイナリ内のテストを既定で並列実行するため、このロックなしで
     /// 同時実行数の上限到達を検証すると、他の DNS 解決テストが偶発的に
-    /// 上限超過と誤判定されてフレーキーになる（PR #430 コードレビュー
-    /// 指摘 P0 の回帰テストを安定させるため）。
+    /// 上限超過と誤判定されてフレーキーになる。
     static DNS_CONCURRENCY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `url_ip_literal` が IPv4
+    /// CORE-1: `url_ip_literal` が IPv4
     /// リテラル host を `IpAddr` として取り出す。
     #[test]
     fn core_1_url_ip_literal_extracts_ipv4() {
@@ -1302,7 +1230,7 @@ mod tests {
         );
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `url_ip_literal` が IPv6
+    /// CORE-1: `url_ip_literal` が IPv6
     /// リテラル host（`[` `]` 付き）を `IpAddr` として取り出す。
     #[test]
     fn core_1_url_ip_literal_extracts_ipv6() {
@@ -1310,7 +1238,7 @@ mod tests {
         assert_eq!(url_ip_literal(&url), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `url_ip_literal` は
+    /// CORE-1: `url_ip_literal` は
     /// ホスト名（DNS 名）に対しては `None` を返す（[`SafeResolver`] が別途
     /// 検証するため、ここでは扱わない）。
     #[test]
@@ -1319,7 +1247,7 @@ mod tests {
         assert_eq!(url_ip_literal(&url), None);
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `is_disallowed_address` が
+    /// CORE-1: `is_disallowed_address` が
     /// ループバック・プライベート・リンクローカル・未指定・ブロードキャスト
     /// ・ドキュメント用の各 IPv4 アドレスを内部アドレスとして判定する
     /// （security.md「SSRF」）。
@@ -1341,7 +1269,7 @@ mod tests {
         }
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘。SSRF P0 再指摘）:
+    /// CORE-1:
     /// `is_disallowed_address` は `std::net::Ipv4Addr` の安定 API が
     /// カバーしない特殊用途ブロック（共有アドレス空間・ベンチマーク用等）
     /// も内部アドレスとして拒否する（`is_disallowed_ipv4` のドキュメント
@@ -1365,7 +1293,7 @@ mod tests {
         }
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `is_disallowed_address` は
+    /// CORE-1: `is_disallowed_address` は
     /// グローバルに到達可能な IPv4 アドレスを内部アドレスとして誤判定しない。
     #[test]
     fn core_1_is_disallowed_address_allows_global_ipv4() {
@@ -1376,11 +1304,11 @@ mod tests {
         }
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘。#464 でマルチキャストを追補）:
+    /// CORE-1:
     /// `is_disallowed_address` は IPv6 のループバック・ユニークローカル・
-    /// リンクローカル・非推奨のサイトローカル（`fec0::/10`。PR #430
-    /// コードレビュー指摘。RFC 3879 で非推奨だが到達可能な環境が残るため
-    /// 引き続き拒否する）・マルチキャスト（`ff00::/8`。#464。スコープ
+    /// リンクローカル・非推奨のサイトローカル（`fec0::/10`。
+    /// RFC 3879 で非推奨だが到達可能な環境が残るため
+    /// 引き続き拒否する）・マルチキャスト（`ff00::/8`。スコープ
     /// （link-local/site-local/global）によらず拒否する）、および
     /// v4-mapped アドレス（`::ffff:127.0.0.1`・`::ffff:224.0.0.1`）に
     /// 埋め込まれた IPv4 側の分類のいずれもすり抜けない。
@@ -1406,7 +1334,7 @@ mod tests {
         }
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `is_disallowed_address` は
+    /// CORE-1: `is_disallowed_address` は
     /// グローバルに到達可能な IPv6 アドレスを内部アドレスとして誤判定しない。
     #[test]
     fn core_1_is_disallowed_address_allows_global_ipv6() {
@@ -1414,7 +1342,7 @@ mod tests {
         assert!(!is_disallowed_address(ip), "global IPv6 should be allowed");
     }
 
-    /// CORE-1・RENDER-3・SEC-4（#1449）: IPv4-translated の内部 IPv4 を拒否する。
+    /// CORE-1・RENDER-3・SEC-4: IPv4-translated の内部 IPv4 を拒否する。
     #[test]
     fn core_1_is_disallowed_address_rejects_ipv4_translated_internal() {
         for s in [
@@ -1432,7 +1360,7 @@ mod tests {
         }
     }
 
-    /// CORE-1（#1449）: IPv4-translated の公開 IPv4 は許可する。
+    /// CORE-1: IPv4-translated の公開 IPv4 は許可する。
     #[test]
     fn core_1_is_disallowed_address_allows_ipv4_translated_global() {
         for s in ["::ffff:0:808:808", "::ffff:0:101:101"] {
@@ -1469,7 +1397,7 @@ mod tests {
         }
     }
 
-    /// CORE-1・RENDER-3（#1449）: v4-mapped の内部 IPv4 と、Teredo のサーバー / クライアント
+    /// CORE-1・RENDER-3: v4-mapped の内部 IPv4 と、Teredo のサーバー / クライアント
     /// 片方だけが内部のアドレスを拒否する。Teredo のクライアントは IPv4 のビット反転
     /// （127.0.0.1 = 7f00:0001 -> 80ff:fffe、10.0.0.1 = 0a00:0001 -> f5ff:fffe）。
     #[test]
@@ -1568,7 +1496,7 @@ mod tests {
         }
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `SafeResolver::resolve` は
+    /// CORE-1: `SafeResolver::resolve` は
     /// `allow_private_network_access == false`（既定）のとき、host が
     /// ループバックの IP リテラルであれば
     /// `DisallowedAddressMarker`（`downcast_ref` で判別できるマーカー）を
@@ -1600,7 +1528,7 @@ mod tests {
         }
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘）: `SafeResolver::resolve` は
+    /// CORE-1: `SafeResolver::resolve` は
     /// `allow_private_network_access == true` のとき、同じループバックの
     /// host を許可する（opt-in の単体確認）。
     #[tokio::test]
@@ -1626,7 +1554,7 @@ mod tests {
         );
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘 P1）: `resolve_blocking` は
+    /// CORE-1: `resolve_blocking` は
     /// `std::net::ToSocketAddrs` による同期 DNS 解決を非同期に完了させ、
     /// 成功時は解決結果（`SocketAddr` の一覧）を返す（[`SafeResolver`] の
     /// ドキュメント「解決専用の OS スレッドへオフロードする」の機能確認）。
@@ -1650,7 +1578,7 @@ mod tests {
         );
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘 P1・Windows CI 失敗の修正）:
+    /// CORE-1:
     /// `resolve_blocking` は空文字列 host を明示的に拒否し `Err` を返す
     /// （`panic` しない。[`SafeResolver::resolve`] が `?` でそのまま伝播する
     /// 経路の確認）。Unix/macOS の `getaddrinfo` は空文字列 host に対して
@@ -1674,7 +1602,7 @@ mod tests {
         );
     }
 
-    /// CORE-1（#36。PR #430 コードレビュー指摘 P0）: 同時実行の DNS 解決数が
+    /// CORE-1: 同時実行の DNS 解決数が
     /// 上限（[`MAX_CONCURRENT_DNS_RESOLUTIONS`]）に達している間、
     /// `resolve_blocking` は新規スレッドを生成せず、
     /// `TooManyDnsResolutionsMarker`（`downcast_ref` で判別できるマーカー）

@@ -165,30 +165,15 @@ fn repair_5_off_by_one_max_input_bytes_boundary_bytes() {
 
 // ---- TASK-6.2: checkbox 判定反転（REPAIR-5） ----
 //
-// 対象は「checkbox が checked かどうか」を実際に決めている本番コードの
-// 真偽判定 3 箇所（`query` モジュール・`dom` モジュール。ビヘイビア
-// `CORE-1`）。PoC-10（`docs/spec/03-poc/ai-self-repair/`）の 2 番目の注入は
-// 「フォーム値を組み立てる処理で checkbox の checked 判定を `!` で反転
-// させる」ものだったが、本リポの core にはまだ PoC の
-// `build_form_values` 相当（フォーム値の組み立て）は実装されていない
-// （フォーム機能の新設は本テスト Issue のスコープ外）。そのため
-// 「query API による checked 判定」に置き換えて検証する
-// （REPAIR-3: 実装済みを装わない）。
+// 対象は「checkbox が checked かどうか」を決めている本番コードの真偽判定 3 箇所（`query`・`dom` モジュール。ビヘイビア `CORE-1`）。PoC-10（`docs/spec/03-poc/ai-self-repair/`）の
+// 2 番目の注入は「フォーム値の組み立てで checkbox の checked 判定を `!` で反転させる」ものだったが、core にはフォーム値の組み立て（PoC の `build_form_values` 相当）が無い
+// （フォーム機能の新設は本テストのスコープ外）ため、「query API による checked 判定」に置き換えて検証する（REPAIR-3: 実装済みを装わない）。
 //
-// - `query::match_attribute` の `AttributeMatcher::Exists` 腕
-//   （`document.attribute(..).is_some()`）: `input[checked]` のように
-//   「checked 属性があるか」を決める。
-// - 同関数の `AttributeMatcher::Equals` 腕
-//   （`document.attribute(..) == Some(expected)`）: `[type=checkbox]` で
-//   checkbox だけを選ぶ判定。
-// - `dom::Document::attribute` の `find` クロージャ
-//   （HTML 要素での `eq_ignore_ascii_case` による属性名の大文字小文字
-//   無視一致）: `CHECKED` のような表記揺れも同じ属性として扱うかどうかを
-//   決める。
+// - `query::match_attribute` の `AttributeMatcher::Exists` 腕（`document.attribute(..).is_some()`）: `input[checked]` のように「checked 属性があるか」を決める。
+// - 同関数の `AttributeMatcher::Equals` 腕（`document.attribute(..) == Some(expected)`）: `[type=checkbox]` で checkbox だけを選ぶ判定。
+// - `dom::Document::attribute` の `find` クロージャ（HTML 要素での `eq_ignore_ascii_case` による属性名の大文字小文字無視一致）: `CHECKED` のような表記揺れも同じ属性として扱うかを決める。
 //
-// 本セクションのテストは、上記 3 箇所のいずれかを反転すると red になる
-// よう、各テストの期待値を具体値（true/false・属性値・文書順の列）で
-// 固定している。
+// 本セクションのテストは、上記 3 箇所のいずれかを反転すると red になるよう、各テストの期待値を具体値（true/false・属性値・文書順の列）で固定している。
 
 /// TASK-6.2 検証用の固定ダミー HTML。checked・未チェック・値ありの
 /// checked・属性名の大文字表記に加え、type が checkbox でない紛らわしい

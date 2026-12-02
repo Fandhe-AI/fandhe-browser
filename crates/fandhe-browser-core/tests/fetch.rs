@@ -1,39 +1,20 @@
-//! `fandhe_browser_core::fetch`（TASK-24.2・#36・ビヘイビア `CORE-1`）の
-//! 受け入れ基準を検証する結合テスト。
+//! `fandhe_browser_core::fetch`（TASK-24.2・ビヘイビア `CORE-1`）の受け入れ基準を検証する結合テスト。
 //!
-//! 外部ネットワークには依存せず、`127.0.0.1` のループバックへ最小の
-//! HTTP/1.1 応答を返すテストサーバーだけを使う（CI の決定性のため）。
-//! #36（TASK-24.2）で用意した最低限（タイムアウト・リダイレクト上限・
-//! 本文上限・scheme 拒否・内部アドレス拒否・正常系）に加え、本ファイルは
-//! #37（TASK-24.3・MS-1）でタイムアウト（本文受信中）・リダイレクト（相対
-//! `Location`・userinfo 除去・`Location` 欠如の 3xx）・異常系（応答なしの
-//! 接続断・不正な応答・truncated body・秘密情報除去）・本文上限の境界
-//! （ちょうど・+1・chunked）・送信前拒否（scheme・内部 IP リテラルの
-//! テーブル駆動）を拡充した（受け入れ条件「タイムアウト・リダイレクト
-//! 上限・異常系のテストが具体値で検証される」）。
+//! 外部ネットワークには依存せず、`127.0.0.1` のループバックへ最小の HTTP/1.1 応答を返すテストサーバーだけを使う（CI の決定性のため）。
+//! TASK-24.2 の最低限（タイムアウト・リダイレクト上限・本文上限・scheme 拒否・内部アドレス拒否・正常系）に加え、TASK-24.3・MS-1 でタイムアウト（本文受信中）・
+//! リダイレクト（相対 `Location`・userinfo 除去・`Location` 欠如の 3xx）・異常系（応答なしの接続断・不正な応答・truncated body・秘密情報除去）・本文上限の境界（ちょうど・+1・chunked）・
+//! 送信前拒否（scheme・内部 IP リテラルのテーブル駆動）を具体値で検証する。
 //!
-//! ループバック（`127.0.0.1`）はそれ自体が内部アドレスであるため、既定
-//! （`FetchOptions::allow_private_network_access == false`）ではテスト
-//! サーバーへの接続自体が拒否されてしまう。ループバック接続の正常系を
-//! 検証するテストはすべて [`loopback_allowed_options`] で明示的に
-//! opt-in する（内部アドレス拒否そのものを検証するテストは opt-in せず、
-//! 既定値のまま `Error::DisallowedAddress` を確認する）。
+//! ループバック（`127.0.0.1`）はそれ自体が内部アドレスのため、既定（`FetchOptions::allow_private_network_access == false`）ではテストサーバーへの接続自体が拒否される。
+//! ループバック接続の正常系を検証するテストはすべて [`loopback_allowed_options`] で明示的に opt-in する（内部アドレス拒否そのものを検証するテストは opt-in せず既定値のまま `Error::DisallowedAddress` を確認する）。
 //!
-//! ## 既知の未検証経路（#37 の範囲外。将来仕様）
+//! ## 既知の未検証経路（TASK-24.3 の範囲外。将来仕様）
 //!
-//! - `Policy::custom` の `RedirectMarker::DisallowedAddress` 分岐:
-//!   ループバックサーバーは既定（`allow_private_network_access == false`）
-//!   では初回接続の時点で拒否され、`true` にするとリダイレクト先も
-//!   一律に許可されるため、「初回は許可・リダイレクト先だけ内部アドレス」
-//!   という組み合わせをループバックサーバーだけでは再現できない
-//! - `connect_timeout` 単体の検証: 到達不能な非ルーティングアドレスへの
-//!   接続は内部アドレス扱いで送信前に拒否され、`allow_private_network_access`
-//!   を opt-in しても実際の到達性は環境（CI ランナーのネットワーク構成）に
-//!   依存しフレーキーになるため見送る
-//! - 実 TLS ハンドシェイクの結合テスト: 証明書生成の dev 依存が必要
-//!   （dependency-policy.md によりユーザー承認なしに追加できない）
-//! - `map_reqwest_error` の `TooManyConcurrentDnsResolutions` 経由の結合
-//!   経路: 単体テスト（`fetch.rs` の `mod tests`）で確認済み
+//! - `Policy::custom` の `RedirectMarker::DisallowedAddress` 分岐: 既定ではループバックサーバーへの初回接続の時点で拒否され、`true` にするとリダイレクト先も一律に許可されるため、
+//!   「初回は許可・リダイレクト先だけ内部アドレス」の組み合わせをループバックサーバーだけでは再現できない
+//! - `connect_timeout` 単体: 到達不能な非ルーティングアドレスは内部アドレス扱いで送信前に拒否され、opt-in しても実際の到達性は環境（CI ランナーのネットワーク構成）に依存してフレーキーになるため見送る
+//! - 実 TLS ハンドシェイクの結合テスト: 証明書生成の dev 依存が必要（dependency-policy.md によりユーザー承認なしに追加できない）
+//! - `map_reqwest_error` の `TooManyConcurrentDnsResolutions` 経由の結合経路: 単体テスト（`fetch.rs` の `mod tests`）で確認済み
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -96,7 +77,7 @@ where
 /// 接続そのものは受け付けるが、応答を一切書かずに接続を閉じる（FIN）
 /// ループバックサーバーを起動する。
 ///
-/// PR #434 コードレビュー指摘（codex、P2）: `TcpListener::bind` 直後に
+/// `TcpListener::bind` 直後に
 /// `drop` して空きポート番号だけを再利用する方式は、`drop` から
 /// `Fetcher::get` の接続までの間に他プロセス・他テストが同じポートを
 /// 確保すると「接続拒否」という前提が崩れる（テストが制御できない
@@ -512,7 +493,7 @@ async fn core_1_fetch_ok_returns_status_and_body() {
     assert_eq!(not_found.body(), b"");
 }
 
-/// CORE-1（#36。PR #430 コードレビュー指摘）: `allow_private_network_access`
+/// CORE-1: `allow_private_network_access`
 /// が既定（`false`）のとき、取得先がループバック（`127.0.0.1`）へ解決される
 /// 場合は接続前に `Error::DisallowedAddress` を返す（security.md「SSRF」）。
 #[tokio::test]
@@ -535,7 +516,7 @@ async fn core_1_fetch_rejects_loopback_address_by_default() {
     );
 }
 
-/// CORE-1（#36。PR #430 コードレビュー指摘）: `allow_private_network_access`
+/// CORE-1: `allow_private_network_access`
 /// を `true` にすると、ループバックへの接続が既定の拒否を回避して成功する
 /// （opt-in の動作確認）。
 #[tokio::test]
@@ -557,7 +538,7 @@ async fn core_1_fetch_allows_loopback_when_opted_in() {
     assert_eq!(ok.body(), b"ok");
 }
 
-/// CORE-1（#36。PR #430 コードレビュー指摘）: IP リテラル host（DNS を
+/// CORE-1: IP リテラル host（DNS を
 /// 介さない）でも `SafeResolver` が同じ拒否を適用する（`Url::parse` を通した
 /// IPv4 リテラルが `ToSocketAddrs` でそのまま解決される経路の確認）。
 #[tokio::test]
@@ -854,7 +835,7 @@ async fn core_1_fetch_network_error_on_truncated_body() {
 /// CORE-1（#37。TASK-24.3・MS-1）: 接続はできても応答を得られない相手への
 /// 取得は `Error::Network`（接続断）になる。[`spawn_close_without_response_server`]
 /// が本プロセス内でポートを保持し続けるため、空きポートを bind して即座に
-/// 手放す方式（PR #434 コードレビュー指摘）と異なりポート再利用の競合が
+/// 手放す方式と異なりポート再利用の競合が
 /// 起きない。
 #[tokio::test]
 async fn core_1_fetch_network_error_on_no_response_before_close() {
@@ -877,7 +858,7 @@ async fn core_1_fetch_network_error_on_no_response_before_close() {
 /// クエリパラメータの秘密情報を含まない（`reqwest::Error::without_url()`
 /// の契約確認）。メッセージ全文の一致は reqwest 更新で壊れやすいため
 /// assert しない。[`spawn_close_without_response_server`] を使い、ポート再利用の
-/// 競合（PR #434 コードレビュー指摘）を避けて接続断を確定的に起こす。
+/// 競合を避けて接続断を確定的に起こす。
 #[tokio::test]
 async fn core_1_fetch_network_error_does_not_leak_secrets_in_message() {
     let port = spawn_close_without_response_server();

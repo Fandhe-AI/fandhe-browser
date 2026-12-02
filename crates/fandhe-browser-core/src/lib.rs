@@ -1,100 +1,23 @@
 //! `fandhe-browser-core`: fandhe-browser のコア crate。
 //!
-//! fetch（ネットワーク取得）・HTML パース・DOM・query（DOM 探索）・CSSOM・
-//! config（設定）・可観測性（ログ・トレーシング）・描画機能への境界（[`render`]）を
-//! 担う crate。`fandhe-browser-profile`（`state` モジュールが `Profile` を保持する。
-//! TASK-41.1・#169。workspace 内 path 依存）と `fandhe-browser-js`（`js_stub` が
-//! 評価を委譲する。workspace 内 path 依存）に依存する（AGENTS.md「crate 間の許可依存」:
-//! js・profile）。`Cargo.toml` の `[dependencies]` には
-//! `html5ever = "=0.40.1"`（Issue #35 承認済み・TASK-24.4・#38）と reqwest・
-//! rustls（同じく Issue #35 承認済み・TASK-24.2・#36）を持つ。他の依存追加は
-//! 該当タスクで dependency-policy.md のユーザー承認制に従って行う。
-//! `fandhe-browser-ai`・`fandhe-browser-cdp` 等の
-//! 上位 crate からは一方向に依存される（AGENTS.md「crate 間の許可依存」・
-//! coding-rust.md「循環依存を作らない」）。
-//!
-//! REPAIR-1（TASK-1（旧サブ番号 1.2）・MS-1）: workspace 分割の一環として追加した
-//! 空 skeleton から出発している。REPAIR-1（TASK-24（24.1）・MS-1）: `fetch`/
-//! `parse`/`dom`/`query` の各モジュール構成と、それらが共通で使うエラー型
-//! （[`error::Error`] / [`error::Result`]）を追加した。`fetch`（TASK-24.2・#36）は
-//! reqwest・rustls を使う本実装を持つ。`parse`（TASK-24.4・#38）は html5ever の
-//! `TreeSink` を自作実装し、HTML 文字列・バイト列から `dom::Document`（arena）を
-//! 構築する本実装を持つ。`dom`（TASK-24.5・#39）は arena の型定義
-//! （[`dom::Document`]・[`dom::Node`] 等）に加え、走査 API（親子・兄弟・祖先・
-//! 子孫を辿るイテレータ）・要素/属性アクセサ・`text_content` の本実装を持つ
-//! （セレクタ照合はスコープ外。REPAIR-3: 実装済みを装わない）。
-//! `selector`（TASK-24.7・#41）は CSS セレクタの
-//! サブセットをパースする本実装を持つ。`query`（TASK-24.10・#418）は
-//! `selector` の AST を `dom::Document` に照合し、`querySelector`/
-//! `querySelectorAll`/`Element.matches()` 相当の API を提供する本実装を持つ。
-//! JS 実行の境界は TASK-24（24.9・Issue #43）で `js_stub` モジュールとして追加し、
-//! TASK-30（30.3・Issue #161・ビヘイビア `JS-2`）で設定が選んだ `fandhe-browser-js` の
-//! エンジン（[`js_stub::JsRuntime`]）への評価委譲へ置換した（boa は TASK-32 まで未実装）。
-//! 子プロセス版 JS エンジンのワーカー入口 `run_js_worker_if_requested` は、cli が js へ
-//! 直接依存せずに呼べるよう crate ルートから再エクスポートしている（TASK-30・`JS-2`・
-//! #513）。cli の `main` 先頭で `fandhe_browser_core::run_js_worker_if_requested()` として
-//! 呼ぶ（呼び出しの配線は TASK-41・#514）。
-//! [`render`] モジュールは TASK-33（サブタスク 33.2・ビヘイビア `RENDER-1`）で追加した
-//! 描画トレイトの定義に加え、feature `rendering` 無効時に用いる既定実装
-//! `DisabledRenderer`（TASK-33（33.3）・issue #47）を含む。`fandhe-browser-render`
-//! （Servo）側の本実装・cli による具象実装の注入は含まない（別 issue の担当。render
-//! モジュールの doc コメントを参照）。
-//! [`state`] モジュール（TASK-41.1・#169・`CDP-1`・`AISNAP-6`）は cdp と ai が共有する
-//! 共通状態 [`state::AppState`]（`Profile`・描画ハンドル・ナビゲート状態）を定義する。
-//! [`observability`] モジュールは TASK-10（10.1・Issue #219・ビヘイビア
-//! `REPAIR-9`）で、`fetch`/`parse`/`dom`/`query`/`js_stub` 各モジュールの
-//! 操作計測が共通で使うレコード型（[`observability::OperationRecord`] 等）を
-//! 追加した。`fetch`・`parse`・`dom` へは TASK-10.2.1（#549）、`query`・`js_stub` へは
-//! TASK-10.2.2（#550）で recorder（[`observability::OperationRecorder`]）経由の計装を
-//! 組み込み済み。本番の出力先は TASK-10.3（#221）の [`observability::StderrRecorder`]
-//! （JSON Lines・stderr。config・CLI・ファイル出力は未配線）。
-//! [`observability::InMemoryRecorder`] はテスト・簡易集計用で本番の出力先ではない。
-//! [`config`] モジュールは TASK-91（91.1・Issue #214・対象ビヘイビアなし・
-//! 基盤タスク）で、`fandhe-browser.toml` の `[profile]` セクション
-//! （保存先・分離強度）を読み込む本実装を追加した（`toml`・`serde` は
-//! Issue #213 で承認済み）。`[js] engine`（TASK-91（91.2）・Issue #215）も
-//! 読める。`[rendering] enabled`（TASK-91（91.3）・Issue #216）も読める
-//! （未同梱ビルドでの有効化は暫定でエラー。`config` モジュール doc コメント参照）。
-//! [`cssom`] モジュールは TASK-105（`CORE-5`）で公開型（105.1・#255）と
-//! 宣言パーサー（105.2・#256）・詳細度計算（105.3・#257）・ルールブロック分割
-//! （105.4.1・#551）・スタイル源収集と Stylesheet 構築（105.4.2・#552）・セレクタマッチング（105.5・#259）・カスケード解決と computed style API（105.6・#260）を追加した。
-//! 外部入力の上限検証（105.7・#261）も含む。結合テスト（105.8・#262・`tests/cssom.rs`）も含む
-//! （`!important` 未反映等は [`cssom`] の doc を参照）。
-//! [`cssom_profile`] モジュール（TASK-100.2・#266・`PLUG-8`・MS-8）は `profiles/*.json`（core crate 配下）を
-//! 埋め込み、CSS プロパティ単位の対応可否を照会する。TASK-100.3（#267）で公開入口
-//! [`profile_gate`] を、TASK-100.4（#268）で gating 本体（宣言の除去）を追加した。
-//! [`page_script`] モジュール（TASK-109・#774・`JS-4`・`JS-6`）は、パース済み DOM から
-//! 実行対象の `<script>` を文書順に収集する（評価・`src` 取得は #780・#781 の担当）。
-//! [`dom_bridge`] モジュール（TASK-108・#777・`JS-5`・`JS-6`）は、ページ内 JS の
-//! `__dom.op` を core の `Document` へ転送するブリッジ（操作名ディスパッチ・ID 検証・上限）を持つ。
-//! [`js_shim`] モジュール（TASK-108・#778・`JS-5`）は、そのブリッジを呼ぶ JS shim
-//! （`document` / Node 系）を埋め込み、`JsRuntime::install_dom_shim` で注入する。
-//! [`page_runner`] モジュール（TASK-109・#780・`JS-4`・`JS-6`）は、上記を組み合わせて
-//! inline `<script>` を文書順に実行し、例外を集約しつつ実時間上限で打ち切って、変更後の
-//! HTML を返す（`src` の取得・DOMContentLoaded / load は #781）。
-//! [`event_loop`] モジュール（TASK-110・#782・`JS-7`・`JS-6`）は、`setTimeout` / `setInterval` を
-//! 実時間を待たずに期限順で発火させる仮想時間のタイマーキューと上限を持つ。
-//!
-//! # スタブについて
-//!
-//! 未実装・簡易実装の詳細は各モジュールの `//!` を参照（`REPAIR-3`: 実装済みを
-//! 装わない）。crate 直下では対象モジュールの名前のみを挙げる。
-//!
-//! - [`cssom`]（`CORE-5`・`TASK-105`・`MS-8`。型定義・宣言パーサー・詳細度計算・ルール分割・スタイル源収集・セレクタマッチング・カスケード解決のみ。`!important`・継承等は未実装）
-//! - [`page_script`]（`JS-4`・`JS-6`・`TASK-109`・`MS-6`。収集のみ。SVG の script・`language`・module 実行等は未実装）
-//! - [`page_runner`]（`JS-4`・`JS-6`・`TASK-109`・`MS-6`。`src` 取得・総バイト上限・DOMContentLoaded / load 発火・仮想時間のタイマーループ（#782）まで実装済み。アクター化は `page_actor`＝#784 で実装済み）
-//! - [`dom_bridge`]（`JS-5`・`JS-6`・`TASK-108`・`MS-6`。`setInnerHTML` は `Document::set_inner_html` で置換する。DOM 操作以外の op は未実装）
-//! - [`script_context`]（`CDP-2`・`JS-1`・`JS-6`・`PERF-7`・TASK-44.5・MS-4・#1216。確定文書の上で `JsRuntime` + `DomBridge` を保持する評価コンテキスト。遅延起動・世代と上限。`AppState` が保持し、cdp の Runtime ドメイン〔#1217〜#1219〕が使う。cli の `commands::launch::start_server` で配線済み（#1220））
-//! - [`page_actor`]（`JS-4`・`JS-6`・`JS-1`・`TASK-112`・`MS-6`・#784。ページスクリプトを専用スレッドで実行するアクター。遅延起動・世代による打ち切り・待ち行列の上限。`AppState` が保持する。cdp の `navigate_gated` へ接続済み・#785）
-//! - [`page_net`]（`JS-8`・`JS-6`・`TASK-111`・`MS-6`・#783。ページ内 `fetch` / `XMLHttpRequest` の GET 最小版。取得は Fetcher 経由のみ。要求件数・累計バイトの上限。GET 以外・ヘッダ・CORS は未実装）
-//! - [`js_shim`]（`JS-5`・`TASK-108`・`MS-6`。window / location / navigator / console は #779）
-//! - [`js_stub`]（`JS-2`・`TASK-30`・`MS-3`）
-//! - [`render::DisabledRenderer`]（`RENDER-1`・`TASK-33`/`TASK-38`・`MS-1`/`MS-4`）
-//! - [`observability::OperationRecord::to_json_line`]（`REPAIR-9`・`TASK-10（10.1）`・
-//!   `MS-4`。JSON Lines の 1 行表現。形式は Issue #218 で決定済み）
-//! - [`observability::StderrRecorder`]（`REPAIR-9`・`TASK-10.3`・#221。stderr 向け JSON Lines 出力）
-//! - [`observability::InMemoryRecorder`]（`REPAIR-9`・`TASK-10.3`・#221。
-//!   テスト・簡易集計用で本番の出力先ではない）
+//! fetch・HTML パース・DOM・query・CSSOM・config・可観測性・描画機能への境界（[`render`]）を担う。`fandhe-browser-profile`（`state` が `Profile` を保持）・`fandhe-browser-js`（`js_stub` が評価を委譲）に依存し
+//! （AGENTS.md「crate 間の許可依存」: js・profile）、`fandhe-browser-ai`・`fandhe-browser-cdp` 等の上位 crate から一方向に依存される（coding-rust.md「循環依存を作らない」）。`html5ever = "=0.40.1"`・reqwest・rustls は承認済みで、
+//! 他の依存追加は該当タスクで dependency-policy.md のユーザー承認制に従う。対応タスクと実装状況（未実装・簡易実装の詳細は各モジュールの `//!`。`REPAIR-3`: 実装済みを装わない）:
+//! - 基盤: REPAIR-1（TASK-1・MS-1）の空 skeleton から出発し、TASK-24（24.1）で [`error::Error`] / [`error::Result`] と `fetch`・`parse`・`dom`・`query` の構成を追加した。
+//!   本実装は `fetch`（TASK-24.2。reqwest・rustls）・`parse`（TASK-24.4。html5ever の `TreeSink` 自作）・`dom`（TASK-24.5。arena・走査 API・`text_content`）・`selector`（TASK-24.7）・`query`（TASK-24.10）
+//! - [`js_stub`]（`JS-2`・TASK-24（24.9）→ TASK-30（30.3）・MS-3）: 設定が選んだ js エンジンへ評価を委譲する（boa は TASK-32 まで未実装）。`run_js_worker_if_requested` は cli が js へ直接依存せず呼べるよう再エクスポート（配線は TASK-41）
+//! - [`render`]・[`render::DisabledRenderer`]（`RENDER-1`・TASK-33（33.2・33.3）・TASK-38・MS-1・MS-4）: 描画トレイトと feature `rendering` 無効時の既定実装のみ。Servo 側の本実装・cli による具象実装の注入は含まない
+//! - [`state`]（TASK-41.1・`CDP-1`・`AISNAP-6`）は cdp と ai が共有する [`state::AppState`]（`Profile`・描画ハンドル・ナビゲート状態）。[`script_context`]（`CDP-2`・`JS-1`・`JS-6`・`PERF-7`・TASK-44.5・MS-4）は
+//!   確定文書の上で `JsRuntime` + `DomBridge` を保持する評価コンテキストで、`AppState` が保持し cdp の Runtime ドメインが使う
+//! - [`observability`]（`REPAIR-9`・TASK-10（10.1）・TASK-10.2.1・TASK-10.2.2・TASK-10.3・MS-4）: 操作計測のレコード型と recorder を `fetch`・`parse`・`dom`・`query`・`js_stub` に組み込み済み。本番の出力先は
+//!   [`observability::StderrRecorder`]（JSON Lines・stderr。config・CLI・ファイル出力は未配線）で、[`observability::InMemoryRecorder`] はテスト・簡易集計用
+//! - [`config`]（TASK-91（91.1・91.2・91.3）・基盤タスク）: `fandhe-browser.toml` の `[profile]`・`[js] engine`・`[rendering] enabled` を読む（未同梱ビルドでの有効化は暫定でエラー）
+//! - [`cssom`]（`CORE-5`・TASK-105（105.1〜105.8）・MS-8）: 型定義・宣言パーサー・詳細度計算・ルール分割・スタイル源収集・マッチング・カスケード・上限検証・結合テスト（`tests/cssom.rs`）。`!important` 未反映・継承等は未実装
+//! - [`cssom_profile`]（`PLUG-8`・TASK-100.2・TASK-100.3・TASK-100.4・MS-8）: `profiles/*.json` を埋め込み CSS プロパティの対応可否を照会する。公開入口 [`profile_gate`]・gating 本体（宣言の除去）
+//! - [`page_script`]・[`dom_bridge`]・[`js_shim`]（`JS-4`・`JS-5`・`JS-6`・TASK-109・TASK-108・MS-6）: 実行対象の `<script>` の収集（SVG の script・`language`・module 実行等は未実装）と、
+//!   ページ内 JS の `__dom.op` を `Document` へ転送するブリッジ（操作名ディスパッチ・ID 検証・上限）・`install_dom_shim` で注入する JS shim（DOM 操作以外の op は未実装）
+//! - [`page_runner`]・[`event_loop`]（`JS-4`・`JS-6`・`JS-7`・TASK-109・TASK-110・MS-6）: inline `<script>` を文書順に実行して変更後の HTML を返す。`src` 取得・DOMContentLoaded / load・仮想時間のタイマーキュー・実時間上限まで実装済み
+//! - [`page_actor`]（`JS-4`・`JS-6`・`JS-1`・TASK-112・MS-6）: ページスクリプトを専用スレッドで実行するアクター（`AppState` が保持し、cdp の `navigate_gated` へ接続済み）。[`page_net`]（`JS-8`・`JS-6`・TASK-111・MS-6）: ページ内 `fetch` / `XMLHttpRequest` の GET 最小版（GET 以外・ヘッダ・CORS は未実装）
 
 pub mod base64;
 pub mod blocking;

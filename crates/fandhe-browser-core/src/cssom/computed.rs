@@ -1,33 +1,23 @@
-//! カスケード解決と computed style API（TASK-105.6・#260・MS-8・ビヘイビア `CORE-5`。`PLUG-8` の前提条件）。
+//! カスケード解決と computed style API（TASK-105.6・MS-8・ビヘイビア `CORE-5`。`PLUG-8` の前提条件）。
 //!
-//! [`match_rules`]（セレクタマッチング。#259）の結果と要素の `style` 属性の宣言を入力に、
-//! プロパティごとに勝者の宣言を 1 つ決めて要素単位の「有効宣言一覧」を返す。
-//! 呼び出し元は TASK-100（CSSOM プロファイル feature gating。`PLUG-8`）と結合テスト（#262）を想定し、
-//! 呼び出し先は core 内の [`match_rules`] と [`parse_style_attribute`] のみ（新規依存なし）。
+//! [`match_rules`]（セレクタマッチング）の結果と要素の `style` 属性の宣言を入力に、プロパティごとに勝者の宣言を 1 つ決めて要素単位の「有効宣言一覧」を返す。
+//! 呼び出し元は TASK-100（CSSOM プロファイル feature gating。`PLUG-8`）と結合テストを想定し、呼び出し先は core 内の [`match_rules`] と [`parse_style_attribute`] のみ（新規依存なし）。
 //!
 //! # 優先順位
-//!
 //! 1. `!important` 宣言は通常宣言より常に優先する（inline の通常宣言にも勝つ）。
 //! 2. 同じ importance なら inline（`style` 属性）が詳細度に関係なく author ルールより優先する。
 //! 3. ルール同士は詳細度が高い方が勝つ。
 //! 4. 同順位ならソース順（シート順 → ルール順 → 宣言順）で後の方が勝つ。
 //!
-//! # PLUG-8 との関係
-//!
-//! TASK-100 は `--profile chrome|safari` 指定時に非対応 property の宣言を除去する。本 API は
-//! gating 用のフックを持たない。TASK-100 は (a) 呼び出し前に [`Stylesheet`] や inline 宣言を絞るか、
-//! (b) 戻り値の [`ComputedStyle::declarations`] を property 名で絞る。property 名は正規化済みで、
-//! 列挙順は決定的、各宣言には由来（[`DeclarationOrigin`]）が付く。
-//! UA 文字列・フィンガープリント等の識別面には関与しない（`SEC-1`・`SEC-2`）。
+//! PLUG-8 との関係: 本 API は gating 用のフックを持たない。TASK-100 は `--profile chrome|safari` 指定時に非対応 property の宣言を除去するが、
+//! (a) 呼び出し前に [`Stylesheet`] や inline 宣言を絞るか、(b) 戻り値の [`ComputedStyle::declarations`] を property 名で絞る。
+//! property 名は正規化済みで列挙順は決定的、各宣言には由来（[`DeclarationOrigin`]）が付く。UA 文字列・フィンガープリント等の識別面には関与しない（`SEC-1`・`SEC-2`）。
 //!
 //! # 未実装（REPAIR-3: 実装済みを装わない）
-//!
-//! 戻り値は厳密な CSS の "computed value" ではなく「カスケード後の有効宣言一覧」である。
-//!
-//! - 起源（UA / user / author）ごとの `!important` 逆転（author のみを扱う）
+//! 戻り値は厳密な CSS の "computed value" ではなく「カスケード後の有効宣言一覧」である。次は扱わない:
+//! - 起源（UA / user / author）ごとの `!important` 逆転（author のみを扱う）・`@layer`・`@media` 等の条件付きルール
 //! - 継承・初期値・shorthand 展開・値の型付き解釈・`var()` 解決・レイアウト依存値
-//! - 起源（UA / user / author）・`@layer`・`@media` 等の条件付きルール
-//! - 上限検証は確定済み（#261）。上限は上流（`parse_declarations`・`parse_stylesheet`・`match_rules`）で検証済み
+//! - 上限検証は上流（`parse_declarations`・`parse_stylesheet`・`match_rules`）で済み
 
 use std::collections::BTreeMap;
 

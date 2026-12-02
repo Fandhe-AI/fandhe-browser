@@ -714,7 +714,7 @@ mod identity {
 
 /// 再マッピングした基本プロパティ（`width`・`margin`・`overflow`・`gap` 等）が、Chrome / Safari の
 /// 両方で対応扱いとなり gating で除去されないことを具体値で固定する（`PLUG-8`・`MS-8`）。
-/// 以前は `anchor-positioning` 等のサブ機能 feature に誤割り当てされ Chrome で全ページから除去された。
+/// サブ機能 feature（`anchor-positioning` 等）へ誤割り当てすると Chrome で全ページから除去されるため。
 mod remap {
     use fandhe_browser_core::cssom::{collect_document_styles, computed_style_in_document};
     use fandhe_browser_core::cssom_profile::{PropertySupport, load_profile};

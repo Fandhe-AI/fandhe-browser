@@ -1,41 +1,19 @@
 //! dom: `parse` が構築した木構造の DOM 表現（arena 方式）を担うモジュール。
 //!
-//! `parse` モジュール（TASK-24.4・#38）が構築する arena の型定義に加え、
-//! 走査 API（親子・兄弟・祖先・子孫を辿るイテレータ）・要素/属性アクセサ・
-//! `text_content` を提供する（TASK-24.5・#39・ビヘイビア `CORE-1`）。
-//! `query` モジュール（TASK-24.10・#418）や上位 crate（`fandhe-browser-ai` の
-//! 簡約 DOM 生成・`fandhe-browser-cdp` 等）は本モジュールが公開する走査 API・
-//! アクセサ経由で arena を参照する想定で、html5ever を直接依存に持つ必要が
-//! ないよう [`QualName`] をここで再エクスポートする。
-//!
-//! セレクタ照合（`query_selector(_all)` 相当）は `query` モジュール
-//! （TASK-24.10・#418）が本モジュールの走査 API を使って実装する。PoC 由来の
-//! 高レベル helper（`get_text(selector)` 等）は本モジュール・`query` いずれの
-//! スコープにも含めない。
+//! `parse`（TASK-24.4）が構築する arena の型定義に加え、走査 API（親子・兄弟・祖先・子孫のイテレータ）・要素/属性アクセサ・`text_content` を提供する
+//! （TASK-24.5・ビヘイビア `CORE-1`）。`query`（TASK-24.10）や上位 crate（`fandhe-browser-ai` の簡約 DOM 生成・`fandhe-browser-cdp` 等）はこれらの API 経由で
+//! arena を参照し、html5ever を直接依存に持たなくてよいよう [`QualName`] を再エクスポートする。セレクタ照合は `query` が走査 API で実装する。
+//! PoC 由来の高レベル helper（`get_text(selector)` 等）は本モジュール・`query` いずれのスコープにも含めない。
 //!
 //! # 設計上の要点
 //!
-//! - ノードは `Vec<Node>`（arena）に平坦に格納し、親子関係は [`NodeId`]
-//!   （`Vec` へのインデックス）で表現する。参照カウント（`Rc`）や内部可変性
-//!   （`RefCell`）を持たないため [`Document`] は `Send + Sync` になり、
-//!   マルチスレッド環境（将来の並列スクレイピング）へ持ち出せる
-//!   （本モジュール本体の `const` 静的アサーションと
-//!   `core_1_dom_types_are_send_sync` テストでコンパイル時に検証する）。
-//! - `Vec` が平坦に確保されるため、`Drop` 時の解放は再帰しない
-//!   （数万段のネストでもスタックオーバーフローしない。security.md
-//!   「無制限リソース確保」対策の一部）。
-//! - 属性値・テキストは html5ever の `StrTendril`（`Send` でない）ではなく
-//!   `String` に変換して保持する（Issue #35 決定・PoC-5 で判明した
-//!   `scraper::Html` の `!Send` 問題の再発防止）。
-//! - 変更 API（`mutation` サブモジュール。TASK-107・Issue #772・`JS-5`/`JS-6`）は
-//!   検証してから変更する 2 フェーズで、`Err` 時は木を変更しない。arena は縮まない
-//!   ため、外したノードもノード数上限（[`DomLimits`]）に数える。
-//! - HTML シリアライズ（`serialize` サブモジュール。TASK-107・Issue #773・`JS-4`/`JS-6`）は
-//!   明示スタックの反復実装で再帰せず、出力は push 前に上限（[`DomLimits`]）を検証する。
-//! - 走査系のイテレータ（[`Ancestors`]・[`Descendants`]）は再帰せず明示スタック
-//!   ／歩数カウントで実装し、`parent`/`children` リンクが（万一）壊れていても
-//!   `node_count` を超えて走査を続けない（security.md「不安全な設計」対策。
-//!   壊れた arena を手組みして確認するユニットテストを本モジュールに置く）。
+//! - ノードは `Vec<Node>`（arena）に平坦に格納し、親子関係は [`NodeId`]（`Vec` へのインデックス）で表す。`Rc`・`RefCell` を持たないため [`Document`] は `Send + Sync`
+//!   （`const` 静的アサーションと `core_1_dom_types_are_send_sync` テストでコンパイル時に検証）。平坦な `Vec` なので `Drop` は再帰せず、数万段のネストでもスタックオーバーフローしない（security.md「無制限リソース確保」）。
+//! - 属性値・テキストは html5ever の `StrTendril`（`Send` でない）ではなく `String` に変換して保持する（PoC-5 で判明した `scraper::Html` の `!Send` 問題の再発防止）。
+//! - 変更 API（`mutation`。TASK-107・`JS-5`/`JS-6`）は検証してから変更する 2 フェーズで、`Err` 時は木を変更しない。arena は縮まないため、外したノードもノード数上限（[`DomLimits`]）に数える。
+//! - HTML シリアライズ（`serialize`。TASK-107・`JS-4`/`JS-6`）は明示スタックの反復実装で再帰せず、出力は push 前に上限（[`DomLimits`]）を検証する。
+//! - 走査イテレータ（[`Ancestors`]・[`Descendants`]）は再帰せず明示スタック／歩数カウントで実装し、`parent`/`children` リンクが（万一）壊れていても `node_count` を超えて走査を続けない
+//!   （security.md「不安全な設計」。壊れた arena を手組みして確認するユニットテストを本モジュールに置く）。
 
 /// arena（[`Document::nodes`]）内のノードを指すインデックス。
 ///
