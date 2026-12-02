@@ -16,7 +16,7 @@
 //! | `HOME`・`TMPDIR`・`XDG_*` を workdir 配下へ | Linux | 未確認（Servo ホストでの起動は未試験） |
 //! | `FONTCONFIG_FILE`・`FONTCONFIG_PATH` の引き継ぎ | Linux | 未確認 |
 //! | `HOME`・`TMPDIR` を workdir 配下へ | macOS | 未確認 |
-//! | `TMP`・`TEMP` を workdir 配下へ | Windows | 未確認 |
+//! | `TMP`・`TEMP` を workdir 配下へ | Windows | SYSTEM では効かない（`temp_dir()` が SystemTemp を返す。既知の制約。`workdir.rs` 参照・#1565） |
 //! | `SystemRoot` の引き継ぎ | Windows | js 子プロセスでは実績あり。Servo ホストでは未確認 |
 //!
 //! HOME を一時ディレクトリにした場合の fontconfig キャッシュ再生成コストも未確認。
