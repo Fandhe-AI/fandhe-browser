@@ -1,45 +1,19 @@
-//! パース済み DOM から実行対象の `<script>` を文書順に集めるモジュール
-//! （TASK-109・MS-6・Issue #774・ビヘイビア `JS-4`・`JS-6`）。
+//! パース済み DOM から実行対象の `<script>` を文書順に集めるモジュール（TASK-109・MS-6・ビヘイビア `JS-4`・`JS-6`）。呼び出し元はページスクリプトランナー（[`crate::page_runner`]）。
+//! **収集だけ**を担い、スクリプトの評価・ネットワークアクセスは一切行わない。
 //!
-//! 呼び出し元は、ページスクリプトランナー（[`crate::page_runner`]。#780・#781）。
-//! 本モジュールは **収集だけ** を担い、
-//! スクリプトの評価・ネットワークアクセスは一切行わない。
-//!
-//! # 収集規則
-//!
-//! - 対象は HTML 名前空間の `<script>`（前順 = 文書順）。`<template>` の template
-//!   contents は [`Document::descendants`] に含まれないため集まらない。HTML の
-//!   `<noscript>` 配下は、既定のパース設定（`scripting_enabled: false`）で要素として
-//!   組み立てられるため、祖先判定で明示的に除外する。ただし head 直下の `<noscript>` 内の
-//!   `<script>` は、パーサーが noscript を閉じて head の子にするため除外できない
-//!   （既知の制約。`scripting_enabled` を切り替えたパースは本タスクの範囲外）。
-//! - `type` は WHATWG の JavaScript MIME type essence 一覧（`text/javascript` 等）、
-//!   未指定、空のとき classic として収集する。`module` は、module 実行の gate
-//!   （[`ScriptCollectionOptions::execute_modules`]。既定 off）が無効なら収集せず
-//!   [`ScriptDiagnosticKind::SkippedModule`] を残し、有効なら [`ScriptKind::Module`] として
-//!   classic と同じ文書順に収集する（#1115・設計 `es-module-design.md` §8）。gate 有効時は
-//!   `nomodule` 付き classic を [`ScriptDiagnosticKind::SkippedNomodule`] で skip する
-//!   （`type=module nomodule` は仕様どおり module として収集する）。その他の型は
-//!   [`ScriptDiagnosticKind::SkippedUnsupportedType`] を診断に残す（`JS-4`。未知の型は
-//!   実行しない側に倒す）。
-//! - `src` は inline 本文より優先し、値は未検証の生の文字列として保持する。
-//! - 収集件数（既定 [`DEFAULT_MAX_PAGE_SCRIPTS`]）と inline 1 件のバイト数
-//!   （既定 [`DEFAULT_MAX_INLINE_SCRIPT_BYTES`]）に上限を設け、本文を確保する前に判定する
-//!   （`JS-6`）。診断の記録も [`MAX_SCRIPT_DIAGNOSTICS`] 件で頭打ちにする。
-//!
-//! # 責務外・未実装（実装済みを装わない。REPAIR-3）
-//!
-//! - スクリプトの評価、`src` の URL 検証・取得（`Fetcher` 経由のみ。`JS-8`）、総バイト上限、
-//!   DOMContentLoaded / load の発火（いずれも [`crate::page_runner`] の担当。#780・#781 で実装済み）。
-//! - `type=module` の評価（グラフの取得・compile・link・evaluate）は [`crate::page_runner`] の担当
-//!   （#1116 で実装済み。動的 `import()` の取得は #1117）。設定ファイル・
-//!   `Page.navigate` への gate の配線は #1118。module の実行順は初版では文書順のまま
-//!   （仕様は defer 相当。差分は REPAIR-3 として許容）。
-//! - SVG の `<script>`、`language` 属性、import map、
-//!   `crossorigin`・`integrity`・`referrerpolicy`、`charset`、`document.write` で
-//!   挿入されるスクリプト。
-//! - 設定ファイルからの上限値の読み込み（TASK-112）と、可観測性（`OperationRecorder`）
-//!   の計装（対応する `OperationKind` が無い）。
+//! - 対象は HTML 名前空間の `<script>`（前順 = 文書順）。`<template>` の template contents は [`Document::descendants`] に含まれず集まらない。
+//!   `<noscript>` 配下は既定のパース設定（`scripting_enabled: false`）で要素として組み立てられるため祖先判定で除外する（head 直下の `<noscript>` 内はパーサーが noscript
+//!   を閉じて head の子にするため除外できない既知の制約）。
+//! - `type` が JavaScript MIME type essence 一覧（`text/javascript` 等）・未指定・空なら classic。`module` は
+//!   gate（[`ScriptCollectionOptions::execute_modules`]。既定 off）が無効なら収集せず [`ScriptDiagnosticKind::SkippedModule`] を残し、有効なら
+//!   [`ScriptKind::Module`] として classic と同じ文書順に収集する（設計 `es-module-design.md` §8）。gate 有効時は `nomodule` 付き classic を
+//!   [`ScriptDiagnosticKind::SkippedNomodule`] で skip する（`type=module nomodule` は module として収集）。その他の型は
+//!   [`ScriptDiagnosticKind::SkippedUnsupportedType`] を残す（`JS-4`。未知の型は実行しない側に倒す）。
+//! - `src` は inline 本文より優先し、値は未検証の生の文字列として保持する。収集件数（既定 [`DEFAULT_MAX_PAGE_SCRIPTS`]）と inline 1 件のバイト数（既定
+//!   [`DEFAULT_MAX_INLINE_SCRIPT_BYTES`]）に上限を設け、本文を確保する前に判定する（`JS-6`）。診断の記録も [`MAX_SCRIPT_DIAGNOSTICS`] 件で頭打ちにする。
+//! - 責務外・未実装（REPAIR-3）: 評価・`src` の URL 検証と取得（`Fetcher` 経由のみ。`JS-8`）・総バイト上限・DOMContentLoaded / load の発火・module の評価は
+//!   [`crate::page_runner`] の担当で、module の実行順は文書順のまま（仕様は defer 相当）。SVG の `<script>`・`language` 属性・import map・`crossorigin`・
+//!   `integrity`・`referrerpolicy`・`charset`・`document.write` で挿入されるスクリプトは扱わない。上限値の設定ファイル読み込み（TASK-112）は未対応。
 
 use crate::dom::{Document, HTML_NAMESPACE_URI, NodeData, NodeId};
 use crate::selector::html_local_name_eq;

@@ -1,53 +1,22 @@
-//! ページスクリプト実行アクター: `Send + Sync` なハンドルへ要求を渡すと、専用スレッド上で
-//! [`crate::page_runner::run_page_scripts`] が走り、結果を async で受け取れる経路
-//! （TASK-112・MS-6・Issue #784・ビヘイビア `JS-4`・`JS-6`・`JS-1`・`PERF-7`）。
+//! ページスクリプト実行アクター: `Send + Sync` なハンドルへ要求を渡すと、専用スレッド上で [`crate::page_runner::run_page_scripts`] が走り、
+//! 結果を async で受け取れる経路（TASK-112・MS-6・ビヘイビア `JS-4`・`JS-6`・`JS-1`・`PERF-7`）。
 //!
-//! # 役割と呼び出し元
-//!
-//! ランナーが返す future は `Send` ではない（`JsRuntime`・`DomBridge` を保持したままネットワークを
-//! await するため。`page_runner` のモジュール doc）。cdp のハンドラ（`Send` な async）は直接
-//! 呼べないので、本モジュールが専用スレッドでランナーを駆動し、ハンドルの
-//! [`PageScriptHandle::run_page_scripts`] が結果を返す。`AppState::page_scripts()`
-//! （`CdpState::app_state()` 経由）で到達でき、cdp の `navigate_gated` が HTML 取得後・確定前に呼ぶ（TASK-112・#785）。
-//! cli が設定 `[js] execute_page_scripts` からハンドルを構築して `AppState` へ渡す。
-//!
-//! # tokio を持たない理由と実行器
-//!
-//! core は tokio を dev-dependency でしか持たない（`Fetcher` の契約。ユーザー承認なしに通常依存へ
-//! 昇格できない）。一方ランナーは `Fetcher::get` を await するため、tokio のリアクタが要る。
-//! そこで「呼び出したスレッド上で `!Send` な future を完了まで駆動する」処理をホストが
-//! [`PageScriptExecutor`] として注入する（cli は current_thread ランタイムで実装する）。
-//!
-//! # 契約
-//!
-//! - **遅延起動（`JS-1`・`PERF-7`）**: ハンドル生成時、設定無効時、`<script>` を含まないページでは
-//!   スレッドも JS 子プロセスも作らない（[`PageScriptOutcome::Skipped`]）。最初の実行要求で初めて
-//!   ワーカースレッドを起動する。ワーカーは待ち行列が空になった時点で自分で終了する
-//!   （JS を使わない間はスレッドが残らない。代償として、仕事の切れ目ごとに実行器と `Fetcher` の
-//!   接続プールを作り直す。ページごとの子プロセス起動に比べて小さい）。
-//! - **キャンセル（`JS-4`）**: 同じ [`NavigationScope`]（遷移系列）でより新しい世代の要求が来たら、
-//!   古い要求を打ち切り、古い側は [`PageScriptError::Cancelled`] を受け取る。scope が異なる要求は
-//!   互いに干渉しない（cdp はターゲットごとに別の `NavigationState` を持つ）。古い結果が状態を
-//!   上書きしないことの最終保証は従来どおり `NavigationState::commit_navigation` の
-//!   `Superseded` で、本モジュールの打ち切りは無駄な実行を止める層。呼び出し側の future を
-//!   drop した場合も、その要求を待ち行列から外し、実行中なら打ち切る。
-//! - **待ち行列の上限（`JS-6`）**: 既定 [`DEFAULT_PAGE_SCRIPT_QUEUE_CAPACITY`] 件（実行中の 1 件を
-//!   除く）。超過は待たせず [`PageScriptError::Busy`]。1 要求の時間はランナーの上限
-//!   （[`PageRunOptions`]）に従う。
-//! - **回復**: ワーカーの panic・実行器の失敗では、待っている呼び出し側は [`PageScriptError`] を
-//!   受け取り（panic しない）、次の要求でワーカーを再起動できる。
-//!
-//! # スタブ・簡易実装・既知の制限（REPAIR-3）
-//!
-//! - **同期区間の打ち切り遅延**: 打ち切りが効くのは await 点（`src` 取得・ページ内取得の待ち）と
-//!   要求の切れ目。評価中の JS は中断できず、同期区間はランナーのページ実時間上限で頭打ちになる。
-//!   古い要求の呼び出し側は即座に `Cancelled` を受け取るが、新しい要求の開始はその分待つ
-//!   （ランナーへの協調的な打ち切りは別 Issue 候補。`JS-6`）。
-//! - **release の panic**: `panic = "abort"` のためプロセスごと終了する。回復経路が働くのは
-//!   unwind するビルド（dev / test）と、panic 以外の失敗（実行器の失敗・スレッド生成失敗・
-//!   子プロセスの異常終了）。
-//! - アクターは 1 本で、複数ターゲットの実行は直列。待ちは非同期なので他の CDP 呼び出しは塞がない。
-//! - 上限値（待ち行列・実時間）の設定ファイルからの読み込みは未対応（定数とオプション型で持つ）。
+//! - 役割: ランナーの future は `Send` ではない（`JsRuntime`・`DomBridge` を保持したままネットワークを await する）ため、cdp の async ハンドラは
+//!   直接呼べない。本モジュールが専用スレッドで駆動し、[`PageScriptHandle::run_page_scripts`] が結果を返す。`AppState::page_scripts()` で到達でき、
+//!   cdp の `navigate_gated` が HTML 取得後・確定前に呼ぶ。cli が設定 `[js] execute_page_scripts` からハンドルを構築して渡す。
+//! - tokio を持たない理由: core は tokio を dev-dependency でしか持たない（`Fetcher` の契約。ユーザー承認なしに通常依存へ昇格できない）が、
+//!   ランナーは `Fetcher::get` を await するためリアクタが要る。そこで「呼んだスレッド上で `!Send` な future を完了まで駆動する」処理を
+//!   ホストが [`PageScriptExecutor`] として注入する（cli は current_thread ランタイムで実装する）。
+//! - 遅延起動（`JS-1`・`PERF-7`）: ハンドル生成時・設定無効時・`<script>` を含まないページではスレッドも JS 子プロセスも作らない
+//!   （[`PageScriptOutcome::Skipped`]）。最初の実行要求で起動し、待ち行列が空になれば自分で終了する（代償として実行器と `Fetcher` の接続プールを作り直す）。
+//! - キャンセル（`JS-4`）: 同じ [`NavigationScope`] でより新しい世代の要求が来たら古い要求を打ち切り、古い側は [`PageScriptError::Cancelled`] を受け取る
+//!   （scope が異なる要求は干渉しない）。古い結果が状態を上書きしないことの最終保証は `NavigationState::commit_navigation` の `Superseded` で、
+//!   本モジュールは無駄な実行を止める層。呼び出し側の future を drop した場合も待ち行列から外し、実行中なら打ち切る。
+//! - 待ち行列の上限（`JS-6`）: 既定 [`DEFAULT_PAGE_SCRIPT_QUEUE_CAPACITY`] 件（実行中を除く）。超過は待たせず [`PageScriptError::Busy`]。
+//!   1 要求の時間は [`PageRunOptions`] に従う。ワーカーの panic・実行器の失敗では待っている呼び出し側が [`PageScriptError`] を受け取り、次の要求で再起動できる。
+//! - 既知の制限（`REPAIR-3`）: 打ち切りが効くのは await 点と要求の切れ目で、評価中の JS は中断できず同期区間はページ実時間上限で頭打ちになる
+//!   （古い側は即 `Cancelled`、新しい要求の開始はその分待つ。`JS-6`）。release の panic は `panic = "abort"` でプロセスごと終了し、回復経路が働くのは
+//!   unwind するビルドと panic 以外の失敗のみ。アクターは 1 本で複数ターゲットは直列（待ちは非同期で他の CDP 呼び出しは塞がない）。上限値の設定ファイル読み込みは未対応。
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};

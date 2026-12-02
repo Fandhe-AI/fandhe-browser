@@ -1,25 +1,18 @@
-//! JS 例外の要約（分類名と不足識別子名）を、生メッセージを残さずに作る（`JS-5`・`REPAIR-4`・Issue #1133）。
+//! JS 例外の要約（分類名と不足識別子名）を、生メッセージを残さずに作る（`JS-5`・`REPAIR-4`）。
 //!
-//! 呼び出し元: [`crate::page_runner`] の module 評価失敗（静的 root・動的 `import()`）と、
-//! [`crate::dom_bridge`] のタイマー / microtask callback・ライフサイクルリスナー・fetch / XHR callback の例外
-//! （`error.name` を添えて要約する。Issue #1156・#1172）。
-//! 診断に出してよいのは固定語彙の enum と、文字種・段数・長さを検証した識別子だけで、
-//! メッセージ本文・URL・クエリ・specifier は残さない。V8（`Uncaught Kind: ...`）と
-//! boa（接頭辞なし）の両方の形式を受ける。classic スクリプト本体の例外は
-//! 現状対象外（`REPAIR-3`）。
+//! 呼び出し元: [`crate::page_runner`] の module 評価失敗（静的 root・動的 `import()`）と、[`crate::dom_bridge`] のタイマー / microtask
+//! callback・ライフサイクルリスナー・fetch / XHR callback の例外（`error.name` を添えて要約する）。診断に出してよいのは固定語彙の enum と、
+//! 文字種・段数・長さを検証した識別子だけで、メッセージ本文・URL・クエリ・specifier は残さない。V8（`Uncaught Kind: ...`）と
+//! boa（接頭辞なし）の両方の形式を受ける。classic スクリプト本体の例外は現状対象外（`REPAIR-3`）。
 //!
-//! `TypeError` の `other` を減らすため、`Cannot use 'in' operator ...`（V8）・
-//! `right-hand side of 'in' should be an object ...`（boa）と `Cannot set properties of ...`（V8）を
-//! 分類する（Issue #1140）。調べられた・設定されたキー名は [`ExceptionSummary::property`] に
-//! 検証済みの場合だけ入れる。boa には「set properties」に当たる文言が無く、`in` の
-//! キー名もメッセージに含まれないため、boa ではそれぞれ `other`／名前なしになる（`REPAIR-3`）。
-//! `Cannot convert undefined or null to object` は将来の分類候補で、現状は `other` のまま。
+//! `TypeError` の `other` を減らすため、`Cannot use 'in' operator ...`（V8）・`right-hand side of 'in' should be an object ...`（boa）と
+//! `Cannot set properties of ...`（V8）を分類する。調べられた・設定されたキー名は [`ExceptionSummary::property`] に検証済みの場合だけ入れる。
+//! boa には「set properties」に当たる文言が無く、`in` のキー名もメッセージに含まれないため、boa ではそれぞれ `other`／名前なしになる
+//! （`REPAIR-3`）。`Cannot convert undefined or null to object` は将来の分類候補で、現状は `other` のまま。
 //!
-//! React の本番ビルドが投げる `Minified React error #N; visit <URL> ...` は
-//! [`ExceptionMessageClass::MinifiedReactError`] に分類し、エラー番号 `N` だけを
-//! [`ExceptionSummary::code`] に検証済み（ASCII 数字 1〜6 桁）の場合に入れる。案内 URL・
-//! 引数は残さない（Issue #1145）。この定型は `Error` としてしか投げられないため、
-//! 種類の接頭辞が無い boa でも `Error` と推定する。番号が検証外でも分類は保つ（`REPAIR-3`）。
+//! React の本番ビルドが投げる `Minified React error #N; visit <URL> ...` は [`ExceptionMessageClass::MinifiedReactError`] に分類し、
+//! エラー番号 `N` だけを [`ExceptionSummary::code`] に検証済み（ASCII 数字 1〜6 桁）の場合に入れる。案内 URL・引数は残さない。
+//! この定型は `Error` としてしか投げられないため、種類の接頭辞が無い boa でも `Error` と推定する。番号が検証外でも分類は保つ（`REPAIR-3`）。
 
 /// エラー番号（`code`）の最大桁数。
 const MAX_ERROR_CODE_DIGITS: usize = 6;

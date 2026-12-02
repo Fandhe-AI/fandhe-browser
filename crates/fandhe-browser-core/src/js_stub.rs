@@ -1,57 +1,22 @@
-//! js_stub: JS 実行呼び出しの境界（PoC-2 `core-proto/src/js_stub.rs` 相当。
-//! TASK-24（24.9）・`CORE-1`・Issue #43 で導入し、TASK-30（30.3）・`JS-2`・
-//! Issue #161 で `fandhe-browser-js` のエンジン生成関数呼び出しへ置換した）。
-//!
-//! `dom`（TASK-24.5・#39）・`query`（TASK-24.7・#41）や、将来の `fandhe-browser-cdp`
-//! の `Runtime.evaluate` ハンドラなど、JS 実行が必要な箇所はこのモジュールの
-//! [`execute_js_stub`] を境界として呼び出す。`docs/spec/04-behavior/js-engine.md`
-//! の JS-2 は本関数名を名指ししているため、関数名・配置パスは変更しない。
-//!
-//! # 構成
-//!
-//! - [`JsRuntime`]: 設定（[`crate::config::JsConfig`]）が選んだ [`EngineKind`] を
-//!   `fandhe_browser_js::create_engine` へ渡して得た `Box<dyn JsEngine>` を保持する。
-//!   評価のたびに生成し直さない（子プロセス版 V8 は評価ごとに起動すると
-//!   コンテキストも失うため）。エンジンなしビルド（`JsConfig::engine() == None`）
-//!   では JS 無効として構築され、評価は必ずエラーになる（TASK-30（30.4）・
-//!   Issue #162。`tests/js_stub_no_engine.rs` が crate 外から検証する）。
+//! js_stub: JS 実行呼び出しの境界（TASK-24・TASK-30・`CORE-1`・`JS-2`）。`dom`（TASK-24.5）・`query`（TASK-24.7）や将来の cdp の
+//! `Runtime.evaluate` など JS 実行が必要な箇所は [`execute_js_stub`] を境界として呼ぶ。`docs/spec/04-behavior/js-engine.md` の `JS-2` が
+//! 本関数名を名指ししているため、関数名・配置パスは変更しない。
+//! - [`JsRuntime`]: 設定（[`crate::config::JsConfig`]）が選んだ [`EngineKind`] を `fandhe_browser_js::create_engine` へ渡して得た
+//!   `Box<dyn JsEngine>` を保持し、評価のたびに生成し直さない（子プロセス版 V8 は評価ごとに起動するとコンテキストも失うため）。
+//!   エンジンなしビルド（`JsConfig::engine() == None`）では JS 無効で構築され、評価は必ずエラーになる（TASK-30（30.4）。`tests/js_stub_no_engine.rs` が検証）。
 //! - [`execute_js_stub`]: [`JsRuntime`] へスクリプト評価を委譲する薄い境界。
-//!
-//! # 契約・注意
-//!
-//! - エンジンの選択はプロセス起動時に 1 回だけ（`js-engine.md` 決定 1）。
-//!   別エンジンへの黙示的なフォールバックはしない（fail-closed）。
-//! - [`JsRuntime`] は `!Send`（`JsEngine` が `Send` 境界を持たないため）。将来
-//!   `AppState`・cdp へ載せる際は専用スレッドで保持する必要がある。
-//! - 子プロセス版エンジンを使うホストバイナリは、`main` の先頭で
-//!   core の再エクスポート `fandhe_browser_core::run_js_worker_if_requested`
-//!   （実体は js crate の同名関数。#513）を呼ばなければならない。
-//! - `create_engine(V8)` は子プロセスを起動しない（最初の `evaluate_script` で
-//!   遅延起動。PERF-7・TASK-29.6）。その契約を守るため、本モジュールは自発的には
-//!   `inject_global_function`・`bind_dom_like_object` を呼ばない（呼ぶと
-//!   その時点でワーカーが起動する）。呼び出し元が
-//!   [`JsRuntime::inject_global_function`] を明示的に呼んだときだけ注入する
-//!   （`PLUG-10`・TASK-101.2.1・#553。WPT ランナーが結果受け取り用の関数を注入する）。
-//!   DOM shim も [`JsRuntime::install_dom_shim`] を呼んだときだけ bind・注入する。
-//!
-//! # DOM shim の注入（`JS-5`・TASK-108・Issue #778）
-//!
-//! [`JsRuntime::install_dom_shim`] が呼び出し元の明示指示でのみ `__dom`（DOM ブリッジ）を
-//! bind し、`js_shim` の JS ソースを評価する。ページごと・子プロセス再起動のたびに
-//! 呼び直す契約は同メソッドの doc を参照。
-//!
-//! # スタブ・簡易実装の残り（REPAIR-3）
-//!
-//! - `page_runner`（#780）がページごとに新しい [`JsRuntime`] を作って `install_dom_shim_with_options`
-//!   を呼び、エンジン再起動を検知したら打ち切る。専用スレッドのアクターは
-//!   [`crate::page_actor`]（TASK-112・#784）で実装済み。`Page.navigate` への配線は
-//!   cdp の `navigate_gated`（TASK-112・#785）で実装済み。
-//!
-//! # 可観測性（`REPAIR-9`・`TASK-10.2.2`・Issue #550）
-//!
-//! [`execute_js_stub_with_options`] に [`JsStubOptions::with_recorder`] で
-//! recorder を渡すと、呼び出し 1 回につき [`OperationKind::JsStub`] を 1 件記録する。
-//! 失敗時は [`crate::Error`] の種別のみを記録し、`script` の内容は含まれない。
+//! - エンジンの選択はプロセス起動時に 1 回だけ（`js-engine.md` 決定 1）。別エンジンへの黙示的なフォールバックはしない（fail-closed）。
+//! - [`JsRuntime`] は `!Send`（`JsEngine` が `Send` 境界を持たないため）。`AppState`・cdp へ載せる際は専用スレッドで保持する
+//!   （アクターは [`crate::page_actor`]・TASK-112、`Page.navigate` への配線は cdp の `navigate_gated`・TASK-112）。
+//! - 子プロセス版エンジンを使うホストバイナリは、`main` の先頭で core の再エクスポート `fandhe_browser_core::run_js_worker_if_requested` を呼ぶ。
+//! - `create_engine(V8)` は子プロセスを起動しない（最初の `evaluate_script` で遅延起動。PERF-7・TASK-29.6）。この契約を守るため本モジュールは
+//!   自発的には `inject_global_function`・`bind_dom_like_object` を呼ばず（呼ぶとワーカーが起動する）、呼び出し元が
+//!   [`JsRuntime::inject_global_function`] を呼んだときだけ注入する（`PLUG-10`・TASK-101.2.1）。
+//! - DOM shim（`JS-5`・TASK-108）: [`JsRuntime::install_dom_shim`] が呼ばれたときだけ `__dom` を bind し `js_shim` を評価する
+//!   （ページごと・子プロセス再起動のたびに呼び直す契約は同メソッドの doc）。`page_runner` はページごとに新しい [`JsRuntime`] を作り、
+//!   エンジン再起動を検知したら打ち切る（`REPAIR-3`）。
+//! - 可観測性（`REPAIR-9`・TASK-10.2.2）: [`execute_js_stub_with_options`] に [`JsStubOptions::with_recorder`] で recorder を渡すと
+//!   呼び出し 1 回につき [`OperationKind::JsStub`] を 1 件記録する（失敗時は [`crate::Error`] の種別のみで `script` の内容は含まない）。
 
 use std::sync::Arc;
 use std::time::Instant;

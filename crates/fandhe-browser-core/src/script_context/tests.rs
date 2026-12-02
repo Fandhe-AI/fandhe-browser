@@ -1047,7 +1047,7 @@ fn state_track_limit_incarnation_and_is_current() {
     assert!(st.is_current(key(scopes[0], g1), 1025));
 }
 
-/// `CDP-2`（codex P1-1）: 別々の `Clone` ハンドルから並行に begin / release を繰り返しても、
+/// `CDP-2`: 別々の `Clone` ハンドルから並行に begin / release を繰り返しても、
 /// 記録と追跡数が食い違わず、上限が正確に効く。
 #[test]
 fn cdp_2_concurrent_clone_handles_begin_release_leave_no_record() {
@@ -1103,7 +1103,7 @@ fn cdp_2_concurrent_clone_handles_begin_release_leave_no_record() {
     );
 }
 
-/// `CDP-2`・`JS-6`（codex P1-1）: 並行する begin / evaluate が新しい scope を登録しても、
+/// `CDP-2`・`JS-6`: 並行する begin / evaluate が新しい scope を登録しても、
 /// 追跡数は上限（1024）を超えず、受理数は空き枠と一致する。
 #[test]
 fn cdp_2_tracked_scope_limit_holds_under_concurrency() {
@@ -1177,7 +1177,7 @@ fn cdp_2_tracked_scope_limit_holds_under_concurrency() {
     assert_eq!(finish(running), Ok("unblocked".to_string()));
 }
 
-/// `CDP-2`（codex P1-2）: 評価の実行中に受理した begin は、ワーカーが panic しても失われず、
+/// `CDP-2`: 評価の実行中に受理した begin は、ワーカーが panic しても失われず、
 /// 古い世代の評価は受理の時点で `NotFound` のままになる。
 #[test]
 fn cdp_2_begin_during_running_eval_survives_worker_panic() {
@@ -1221,7 +1221,7 @@ fn cdp_2_begin_during_running_eval_survives_worker_panic() {
     assert_eq!(h.stats().worker_spawns(), 2);
 }
 
-/// `CDP-2`（codex P1-2）: 評価の実行中に受理した release も、ワーカーが panic しても失われない
+/// `CDP-2`: 評価の実行中に受理した release も、ワーカーが panic しても失われない
 /// （記録は無いまま。次の評価は新規作成になる）。
 #[test]
 fn cdp_2_release_during_running_eval_survives_worker_panic() {
@@ -1249,7 +1249,7 @@ fn cdp_2_release_during_running_eval_survives_worker_panic() {
     assert_eq!(h.stats().worker_spawns(), 2);
 }
 
-/// `CDP-2`（Bugbot High・R3-e）: 並行する呼び出しでも、スレッド内の送信順（begin が `Ok` で戻る →
+/// `CDP-2`: 並行する呼び出しでも、スレッド内の送信順（begin が `Ok` で戻る →
 /// 古い世代の評価）は必ず守られ、古い評価は常に `NotFound` になる。
 #[test]
 fn cdp_2_concurrent_begin_then_older_evaluate_is_always_not_found() {

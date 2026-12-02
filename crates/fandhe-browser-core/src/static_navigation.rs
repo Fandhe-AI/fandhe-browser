@@ -1,25 +1,21 @@
-//! 静的モードの読み込み（取得・ページ JS の処理・確定。TASK-42・TASK-112・`CDP-1`・`JS-4`・`JS-6`・#1630）。
+//! 静的モードの読み込み（取得・ページ JS の処理・確定。TASK-42・TASK-112・`CDP-1`・`JS-4`・`JS-6`）。
 //!
-//! 呼び出し元は cdp の `Page.navigate`（`navigate_gated`）と ai の `POST /ai/navigate` の静的モード（`AISNAP-16`・
-//! #1630）。結果の確定は [`NavigationState`] の世代で審判し、CDP の文言（`errorText`・`loaderId`）・HTTP の `code`
-//! への写しは呼び出し側が行う。本モジュールは非同期ランタイムに依存しない
+//! 呼び出し元は cdp の `Page.navigate`（`navigate_gated`）と ai の `POST /ai/navigate` の静的モード（`AISNAP-16`）。結果の確定は [`NavigationState`] の世代で審判し、
+//! CDP の文言（`errorText`・`loaderId`）・HTTP の `code` への写しは呼び出し側が行う。本モジュールは非同期ランタイムに依存しない
 //! （`await` するのは [`Fetcher::get`] とページスクリプト実行アクターだけ）。
 //!
-//! 順序の不変条件: 世代の払い出し（[`NavigationState::begin_navigation`]）と結果の確定
-//! （[`NavigationState::commit_navigation`]・[`NavigationState::clear_navigation`]）は [`CommitGate`] のロック内で
-//! 行い、操作モードのホストの停止はこれらが [`NavigationState`] の中で登録する（#1750）。本モジュールはその順序を
-//! 変えない。
+//! 順序の不変条件: 世代の払い出し（[`NavigationState::begin_navigation`]）と結果の確定（[`NavigationState::commit_navigation`]・
+//! [`NavigationState::clear_navigation`]）は [`CommitGate`] のロック内で行い、操作モードのホストの停止はこれらが [`NavigationState`] の中で登録する。
+//! 本モジュールはその順序を変えない。
 //!
 //! # スタブ・範囲外（`REPAIR-3`）
 //!
-//! - HTML は `FetchResponse::body_text_lossy`（UTF-8 lossy）で文字列化する簡易実装。文字コード判定は
-//!   `CORE-5`・TASK-25 で置き換える。
+//! HTML は `FetchResponse::body_text_lossy`（UTF-8 lossy）で文字列化する簡易実装。文字コード判定は `CORE-5`・TASK-25 で置き換える。
 //!
 //! # ページ JS 実行（TASK-112・`JS-4`・`JS-6`）
 //!
-//! `page_scripts` が有効なとき、HTML 取得後・確定前にページスクリプト実行アクターを呼び、実行後の HTML で確定する。
-//! アクターの待機中に `gate` のロックを保持しない。上限超過・失敗・`Busy`・`Cancelled` でも読み込み自体は成功とし、
-//! 実行前の HTML（打ち切り時はその時点の DOM）で確定する。
+//! `page_scripts` が有効なとき、HTML 取得後・確定前にページスクリプト実行アクターを呼び、実行後の HTML で確定する。アクターの待機中に `gate` のロックを保持しない。
+//! 上限超過・失敗・`Busy`・`Cancelled` でも読み込み自体は成功とし、実行前の HTML（打ち切り時はその時点の DOM）で確定する。
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;

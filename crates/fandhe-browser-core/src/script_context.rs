@@ -1,95 +1,23 @@
-//! 確定文書の上で保持する評価コンテキスト: `Send + Sync` なハンドルへ「キー + 確定済みの文書 +
-//! ソース」を渡すと、専用スレッドが保持する `JsRuntime` + `DomBridge` の上でソースを評価し、
-//! 結果文字列（JS 評価結果）を async で返す（TASK-44.5・MS-4・Issue #1216・ビヘイビア
-//! `CDP-2`・`JS-1`・`JS-6`・`PERF-7`・`REPAIR-3`）。
-//!
-//! # 役割と呼び出し元
-//!
-//! Playwright の utility world が成立せず `selector` 段階が `StageTimeout` になる問題（#1062）に
-//! 対し、cdp の `Runtime.evaluate` 等（#1217〜#1219）は「確定したページの DOM の上で JS を評価し
-//! 続けられる実体」を要する。依存方向（cdp → js を直接作らない）により、その実体を core に置く。
-//! `AppState::script_contexts()`（`CdpState::app_state()` 経由）で到達できる。`page_actor` は遷移中に
-//! `<script>` を 1 回実行して破棄する用途で、評価後もランタイムを保持できないため別アクターとした。
-//! cli が `[js] engine` から構築したハンドルを `AppState` へ渡す（配線は cli の
-//! `commands::launch::start_server`、#1220）。本モジュールだけでは既定の挙動は変わらない（`AppState` の既定は無効）。
-//!
-//! # 契約
-//!
-//! - **キー**: [`ScriptContextKey`] 1 つ = `JsRuntime` 1 つ + `DomBridge` 1 つ（V8 では子プロセス
-//!   1 つ）。`world` には cdp が払い出す contextId（`u64`）を渡す。world 名などの文字列は持ち込まない。
-//! - **HTML の受け取り方（Issue の API 案との差分）**: cdp はターゲットごとに別の `NavigationState`
-//!   を持ち、core 側からは辿れない。そのため [`ScriptContextHandle::evaluate`] は文書を
-//!   `Arc<NavigationResult>`（cdp が `NavigationState::latest()` から得る。HTML はコピーしない）で
-//!   受け取る。ワーカーはキーが未作成のときだけこれを使い、既存のキーでは無視する。
-//! - **遅延起動（`PERF-7`）**: ハンドルの生成・[`begin_generation`](ScriptContextHandle::begin_generation)・
-//!   [`release_scope`](ScriptContextHandle::release_scope) ではスレッドも子プロセスも作らない。
-//!   最初の `evaluate` で初めてワーカーを起動し、キーの初回評価でコンテキストを作る。ワーカーは
-//!   「待ち行列が空 かつ コンテキストが 0」になったら自分で終了する（`JsRuntime` は `!Send` のため
-//!   コンテキストが残る間はワーカーが生き続ける）。
-//! - **有効化**: `JsConfig::engine()` が `Some` で、構築時の `JsRuntime::from_config` が `Ok` のとき
-//!   だけ有効（`create_engine` は子プロセスを起動しない）。macOS の boa のように生成が失敗する構成は
-//!   無効（`is_enabled() == false`）になり、評価は [`ScriptContextError::Unavailable`]。
-//!   `[js] execute_page_scripts` はこのハンドルを左右しない。
-//! - **世代（`CDP-2`）**: scope ごとに「受け付けた中で最新の世代」と記録の incarnation（記録を作るたびに
-//!   振る番号）をハンドル内の 1 つのロックの中に持つ。記録は `begin_generation` / `release_scope` /
-//!   `evaluate` の受理の時点でそのロックの中で確定し、各メソッドが戻った時点で反映済みになる
-//!   （ワーカーのキューを経由しない。ワーカーは記録を読むだけで書かない）。
-//!   - `begin_generation(scope, g)` は最新を `g` に更新する。`evaluate` は受理時に `key.generation` が
-//!     最新より古ければ [`ScriptContextError::NotFound`]（初回 poll で Ready）、新しければ最新を更新する。
-//!   - 評価は 2 回照合する。受理時（上記）と実行直前で、実行直前は「記録が無い（release 済み）・
-//!     作り直されている（incarnation が違う）・最新がキーの世代より新しい」のどれかなら `NotFound`。
-//!   - **順序の契約**: 呼び出しはロックを取った順に線形化され、評価は実行時点の記録で判定する。
-//!     そのため受理済みでまだ走っていない評価も、あとから来た begin（より新しい世代）・release・
-//!     より新しい世代の evaluate によって `NotFound` になる（送った順の FIFO ではない）。実行中の
-//!     評価は打ち切らず結果を返し、そのあとでコンテキストを破棄する。
-//!   - コンテキストの破棄はワーカーのスレッドで行い、「記録と合わないもの」を次のループで破棄する。
-//!     begin / release はワーカーが居れば起こす（実行中の評価があればそれが終わったあと）。
-//!     [`ScriptContextHandle::stats`] の `live_contexts` は一時的に破棄前の数を含み得る。
-//!   - ワーカーが panic しても記録は失われない（失われるのは待ち行列と実行中の評価で、
-//!     `Terminated` になる）。
-//!   - 同じ世代で未作成のキーは上限内で新規作成する。`release_scope` は記録を消し、その scope の
-//!     コンテキストをすべて破棄させる。release 後に同じ scope へ評価を送らないのは呼び出し側の契約
-//!     （送られた場合は新しい記録の下で上限内に新規作成になる。`NavigationScope` はプロセス内で
-//!     一意なため実際に起きるのは契約違反だけ）。
-//!   - 世代の記録は `release_scope` でだけ消す（LRU・コンテキストの有無では消さない。消すと古い世代の
-//!     評価が通ってしまう）。記録を持つ scope 数は 1024 までで、上限に達した状態で新しい scope の
-//!     `begin_generation` / `evaluate` が来たら [`ScriptContextLimit::TrackedScopes`] で拒否する
-//!     （既知の scope は上限に関係なく受け付ける。release で空きができる）。判定と登録は同じロックの
-//!     中で行うため、並行しても上限を超えない。通知は待ち行列に積まないので通知の件数上限は無い。
-//! - **上限（`JS-6`）**: 生きているコンテキスト数は全体 [`DEFAULT_MAX_LIVE_SCRIPT_CONTEXTS`]・scope
-//!   あたり [`DEFAULT_MAX_SCRIPT_CONTEXTS_PER_SCOPE`]。待ち行列は [`DEFAULT_SCRIPT_CONTEXT_QUEUE_CAPACITY`]
-//!   件（評価のみ数える。実行中を除く）で、超過は待たせず `LimitExceeded`。ソースは
-//!   [`MAX_SCRIPT_CONTEXT_SOURCE_BYTES`]、結果は [`DEFAULT_MAX_SCRIPT_RESULT_BYTES`]、タイムアウトは既定
-//!   [`DEFAULT_SCRIPT_EVAL_TIMEOUT`]・最大 [`MAX_SCRIPT_EVAL_TIMEOUT`]。DOM 操作回数・ノード数は
-//!   [`DomBridgeLimits`] と `DomLimits` に従う。
-//! - **エンジンの再起動を隠さない**: 子プロセスの異常終了・親による kill（"context was discarded"
-//!   を含む `Timeout` / `ResourceLimitExceeded`）は [`ScriptContextError::EngineRestarted`] で返し、そのキーの
-//!   コンテキストを破棄する。同じキーの次の `evaluate` は新しいコンテキストを作る。cdp は受け取ったら
-//!   ヘルパー JS を注入し直す必要がある（#1218 への申し送り）。V8 の watchdog による単純な `Timeout`・
-//!   `ResourceLimit` ではコンテキストが残る。
-//!   "context was discarded" の文言照合は、js crate の `ensure_discarded_phrase`（Issue #527）が
-//!   「すべての破棄経路に付ける」ことを保証した事後条件に限って認める。一方、結果サイズ超過の
-//!   メッセージは各エンジンが個別に組み立てる文言で契約ではないため照合しない。エンジンへは天井
-//!   （3 MiB）を渡し、返った文字列を core がコンテキストの上限と比べる。
-//!
-//! # スタブ・簡易実装・既知の制限（REPAIR-3）
-//!
-//! - **書き戻さない**: コンテキスト内の DOM 変更は `NavigationResult` に書き戻さない（AI snapshot・
-//!   query・シリアライズは確定時の HTML のまま。変更後の DOM が見えるのは評価だけ）。
-//! - **イベントループを回さない**: shim の `fetch` / XHR は要求を積むだけで取得されず、`setTimeout` /
-//!   `setInterval` は発火しない。microtask checkpoint も自動では回さない（`awaitPromise` は cdp が
-//!   `__fandheRunMicrotasks()` を別の評価で呼ぶ想定。#1219）。
-//! - **ページの `<script>` は再実行しない**: 確定 HTML を再パースするだけで、ページ JS が作った
-//!   グローバルは存在しない。同じ文書でも world（キー）ごとに別の `Document` を持ち、互いの変更は見えない。
-//! - **DOM 操作回数の上限は生存期間あたり**: `DomBridgeLimits::max_ops_per_page` は `attach` 単位で
-//!   数えるため、コンテキストでは生存期間あたりの上限になり、超過後は同じコンテキストで拒否され続ける
-//!   （次の世代で新しいコンテキストになる）。shim の注入自体も操作を消費する。
-//! - **結果サイズの分類**: 既定（3 MiB = エンジンの天井）では core の検査は働かず、天井超過（3 MiB 超、
-//!   または V8・boa 共通の 1M UTF-16 単位超）は [`ScriptContextError::EvaluationFailed`] として返る。
-//! - 全ターゲットの評価は 1 本のスレッドで直列に処理する。待ちは非同期なので他の CDP 呼び出しは塞がない。
-//! - release ビルドの panic は `panic = "abort"` でプロセスごと終了する（回復経路が働くのは unwind する
-//!   ビルドと panic 以外の失敗）。
-//! - 上限値の設定ファイルからの読み込みは未対応（定数とオプション型で持つ。新しい設定キーは足さない）。
+//! 確定文書の上で保持する評価コンテキスト: `Send + Sync` なハンドルへ「キー + 確定済みの文書 + ソース」を渡すと、専用スレッドが保持する `JsRuntime` + `DomBridge` の上でソースを評価し、結果文字列を
+//! async で返す（TASK-44.5・MS-4・ビヘイビア `CDP-2`・`JS-1`・`JS-6`・`PERF-7`・`REPAIR-3`）。cdp の `Runtime.evaluate` 等が確定 DOM の上で JS
+//! を評価し続ける実体で、cdp → js を直接作らない依存方向のため core に置く。`AppState::script_contexts()` から到達し、cli が `[js] engine` から構築したハンドルを渡す（既定は無効）。
+//! - キー: [`ScriptContextKey`] 1 つ = `JsRuntime` 1 つ + `DomBridge` 1 つ（V8 では子プロセス 1 つ）。`world` には cdp が払い出す contextId（`u64`）
+//!   を渡す。文書は `Arc<NavigationResult>`（cdp が `NavigationState::latest()` から得る）で受け取り、キーが未作成のときだけ使う。
+//! - 遅延起動（`PERF-7`）: ハンドル生成・`begin_generation`・`release_scope` ではスレッドも子プロセスも作らない。最初の `evaluate` でワーカーを起動し、待ち行列が空かつコンテキスト 0
+//!   で自分で終了する。有効なのは `JsRuntime::from_config` が `Ok` のときだけ（失敗する構成は無効で、評価は [`ScriptContextError::Unavailable`]）。
+//! - 世代（`CDP-2`）: scope ごとの最新世代と記録の incarnation を、ハンドル内の 1 つのロックの中で `begin_generation` / `release_scope` / `evaluate`
+//!   の受理時に確定する（ワーカーは読むだけ）。`evaluate` は受理時と実行直前に照合し、記録が無い・作り直された・最新がキーの世代より新しいなら [`ScriptContextError::NotFound`]（後から来た
+//!   begin・release・新しい世代の evaluate でも `NotFound` になる。FIFO ではない）。実行中の評価は打ち切らず結果を返す。記録は `release_scope` でだけ消し（消すと古い世代の評価が通る）、
+//!   release 後に同じ scope へ評価を送らないのは呼び出し側の契約。記録を持つ scope は 1024 まで（超過は [`ScriptContextLimit::TrackedScopes`]）。
+//! - 上限（`JS-6`）: コンテキスト数は全体 [`DEFAULT_MAX_LIVE_SCRIPT_CONTEXTS`]・scope あたり [`DEFAULT_MAX_SCRIPT_CONTEXTS_PER_SCOPE`]、待ち行列は
+//!   [`DEFAULT_SCRIPT_CONTEXT_QUEUE_CAPACITY`] 件（評価のみ）で超過は待たせず `LimitExceeded`。ソースは [`MAX_SCRIPT_CONTEXT_SOURCE_BYTES`]、結果は
+//!   [`DEFAULT_MAX_SCRIPT_RESULT_BYTES`]、タイムアウトは既定 [`DEFAULT_SCRIPT_EVAL_TIMEOUT`]・最大 [`MAX_SCRIPT_EVAL_TIMEOUT`]。DOM 操作は
+//!   [`DomBridgeLimits`]。
+//! - エンジンの再起動は隠さない: 子プロセスの異常終了・親による kill（"context was discarded" を含む `Timeout` / `ResourceLimitExceeded`）は
+//!   [`ScriptContextError::EngineRestarted`] で返してそのキーのコンテキストを破棄する（cdp はヘルパー JS を注入し直す）。
+//! - 既知の制限（`REPAIR-3`）: DOM 変更は `NavigationResult` に書き戻さない。イベントループは回さず（`fetch` / XHR は積むだけ・タイマーは発火しない）、ページの `<script>`
+//!   は再実行しない。`max_ops_per_page` は生存期間あたりで超過後は拒否され続ける。評価は 1 本のスレッドで直列。release の panic は `panic = "abort"` で終了。
+//!   上限値の設定ファイル読み込みは未対応。
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

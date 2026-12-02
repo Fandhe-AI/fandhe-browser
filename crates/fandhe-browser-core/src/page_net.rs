@@ -1,17 +1,8 @@
-//! ページ内 `fetch` / `XMLHttpRequest` の要求キューと上限（TASK-111・MS-6・Issue #783・
-//! ビヘイビア `JS-8`・`JS-6`）。
-//!
-//! ページ JS の GET 取得を、JS エンジンの外（ネットワーク）へ直接出さず、「要求を受理して
-//! キューへ積む → ランナーが既存の [`crate::fetch::Fetcher`] だけで取得 → 結果を JS へ配送」
-//! という経路に限定するための状態と検証を持つ。HTTP クライアントは持たない（SSRF 対策の
-//! scheme・内部アドレス・リダイレクト検査は Fetcher に一元化。`SEC-2`）。
-//!
-//! 呼び出し元は次の 2 か所。
-//!
-//! - [`crate::dom_bridge::DomBridge`] の `netRequest` 等の op（shim `net.js` から呼ばれる。
-//!   URL・メソッド・本文有無はページ由来の untrusted 入力としてここで検証する）
-//! - [`crate::page_runner`] のイベントループ段（保留中の要求を 1 件ずつ取り出して
-//!   Fetcher で取得し、`__fandheNetDeliver(id)` で配送する）
+//! ページ内 `fetch` / `XMLHttpRequest` の要求キューと上限（TASK-111・MS-6・ビヘイビア `JS-8`・`JS-6`）。ページ JS の GET 取得を JS エンジンの外
+//! （ネットワーク）へ直接出さず、「要求を受理してキューへ積む → ランナーが既存の [`crate::fetch::Fetcher`] だけで取得 → 結果を JS へ配送」
+//! という経路に限定するための状態と検証を持つ。HTTP クライアントは持たない（SSRF 対策の scheme・内部アドレス・リダイレクト検査は Fetcher に一元化。`SEC-2`）。
+//! 呼び出し元は [`crate::dom_bridge::DomBridge`] の `netRequest` 等の op（URL・メソッド・本文有無はページ由来の untrusted 入力としてここで検証する）と、
+//! [`crate::page_runner`] のイベントループ段（保留中の要求を 1 件ずつ Fetcher で取得し、`__fandheNetDeliver(id)` で配送する）。
 //!
 //! # 上限（`JS-6`。超過は reject と診断で表す。ページは打ち切らない）
 //!
@@ -23,12 +14,10 @@
 //!
 //! # スタブ・簡易実装の残り（REPAIR-3）
 //!
-//! - GET 以外のメソッド・要求ボディ・同期 XHR は reject する（`UnsupportedMethod` 等）。
-//! - 別オリジンの要求・リダイレクト先は reject する（`CrossOrigin`。CORS 実装までの暫定。`SEC-2`）。
-//! - ヘッダ・Cookie・認証情報は送らない（Fetcher の既定のみ）。`fetch` の `init` の
-//!   `headers` / `credentials` 等は無視し、件数だけ診断に残す。
-//! - CORS 判定・Content-Type と charset の判定（`CORE-5` (7)）・ネットワーク待ちの独立した
-//!   時間予算は未実装。応答は仮想時間 0 の遅延で、同時刻のタイマーより先に配送する近似。
+//! - GET 以外のメソッド・要求ボディ・同期 XHR は reject する（`UnsupportedMethod` 等）。別オリジンの要求・リダイレクト先も reject する
+//!   （`CrossOrigin`。CORS 実装までの暫定。`SEC-2`）。
+//! - ヘッダ・Cookie・認証情報は送らない（Fetcher の既定のみ）。`fetch` の `init` の `headers` / `credentials` 等は無視し、件数だけ診断に残す。
+//! - CORS 判定・Content-Type と charset の判定（`CORE-5` (7)）・ネットワーク待ちの独立した時間予算は未実装。応答は仮想時間 0 の遅延で、同時刻のタイマーより先に配送する近似。
 
 use std::collections::VecDeque;
 

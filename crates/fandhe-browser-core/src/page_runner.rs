@@ -1,101 +1,23 @@
-//! ページスクリプトランナー: `<script>` の順次実行・`src` の取得・総量上限・
-//! DOMContentLoaded / load の発火・仮想時間のタイマーループ・ページ内 `fetch` / XHR の取得と失敗の集約
-//! （TASK-109・TASK-110・TASK-111・MS-6・Issue #780・#781・#782・#783・ビヘイビア `JS-4`・`JS-6`・`JS-7`・`JS-8`）。
+//! ページスクリプトランナー: HTML の `<script>` を文書順に実行し、変更後の HTML と診断を返す入口（TASK-109・TASK-110・TASK-111・MS-6・ビヘイビア
+//! `JS-4`・`JS-6`・`JS-7`・`JS-8`）。取得は [`crate::fetch::Fetcher`]、ページ内 `fetch` / XHR の要求キューは [`crate::page_net`]。
 //!
-//! 「HTML を受け取り、`<script>` を文書順に実行し、変更後の HTML と実行結果の診断を返す」
-//! 入口。部品は次のとおり組み合わせる。
-//!
-//! - [`crate::page_script::collect_page_scripts`]（#774）: 実行対象の収集
-//! - [`crate::fetch::Fetcher`]: `src` とページ内 `fetch` / XHR の取得（`JS-8`。別の HTTP クライアントは作らない）
-//! - [`crate::page_net`]（#783）: ページ内 `fetch` / XHR の要求キューと件数・累計バイトの上限
-//! - [`crate::dom_bridge::DomBridge`]（#777）と `JsRuntime::install_dom_shim_with_options`
-//!   （#778・#779・#781）: ページ内 JS から DOM を操作する経路とイベント shim
-//! - [`fandhe_browser_js::EvaluateOptions`]（#776）: スクリプトごとの実時間上限の強制
-//!
-//! 呼び出し元は、TASK-112（#784）の専用スレッド上のアクター（[`crate::page_actor`]。実装済み。
-//! `Page.navigate` への配線は #785 で実装済み）を想定する。
-//!
-//! # 処理の 4 段構成
-//!
-//! 1. **prepare（同期）**: パースと収集、base URL の検証。
-//! 2. **load（async）**: 文書順に `src` を [`Fetcher`] で取得しつつ、スクリプト総バイトを
-//!    評価する。この段の `.await` は [`JsRuntime`] / [`DomBridge`] の生成より前にある。
-//! 3. **execute（async）**: 取得済みのソースを文書順に実行し（`type=module` のエントリは
-//!    `module_graph` がここでグラフを Fetcher 経由で取得して compile・link・evaluate する。
-//!    Issue #1116）、打ち切られていなければ
-//!    DOMContentLoaded → load を発火する。各 `<script>` とライフサイクルイベントの後に
-//!    microtask checkpoint（`__fandheRunMicrotasks()`）を評価する。
-//! 4. **event loop（async。`JS-7`・`JS-8`）**: load の後に、保留中のネットワーク要求（ページ内
-//!    `fetch` / XHR）を 1 件ずつ Fetcher で取得して `__fandheNetDeliver(id)` で配送し、要求が無ければ
-//!    保留中のタイマーを仮想時間の期限順に `__fandheRunTimer(id)` で発火する（実時間は待たない）。
-//!    終了条件は「保留中の要求とタイマーが 0」。発火回数・仮想時間・保留中タイマー数の
-//!    上限を超えたら [`AbortKind`] で打ち切り、その時点の DOM を確定する。実時間の上限
-//!    （スクリプト単位・ページ全体）はタイマーの評価にも課す。
-//!
-//! # 契約
-//!
-//! - ページごとに新しい [`JsRuntime`] と [`DomBridge`] を作り、ランナーが所有して返す前に
-//!   解放する。グローバル状態はページ間で漏れない。
-//! - 解放の順序は「診断の取得、`DomBridge::detach`、`JsRuntime` の drop、シリアライズ」。
-//!   打ち切り後に放棄されたネイティブ呼び出しが遅れて DOM を変更しても、detach 済みのため
-//!   結果には影響せず、子プロセス版エンジンは drop で kill / wait される（`JS-6`）。
-//! - **future は `Send` ではない**（TASK-111）。ネットワーク取得を runtime が生きている間の
-//!   イベントループ段で `.await` するため。`Send + Sync` が要る呼び出し元（TASK-112 のアクター）は、
-//!   専用スレッドが runtime とランナーを所有する形で使い、この future をそのスレッド上で駆動する。
-//! - ページ内 `fetch` / XHR の取得は呼び出し側が所有する [`Fetcher`] 経由のみ（`JS-8`）。scheme・
-//!   内部アドレス・リダイレクト先の検査は Fetcher に一元化し、拒否は reject / `onerror` と
-//!   [`BridgeDiagnostics::net_rejections`] で表す（URL は残さない）。件数・累計バイトの上限は
-//!   [`PageNetLimits`]（`JS-6`）。上限超過でもページは打ち切らず、以降の要求を reject する。
-//! - 打ち切り後はイベントループを回さない。タイマーのコールバック例外は
-//!   [`BridgeDiagnostics::timer_errors`] に集約し、後続のタイマーを続ける。
-//! - 例外は集約して後続を続ける。実時間超過・リソース上限・エンジン不能・件数 / バイト上限は
-//!   fail-closed で以降の実行を打ち切り、残りを [`ScriptOutcome::NotExecuted`] にする。
-//!   打ち切り後は DOMContentLoaded / load を発火せず、その時点の DOM を確定して返す。
-//! - 実行可能なソース（inline、または取得に成功した `src`）が 1 件も無いページでは
-//!   ランタイムを作らない（子プロセスを起動しない。`PERF-7`）。module のエントリは、取得が
-//!   execute 段まで分からないため実行可能とみなす（module gate 有効時に限った `PERF-7` からの
-//!   逸脱。REPAIR-3）。
-//! - ES module（gate 有効時のみ。[`ScriptCollectionOptions::with_execute_modules`]）: 静的 `import` の
-//!   グラフを [`Fetcher`] 経由で取得し、件数（[`PageRunOptions::max_modules`]）・深さ
-//!   （[`MAX_MODULE_GRAPH_DEPTH`]）・バイト数・実時間・MIME・オリジン（初版は同一オリジンのみ）を
-//!   fail-closed で検査する。詳細と差異は `module_graph` の doc を参照。
-//!   動的 `import()` はイベントループ段で（ネット要求・タイマーより先に）1 件ずつ取り出し、同じ経路で
-//!   取得して完了させる（Issue #1117。要求数の上限は [`MAX_PAGE_DYNAMIC_IMPORTS`]、処理結果は
-//!   [`PageRunOutput::dynamic_imports`]）。boa は動的 `import()` 未対応のため要求が生じない。
-//! - `src` の取得は呼び出し側が所有する [`Fetcher`] 経由のみ。scheme・内部アドレス・
-//!   リダイレクト先の検査は Fetcher に一元化されており（SSRF 対策。`SEC-2`）、拒否された
-//!   スクリプトは [`ScriptOutcome::SrcFetchFailed`] として後続の実行を続ける。診断には
-//!   URL 本文を残さず、失敗の種別だけを残す（クエリにトークンを含み得るため）。
-//!
-//! # スタブ・簡易実装の残り（REPAIR-3）
-//!
-//! - `<base href>` による `src` の解決（ページの base URL に対する相対解決のみ）。
-//! - classic の `src` 応答の Content-Type / nosniff 検査と charset 判定（`CORE-5` (7)。UTF-8 の
-//!   非可逆変換のみ）。module の応答は JavaScript MIME type を必須とする点が非対称（#1116）。
-//! - `src` 取得全体の時間予算（現状は Fetcher のタイムアウト × 件数。`page_wall_time` は
-//!   JS 実行だけを対象とする）。
-//! - 要素レベルの `dispatchEvent`・木に沿った伝播・`onload` / `onreadystatechange` プロパティ・
-//!   キャプチャ / 完全なバブリング、`async` / `defer` の順序近似（全て文書順で実行する）。
-//! - 上限値の設定ファイルからの読み込みは未対応（専用スレッド化は [`crate::page_actor`] で実装済み）。
-//! - 保留中タイマーの要約（[`EventLoopReport::pending_timers`]）は期限順の先頭
-//!   [`MAX_REPORTED_PENDING_TIMERS`] 件まで。登録元 stack は opt-in 時のみで、boa では形式が
-//!   保証されない（Issue #1176）。
-//! - イベントループは全スクリプトと load の後に回す近似で、実ブラウザのようにスクリプトの間へ
-//!   0ms タイマーが割り込む順序にはならない。ネイティブ `Promise` のジョブは仮想ループへ
-//!   統合しない（エンジン依存。TASK-30）。HTML のネスト時 4ms クランプも行わない。
-//!   文字列ハンドラ（`setTimeout("code")`）は評価せず診断のみ残す（意図的な差異）。
-//!   `Date` は実時間のままで仮想時間と連動しない。
-//! - 仮想時間の上限（既定 30 秒）より後に期限を持つタイマーが残るページは、load の後に
-//!   [`AbortKind::VirtualTime`] の診断が付く（DOM の確定には影響しない。TASK-113 で再評価）。
-//! - ページ内 `fetch` / XHR（#783）: GET のみ。ヘッダ・Cookie・認証は送らない。CORS 判定・
-//!   Content-Type / charset 判定・ネットワーク待ちの独立した時間予算は未実装（待ちはページ時計に含み、
-//!   1 件の待ちは Fetcher のタイムアウトで頭打ち）。応答は仮想時間 0 の遅延として、同時刻のタイマーより
-//!   先に配送する近似。boa ではネイティブ `Promise` のジョブが drain されず、`fetch` の続きが走らない
-//!   （XHR は動く。js crate の `run_jobs` 未対応。TASK-30）。
-//! - 可観測性（対応する `OperationKind` が無い）は未対応。
-//! - パースは既定の `scripting_enabled = false` のため `<noscript>` の扱いが実ブラウザと異なる。
-//! - スクリプトの completion 値が結果サイズ上限を超えると例外として扱われる
-//!   （ソースの書き換えによる回避はしない）。
+//! 処理は 4 段: (1) prepare（同期。base URL 検証）、(2) load（async。`src` の取得と総バイトの評価。この段の `.await` は [`JsRuntime`] / [`DomBridge`]
+//! の生成より前）、(3) execute（文書順に実行。`type=module` は `module_graph` が取得・compile・link・evaluate。打ち切られていなければ DOMContentLoaded → load
+//! を発火）、(4) event loop（`JS-7`・`JS-8`。保留中の `fetch` / XHR を 1 件ずつ取得して配送し、無ければタイマーを期限順に発火。保留 0 で終了。上限超過は [`AbortKind`] で打ち切る）。
+//! 呼び出し元は TASK-112 の専用スレッド上のアクター（[`crate::page_actor`]）。
+//! - 解放: ページごとに新しい [`JsRuntime`] / [`DomBridge`] を作り、診断の取得 → `DomBridge::detach` → `JsRuntime` の drop →
+//!   シリアライズの順で解放する（遅れたネイティブ呼び出しは detach 済みで結果に影響しない。`JS-6`）。実行可能なソースが無いページではランタイムを作らない（`PERF-7`。module は execute
+//!   段まで分からないため実行可能とみなす。REPAIR-3）。future は `Send` ではない（TASK-111）。
+//! - 取得: `src` とページ内 `fetch` / XHR は呼び出し側所有の [`Fetcher`] 経由のみ（`JS-8`）。scheme・内部アドレス・リダイレクト先の検査は Fetcher に一元化され（SSRF 対策。
+//!   `SEC-2`）、拒否は [`ScriptOutcome::SrcFetchFailed`]（後続は続行）または reject / `onerror` と [`BridgeDiagnostics::net_rejections`]。診断に
+//!   URL は残さない（クエリにトークンを含み得るため）。件数・累計バイトは [`PageNetLimits`]（`JS-6`）で、超過してもページは打ち切らず以降の要求を reject する。
+//! - 失敗: 例外は集約して後続を続け、実時間超過・リソース上限・エンジン不能・件数 / バイト上限は fail-closed で以降を打ち切り、残りを [`ScriptOutcome::NotExecuted`] にする。
+//!   打ち切り後はイベントループを回さず、DOMContentLoaded / load も発火せず、その時点の DOM を返す。
+//! - ES module（gate 有効時のみ）: 静的 `import` のグラフを取得し、件数・深さ・バイト数・実時間・MIME・同一オリジンを fail-closed で検査する（詳細は `module_graph`）。動的
+//!   `import()` はイベントループ段で先に 1 件ずつ完了させる（上限 [`MAX_PAGE_DYNAMIC_IMPORTS`]）。
+//! - 残り（REPAIR-3）: `<base href>` 解決、classic `src` の Content-Type / nosniff・charset（`CORE-5` (7)）、`src` 取得全体の時間予算、`async` /
+//!   `defer` 順序、上限値の設定ファイル読み込み。イベントループは全スクリプトと load の後に回す近似で `Promise` ジョブは統合しない（TASK-30）。仮想時間上限後のタイマーは
+//!   [`AbortKind::VirtualTime`] の診断のみ（TASK-113 で再評価）。ページ内 `fetch` / XHR は GET のみでヘッダ・Cookie・認証を送らない。
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -3309,11 +3231,9 @@ mod tests {
         }
     }
 
-    // 注: 以前はここで公開 API の future が `Send` であることを検査していた（await を runtime /
-    // bridge の生成前に済ませる契約）。TASK-111（#783）でページ内 fetch / XHR の取得を
-    // runtime が生きている間のイベントループ段で `.await` するため、future は `!Send` になった。
-    // `Send + Sync` が必要な呼び出し元（TASK-112 のアクター）は、専用スレッドが runtime と
-    // ランナーを所有する形で使う。
+    // 注: 公開 API の future は `!Send`（TASK-111。ページ内 fetch / XHR の取得を runtime が生きている間の
+    // イベントループ段で `.await` するため）。`Send + Sync` が必要な呼び出し元（TASK-112 のアクター）は、
+    // 専用スレッドが runtime とランナーを所有する形で使う。
 
     fn timer_log(h: &Harness) -> Vec<String> {
         h.log()
