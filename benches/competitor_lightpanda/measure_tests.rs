@@ -1,29 +1,17 @@
 //! `competitor_lightpanda` の計測本体（`measure.rs`）の結合テスト。
 //!
-//! AGENTS.md「ユニットテストと
-//! 結合テストの併置」に基づき、fixture サーバーの起動・対象プロセスとの
-//! 通信・計測結果・終了コードまでを、対象バイナリを模したローカルプロセスで
-//! 通す結合テストを追加する。対象は `PERF-3`（cold start）・`PERF-6`
-//! （idle RSS）・`AISNAP-1`（MCP トークン削減率）の計測経路
-//! （TASK-84（84.1）・Issue #211）。
+//! fixture サーバーの起動・対象プロセスとの通信・計測結果・終了コードまでを、対象バイナリを模した
+//! ローカルプロセスで通す。対象は `PERF-3`（cold start）・`PERF-6`（idle RSS）・`AISNAP-1`
+//! （MCP トークン削減率）の計測経路（TASK-84（84.1））。
 //!
-//! 依存を追加せず std のみで完結させるため（dependency-policy.md）、対象
-//! バイナリを模したローカルプロセスは、このテストバイナリ自身を
-//! `std::env::current_exe()` で再実行したものにする。役割は環境変数ではなく
-//! 引数（`--fandhe-fake-role <role>`）で渡す。理由: (1) `serve_args`/
-//! `mcp_args` は元々「実行ファイルへの引数テンプレート」という形なので、
-//! 対象バイナリを模す場合も同じ経路（引数）で振る舞いを渡すのが自然、
-//! (2) 環境変数はプロセス起動時に固定され、同じテストバイナリを複数の役割
-//! （fake CDP・fake MCP・実際のテスト本体）で使い分ける際に
-//! `std::env::set_var`（`edition 2024` では `unsafe`。coding-rust.md
-//! 「unsafe は原則禁止」）を避けられる。
+//! 依存を追加せず std のみで完結させるため（dependency-policy.md）、対象バイナリを模すプロセスは
+//! このテストバイナリ自身を `std::env::current_exe()` で再実行したものにする。役割は環境変数ではなく
+//! 引数（`--fandhe-fake-role <role>`）で渡す。`serve_args`/`mcp_args` が引数テンプレートなので同じ経路が自然であり、
+//! 環境変数だと `std::env::set_var`（edition 2024 では `unsafe`。coding-rust.md）が要るため。
 //!
-//! この `[[test]]` ターゲットは `harness = false`（`Cargo.toml` 参照）で
-//! 独自の `main` を持つ。理由: fake MCP は stdout に JSON-RPC 応答の行だけを
-//! 書く契約（`measure::McpClient` が 1 行 = 1 JSON 値として読む）だが、
-//! 通常の libtest ハーネスは "running N tests" 等の文字列を stdout へ書くため、
-//! 同じテストバイナリを fake MCP 役として再実行すると、その出力が JSON-RPC
-//! 応答へ混入してしまう。
+//! この `[[test]]` は `harness = false`（`Cargo.toml` 参照）で独自の `main` を持つ。fake MCP は stdout に
+//! JSON-RPC 応答の行だけを書く契約（`measure::McpClient` が 1 行 = 1 JSON 値として読む）だが、libtest は
+//! "running N tests" 等を stdout へ書き、fake MCP 役の再実行時に応答へ混入するため。
 
 #[path = "measure.rs"]
 mod measure;
@@ -468,7 +456,7 @@ fn run_fake_sleep_parent() {
 
 /// プロセスグループ終了テスト用の「孫」役。生存確認できる程度の時間
 /// （テストの期限より十分長い）だけ何もせず眠り続ける。Windows の CIM 照会は
-/// 初回の期限 60 秒 + 待機後の再試行（Issue #1051）まで root_pid が生存している必要が
+/// 初回の期限 60 秒 + 待機後の再試行まで root_pid が生存している必要が
 /// あるため、最大照会時間（約 2 分）を十分上回る 300 秒とする。テストは終了時に kill する。
 fn run_fake_sleep_grandchild() {
     std::thread::sleep(Duration::from_secs(300));
@@ -539,8 +527,7 @@ fn run_test_cases() {
         eprintln!("case: stabilize_pid_scan_returns_some_once_two_scans_match");
         stabilize_pid_scan_returns_some_once_two_scans_match();
     }
-    // Linux・macOS・Windows の実照会（TASK-84.6.2・#560、TASK-84.6.3・#561、
-    // TASK-84.6.4・#562）。
+    // Linux・macOS・Windows の実照会（TASK-84.6.2・TASK-84.6.3・TASK-84.6.4）。
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         eprintln!("case: lookup_port_owner_pids_returns_own_pid_for_listener");
@@ -611,7 +598,7 @@ fn successful_measurement_path_reports_measured_values_and_exit_code_zero() {
         .expect("metadata")
         .len() as f64;
 
-    // PERF-6 目標比較（TASK-84.2・Issue #212）: 基準値ありで `run_all` を
+    // PERF-6 目標比較（TASK-84.2）: 基準値ありで `run_all` を
     // 呼び、idleRssKb が測定できた（unix）場合に "perf6" が基準値を反映した
     // "measured" になることを確認する。
     const CHROMIUM_IDLE_RSS_KB: u64 = 1_048_576;
@@ -687,14 +674,11 @@ fn successful_measurement_path_reports_measured_values_and_exit_code_zero() {
         "idleRssKb should be well under 1GiB for a local self-exec process (PERF-6): {idle_rss_value}"
     );
 
-    // PERF-6 目標比較（TASK-84.2・Issue #212）: unix では idleRssKb の
-    // 実測値に対する判定（"measured"・baselineKb が渡した基準値と一致）を
-    // 確認する。Windows は idleRssKb 自体は実測できる（TASK-84.5。上記の
-    // "measured" アサーションと同じ）が、対象プロセス単体しか読めず
-    // `CHROMIUM_IDLE_RSS_KB`（プロセスツリー全体の基準値）と計測範囲が
-    // 食い違うため、`measure::run_all` が数値比較をせず "perf6" を
-    // "unsupported" にする（idleRssKb の実測値そのものは影響を受けない。
-    // レビュー指摘対応。TASK-84.2・Issue #212）。
+    // PERF-6 目標比較（TASK-84.2）: unix では idleRssKb の実測値に対する判定
+    // （"measured"・baselineKb が渡した基準値と一致）を確認する。Windows は idleRssKb 自体は
+    // 実測できる（TASK-84.5）が、対象プロセス単体しか読めず `CHROMIUM_IDLE_RSS_KB`
+    // （プロセスツリー全体の基準値）と計測範囲が食い違うため、`measure::run_all` が数値比較をせず
+    // "perf6" を "unsupported" にする（idleRssKb の実測値そのものは影響を受けない）。
     let perf6 = report.get("perf6").expect("perf6 field");
     if cfg!(windows) {
         assert_eq!(
@@ -744,7 +728,7 @@ fn successful_measurement_path_reports_measured_values_and_exit_code_zero() {
 
     // `sitesCount` は `tokenReductionPct` の対象として構成されている
     // fixture の件数（`support::FIXTURE_TABLE`。計測の成否とは独立）。
-    // TASK-84.4（Issue #461）で PoC-13 相当の 5 類型へ拡張した。
+    // TASK-84.4 で PoC-13 相当の 5 類型へ拡張した。
     assert_eq!(
         report.get("sitesCount").and_then(JsonValue::as_f64),
         Some(5.0),
@@ -890,7 +874,7 @@ fn unconfigured_target_is_skipped_with_exit_code_zero() {
         mcp_args_error: None,
     };
 
-    // 基準値を渡さない（`None`）: PERF-6 目標比較（TASK-84.2・Issue #212）は
+    // 基準値を渡さない（`None`）: PERF-6 目標比較（TASK-84.2）は
     // `CHROMIUM_IDLE_RSS_KB` 未設定時と同じ経路になり、idleRssKb 自体が
     // "skipped"（対象バイナリ未設定）でも "perf6" は基準値未設定の理由で
     // "skipped" になることを確認する（idleRssKb 側の理由とは別の固定メッセージ）。
@@ -1456,7 +1440,7 @@ fn probe_once_rejects_conflicting_content_length_values() {
     }
 }
 
-/// TASK-84.2・Issue #212 のレビュー指摘対応（プロセスツリー走査の安定判定）:
+/// プロセスツリー走査の安定判定（TASK-84.2）:
 /// `measure::stabilize_pid_scan`（`measure::collect_stable_process_tree_pids`
 /// が内部で使う走査ループの本体。`scan` を差し替え可能にして切り出した
 /// もの）に、常に前回と異なる pid 集合を返すクロージャを渡すと、対象が
@@ -1744,7 +1728,7 @@ fn wait_with_deadline_kills_descendant_process_cross_platform() {
     );
 }
 
-/// PERF-3/PERF-6（TASK-84.6.2・#560、TASK-84.6.3・#561、TASK-84.6.4・#562）: 自プロセスが LISTEN しているポートを
+/// PERF-3/PERF-6（TASK-84.6.2・TASK-84.6.3・TASK-84.6.4）: 自プロセスが LISTEN しているポートを
 /// `lookup_port_owner_pids` が自 PID として返す（hex 復号が実機で正しい確認も兼ねる）。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn lookup_port_owner_pids_returns_own_pid_for_listener() {
@@ -1760,7 +1744,7 @@ fn lookup_port_owner_pids_returns_own_pid_for_listener() {
     }
 }
 
-/// PERF-3（TASK-84.6・Issue #698）: 直接の子が LISTEN している場合、
+/// PERF-3（TASK-84.6）: 直接の子が LISTEN している場合、
 /// `check_port_owner` はプロセス表照会なしで `Verified` を返す。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn check_port_owner_verifies_direct_child_listener() {
@@ -1805,9 +1789,9 @@ fn check_port_owner_verifies_direct_child_listener() {
     }
 }
 
-/// PERF-3/PERF-6（TASK-84.6.2・#560、TASK-84.6.3・#561、TASK-84.6.4・#562）: ポートを所有するのが子のツリー外
+/// PERF-3/PERF-6（TASK-84.6.2・TASK-84.6.3・TASK-84.6.4）: ポートを所有するのが子のツリー外
 /// （このテストプロセス）なら `Mismatch` になる。Windows の CIM 照会が断続的に
-/// 遅い問題（Issue #1051）の調査のため所要時間を stderr へ出す。
+/// 遅い問題の調査のため所要時間を stderr へ出す。
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn check_port_owner_rejects_foreign_listener() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1824,7 +1808,7 @@ fn check_port_owner_rejects_foreign_listener() {
     let child_pid = child.id();
     let started = std::time::Instant::now();
     let result = measure::check_port_owner(child_pid, port);
-    // Issue #1051: Windows の CIM 照会の所要時間分布を CI ログで追えるようにする。
+    // Windows の CIM 照会の所要時間分布を CI ログで追えるようにする。
     eprintln!(
         "check_port_owner (foreign listener) took {:?}",
         started.elapsed()
@@ -1845,7 +1829,7 @@ fn check_port_owner_rejects_foreign_listener() {
     }
 }
 
-/// PERF-3/PERF-6（TASK-84.6.2・#560）: fd を読めない PID が所有者の孫以降・
+/// PERF-3/PERF-6（TASK-84.6.2）: fd を読めない PID が所有者の孫以降・
 /// おい等でも祖先チェーンの交差で関係ありと判定し、init/kthreadd だけを
 /// 共有する無関係な PID は対象外とする。実プロセスの祖先チェーンは自 PID と
 /// 親 PID を含む。

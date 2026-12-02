@@ -10,8 +10,8 @@
 #   check-ci-changes         CI の docs-only 判定・cache prune・test の振り分けスクリプトの自己テスト
 #   check-binary-size        既定 feature のリリースバイナリサイズ検査（RENDER-2。要 jq）
 #   check-static-link        musl 配布バイナリ（既定・軽量）の動的リンクなし検査（PLUG-1・CTR-4・TASK-93.3。Linux のみ）
-#   check-dynamic-link-windows Windows 配布バイナリ（既定・軽量）のロード時依存 DLL を許可リストと照合（PLUG-1・TASK-93.5・#365。Windows のみ。既定は記録のみ・#363）
-#   check-dynamic-link-macos macOS 配布バイナリ（既定・軽量）の動的リンクを許可リストと照合（PLUG-1・TASK-93.4・#364。macOS のみ。既定は記録のみ・#363）
+#   check-dynamic-link-windows Windows 配布バイナリ（既定・軽量）のロード時依存 DLL を許可リストと照合（PLUG-1・TASK-93.5。Windows のみ。既定は記録のみ）
+#   check-dynamic-link-macos macOS 配布バイナリ（既定・軽量）の動的リンクを許可リストと照合（PLUG-1・TASK-93.4。macOS のみ。既定は記録のみ）
 #   measure-mcp-envelope     方式 B 本体と MCP エンベロープの測定（PLUG-5。unix のみ）
 #   check-mcp-envelope       上記ハーネスの e2e smoke（unix のみ。0 件実行は NG）
 #   measure-plugin-overhead  mcp プラグインのアイドル RSS 増分・cold start・呼び出しレイテンシの測定（PLUG-3・TASK-95.1・95.2・95.3。unix のみ）
@@ -19,7 +19,7 @@
 #   measure-js-binary-size   JS エンジン構成別バイナリサイズ計測（JS-3・PERF-1。要 jq）
 #   measure-container-size   既定・軽量コンテナと比較対象（Playwright 公式）のイメージサイズ計測（CTR-1・CTR-5。要 docker・jq）
 #   check-container-memory   コンテナ同時起動の集約メモリ測定スクリプトの自己テスト（TASK-67・CTR-3・CTR-7。Linux のみ。要 jq）
-#   check-egress-isolation   Servo ホストの egress 隔離実測ハーネスの自己テスト（TASK-38・RENDER-3・#1377・#1387。要 python3。実測は harness/egress-isolation/measure.py を直接実行）
+#   check-egress-isolation   Servo ホストの egress 隔離実測ハーネスの自己テスト（TASK-38・RENDER-3。要 python3。実測は harness/egress-isolation/measure.py を直接実行）
 #   measure-container-memory コンテナを N 個同時起動したときの集約メモリ測定（TASK-67。Linux のみ。要 docker・jq・cgroup v2。`--target chromium` で比較対象の Chromium も測る）
 #   compare-container-memory 2 つの測定結果 JSON から同じ N・同じ条件での削減率を算出（TASK-67・CTR-3・CTR-6。要 jq。docker 不要）
 #   check-container-smoke    コンテナ（軽量 / 既定）でローカルフィクスチャ 12 種の代表タスクを確認（CTR-2。要 docker・jq）
@@ -113,7 +113,7 @@ case "${name}" in
     ;;
   check-compat-regression)
     # self-test（合成データで「閾値未満で fail する」ことをログに残す）を先に実行してから実マトリクスを判定する。
-    # 実マトリクスは TASK-71.3 の実測としてコミット済み（#920）。ファイル不在は exit 2（fail-closed）。
+    # 実マトリクスは TASK-71.3 の実測としてコミット済み。ファイル不在は exit 2（fail-closed）。
     # 判定は全体と static/spa/form を閾値 70 で行う。実測で 70% 未満の lazy・table は判定対象に含めない
     # （閾値は緩めない。含める基準変更は人間判断が必要なため別 Issue で扱う）。
     require_cmd jq "required by ${name}"
@@ -152,7 +152,7 @@ case "${name}" in
     ;;
   check-static-link)
     # `make ci` には含めない（release ビルド 2 回と musl ツールチェーンを要するため。check-binary-size と同じ扱い）。
-    # CI では ci.yml の harness-ubuntu [static-link] ステップが担う。macOS は check-dynamic-link-macos（#364）、Windows は check-dynamic-link-windows（#365）が担う。
+    # CI では ci.yml の harness-ubuntu [static-link] ステップが担う。macOS は check-dynamic-link-macos、Windows は check-dynamic-link-windows が担う。
     # 出荷物そのものの関門は docker/Dockerfile.release の verify-* ステージ（判定ロジックは同じ scripts/check-static-link.sh）。
     [ "$(uname -s)" = "Linux" ] || skip "${name} supports Linux only (macOS: check-dynamic-link-macos, Windows: check-dynamic-link-windows)"
     case "$(uname -m)" in
@@ -196,7 +196,7 @@ case "${name}" in
       if [ "${flavor}" = "default" ] && [ "${triple}" = "aarch64-unknown-linux-musl" ]; then
         # aarch64 の V8 prebuilt は `__clear_cache` を libgcc から得る前提だが、musl ターゲットは `-nodefaultlibs` で
         # リンクするため未定義参照になる。docker/release-build.sh（正本）と同じ条件（aarch64 かつ V8）でだけ
-        # `-lgcc` を足す（#1307・TASK-64.3・TASK-93.3）。軽量構成（boa）には付けない。
+        # `-lgcc` を足す（TASK-64.3・TASK-93.3）。軽量構成（boa）には付けない。
         # 空文字の設定は config の rustflags を打ち消すため、付けない側は変数ごと設定せず分岐し、
         # 付ける側は環境変数をこのコマンド 1 回にだけ効かせる（export しない）。
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-arg=-lgcc" \
@@ -228,7 +228,7 @@ case "${name}" in
       /*) ;;
       *) dl_dir="${ROOT_DIR}/${dl_dir}" ;;
     esac
-    # 既定は記録のみ（#363 のオーナー判断 2026-10-12）。許可リスト確定後に既定を enforce へ切り替える。
+    # 既定は記録のみ。許可リスト確定後に既定を enforce へ切り替える。
     dl_mode="${MACOS_DYLIB_MODE:-record}"
     dl_bin="${dl_dir}/release/fandhe-browser"
     dl_rc=0
@@ -263,7 +263,7 @@ case "${name}" in
       /* | [A-Za-z]:[\\/]*) ;;
       *) dl_dir="${ROOT_DIR}/${dl_dir}" ;;
     esac
-    # 既定は記録のみ（#363 のオーナー判断 2026-10-12）。許可リスト確定後に既定を enforce へ切り替える。
+    # 既定は記録のみ。許可リスト確定後に既定を enforce へ切り替える。
     dl_mode="${WINDOWS_DLL_MODE:-record}"
     dl_bin="${dl_dir}/release/fandhe-browser.exe"
     dl_rc=0
@@ -323,7 +323,7 @@ case "${name}" in
     fi
     ;;
   measure-js-binary-size)
-    # 計測のみでゲートではない（閾値判定は #470）。V8 を含むリリースビルドを 3 回行うため
+    # 計測のみでゲートではない（閾値判定は別途）。V8 を含むリリースビルドを 3 回行うため
     # `make ci` には含めない。JS_BINARY_SIZE_STRIP が非空なら strip=symbols で計測する。
     require_cmd jq "required by ${name}"
     bash harness/binary-size/measure-js-engine-configs-self-test.sh
@@ -334,7 +334,7 @@ case "${name}" in
       ${strip_arg[@]+"${strip_arg[@]}"}
     ;;
   measure-container-size)
-    # 計測のみでゲートではない（70% 判定は #488・95% 判定は TASK-68）。docker build（release）と
+    # 計測のみでゲートではない（70% 判定は別途・95% 判定は TASK-68）。docker build（release）と
     # 比較対象の pull（数 GB）を伴うため `make ci` には含めない。値は配列で渡し単語分割しない。
     require_cmd docker "required by ${name}"
     require_cmd jq "required by ${name}"
@@ -351,7 +351,7 @@ case "${name}" in
       ${cs_args[@]+"${cs_args[@]}"}
     ;;
   check-egress-isolation)
-    # 偽ホストと loopback だけを使う自己テスト。全 OS で実行する（#1387）。/proc が要るテストは unittest 側で skip し、
+    # 偽ホストと loopback だけを使う自己テスト。全 OS で実行する。/proc が要るテストは unittest 側で skip し、
     # 実行件数 0 は self-test.sh が失敗にする（fail-closed）。
     require_cmd python3 "required by ${name}"
     bash harness/egress-isolation/self-test.sh
@@ -367,7 +367,7 @@ case "${name}" in
     bash harness/container-memory/self-test.sh
     ;;
   measure-container-memory)
-    # 実測は専用マシンで人間が実行する（#306・#308）。ホストメモリを使い切る危険があるため `make ci` と
+    # 実測は専用マシンで人間が実行する。ホストメモリを使い切る危険があるため `make ci` と
     # CI には含めない。追加引数は CONTAINER_MEMORY_ARGS（空白区切り。意図的に単語分割する）。
     require_cmd docker "required by ${name}"
     require_cmd jq "required by ${name}"

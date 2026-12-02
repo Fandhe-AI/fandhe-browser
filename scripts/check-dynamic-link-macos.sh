@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# macOS 配布バイナリの動的リンク検査の判定ロジック正本（TASK-93.4・PLUG-1・#364）。
+# macOS 配布バイナリの動的リンク検査の判定ロジック正本（TASK-93.4・PLUG-1）。
 #
 # 役割: Mach-O バイナリが `otool -L` で列挙する依存 dylib を、許可リスト
 #   （scripts/macos-dylib-allowlist.txt）と照合する。Linux の musl 向け check-static-link.sh と対になる。
 # 呼び出し元: scripts/harness.sh check-dynamic-link-macos（make 経由）。CI は harness-macos の
 #   [dynamic-link-macos] ステップが harness 経由で実行し、harness-ubuntu は --self-test（合成データ）だけを回す。
 #
-# モード（#363 のオーナー判断 2026-10-12: 実測前は記録のみで導入し、実測後に許可リストを確定して fail-closed 化）:
+# モード（record は許可リスト確定までの暫定運用。確定後は enforce で fail-closed）:
 #   enforce（既定・fail-closed）: 許可リスト外の依存があれば NG
 #   record: 許可リスト外は ::warning:: で記録し 0 で終える（切り替えは呼び出し側が --mode を外すだけ）
 # モードが影響するのは「許可リスト外」の扱いだけ。検査不能（非 Mach-O・不在・otool 失敗・依存 0 件・

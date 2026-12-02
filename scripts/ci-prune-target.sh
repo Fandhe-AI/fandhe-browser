@@ -1,33 +1,20 @@
 #!/usr/bin/env bash
 #
-# cache 保存前に workspace メンバー（fandhe-browser-* 等）のビルド成果物を target/ から
-# 取り除き、依存 crate の成果物だけを cache に残すためのスクリプト（.github/workflows/ci.yml
-# の rust-test-* / rust-features-* / harness-* が cache 保存直前に呼ぶ）。
-# 変更頻度の高い workspace 成果物を cache に入れると blob が肥大するため。
-# 実装は Fandhe-AI/actions の rust-base-ci.yml（@latest）の同名 prune ステップを、
-# ci.yml へインライン化する際にスクリプトとして切り出したもの（Cargo 1.100 の build-dir の配置への
-# 追従で、deps/・.fingerprint/ の照合を外した。#1566）。
+# cache 保存前に workspace メンバー（fandhe-browser-* 等）のビルド成果物を target/ から取り除き、依存 crate の成果物だけを
+# cache に残す（変更頻度の高い成果物で blob が肥大するのを避ける）。呼び出し元は ci.yml の rust-test-* / rust-features-* /
+# harness-* の cache 保存直前。Fandhe-AI/actions の rust-base-ci.yml（@latest）の同名 prune ステップをスクリプト化したもの
+# （Cargo 1.100 の build-dir の配置に合わせ deps/・.fingerprint/ の照合は外してある）。
+# harness-* の binary-size が生成する release プロファイルも debug と同様に扱う。要 jq・cargo（ジョブ側で導入済みの前提）。
 # 削除対象は target/ 配下で、symlink・想定外の名前は fail-closed で中止する。
-# harness-* の binary-size が生成する release プロファイルも debug と同様に扱う
-# （元の rust-base-ci.yml は debug のみ。ci.yml 側の要件で release を追加）。
-# 要 jq・cargo（ジョブ側で導入済みの前提）。
 #
-# 使い方: 引数なしは cwd を workspace ルートとして扱う。`--workspace-root <dir>` を渡すと、
-# その dir（Cargo.toml を持つ別 workspace のルート）の target/ を対象にする。Servo ホスト
-# （`servo-host/`。別 workspace・別 Cargo.lock）の cache を保存する servo-host-ubuntu ジョブ
-# （TASK-38・Issue #995）が `--workspace-root servo-host` で呼ぶ。dir は symlink を拒否し、
-# 実体パスへ解決してから使う。
+# 使い方: 引数なしは cwd を workspace ルートとして扱う。`--workspace-root <dir>` を渡すとその dir（Cargo.toml を持つ別 workspace の
+# ルート）の target/ を対象にする。Servo ホスト（`servo-host/`。別 workspace・別 Cargo.lock）の cache を保存する servo-host-ubuntu
+# ジョブ（TASK-38）が `--workspace-root servo-host` で呼ぶ。dir は symlink を拒否し、実体パスへ解決してから使う。
 #
-# Windows（git-bash）対応（Windows ジョブへ cache を入れるための修正）:
-# 旧 rust-ci では Windows だけ「想定外の crate / target 名を検出」で fail し cache を除外していた。
-# 原因は、Windows の jq が出力を CRLF で書き、名前の末尾の CR が検証
-# （`^[\p{L}\p{N}_-]+$` と `grep '^true$'`）に一致しなかったためと推定している
-# （jq の CRLF 出力自体は直接観測していない）。修正後に Windows の 3 ジョブで prune と save が
-# 通ることは workflow_dispatch で確認済み。
-# jq の出力を読む箇所はすべて `tr -d '\r'` で CR を落とし、CRLF でも LF でも同じ結果にする
-# （検証自体は緩めない）。併せて Windows の成果物名（`.exe`・`.pdb`・`.dll` 系）も
-# 削除対象の正規表現に含めた。`--self-test` は CRLF を出す jq と
-# Windows 風の成果物名を Linux 上で模擬して検証する（scripts/harness.sh 経由で make ci に含む）。
+# Windows（git-bash）対応: Windows の jq は出力を CRLF で書き、名前の末尾の CR が検証（`^[\p{L}\p{N}_-]+$` と `grep '^true$'`）に
+# 一致しない恐れがある（jq の CRLF 出力自体は直接観測していない）。jq の出力を読む箇所はすべて `tr -d '\r'` で CR を落とし、
+# CRLF でも LF でも同じ結果にする（検証自体は緩めない）。Windows の成果物名（`.exe`・`.pdb`・`.dll` 系）も削除対象の正規表現に含める。
+# `--self-test` は CRLF を出す jq と Windows 風の成果物名を Linux 上で模擬して検証する（scripts/harness.sh 経由で make ci に含む）。
 set -euo pipefail
 
 if [ "${1:-}" = "--self-test" ]; then
@@ -57,7 +44,7 @@ echo '{"packages":[{"name":"fandhe-browser-ai","targets":[{"name":"fandhe_browse
 SHIM
   chmod +x "${tmp}/bin/jq" "${tmp}/bin/cargo"
   h="0123456789abcdef"
-  # Cargo 1.100 以降の build-dir の配置（build/<pkg>/<hash>/out。deps/・.fingerprint/ は作られない。#1566）。
+  # Cargo 1.100 以降の build-dir の配置（build/<pkg>/<hash>/out。deps/・.fingerprint/ は作られない）。
   # 依存 package `api` は、メンバーの target 名（tests/api.rs）と同名でも残ること
   for prof in debug release; do
     t="${tmp}/ws/target/${prof}"
@@ -186,7 +173,7 @@ if [ "${#raw[@]}" -eq 0 ]; then
   exit 1
 fi
 # build/ の照合はメンバーの package 名だけに限る（target 名を混ぜると、同名の依存 package の
-# build/<pkg>/ まで消すため。#1566）。名前の検証は下の raw のループが担う（package 名は raw に含まれる）
+# build/<pkg>/ まで消すため）。名前の検証は下の raw のループが担う（package 名は raw に含まれる）
 member_pkgs=()
 while IFS= read -r n; do
   [ -n "${n}" ] && member_pkgs+=("${n}")
@@ -200,7 +187,7 @@ fi
 # （crates.io 公開時の ASCII 限定は別レイヤーの制約。cargo リファレンス:
 # https://doc.rust-lang.org/cargo/reference/manifest.html#the-name-field）。
 # 許可文字は正規表現メタ文字を含まないため、後段で alt_pkgs / alt_names として
-# 無エスケープのまま正規表現へ埋め込んでも安全（#133 レビュー指摘対応）。
+# 無エスケープのまま正規表現へ埋め込んでも安全。
 pkgs=(); names=()
 for n in "${raw[@]}" "${member_pkgs[@]}"; do
   if [ "$(jq -n --arg n "${n}" '$n | test("^[\\p{L}\\p{N}_-]+$")' | tr -d '\r')" != "true" ]; then
@@ -218,9 +205,7 @@ alt_pkgs="$(IFS='|'; printf '%s' "${pkgs[*]}")"
 alt_names="$(IFS='|'; printf '%s' "${names[*]}")"
 # build/<pkg>/（package 名・ハイフンのまま。ディレクトリごと消す）。Cargo 1.100 以降の build-dir は
 # 単位ごとの成果物（テストバイナリ・fingerprint・OUT_DIR）を build/<pkg>/<hash>/ に置き、
-# deps/・.fingerprint/ を作らない（3 OS の main の CI ログで、テストバイナリが
-# build/<pkg>/<hash>/out/ から実行され、prune の削除件数が 1.99 以前の 928 件から 13〜15 件に減った
-# ことを確認。#1566）。cache key が rustc の版を含むため、旧配置の target は復元されない
+# deps/・.fingerprint/ を作らない。cache key が rustc の版を含むため、旧配置の target は復元されない
 re_unit="^(${alt_pkgs})$"
 # <profile> 直下の uplift バイナリ（lib prefix・拡張子込み。Windows の exe・pdb・dll 系を含む）
 re_top="^(lib)?(${alt_names})(\.(d|rlib|rmeta|so|a|dylib|exe|pdb|dll|dll\.lib|dll\.exp|lib|exp))?$"
@@ -271,8 +256,7 @@ prune_profile() {  # $1=profile dir（target/debug または target/<triple>/deb
 
 # 既定の target/debug に加え、.cargo/config.toml の build.target 指定時に
 # 生成される target/<triple>/debug（および release） のメンバー成果物も prune 対象に含める
-# （#133 レビュー指摘対応。target/debug 固定だとターゲット別ディレクトリの
-# 成果物が縮小対象から漏れ、キャッシュに残ったままになる）。
+# （target/debug 固定だとターゲット別ディレクトリの成果物が縮小対象から漏れ、キャッシュに残ったままになる）。
 profiles=("${target_dir}/debug" "${target_dir}/release")
 while IFS= read -r -d '' d; do
   profiles+=("${d}")

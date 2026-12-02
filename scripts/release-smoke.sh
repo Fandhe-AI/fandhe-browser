@@ -1,26 +1,21 @@
 #!/usr/bin/env bash
-# リリース成果物（`fandhe-browser` バイナリと、任意で Servo ホスト）のスモーク確認（#1531・#1543）。
+# リリース成果物（`fandhe-browser` バイナリと、任意で Servo ホスト）のスモーク確認。
 # 使い方: scripts/release-smoke.sh <binary> [<servo-host binary>]
-# 呼び出し元: `.github/workflows/release.yml` の verify-macos（dry-run でビルドされたバイナリ。ホストなし）と
-# smoke-macos・smoke-ubuntu（`cargo install` した CLI とホスト）。ローカルでも
-# `scripts/release-smoke.sh target/debug/fandhe-browser` のように実行できる。
-#
+# 呼び出し元: `.github/workflows/release.yml` の verify-macos（ホストなし）と smoke-macos・smoke-ubuntu（CLI とホスト）。
+# ローカルでも `scripts/release-smoke.sh target/debug/fandhe-browser` のように実行できる。
 # 確認する内容（ネットワークに依存しない。cli の引数体系は `crates/fandhe-browser-cli` を正とする）:
 #   1. `query --file`: ローカル HTML を照会し、出力が期待値と完全一致する（`CLI-1`・`PERF-7`）
 #   2. `launch --port 0`: CDP 互換サーバーが起動し、`/json/version` が応答する（`CDP-1`）。確認後に停止する
-#   3. `screenshot`: 描画ホスト（`fandhe-browser-servo-host`）が無い環境では成功を装わず
-#      `rendering is not available` で非 0 終了する（`RENDER-1`。ホストは別配布）。
-#      URL は SSRF 検証を通る公開 IP リテラルで、描画ホスト解決の前に失敗するため通信は発生しない。
-#      CLI は一時ディレクトリへコピーして実行する（`cargo install --root` では CLI の隣にホストが入り、
-#      隣接ホストが解決されてしまうため）
+#   3. `screenshot`: 描画ホストが無い環境では成功を装わず `rendering is not available` で非 0 終了する（`RENDER-1`）。
+#      URL は SSRF 検証を通る公開 IP リテラルで描画ホスト解決の前に失敗するため通信は発生しない。CLI は一時ディレクトリへ
+#      コピーして実行する（`cargo install --root` では隣にホストが入り解決されてしまうため）
 # ホストを渡したときだけ追加で確認する（ネットワークには出ない）:
 #   4. ホストの `--selftest`: 標準出力が `selftest ok:` で始まる
-#   5. `FANDHE_BROWSER_RENDER_HOST` にホストを渡した `launch --port 0` が起動する（CLI がホストの版を
-#      自身と照合して受け入れた。`RENDER-3`・#1540）
+#   5. `FANDHE_BROWSER_RENDER_HOST` にホストを渡した `launch --port 0` が起動する（CLI がホストの版を照合して受け入れた。`RENDER-3`）
 #   6. 版を偽るスタブホストを渡した `launch` が `render host version mismatch` で非 0 終了する
 # 実ホストでのページ描画は `fandhe-browser-render` の `real_host` 結合テスト（ワークフローのステップ）が担う。
-# CLI の `screenshot` はローカル・プライベート宛を SSRF の既定で拒否し切り替え手段が無いため、
-# loopback のページを撮る確認はここでは行わない（`RENDER-3`・`SEC-2`）。
+# CLI の `screenshot` はローカル・プライベート宛を SSRF の既定で拒否し切り替え手段が無いため、loopback のページを撮る確認は
+# ここでは行わない（`RENDER-3`・`SEC-2`）。
 # 失敗は非 0 で終了する。出力文字列は英語（japanese-style.md）。
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

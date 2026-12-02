@@ -1,44 +1,22 @@
 #!/usr/bin/env bash
-#
-# Servo の 2 workspace 構成（本体 workspace と servo-host/ workspace）の分離を検証する
-# 正本スクリプト（TASK-34.1・TASK-38・RENDER-1・MS-1・#992。設計は
-# docs/design/servo-host-design.md §3.2・§4.2）。
-# 呼び出し元は Makefile の check-render-isolation ターゲット（薄いラッパー）と
-# .github/workflows/ci.yml の harness-* ジョブの [render-isolation] ステップで、判定
-# ロジックの二重管理を避けるためロジックの正本はこのファイルに一本化する。
-#
-# 検査は 6 本立て（A〜F）:
-#   A. 本体 workspace 全体の既定ビルドに Servo 系クレートが無いこと
-#      （render crate 自体は Servo 非依存の IPC クライアントなので許容し、検査対象にも含める）
-#   B. fandhe-browser-cli の既定 feature に Servo 系クレートが無いこと（TASK-41.5・#174。
-#      cli の manifest が無い場合は NG。fail-closed・REPAIR-5・#633）
-#   C. 本体の cargo metadata に servo-host が含まれず、ルート Cargo.lock に servo / mozjs 系が
-#      無いこと。正本は scripts/check-servo-host-isolation.sh で、判定は複製せず呼び出す
-#   D. servo-host の依存ツリーに本体 workspace の package・v8・boa_engine が無いこと
-#      （逆方向の混入。package 名の完全一致で判定する。ホスト lock の keyboard-types が
-#      部分文字列 boa に一致するため部分一致にしない。前方一致 fandhe-browser-* もホスト自身
-#      を誤検出するため使わない）
-#   E. servo-host の依存ツリーに webgl|webgpu|gstreamer|lgpl 系が無いこと
-#      （既定で無効にしたはずの GPU・メディア・LGPL 系の混入検出。--target all の出力全体に適用し、
-#      musl・aarch64 Windows 等に限定された依存も検出する）。mozangle だけは Windows ターゲット
-#      （`no-wgl`・ANGLE。#999）に限り許すため、非 Windows ターゲットごとの cargo tree で禁止する。
-#      非 Windows の対象一覧が servo-host/deny.toml の [graph] targets と一致することも検査する
-#   F. egress プロキシ（本体）と servo-host の中継で複製している上限値の一致（RENDER-3・#1450）。
-#      分離検査ではないが、servo=true・rust=true のどちらでも走る既存の CI 経路（ci.yml 無変更）で
-#      回すためここに置く。正本は scripts/check-egress-constants.sh
-#   servo-host の manifest / Cargo.lock が無い場合は D・E を NG とする（fail-closed）。
-#
-# 判定は cargo tree の package 名（先頭フィールド）に限る。path 依存に付く (/abs/path) を
-# 見ないので、worktree のディレクトリ名に servo が入っても誤検出しない。
-# `cargo tree` は既定でホストのターゲットに絞って依存グラフを表示するため、本体側の
-# cfg(windows)/cfg(unix) の target 依存は当該 OS のランナーでしか現れない。よって本スクリプトは
-# 3 OS（ubuntu/macos/windows）それぞれで実行する必要がある（.claude/rules/ci.md の 3 OS 必須
-# ルール）。ホスト側は --target all で lock の全ターゲット分（Windows 固有の mozangle 等の OS 固有依存を含む）
-# を調べる。ホストの依存クレートの取得が発生するが、ビルドは伴わない。
-#
-# これはクレート名に基づく簡易検出であり、リネームや再エクスポート経由の混入までは捕捉
-# できない。最終的な防御線は deny.toml（本体は [licenses] に MPL-2.0 を許可しない
-# cargo deny check licenses。ホストはホスト用 deny.toml）である。
+# Servo の 2 workspace 構成（本体 workspace と servo-host/ workspace）の分離を検証する正本スクリプト
+# （TASK-34.1・TASK-38・RENDER-1・MS-1。設計は docs/design/servo-host-design.md §3.2・§4.2）。
+# 呼び出し元は Makefile の check-render-isolation（薄いラッパー）と ci.yml の harness-* ジョブの [render-isolation] ステップ。
+# 検査は 6 本立て（A〜F）。判定は cargo tree の package 名（先頭フィールド）に限り、path 依存の (/abs/path) は見ない:
+#   A. 本体 workspace 全体の既定ビルドに Servo 系クレートが無いこと（render crate は Servo 非依存の IPC クライアントなので許容し検査対象にも含める）
+#   B. fandhe-browser-cli の既定 feature に Servo 系クレートが無いこと（TASK-41.5。cli の manifest が無ければ NG。fail-closed・REPAIR-5）
+#   C. 本体の cargo metadata に servo-host が無く、ルート Cargo.lock に servo / mozjs 系が無いこと（判定は scripts/check-servo-host-isolation.sh を呼ぶ）
+#   D. servo-host の依存ツリーに本体 workspace の package・v8・boa_engine が無いこと（逆方向の混入。package 名の完全一致で判定する。
+#      ホスト lock の keyboard-types が部分文字列 boa に一致し、前方一致 fandhe-browser-* はホスト自身を誤検出するため）
+#   E. servo-host の依存ツリー（--target all の出力全体）に webgl|webgpu|gstreamer|lgpl 系が無いこと。mozangle だけは Windows ターゲット
+#      （`no-wgl`・ANGLE）に限り許すため非 Windows ターゲットごとの cargo tree で禁止し、その対象一覧が servo-host/deny.toml の
+#      [graph] targets と一致することも検査する
+#   F. egress プロキシ（本体）と servo-host の中継で複製している上限値の一致（RENDER-3。正本は scripts/check-egress-constants.sh。
+#      servo=true・rust=true のどちらでも走る既存の CI 経路で回すためここに置く）
+# servo-host の manifest / Cargo.lock が無い場合は D・E を NG とする（fail-closed）。
+# `cargo tree` は既定でホストのターゲットに絞るため、本体側の cfg(windows)/cfg(unix) 依存は当該 OS のランナーでしか現れない。
+# よって 3 OS（ubuntu/macos/windows）それぞれで実行する（.claude/rules/ci.md）。ホスト側は --target all で全ターゲット分を調べる。
+# クレート名に基づく簡易検出で、リネームや再エクスポート経由の混入は捕捉できない。最終防御線は deny.toml（本体は MPL-2.0 を許可しない）。
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,7 +29,7 @@ cd "$REPO_ROOT"
 SERVO_PATTERN='servo'
 # E 用: ホストが既定で無効にしたはずの GPU・メディア・LGPL 系。
 HOST_FORBIDDEN_PATTERN='webgl|webgpu|gstreamer|lgpl'
-# E 用（非 Windows ターゲットごと）: mozangle は Windows の `no-wgl`（ANGLE）に限り許す（#999）。
+# E 用（非 Windows ターゲットごと）: mozangle は Windows の `no-wgl`（ANGLE）に限り許す。
 HOST_MOZANGLE_PATTERN='mozangle'
 # servo-host/deny.toml の [graph] targets と一致させる（check_targets_match が検査する）。
 HOST_TARGETS_NON_WINDOWS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin)
@@ -91,7 +69,7 @@ tree_names() {
 # パイプを閉じ、前段の `grep -Ei` が SIGPIPE (141) を受ける。このとき `grep -q .`
 # 自体は「一致あり」で正常終了（0）するにもかかわらず、パイプ全体の終了ステータスは
 # 141 になり、`if` 条件が偽と評価されて「一致なし（OK）」に誤判定される
-# （Servo が大量に混入するほど検出をすり抜ける fail-open。Issue #465 レビュー指摘）。
+# （Servo が大量に混入するほど検出をすり抜ける fail-open）。
 # ヒアストリング（`<<<`）は追加のプロセスをパイプで挟まないため、この問題が起きない。
 detect() {
   local label="$1" pat="$2" out="$3" names
@@ -209,7 +187,7 @@ detect_exact() {
 
 # manifest 等の必須ファイルが無ければ NG を標準エラーへ出して 1 を返す。
 # cli / servo-host の削除・リネーム・破損で検査が「未導入のため skip」として黙って通過
-# する fail-open を防ぐ（REPAIR-5・RENDER-1・#633・#992）。
+# する fail-open を防ぐ（REPAIR-5・RENDER-1）。
 # $1 = ファイルのパス, $2 = 検査対象の表示名
 require_file() {
   local path="$1" what="$2"
@@ -263,7 +241,7 @@ self_test() {
   expect "A/B: servo only in a path is not detected" ok detect t "$SERVO_PATTERN" "$(printf 'fandhe-browser-core v0.1.0 (/work/feat-993-servo-host/crates/fandhe-browser-core)\n├── serde v1.0.0 (/work/servo-host/x)')"
   expect "A/B: unrelated lines are not detected" ok detect t "$SERVO_PATTERN" "$(printf 'tokio v1.53.1\nserde v1.0.0\n')"
 
-  # 大量一致時の fail-open 回帰テスト（Issue #465 レビュー指摘）。
+  # 大量一致時の fail-open 回帰テスト。
   # パイプバッファ（約 64KB）を超える一致行数を再現するため、bash 組み込みの
   # for ループで合成する（`yes | head` 等の外部コマンドをパイプで挟むと同じ
   # SIGPIPE 経路を踏みかねないため使わない）。
@@ -331,7 +309,7 @@ self_test() {
   # --- 検査 F（判定の正本は check-egress-constants.sh の自己テスト） ---
   expect "F: check-egress-constants.sh self-test passes" ok bash scripts/check-egress-constants.sh --self-test
 
-  # --- manifest の不在は NG（fail-closed・#633・#992）。存在側は自スクリプトで代用し、
+  # --- manifest の不在は NG（fail-closed）。存在側は自スクリプトで代用し、
   # 実リポの有無に依存させない ---
   local err_missing
   if err_missing=$(require_file "crates/__does_not_exist__/Cargo.toml" "fandhe-browser-cli (default features)" 2>&1 >/dev/null); then
@@ -380,7 +358,7 @@ STATUS=0
 
 # 検査 A: 本体 workspace 全体（render crate を含む）
 # 列挙の失敗（find の非ゼロ終了）を「member 無し」と混同しない。失敗を握りつぶすと
-# 検査 A が無言で skip されて分離ゲートが素通りする（fail-open。Issue #465 レビュー指摘）。
+# 検査 A が無言で skip されて分離ゲートが素通りする（fail-open）。
 # crates ディレクトリ自体が無い場合は正常な「member 無し」として空扱いにし、
 # それ以外の find 失敗は非ゼロ終了する。
 WORKSPACE_MEMBERS=""
@@ -403,7 +381,7 @@ else
   fi
 fi
 
-# 検査 B: fandhe-browser-cli の既定 feature（TASK-41.5・#174）。manifest 不在は NG
+# 検査 B: fandhe-browser-cli の既定 feature（TASK-41.5）。manifest 不在は NG
 if ! require_file crates/fandhe-browser-cli/Cargo.toml "fandhe-browser-cli (default features)"; then
   STATUS=1
 else
@@ -421,7 +399,7 @@ if ! bash scripts/check-servo-host-isolation.sh; then
   STATUS=1
 fi
 
-# 検査 F: 複製している egress の上限値が本体プロキシと中継で一致していること（#1450）。
+# 検査 F: 複製している egress の上限値が本体プロキシと中継で一致していること。
 if ! bash scripts/check-egress-constants.sh; then
   STATUS=1
 fi

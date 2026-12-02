@@ -1,32 +1,19 @@
 #!/usr/bin/env bash
 #
-# ubuntu の `cargo test --workspace --all-features` を 2 つのジョブ（.github/workflows/ci.yml の
-# `rust-test-ubuntu`・`rust-test-ubuntu-engines`）で分けて実行するための、テスト対象の振り分け。
-# 1 ジョブでは PR の CI の最長（504〜707 秒。うちテストの実行が約 430 秒）だったため、
-# JS エンジン別の結合テストを別ジョブへ出して並列にする（オーナー判断 2026-11-30。
-# .claude/rules/github-actions.md「必須チェックとジョブ名」の例外 3）。
-#
+# ubuntu の `cargo test --workspace --all-features` を 2 つのジョブ（ci.yml の `rust-test-ubuntu`・`rust-test-ubuntu-engines`）で
+# 分けて実行するための、テスト対象の振り分け。JS エンジン別の結合テストを別ジョブへ出して並列にし、PR の CI の所要時間を縮める
+# （.claude/rules/github-actions.md「必須チェックとジョブ名」の例外 3）。
 # 振り分けの規則（`cargo metadata --no-deps` の target から毎回作る。手書きの一覧を持たない）:
-#   engines: kind が test（結合テスト）で `test = true`、名前が `_boa`・`_v8` で終わるか
-#            `boa_`・`v8_` で始まる（`^(boa|v8)_|_(boa|v8)$`）もの
-#   main:    それ以外のすべて。lib（`--lib`）・`test = true` の bin・example・bench と、engines に
-#            当たらない結合テスト、doc test（`--doc`。cargo は `--doc` を他の対象指定と混ぜられないため
-#            別に呼ぶ）。新しく足した結合テストは名前で engines に当たらない限り main に入るため、
+#   engines: kind が test（結合テスト）で `test = true`、名前が `^(boa|v8)_|_(boa|v8)$` に当たるもの
+#   main:    それ以外のすべて。lib（`--lib`）・`test = true` の bin・example・bench、engines に当たらない結合テスト、doc test（`--doc`。
+#            cargo は `--doc` を他の対象指定と混ぜられないため別に呼ぶ）。新しい結合テストは名前で engines に当たらない限り main に入り、
 #            どちらのジョブからも漏れない（fail-closed）
-#   どちらにも入れないもの: `test = false` の結合テスト（`real_host` など。既定の `cargo test` も
-#            実行しない）・`test = false` の example・bench（既定の `cargo test` はビルドだけ）
-# 振り分けは名前だけで決めるため、同じ名前の結合テストが複数の crate にあっても（`state` など）同じ
-# ジョブに入り、`--test <name>` は該当する crate すべてで実行される。
-#
-# feature の解決を変えないため、パッケージの選択（`-p`）は使わず、`--workspace --all-features` に
-# target の選択（`--lib`・`--test` 等）を足して呼ぶ。`-p` で選ぶと workspace 全体で統一されていた
-# 依存の feature（serde・tokio 等）が変わり、cache の依存を作り直して別の構成を検査することになる。
-# 両ジョブは先に既定の `cargo test --workspace --all-features --no-run` で全 target をビルドする
-# （ci.yml のステップ。example のビルド確認と、別 crate のバイナリを使うテストのため）。
-#
-# lib が `test = false` のとき・engines が 0 件のときは、規則の見直しが要るため失敗する。
-# 要 jq・cargo。
-#
+#   どちらにも入れないもの: `test = false` の結合テスト（`real_host` など）・`test = false` の example・bench（既定の `cargo test` はビルドだけ）
+# 名前だけで決めるため、同名の結合テストが複数の crate にあっても（`state` など）同じジョブに入り、`--test <name>` は該当する crate すべてで実行される。
+# feature の解決を変えないため `-p` は使わず、`--workspace --all-features` に target の選択（`--lib`・`--test` 等）を足して呼ぶ
+# （`-p` だと依存の feature 統一が変わり、cache の依存を作り直して別の構成を検査することになる）。両ジョブは先に ci.yml のステップで
+# `cargo test --workspace --all-features --no-run` を流して全 target をビルドする（example のビルド確認と別 crate のバイナリを使うテストのため）。
+# lib が `test = false` のとき・engines が 0 件のときは、規則の見直しが要るため失敗する。要 jq・cargo。
 # 使い方:
 #   scripts/ci-test-shard.sh list <main|engines>   cargo test に渡す target の選択を 1 行 1 引数で出す
 #   scripts/ci-test-shard.sh run <main|engines>    上の選択で cargo test を実行する（main は doc test も）

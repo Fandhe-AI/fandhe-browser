@@ -1,39 +1,24 @@
 #!/usr/bin/env bash
-# crates.io 公開の制御（#1531）。`.github/workflows/release.yml` の verify・publish ジョブが呼ぶ。
-# 公開対象 9 件（本体 workspace の 8 crate と別 workspace の Servo ホスト）と公開順は publish-crates.sh が正本。
-#
-# 使い方: scripts/release.sh <plan|dry-run|publish|index-path NAME|self-test>
-#   plan      入力の検証と公開状況の判定（トークン不要）。結果を RELEASE_DRYRUN・RELEASE_PENDING として
-#             GITHUB_ENV（未設定なら標準出力）へ出す
-#   dry-run [workspace|host]
-#             plan が出した RELEASE_DRYRUN の crate 群に対し `cargo publish --dry-run --locked` を実行する。
-#             workspace: 本体の crate だけ（`-p` 群を 1 回で検証）、host: Servo ホストだけ
-#             （`--manifest-path servo-host/Cargo.toml`）、引数なし: 両方を順に。対象が無い側は notice を出して成功する
+# crates.io 公開の制御（`.github/workflows/release.yml` の verify・publish ジョブが呼ぶ）。公開対象 9 件（本体 workspace の 8 crate と
+# 別 workspace の Servo ホスト）と公開順は publish-crates.sh が正本。使い方: scripts/release.sh <plan|dry-run|publish|index-path NAME|self-test>
+#   plan      入力の検証と公開状況の判定（トークン不要）。結果を RELEASE_DRYRUN・RELEASE_PENDING として GITHUB_ENV（未設定なら標準出力）へ出す
+#   dry-run [workspace|host]  plan が出した RELEASE_DRYRUN の crate 群に `cargo publish --dry-run --locked` を実行する。
+#             workspace: 本体の crate だけ（`-p` 群を 1 回で検証）、host: Servo ホストだけ（`--manifest-path servo-host/Cargo.toml`）、
+#             引数なし: 両方を順に（対象が無い側は notice を出して成功する）
 #   is-published NAME  NAME が RELEASE_VERSION で公開済みかを yes / no で出力する（smoke ジョブの判定用）
-#   publish   plan が出した RELEASE_PENDING を公開順に `cargo publish --no-verify` する（公開済みは飛ばす。
-#             レート制限 429 は待って再試行する。要 CARGO_REGISTRY_TOKEN）
-#   check-environment  Environment crates-io-release が存在し required_reviewers の保護ルールを持つことを
-#             GitHub API で確かめる（mode=publish の verify で実行。要 GITHUB_TOKEN・GITHUB_REPOSITORY）
+#   publish   plan が出した RELEASE_PENDING を公開順に `cargo publish --no-verify` する（公開済みは飛ばす。429 は待って再試行。要 CARGO_REGISTRY_TOKEN）
+#   check-environment  Environment crates-io-release が required_reviewers の保護ルールを持つことを GitHub API で確かめる（mode=publish の verify。要 GITHUB_TOKEN・GITHUB_REPOSITORY）
 #   self-test cargo の公開 API を模した shim と合成 index で上の判定を確認する（ネットワーク不要）
 # 入力は環境変数（式を run に展開しない）: RELEASE_CRATE（9 件の名前 または all）・RELEASE_VERSION・RELEASE_MODE
-#
-# 途中再開の方針（crates.io への公開は取り消せず、8 crate の公開は途中で止まり得るため）:
-#   - crate=all: 一部が公開済みでも続行し、未公開分だけを対象にする。全件公開済みなら失敗
-#   - crate=単一: 公開済みなら失敗
-#   - dry-run は「未公開の全 crate」を一括で行う（未公開の workspace 依存を registry から解決できない
-#     ため、単一 crate を指定しても未公開の依存ぶんを同時に検証する。cargo は一括指定の crate 同士を
-#     ローカルの一時 registry で解決する）。Servo ホストは本体と依存し合わないため、ホスト単一指定ではホストだけ、
-#     本体 crate の単一指定ではホストを含めない（Servo のコールドビルドを不用意に走らせない。#1543）
-#   - mode=publish は main ブランチ（GITHUB_REF=refs/heads/main）からだけ許す（plan で失敗させる）
-#   - mode=publish で公開済みの crate がある場合、その .crate の .cargo_vcs_info.json の git.sha1 が
-#     GITHUB_SHA と一致することを要求する（途中再開で別 commit の成果物が混在しないように。読めない・
-#     欠落も失敗）
-#   - 公開は `cargo publish --no-verify`。token のある環境で依存の build.rs・proc-macro を動かさないため。
-#     検証は同じ commit の verify・verify-macos の dry-run（検証ビルドあり）が済ませている
-#   - mode=publish の単一指定は、その crate の workspace 依存（dev 依存を含む）が公開済みであること
-#     を要求する（公開時の依存解決に必要）
-# レート制限: crates.io の新規 crate 公開は burst 5 件、以後 10 分に 1 件（crates.io の rate_limiter.rs）。
-# 9 件の初回公開では 6 件目以降が 429 になるため、待って再試行する。
+# 途中再開の方針（公開は取り消せず、8 crate の公開は途中で止まり得るため）:
+#   - crate=all は一部が公開済みでも未公開分だけを対象にする（全件公開済みなら失敗）。crate=単一は公開済みなら失敗
+#   - dry-run は「未公開の全 crate」を一括で行う（未公開の workspace 依存は registry から解決できず、cargo が一括指定の crate 同士を
+#     ローカルの一時 registry で解決するため）。ホストは本体と依存し合わないので、ホスト単一指定はホストだけ、本体の単一指定はホストを含めない
+#   - mode=publish は main（GITHUB_REF=refs/heads/main）からだけ許す（plan で失敗）。公開済みの crate がある場合はその .crate の
+#     .cargo_vcs_info.json の git.sha1 が GITHUB_SHA と一致することを要求する（別 commit の成果物の混在防止。読めない・欠落も失敗）
+#   - 公開は `--no-verify`（token のある環境で依存の build.rs・proc-macro を動かさないため。検証は同じ commit の dry-run が済ませる）。
+#     mode=publish の単一指定は、その crate の workspace 依存（dev 依存を含む）が公開済みであることを要求する（公開時の依存解決に必要）
+# レート制限: crates.io の新規 crate 公開は burst 5 件、以後 10 分に 1 件（rate_limiter.rs）。9 件の初回公開では 6 件目以降が 429 になるため待って再試行する。
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib.sh
@@ -503,7 +488,7 @@ SHIM
   SELF_CMD=publish
   run "publish requires token" fail RELEASE_CRATE=all RELEASE_VERSION="${version}" RELEASE_MODE=publish RELEASE_PENDING="fandhe-browser-core" CARGO_REGISTRY_TOKEN=
 
-  # --- Servo ホスト（別 workspace）の経路（#1543） ---
+  # --- Servo ホスト（別 workspace）の経路 ---
   # 0.1.0 の実状況の再現: 本体 8 crate が公開済み・ホストだけ未公開
   rm -rf "${tmp}/index" "${tmp}/crates" "${tmp}/publish.log" "${tmp}/dryrun.log"
   mkdir -p "${tmp}/index" "${tmp}/crates"
