@@ -1,23 +1,18 @@
 #!/usr/bin/env bash
-# Windows 配布バイナリの動的リンク検査の判定ロジック正本（TASK-93.5・PLUG-1・#365）。
+# Windows 配布バイナリの動的リンク検査の判定ロジック正本（TASK-93.5・PLUG-1）。
 #
-# 役割: PE バイナリが `dumpbin -dependents` で列挙するロード時依存 DLL（通常の import と delay load）を、
-#   許可リスト（scripts/windows-dll-allowlist.txt）と照合する。check-static-link.sh（Linux musl）・
-#   check-dynamic-link-macos.sh（macOS）と対になる。
-# 呼び出し元: scripts/harness.sh check-dynamic-link-windows（make 経由）。CI は harness-windows の
-#   [dynamic-link-windows] ステップが harness 経由で実行し、harness-ubuntu は --self-test（合成データ）だけを回す。
-#
-# モード（#363 のオーナー判断 2026-10-12: 実測前は記録のみで導入し、実測後に許可リストを確定して fail-closed 化）:
+# 役割: PE バイナリが `dumpbin -dependents` で列挙するロード時依存 DLL（通常の import と delay load）を、許可リスト
+#   （scripts/windows-dll-allowlist.txt）と照合する。check-static-link.sh（Linux musl）・check-dynamic-link-macos.sh（macOS）と対になる。
+# 呼び出し元: scripts/harness.sh check-dynamic-link-windows（make 経由）。CI は harness-windows の [dynamic-link-windows] ステップが
+#   harness 経由で実行し、harness-ubuntu は --self-test（合成データ）だけを回す。
+# モード（record は許可リスト確定までの暫定運用。確定後は enforce で fail-closed）:
 #   enforce（スクリプト単体の既定・fail-closed）: 許可リスト外の依存があれば NG
 #   record: 許可リスト外は ::warning:: で記録し 0 で終える（harness 側の既定。期間限定の例外）
-# モードが影響するのは「許可リスト外」の扱いだけ。検査不能（非 PE・不在・dumpbin 失敗・依存 0 件・
-#   許可リスト不正・dumpbin 不在）はモードに関係なく NG（fail-closed）。
-# CRT 系 DLL が現れた場合は +crt-static（#917）が効いていない兆候として、モードによらず専用 warning を出す。
-#
+# モードが影響するのは「許可リスト外」の扱いだけ。検査不能（非 PE・不在・dumpbin 失敗・依存 0 件・許可リスト不正・
+#   dumpbin 不在）はモードに関係なく NG（fail-closed）。CRT 系 DLL が現れた場合は +crt-static が効いていない兆候として、
+#   モードによらず専用 warning を出す。
 # 検出できるのはロード時の動的リンクだけで、LoadLibrary による実行時ロードは検出しない
-# （PLUG-1 の残りはレビューと docs/design/plugin-boundary-policy.md で担保する）。
-# dumpbin は対象を実行せず静的に読むだけ。
-#
+# （PLUG-1 の残りはレビューと docs/design/plugin-boundary-policy.md で担保する）。dumpbin は対象を実行せず静的に読むだけ。
 # 使い方: check-dynamic-link-windows.sh [--mode record|enforce] [--allowlist <file>] <binary>...
 #         check-dynamic-link-windows.sh --self-test
 # 環境変数: DUMPBIN（dumpbin.exe のパス。自己テストが偽物を差し込むのにも使う）

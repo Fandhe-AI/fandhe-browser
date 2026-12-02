@@ -1,53 +1,23 @@
-//! `competitor_lightpanda` ベンチ本体（`../competitor_lightpanda.rs`）が使う
-//! 純粋関数群。副作用（プロセス起動・ソケット通信）を持たないロジックだけを
-//! ここへ切り出し、`[[test]]` ターゲット（`competitor_lightpanda_support`）として
+//! `competitor_lightpanda` ベンチ本体（`../competitor_lightpanda.rs`）が使う純粋関数群。副作用（プロセス起動・
+//! ソケット通信）を持たないロジックだけを切り出し、`[[test]]` ターゲット（`competitor_lightpanda_support`）として
 //! 3 OS で unit test する（ci.md「3 OS CI」・coding-rust.md「テスト」）。
 //!
-//! TASK-84（84.1）・Issue #211。対応ビヘイビア: バイナリサイズ計測が使う
-//! `PERF-1`、cold start 計測が使う `PERF-3`、アイドル RSS 計測が使う `PERF-6`、
-//! MCP トークン削減率計測が使う `AISNAP-1`。
+//! TASK-84（84.1）。対応ビヘイビア: バイナリサイズ `PERF-1`・cold start `PERF-3`・アイドル RSS `PERF-6`・MCP トークン削減率 `AISNAP-1`。
+//! `[[test]]` の crate root としてもコンパイルされるため、`#[cfg(test)]` 外の関数もすべてテストから到達させる
+//! （到達しない関数・フィールドは dead_code エラー。`pub` も免除されない）。
+//! 例外として実プロセス・実ソケットを扱う: [`DeadlineReader`]（`TcpStream` を包む。loopback だけで slow-loris 打ち切り等を検証する）、
+//! [`apply_new_process_group`]・[`kill_process_group`]（`sh` で子・孫を起動し、グループ経由の終了を 3 OS CI で検証する）。
 //!
-//! この crate root は `[[test]]` ターゲット（`cargo test` 用の bin-like root）
-//! としてもコンパイルされるため、`#[cfg(test)]` 外の関数もすべて `cfg(test)` の
-//! テストから到達させる必要がある（到達しない関数・フィールドは dead_code エラーに
-//! なる。unused であっても `pub` は免除されない）。
+//! `AISNAP-1` は外部 URL ではなく同梱の静的 fixture（[`FIXTURE_TABLE`]。外部参照なし）だけを計測する。計測対象は接続時に名前を
+//! 再解決しリダイレクトにも追従し得るため、事前の URL 検証では接続先を保証できない（SSRF・TOCTOU。security.md「SSRF」）。
+//! fixture は `include_str!` で埋め込み（実行時ファイル I/O が無くシンボリックリンク追従・サイズ変化 TOCTOU が起こらない）、
+//! `measure.rs` の `FixtureServer`（`127.0.0.1` の空きポート）が [`lookup_fixture`] の完全一致で配信する。
+//! `goto` の URL は [`fixture_url`] だけで組むため、ベンチは外部ネットワークへ出ない。
 //!
-//! 例外的に [`DeadlineReader`] だけは実ソケット I/O を行う（`TcpStream` を
-//! 包む）。外部プロセス（対象バイナリ）を起動せずローカルの loopback
-//! ソケットだけで動作を検証できるため、単体テスト（slow-loris 相手の
-//! 全体期限打ち切り等）もこのファイルに置く。
-//!
-//! 同様に [`apply_new_process_group`]・[`kill_process_group`] も実際に
-//! プロセスを起動・終了させる副作用を持つ。プロセスグループ経由で子・孫
-//! プロセスの両方を実際に終了できることを 3 OS CI で検証する単体テストが
-//! 必要なため、`[[bench]]` ターゲット（`cargo test` の対象外）ではなく
-//! この crate root に置く。テストは実際に `sh` で子・孫プロセスを起動して
-//! 検証する（外部プロセス起動を伴うが、対象バイナリではなく OS 標準の
-//! シェルのみを使うため、依存関係は増えない）。
-//!
-//! ポート所有者確認の共通型・判定ロジック（[`PortOwnerError`]・
-//! [`verify_port_owner`]。TASK-84.6・Issue #559）もここに置く。OS 別の実照会は
-//! `measure.rs` の `lookup_port_owner_pids` が担い、Linux は実装済み
-//! （TASK-84.6.2・#560。`/proc` の解析部 [`proc_net_tcp_listen_inode`] 等を
-//! 本ファイルに置く）、macOS は実装済み（TASK-84.6.3・#561。`lsof` の出力解析部
-//! [`parse_lsof_listen_pids`] を本ファイルに置く）、Windows も実装済み
-//! （TASK-84.6.4・#562。`netstat` の解析部 [`parse_netstat_listen_owners`] と
-//! プロセス表の解析・子孫算出 [`parse_windows_process_table`]・
-//! [`windows_descendant_pids`] を本ファイルに置く）。
-//!
-//! `AISNAP-1`（MCP トークン削減率）計測は、任意の外部 URL ではなく、
-//! リポジトリに同梱した静的 fixture（外部参照を含まない自作コンテンツ。
-//! [`FIXTURE_TABLE`]）だけを対象にする。計測対象ブラウザは接続時に名前を
-//! 再解決し、公開 URL からのリダイレクトにも追従し得るため、事前の URL
-//! 検証をいくら積み増しても実際の接続先を保証できない（SSRF・TOCTOU。
-//! security.md「SSRF」）。fixture は `include_str!` でコンパイル時に
-//! バイナリへ埋め込み（実行時のファイル I/O を行わないため、シンボリック
-//! リンク追従やメタデータ確認後のサイズ変化 TOCTOU が構造的に起こらない）、
-//! `measure.rs`（`FixtureServer`）が起動するローカル静的サーバー
-//! （`127.0.0.1` の空きポート）が [`lookup_fixture`] の完全一致検索で配信する。`goto`
-//! する URL は [`fixture_url`] だけで組み立て、`FIXTURE_TABLE` に列挙した
-//! 固定パス以外を渡せない構造にすることで、ベンチが外部ネットワークへ
-//! 一切出ない構成を保証する。
+//! ポート所有者確認（[`PortOwnerError`]・[`verify_port_owner`]。TASK-84.6）の OS 別の実照会は `measure.rs` の
+//! `lookup_port_owner_pids` が担い、解析部を本ファイルに置く: Linux の [`proc_net_tcp_listen_inode`]（TASK-84.6.2）・
+//! macOS の [`parse_lsof_listen_pids`]（TASK-84.6.3）・Windows の [`parse_netstat_listen_owners`]・[`parse_windows_process_table`]・
+//! [`windows_descendant_pids`]（TASK-84.6.4）。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -94,7 +64,7 @@ pub fn reduction_pct(baseline: f64, value: f64) -> Option<f64> {
 
 /// `PERF-6` の確定目標値（Chromium 比 85% 以上のアイドル RSS 削減）。
 /// 判断記録: `docs/design/perf-6-decision.md`（参考実測値は PoC-9 の 92.3%）。
-/// TASK-84（84.2）・Issue #212 でこの目標値との比較を [`perf6_comparison`] が
+/// TASK-84（84.2）でこの目標値との比較を [`perf6_comparison`] が
 /// 計算し、`competitor_lightpanda.rs`（`main`）の結果 JSON へ `"perf6"` として
 /// 添える。`measure.rs` の `run_all` がこの定数を直接参照して
 /// `perf6_comparison` を呼ぶため、`competitor_lightpanda`（`[[bench]]`）・
@@ -158,36 +128,19 @@ pub fn parse_chromium_baseline_kb(
     Ok(Some(n))
 }
 
-/// アイドル RSS の計測結果（[`Outcome`]）と Chromium 基準値（KB）から、
-/// `PERF-6`（Chromium 比 85% 以上のアイドル RSS 削減）目標との比較を
-/// `{"status":...}` 形式の JSON 断片として返す（`measure.rs` の `run_all` が
-/// 各対象の結果へ `"perf6"` として添える。[`Outcome::to_json`] と同じ
-/// 手書きシリアライズ方針）。
+/// アイドル RSS の計測結果（[`Outcome`]）と Chromium 基準値（KB）から、`PERF-6`（Chromium 比 85% 以上の削減）目標との
+/// 比較を `{"status":...}` 形式の JSON 断片で返す（`measure.rs` の `run_all` が `"perf6"` として添える。手書きシリアライズ）。
 ///
-/// - 基準値が `None`（`CHROMIUM_IDLE_RSS_KB` 未設定）:
-///   `{"status":"skipped","reason":"CHROMIUM_IDLE_RSS_KB not set"}`
-/// - `idle_rss` が `Outcome::Value` かつ基準値ありのとき: 削減率
-///   （[`reduction_pct`]）を計算し、`target_pct` 以上なら `"met"`、
-///   未満なら `"below_target"` にする（削減率が計算できない
-///   ―― `reduction_pct` が `None` を返す状況は基準値・実測値がともに
-///   ここでは正当な `u64`/正の `f64` であり理論上起こらないが、内部不変条件が
-///   崩れた場合でも panic せず `"error"` にする。coding-rust.md「外部入力の
-///   経路では unwrap を使わず明示的に処理する」の精神を内部不変条件にも
-///   適用する方針は同ファイルの `run_all` コメントに合わせる）
-/// - `idle_rss` が `Outcome::Skipped`/`Outcome::Unsupported`/`Outcome::Error`
-///   のとき: 判定不能のためその `status`・理由をそのまま引き継ぐ（`met`/
-///   `below_target` は「実際に計測できた」ときの結果であり、計測できな
-///   かった場合まで `below_target` にすると「計測は失敗したが目標未達だった」
-///   という誤った含意になるため区別する）
+/// - 基準値が `None`: `{"status":"skipped","reason":"CHROMIUM_IDLE_RSS_KB not set"}`
+/// - `idle_rss` が `Outcome::Value` で基準値あり: 削減率（[`reduction_pct`]）が `target_pct` 以上なら `"met"`、未満なら
+///   `"below_target"`。削減率が計算できない場合は panic せず `"error"`（内部不変条件の破れ。`run_all` のコメントと同方針）
+/// - `idle_rss` が `Skipped`/`Unsupported`/`Error`: 計測できていないので `below_target` にせず、その `status`・理由を引き継ぐ
 ///
-/// `below_target` は計測結果の一種であり計測失敗ではないため、この関数の
-/// 戻り値は `bench_exit_code`（終了コード契約）の判定対象に含めない
+/// `below_target` は計測結果であり計測失敗ではないため、戻り値は `bench_exit_code`（終了コード契約）の判定対象に含めない
 /// （`competitor_lightpanda.rs` モジュールドキュメント参照）。
 ///
-/// [`PERF6_TARGET_PCT`] と同じ理由（`measure.rs` の `run_all` から到達する
-/// ため `competitor_lightpanda`・`competitor_lightpanda_measure` では
-/// dead code にならないが、`competitor_lightpanda_support` では本ファイル
-/// 末尾の単体テストからのみ到達する）で `#[allow(dead_code)]` を付ける。
+/// [`PERF6_TARGET_PCT`] と同じ理由（`competitor_lightpanda_support` では単体テストからのみ到達する）で
+/// `#[allow(dead_code)]` を付ける。
 #[allow(dead_code)]
 pub fn perf6_comparison(baseline_kb: Option<u64>, idle_rss: &Outcome, target_pct: f64) -> String {
     let Some(baseline_kb) = baseline_kb else {
@@ -298,26 +251,14 @@ const READINESS_RESPONSE_FIELDS: &[&str] = &[
     "webkit-version",
 ];
 
-/// readiness probe の応答本文が「起動した子プロセス（ブラウザ）からの
-/// 応答らしいか」を判定する。
+/// readiness probe の応答本文が「起動した子プロセス（ブラウザ）からの応答らしいか」を判定する。
 ///
-/// `reserve_port` は bind したリスナーを
-/// 即座に drop してから子プロセスを起動するため、その間に別プロセスが
-/// 同じポートを奪える TOCTOU が残る。ポートが「空いているか」ではなく
-/// 「応答している内容が期待するブラウザらしいか」を検証することで、
-/// 無関係なプロセスの応答を子プロセスの readiness と誤認する可能性を
-/// 下げる。CDP の `/json/version` は JSON オブジェクトで
-/// [`READINESS_RESPONSE_FIELDS`] のいずれかのフィールドを持つのが
-/// 一般的なため、本文が JSON オブジェクトであり、かつそのいずれかの
-/// キー（大小文字を区別しない）を持つことを要求する。ステータス行だけで判定していた以前の実装より強いが、
-/// 別プロセスがたまたま同じ形の JSON を返す場合までは排除できない
-/// （呼び出し元 `spawn_and_wait_ready` の `Child::try_wait` による生存
-/// 確認と組み合わせた best-effort。完全な防止には子プロセスが実際に
-/// そのポートを bind していることの確認が要るが、std だけでは OS
-/// 非依存にソケットの所有プロセスを調べる手段が無く、`unsafe`・新規
-/// 依存なしでは実装しない）。ポートの所有 PID の確認は別途
-/// [`verify_port_owner`]（TASK-84.6。OS 別の実照会は Linux・macOS・Windows
-/// で実装済み）が担い、
+/// `reserve_port` はリスナーを drop してから子を起動するため、別プロセスが同じポートを奪える TOCTOU が残る。
+/// そこで本文が JSON オブジェクトで、[`READINESS_RESPONSE_FIELDS`] のいずれかのキー（大小文字を区別しない。
+/// CDP の `/json/version` が一般に持つ）を含むことを要求し、無関係な応答を readiness と誤認する可能性を下げる。
+/// 別プロセスがたまたま同じ形の JSON を返す場合は排除できない（`spawn_and_wait_ready` の `Child::try_wait` による
+/// 生存確認と組み合わせた best-effort。std だけでは `unsafe`・新規依存なしにソケット所有プロセスを OS 非依存で調べられない）。
+/// ポートの所有 PID は別途 [`verify_port_owner`]（TASK-84.6。Linux・macOS・Windows 実装済み）が確認し、
 /// 本関数の本文形チェックはそれと併用する前段の足切りである。
 pub fn looks_like_browser_readiness_response(body: &str) -> bool {
     let Ok(JsonValue::Object(fields)) = parse_json(body) else {
@@ -328,29 +269,17 @@ pub fn looks_like_browser_readiness_response(body: &str) -> bool {
         .any(|key| READINESS_RESPONSE_FIELDS.contains(&key.to_ascii_lowercase().as_str()))
 }
 
-/// `pgrep -P <ppid>`（1 行 1 pid。指定した親 pid の直接の子一覧）の標準出力を
-/// パースし、`u32` の一覧として返す（`measure.rs` の
-/// `sample_process_tree_rss_kb`/`pgrep_children` が使う。PERF-6。
-/// TASK-84.2・Issue #212 のレビュー指摘対応: 対象プロセスがさらに子プロセスを
-/// 使う場合に備え、直接の子 1 プロセスだけでなく ppid チェーンで辿った
-/// プロセスツリー全体を数え上げてから RSS を合計する。以前は
-/// `pgrep -g <pgid>`（同一プロセスグループのメンバー）で代用していたが、
-/// 対象の子孫が `setpgid` 等で別のプロセスグループへ移ると数え漏れる
-/// ため、`ppid` を直接辿る方式に変更した。同じ出力書式（1 行 1 pid）を
-/// 解釈する本関数はそのまま流用する）。
+/// `pgrep -P <ppid>`（1 行 1 pid。指定した親 pid の直接の子一覧）の標準出力をパースし、`u32` の一覧として返す
+/// （`measure.rs` の `sample_process_tree_rss_kb`/`pgrep_children` が使う。PERF-6）。
+/// 子孫が別プロセスグループへ移っても数え漏れないよう、ppid を辿ってツリー全体を数え上げる（TASK-84.2）。
 ///
-/// 空行は無視する。数値でない行が 1 つでもあれば出力全体を信頼できないと
-/// みなし `None` を返す（coding-rust.md「外部入力の経路では明示的に処理する」）。
-/// `max_pids` を超える件数の行があれば同様に `None` を返す（無制限な
-/// コマンドライン構築・アロケーションを避ける。coding-rust.md「長さ・件数を
-/// 上限検証してからアロケーションに使う」）。
+/// 空行は無視する。数値でない行が 1 つでもあれば出力全体を信頼できないとみなし `None` を返す
+/// （coding-rust.md「外部入力の経路では明示的に処理する」）。`max_pids` を超える件数の行があれば同様に `None` を返す
+/// （無制限なコマンドライン構築・アロケーションを避ける。coding-rust.md「長さ・件数を上限検証してからアロケーションに使う」）。
 ///
-/// 呼び出し元（`measure.rs` の `sample_process_tree_rss_kb`）が
-/// `#[cfg(unix)]` 限定のため、この関数自体も `#[cfg(unix)]` にする。
-/// 無条件公開のままだと Windows ネイティブビルドで到達不能になり
-/// `dead_code` 警告が `-D warnings`（ci.md「3 OS CI」）で fail する。
-/// Windows は本関数を使わず [`parse_tasklist_mem_kb`]・`tasklist` で
-/// 対象プロセス単体を計測する（TASK-84.5）。
+/// 呼び出し元（`measure.rs` の `sample_process_tree_rss_kb`）が `#[cfg(unix)]` 限定のため本関数も `#[cfg(unix)]` にする
+/// （無条件公開だと Windows ネイティブビルドで到達不能になり、`dead_code` 警告が `-D warnings`〔ci.md「3 OS CI」〕で fail する）。
+/// Windows は本関数を使わず [`parse_tasklist_mem_kb`]・`tasklist` で対象プロセス単体を計測する（TASK-84.5）。
 #[cfg(unix)]
 pub fn parse_pgrep_pids(out: &str, max_pids: usize) -> Option<Vec<u32>> {
     let mut pids = Vec::new();
@@ -392,14 +321,11 @@ pub fn sum_ps_rss_kb_lines(out: &str) -> Option<u64> {
 
 /// [`sum_ps_rss_kb_lines`] の上位版。`measure.rs` の
 /// `sample_process_tree_rss_kb` が実際に使う経路はこちら。`pgrep -P` の
-/// BFS でプロセスツリーの pid 一覧を確定させた直後に対象プロセスが終了
-/// すると、その後の `ps -o rss= -p <pid1,pid2,...>` は消えた pid の行を
-/// 出力しない。`sum_ps_rss_kb_lines` はそれに気付かず残りの行だけを
-/// 「合計成功」として返してしまう（TASK-84.2・Issue #212 のレビュー指摘
-/// 対応）。要求した pid 数（`expected_count`）と実際に出力された行数
-/// （空行を除く）が一致するかを先に検証し、一致しない場合は「一部だけ
-/// 計測できた不完全な合計」を黙って返さず `None`（呼び出し元が
-/// `Outcome::Error` にする）にする。
+/// BFS でプロセスツリーの pid 一覧を確定させた直後に対象プロセスが終了すると、その後の
+/// `ps -o rss= -p <pid1,pid2,...>` は消えた pid の行を出力せず、`sum_ps_rss_kb_lines` は残りの行だけを
+/// 「合計成功」として返してしまう（TASK-84.2）。要求した pid 数（`expected_count`）と実際の出力行数
+/// （空行を除く）が一致するかを先に検証し、一致しなければ不完全な合計を黙って返さず `None`
+/// （呼び出し元が `Outcome::Error` にする）にする。
 #[cfg(unix)]
 pub fn sum_ps_rss_kb_lines_checked(out: &str, expected_count: usize) -> Option<u64> {
     let actual_count = out.lines().map(str::trim).filter(|l| !l.is_empty()).count();
@@ -409,36 +335,21 @@ pub fn sum_ps_rss_kb_lines_checked(out: &str, expected_count: usize) -> Option<u
     sum_ps_rss_kb_lines(out)
 }
 
-/// Windows `tasklist /FI "PID eq <pid>" /FO CSV /NH` の標準出力（ヘッダ無し
-/// CSV 1 行。列は Image Name, PID, Session Name, Session#, Mem Usage）から
-/// Mem Usage 列（ワーキングセット。KB 単位）を取り出す。
+/// Windows `tasklist /FI "PID eq <pid>" /FO CSV /NH` の標準出力（ヘッダ無し CSV 1 行。列は Image Name, PID,
+/// Session Name, Session#, Mem Usage）から Mem Usage 列（ワーキングセット。KB 単位）を取り出す。
 ///
-/// アイドル RSS 計測（`PERF-6`）の Windows 経路（`measure.rs` の
-/// `sample_rss_kb`）が呼ぶ（TASK-84.5）。Microsoft Learn の `tasklist`
-/// リファレンスによれば Mem Usage 列はプロセスのワーキングセットサイズを
-/// 表す。`tasklist` の出力は untrusted な外部コマンド出力として扱い、
-/// `.get()` によるフィールド数検証・PID の一致確認・ASCII 数字のみの抽出を
-/// 行う（coding-rust.md「外部入力の経路」）。添字アクセス（`[]`）は使わない。
+/// アイドル RSS 計測（`PERF-6`）の Windows 経路（`measure.rs` の `sample_rss_kb`。TASK-84.5）が呼ぶ。
+/// 出力は untrusted な外部コマンド出力として扱い、`.get()` によるフィールド数検証・PID の一致確認・
+/// ASCII 数字のみの抽出を行う（coding-rust.md「外部入力の経路」。添字アクセス `[]` は使わない）。
 ///
-/// 桁区切り文字はロケールによって `,`（en-US）・`.`（de-DE）・半角/全角
-/// スペース・NBSP 等に変わるため、区切り文字での分割ではなく ASCII 数字
-/// だけを拾う方式にする。`from_utf8_lossy` の置換文字（U+FFFD）が混じっても
-/// 数字フィルタで落ちるため、別の妥当な値に化ける経路にはならない
-/// （`parse_ps_rss_kb` の呼び出し元コメントと同じ論法）。
+/// 桁区切りはロケールで変わる（`,`・`.`・スペース・NBSP 等）ため、区切りでの分割ではなく ASCII 数字だけを拾う。
+/// `from_utf8_lossy` の置換文字（U+FFFD）が混じっても数字フィルタで落ちる。
+/// PID が一致しない行や `INFO: No tasks are running ...`（ロケールで翻訳される）のようなメッセージ行は `None`
+/// とし、呼び出し側が計測失敗（`Outcome::Error`）として扱う。
 ///
-/// PID が一致しない行（`tasklist` が別プロセスの情報を返した場合や、
-/// `INFO: No tasks are running ...`（ロケールにより翻訳される）のような
-/// メッセージ行）は `None` にする。呼び出し側はこれを計測失敗
-/// （`Outcome::Error`）として扱う。
-///
-/// unix ネイティブビルドの本番経路（`measure.rs` の `sample_rss_kb`）からは
-/// 到達しない（windows 版 `sample_rss_kb` からのみ呼ばれる）が、単体テストは
-/// cfg で絞らず 3 OS すべてで走らせたい（パーサー自体は OS に依存しない
-/// 純粋関数のため）。`competitor_lightpanda`（`[[bench]]`）・
-/// `competitor_lightpanda_measure`（`harness = false` の `[[test]]`。
-/// `#[test]` 本体が実際には使われない）の unix ビルドでは到達不能になるため
-/// `#[cfg_attr(not(windows), allow(dead_code))]` を付ける（`split_args` と
-/// 同種の対応。理由は同関数のコメント参照）。
+/// 本番経路は windows 版 `sample_rss_kb` だけだが、パーサーは OS 非依存の純粋関数なので単体テストは 3 OS で走らせる。
+/// unix ビルドの `competitor_lightpanda`・`competitor_lightpanda_measure` では到達不能になるため
+/// `#[cfg_attr(not(windows), allow(dead_code))]` を付ける（`split_args` と同種）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_tasklist_mem_kb(out: &str, pid: u32) -> Option<u64> {
     let line = out.lines().find(|line| !line.trim().is_empty())?;
@@ -549,14 +460,9 @@ pub fn parse_args_env_value(
 pub enum Outcome {
     Value(f64),
     Skipped(String),
-    // TASK-84.5（アイドル RSS の Windows 実装。`tasklist` 経由）で一時的に
-    // このバリアントを構築するコード経路が無くなっていたが、TASK-84.2・
-    // Issue #212 のレビュー指摘対応（Windows の `idleRssKb` が対象プロセス
-    // 単体のみを計測するのに対し `PERF-6` 基準値はプロセスツリー全体で
-    // あり、両者は数値上比較できない）により、`measure::run_all` が
-    // Windows では `idleRssKb` 実測値を `perf6_comparison` へそのまま渡さず
-    // このバリアントへ差し替えて「比較不能」を明示する形で再び使うように
-    // なった（`Clone` はその差し替えのために必要）。
+    // Windows では `idleRssKb`（対象プロセス単体）を `PERF-6` 基準値（プロセスツリー全体）と数値比較できないため、
+    // `measure::run_all` が `perf6_comparison` へ渡さずこのバリアントへ差し替えて「比較不能」を明示する
+    // （`Clone` はその差し替えに必要）。TASK-84.5（Windows の `tasklist` 実装）・TASK-84.2。
     Unsupported(String),
     Error(String),
 }
@@ -650,28 +556,16 @@ pub fn fixture_url(port: u16, path: &'static str) -> String {
     format!("http://127.0.0.1:{port}{path}")
 }
 
-/// `AISNAP-1`（MCP トークン削減率）計測が `goto` する fixture ページの
-/// パス → (content-type, 内容) テーブル。
+/// `AISNAP-1`（MCP トークン削減率）計測が `goto` する fixture ページのパス → (content-type, 内容) テーブル。
 ///
-/// 以前は fixture をファイルシステムから
-/// 実行時に読んでいたため、(1) `safe_join_fixture_path` が字面上の `..` を
-/// 拒否しても `metadata`/`read` はシンボリックリンクを辿ってしまい、fixture
-/// 配下にルート外を指すリンクを置かれるとそれを配信し得た、(2)
-/// `metadata` でサイズを確認した後に `read` するまでの間にファイルが
-/// 大きくなる TOCTOU で上限を超えて確保し得た。fixture をコンパイル時に
-/// `include_str!` でバイナリへ埋め込み、パスからの検索をこの固定テーブルの
-/// 完全一致だけにすることで、シンボリックリンク・TOCTOU・サイズ超過が
-/// 構造的に起こらないようにする（実行時のファイル I/O 自体をなくす）。
-/// fixture を追加・削除した場合は [`fixtures_contain_no_external_references`]・
-/// [`FIXTURE_KINDS`] にも反映すること。
+/// fixture はコンパイル時に `include_str!` でバイナリへ埋め込み、パスからの検索はこの固定テーブルの完全一致だけにする。
+/// 実行時のファイル I/O が無いため、シンボリックリンク追従・メタデータ確認後のサイズ変化（TOCTOU）・サイズ超過が構造的に起こらない。
+/// fixture を追加・削除した場合は [`fixtures_contain_no_external_references`]・[`FIXTURE_KINDS`] にも反映すること。
 ///
-/// TASK-84.4（Issue #461）で 5 件へ拡張した。5 類型（記事・一覧・フォーム・
-/// 最小ページ・SPA）は `docs/spec/03-poc/browser-landscape-2026`（PoC-13。
-/// 対象ビヘイビア `AISNAP-1`）が計測した代表 5 サイトと類型を揃えている
-/// （対応表は [`FIXTURE_KINDS`] のドキュメント参照）。ただし本 fixture は
-/// すべて自作の小規模静的コンテンツであり、ライブページを転載したもの
-/// ではないため、`tokenReductionPct` の値を PoC-13 の実測値と直接比較
-/// しない（差異の詳細は [`FIXTURE_KINDS`] のドキュメント参照）。
+/// TASK-84.4: 5 類型（記事・一覧・フォーム・最小ページ・SPA）は `docs/spec/03-poc/browser-landscape-2026`
+/// （PoC-13。対象ビヘイビア `AISNAP-1`）が計測した代表 5 サイトと類型を揃える（対応表は [`FIXTURE_KINDS`]）。
+/// ただし本 fixture は自作の小規模静的コンテンツでありライブページの転載ではないため、`tokenReductionPct` を
+/// PoC-13 の実測値と直接比較しない（差異の詳細は [`FIXTURE_KINDS`]）。
 pub const FIXTURE_TABLE: &[(&str, &str, &str)] = &[
     (
         "/article.html",
@@ -700,13 +594,10 @@ pub const FIXTURE_TABLE: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// [`FIXTURE_TABLE`] の各パスに対応する類型メタデータ
-/// `(パス, 類型名, PoC-13 の対応サイト)`。`FIXTURE_TABLE` と同じ順に並べる
-/// （`fixture_table_and_kinds_list_the_same_paths_in_order` が順序込みで
-/// 一致することを検証する）。
+/// [`FIXTURE_TABLE`] の各パスに対応する類型メタデータ `(パス, 類型名, PoC-13 の対応サイト)`。`FIXTURE_TABLE` と同じ順に並べる
+/// （`fixture_table_and_kinds_list_the_same_paths_in_order` が順序込みで検証する）。
 ///
-/// `AISNAP-1`・TASK-84（84.4）・PoC-13 対応。`docs/spec/03-poc/browser-landscape-2026`
-/// （PoC-13「結果 3」）が計測した代表 5 サイトとの対応:
+/// `AISNAP-1`・TASK-84（84.4）・PoC-13 対応。`docs/spec/03-poc/browser-landscape-2026`（PoC-13「結果 3」）の代表 5 サイトとの対応:
 ///
 /// | fixture パス | 類型 | PoC-13 の対応サイト |
 /// | ------------ | ---- | -------------------- |
@@ -716,14 +607,10 @@ pub const FIXTURE_TABLE: &[(&str, &str, &str)] = &[
 /// | `/minimal.html` | `minimal` | example.com |
 /// | `/spa.html` | `spa` | React official site |
 ///
-/// 直接比較できない理由（`tokenReductionPct` を PoC-13 の 75.1% と単純比較
-/// しないこと。モジュールドキュメントにも記載）:
-/// - fixture は本ベンチ用に自作した小規模な静的コンテンツであり、PoC-13 が
-///   対象にしたライブページとは内容・分量が異なる（転載はしていない）
-/// - 近似トークン数（[`approx_tokens`]。`ceil(chars / 4)`）と PoC-13 が使う
-///   gpt-tokenizer は異なる近似である
-/// - 本ベンチは複数試行の中央値（[`median`]）を採るが、PoC-13 は単純平均を
-///   使う
+/// `tokenReductionPct` を PoC-13 の 75.1% と単純比較しないこと。理由:
+/// - fixture は自作の小規模な静的コンテンツで、PoC-13 のライブページとは内容・分量が異なる
+/// - 近似トークン数（[`approx_tokens`]。`ceil(chars / 4)`）と PoC-13 の gpt-tokenizer は異なる近似である
+/// - 本ベンチは複数試行の中央値（[`median`]）、PoC-13 は単純平均を採る
 pub const FIXTURE_KINDS: &[(&str, &str, &str)] = &[
     ("/article.html", "article", "Wikipedia article"),
     ("/listing.html", "listing", "Hacker News"),
@@ -743,36 +630,21 @@ pub fn fixture_kind(request_path: &str) -> Option<(&'static str, &'static str)> 
         .map(|(_, kind, poc13_site)| (*kind, *poc13_site))
 }
 
-/// [`FIXTURE_TABLE`] の各パスに対応する、`AISNAP-1` 計測（`measure.rs` の
-/// `measure_token_reduction`）が「`goto` が実際にそのページへ遷移できたか」
-/// を内容ベースで確認するための一意なマーカー文字列。
+/// [`FIXTURE_TABLE`] の各パスに対応する、`AISNAP-1` 計測（`measure.rs` の `measure_token_reduction`）が「`goto` が実際に
+/// そのページへ遷移できたか」を内容ベースで確認するための一意なマーカー文字列。
 ///
-/// 以前は `goto` の JSON-RPC 応答が形式上妥当
-/// （`validate_mcp_response`）でありさえすれば遷移成功とみなしており、
-/// 対象ブラウザが実際にはそのページへ遷移していなくても（例えば直前の
-/// ページに留まったまま）、直前のページの `html`/`tree` を当該 fixture の
-/// 成功サンプルとして記録できてしまっていた。
+/// `goto` の応答が形式上妥当なだけでは遷移成功とみなさず、`goto` 後に取得した `html`・`tree` の応答本文それぞれが
+/// このマーカーを含むかで確認する（直前のページに留まったまま前ページの内容を当該 fixture の成功サンプルにする経路を塞ぐ）。
+/// MCP 側に「現在の URL」を取得する専用 API があるとは限らないため、それには依存しない。
 ///
-/// 当初は各ページの `<title>`
-/// テキストをマーカーに使っていたが、`<title>` は `<head>` にしか存在せず、
-/// アクセシビリティツリー（`tree`）に現れる保証が無い（多くのアクセシビリ
-/// ティツリー実装は文書の `accessible name` を `<title>` から採ることは
-/// あるが、それは実装依存であり保証ではない）ため、実ブラウザでは
-/// `tree` 側の検証が常に失敗し得た。マーカーは `<body>` 内の可視見出し
-/// （各 fixture 既存の `<h1>`）のテキストに変更した。見出し要素は
-/// アクセシビリティツリーで heading ロールのノード名として確実に表れる
-/// （WAI-ARIA のロールマッピング）ため、`tree` 側でも見つかる可能性が
-/// 高い。MCP 側に「現在の URL」を取得する専用 API があるとは限らないため
-/// それには依存せず、`goto` 後に取得した `html`・`tree` の応答本文それぞれ
-/// が、このマーカーを含んでいるかを確認する材料として使う。
+/// マーカーは `<body>` 内の可視見出し（各 fixture の `<h1>`）のテキスト。`<title>` は `<head>` にしか無く、
+/// アクセシビリティツリー（`tree`）に現れる保証が無いため使わない。見出しは heading ロールのノード名として
+/// `tree` にも表れる（WAI-ARIA のロールマッピング）。
 ///
-/// マーカーが `<body>` 内の見出し要素のテキストとして実在すること（`<head>`
-/// 内のみの出現は不可）は `fixture_markers_appear_as_body_heading_text` が、
-/// マーカー同士が互いの部分文字列にならないこと（一意性）は
-/// `fixture_markers_are_mutually_exclusive` が保証する。fixture を
-/// 追加・削除した場合は、対応するマーカーもここへ追加・削除すること
-/// （`fixture_table_and_markers_cover_the_same_paths` が両テーブルの
-/// パス集合の一致を検証する）。
+/// `<body>` 内の見出しとして実在すること（`<head>` 内のみは不可）は `fixture_markers_appear_as_body_heading_text` が、
+/// マーカー同士が互いの部分文字列にならないこと（一意性）は `fixture_markers_are_mutually_exclusive` が保証する。
+/// fixture を追加・削除した場合は対応するマーカーも追加・削除すること
+/// （`fixture_table_and_markers_cover_the_same_paths` が両テーブルのパス集合の一致を検証する）。
 pub const FIXTURE_MARKERS: &[(&str, &str)] = &[
     ("/article.html", "A Short Note on Static Fixtures"),
     ("/listing.html", "Sample Item Listing"),
@@ -835,13 +707,10 @@ pub fn require_bin<'a>(
 /// 呼び出し前）が、対象バイナリの有無と fixture サーバーの起動結果から
 /// `Outcome` を確定できるかを判定する。
 ///
-/// 片方の対象だけに `_BIN` を設定した状態で
-/// fixture サーバーの起動（`bind`）が失敗すると、以前は未設定の対象にも
-/// `Outcome::Error` を割り当てていた（「対象バイナリ未設定は常に
-/// `Outcome::Skipped`」という契約に反する）。バイナリ未設定の判定自体は
-/// [`require_bin`] と共通化し、この関数はそれに加えて fixture サーバーの
-/// 起動結果を見る（バイナリが設定済みでサーバー起動が失敗していた場合だけ
-/// `Some(Outcome::Error)` を返す）。両方問題なければ `None`
+/// 片方の対象だけに `_BIN` を設定した状態で fixture サーバーの起動（`bind`）が失敗しても、未設定の対象には
+/// `Outcome::Error` を割り当てない（「対象バイナリ未設定は常に `Outcome::Skipped`」の契約）。バイナリ未設定の判定は
+/// [`require_bin`] と共通で、この関数はそれに加えて fixture サーバーの起動結果を見る（バイナリが設定済みで
+/// サーバー起動が失敗していた場合だけ `Some(Outcome::Error)` を返す）。両方問題なければ `None`
 /// （呼び出し側が実際に `measure_token_reduction` を呼ぶ）。
 pub fn token_reduction_gate(
     bin: Option<&PathBuf>,
@@ -864,15 +733,11 @@ pub fn token_reduction_gate(
 /// `Outcome::Error` を返す。無ければ `None`（呼び出し側が実際の計測を
 /// 続ける）。
 ///
-/// 以前は `Target::args_error` が
-/// `SERVE_ARGS`・`MCP_ARGS` 両方の検証エラーを 1 フィールドへまとめていた
-/// ため、`MCP_ARGS` だけが上限超過でも、`MCP_ARGS` を使わない cold start
-/// （`PERF-3`）・アイドル RSS（`PERF-6`）計測まで計測前に `Outcome::Error`
-/// になっていた（逆に `SERVE_ARGS` だけの超過で `AISNAP-1` も巻き込まれる）。
-/// `Target` 側を `serve_args_error`・`mcp_args_error` の 2 フィールドに
-/// 分け、各計測関数（`measure_cold_start`・unix 版 `measure_idle_rss` は
-/// `serve_args_error`、`measure_token_reduction` は `mcp_args_error`）が
-/// 自分の使う引数のエラーだけをこの関数経由で確認するようにした。
+/// `Target` は `serve_args_error`・`mcp_args_error` の 2 フィールドに分かれており、各計測関数
+/// （`measure_cold_start`・unix 版 `measure_idle_rss` は `serve_args_error`、`measure_token_reduction` は
+/// `mcp_args_error`）は自分の使う引数のエラーだけをこの関数経由で確認する。`MCP_ARGS` だけが上限超過でも
+/// `MCP_ARGS` を使わない cold start（`PERF-3`）・アイドル RSS（`PERF-6`）は計測前に `Outcome::Error` にならない
+/// （`SERVE_ARGS` の超過と `AISNAP-1` も同様）。
 pub fn arg_error_gate(arg_error: Option<&str>, target_name: &str) -> Option<Outcome> {
     arg_error.map(|reason| Outcome::Error(format!("{target_name}: {reason}")))
 }
@@ -915,15 +780,10 @@ pub fn is_valid_http_version(version: &str) -> bool {
 /// ソケット読み取りの `io::Error` から、fixture 配信サーバーが返すべき
 /// HTTP ステータスコードを決める。
 ///
-/// リクエスト行・ヘッダ行の読み取りが
-/// タイムアウト・サイズ超過・その他の I/O エラーで失敗した場合、以前は
-/// ループを抜けるだけで後続の処理（`lookup_fixture` によるパス一致判定・
-/// `200` 応答）へ進んでしまい、読み取り未完了のまま既知のパスなら成功応答を
-/// 返し得た。読み取りが完了しなかった経路はすべてこの関数で判定した
-/// ステータスで応答してから接続を終了する契約にする
-/// （`ErrorKind::WouldBlock`/`TimedOut` はソケットの読み取りタイムアウト
-/// （`FIXTURE_IO_TIMEOUT`）由来なので `408 Request Timeout`、それ以外
-/// （接続の早期切断・`MAX_LINE_BYTES` 超過等）は `400 Bad Request`）。
+/// リクエスト行・ヘッダ行の読み取りがタイムアウト・サイズ超過・その他の I/O エラーで失敗した場合は、読み取り未完了のまま
+/// `lookup_fixture` のパス一致判定・`200` 応答へ進まない。読み取りが完了しなかった経路はすべてこの関数で判定した
+/// ステータスで応答してから接続を終了する契約にする（`ErrorKind::WouldBlock`/`TimedOut` はソケットの読み取りタイムアウト
+/// （`FIXTURE_IO_TIMEOUT`）由来なので `408 Request Timeout`、それ以外（接続の早期切断・`MAX_LINE_BYTES` 超過等）は `400 Bad Request`）。
 pub fn http_status_for_io_error(kind: std::io::ErrorKind) -> (u16, &'static str) {
     match kind {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => (408, "Request Timeout"),
@@ -1148,32 +1008,19 @@ impl Drop for ReaderSlot {
 
 /// `command` の stdout を上限付きで採取しつつ、完了を期限付きで待つ。
 ///
-/// `ps`/`pgrep`/`tasklist`/`lsof`/`netstat`/`powershell` のようなローカルの OS
-/// 標準コマンド向け（`measure.rs` の `sample_process_group_rss_kb`・
-/// `sample_rss_kb`・各 OS 版 `lookup_port_owner_pids` などが使う。TASK-84.2・
-/// TASK-84.5・TASK-84.6.4・PERF-3/PERF-6）。
+/// `ps`/`pgrep`/`tasklist`/`lsof`/`netstat`/`powershell` のようなローカルの OS 標準コマンド向け
+/// （`measure.rs` の `sample_process_group_rss_kb`・`sample_rss_kb`・各 OS 版 `lookup_port_owner_pids` などが使う。
+/// TASK-84.2・TASK-84.5・TASK-84.6.4・PERF-3/PERF-6）。unix・windows 両方の経路から呼ばれるため `#[cfg(...)]` は付けない。
 ///
-/// stdout は待機中に別スレッドで読み出し続ける。`netstat -ano` 等の出力は
-/// パイプ容量を超え得るため、`wait` の後に読む方式では子が書き込みで
-/// ブロックして期限切れ kill になり、照会が常に失敗してしまう（#562）。
-/// `max_stdout_bytes` を超える分は読み捨てて EOF まで読み続ける（子を
-/// ブロックさせず、かつ無制限確保を避ける。coding-rust.md「長さ・件数を
-/// 上限検証してからアロケーションに使う」）。返る `Vec` の長さが
-/// `max_stdout_bytes` に達していたら切り捨ての可能性があるので、呼び出し側で
-/// 検出する。stdin・stderr は `Stdio::null()` に固定する。
-///
-/// 読み出しスレッドの結果は残り期限付きの `recv_timeout` で受け取る
-/// （`join` は使わない。stdout を継承した孫プロセスが EOF を遅らせても
-/// 無期限に止まらないため）。受信期限超過・読み取りエラーは `Err`
-/// （fail-closed）。unix・windows 両方の経路から呼ばれるため `#[cfg(...)]`
-/// は付けない。
-///
-/// 期限超過時、std だけでは（`unsafe`・新規依存なしでは）ブロック中の
-/// `read` を中断できず、孫プロセスがパイプを閉じるまで読み出しスレッドが
-/// 残る。繰り返し呼ばれてもスレッドが無制限に蓄積しないよう、残存スレッド数を
-/// [`ReaderSlot`] で数え、[`MAX_LIVE_STDOUT_READERS`] に達していたら子を
-/// 起動せず `Err` を返す（fail-closed）。残存スレッドはパイプが閉じて EOF を
-/// 読めば自然に終了し、枠を解放する。
+/// - stdout: 待機中に別スレッドで読み出し続ける（`wait` の後に読むと、`netstat -ano` 等でパイプ容量を超えた子が
+///   書き込みでブロックして期限切れ kill になる）。`max_stdout_bytes` を超える分は読み捨てて EOF まで読み続け
+///   （coding-rust.md「長さ・件数を上限検証してからアロケーションに使う」）、返る `Vec` の長さが上限に達していたら
+///   切り捨ての可能性があるので呼び出し側で検出する。stdin・stderr は `Stdio::null()` に固定する。
+/// - 期限: 読み出しスレッドの結果を残り期限付きの `recv_timeout` で受ける（`join` は使わない。stdout を継承した孫が
+///   EOF を遅らせても無期限に止まらない）。受信期限超過・読み取りエラーは `Err`（fail-closed）。
+/// - 残存スレッド: 期限超過時、std だけでは（`unsafe`・新規依存なしでは）ブロック中の `read` を中断できず、孫がパイプを
+///   閉じるまでスレッドが残る。残存数を [`ReaderSlot`] で数え、[`MAX_LIVE_STDOUT_READERS`] に達していたら子を起動せず
+///   `Err`（fail-closed）。パイプが閉じて EOF を読めば自然に終了し枠を解放する。
 pub fn run_capturing_output_with_deadline(
     mut command: std::process::Command,
     deadline: Duration,
@@ -1232,8 +1079,8 @@ pub fn run_capturing_output_with_deadline(
 /// 子孫プロセスが stdin パイプの読み取り側を継承していると、直接の子だけを
 /// `kill` してもパイプが閉じずベンチ全体が止まり得る。プロセスグループ
 /// 単位で起動しておき、タイムアウト時に [`kill_process_group`] でグループ
-/// ごと終了させることで、子孫がパイプを保持し続ける経路を塞ぐ（#435 と
-/// 同じ方針）。unix は `process_group(0)`（`setpgid(0,0)` 相当。std 1.64 で
+/// ごと終了させることで、子孫がパイプを保持し続ける経路を塞ぐ。
+/// unix は `process_group(0)`（`setpgid(0,0)` 相当。std 1.64 で
 /// 安定化。子プロセス自身を新しいプロセスグループのリーダーにする。
 /// これによりプロセスグループ ID は子プロセスの PID と一致する）、
 /// Windows は `CREATE_NEW_PROCESS_GROUP` を使う。いずれも `unsafe`・新規
@@ -1272,11 +1119,8 @@ pub fn apply_new_process_group(command: &mut std::process::Command) {
 /// （spawn 自体の失敗）・非 0 終了（対象が既に存在しない等）では `Err`
 /// を返す。
 ///
-/// 以前は `Command::status()` の結果を
-/// `let _ = ...` で握りつぶしており、外部コマンドの spawn 失敗・非 0
-/// 終了に気づけなかった。`Result` にして呼び出し元へ返し、呼び出し元は
-/// 失敗時に `Child::kill`（直接の子のみ）へのフォールバックを行った旨を
-/// エラーメッセージへ含める（`Drop`（`ChildGuard::drop`）内で呼ぶ経路は
+/// 外部コマンドの spawn 失敗・非 0 終了は `Err` として呼び出し元へ返し、呼び出し元は失敗時に `Child::kill`
+/// （直接の子のみ）へフォールバックした旨をエラーメッセージへ含める（`Drop`（`ChildGuard::drop`）内で呼ぶ経路は
 /// 戻り値を返せないため、そこに限り結果を握りつぶしてよい）。
 #[cfg(unix)]
 pub fn kill_process_group(pid: u32) -> Result<(), String> {
@@ -1361,7 +1205,7 @@ impl std::fmt::Display for PortOwnerError {
 }
 
 /// `/proc/net/tcp{,6}` のアドレス欄（`%08X` の連結。v4 は 8 桁・v6 は 32 桁）を
-/// [`std::net::IpAddr`] へ復号する（TASK-84.6.2・#560）。
+/// [`std::net::IpAddr`] へ復号する（TASK-84.6.2）。
 ///
 /// カーネルは `__be32` をネイティブバイト順の `%08X` で出力するため、32 bit
 /// ワードごとに `to_ne_bytes` で並べ直す（x86/aarch64 では 127.0.0.1 が
@@ -1392,7 +1236,7 @@ pub fn parse_proc_net_hex_addr(hex: &str) -> Option<std::net::IpAddr> {
 }
 
 /// `/proc/net/tcp{,6}` の 1 行から、`port` の LISTEN ソケットの inode を返す
-/// （TASK-84.6.2・#560。`measure.rs` の Linux 版 `lookup_port_owner_pids` が
+/// （TASK-84.6.2。`measure.rs` の Linux 版 `lookup_port_owner_pids` が
 /// 行ごとに呼ぶ）。
 ///
 /// - ヘッダ行（先頭トークン `sl`）・空行・LISTEN 以外・別ポート・inode 0 は
@@ -1440,7 +1284,7 @@ pub fn proc_net_tcp_listen_inode(line: &str, port: u16) -> Result<Option<u64>, S
 }
 
 /// `/proc/<pid>/fd/<n>` の `read_link` 結果（`socket:[12345]`）から inode を
-/// 取り出す（TASK-84.6.2・#560）。ソケット以外（`pipe:[1]`・パス等）や
+/// 取り出す（TASK-84.6.2）。ソケット以外（`pipe:[1]`・パス等）や
 /// 数値でない値は `None`。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_socket_link_inode(link: &str) -> Option<u64> {
@@ -1451,7 +1295,7 @@ pub fn parse_socket_link_inode(link: &str) -> Option<u64> {
 }
 
 /// `lsof -a -nP -w -iTCP:<port> -sTCP:LISTEN -Fpn` の出力から、`port` の LISTEN
-/// ソケットを持つ PID を返す（TASK-84.6.3・#561。`measure.rs` の macOS 版
+/// ソケットを持つ PID を返す（TASK-84.6.3。`measure.rs` の macOS 版
 /// `lookup_port_owner_pids` が呼ぶ。`PERF-3`/`PERF-6`）。
 ///
 /// `-F` 出力は 1 行 1 フィールド（先頭 1 文字が ID）で、`p<pid>` がプロセス
@@ -1517,7 +1361,7 @@ pub fn parse_lsof_listen_pids(out: &str, port: u16, max_pids: usize) -> Result<V
 
 /// [`parse_netstat_listen_owners`] の結果。127.0.0.1 宛て probe への応答可否が
 /// netstat 出力から確定できるものと、確定できない `[::]` を分けて持つ
-/// （TASK-84.6.4・#562。`PERF-3`/`PERF-6`）。
+/// （TASK-84.6.4。`PERF-3`/`PERF-6`）。
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NetstatListenOwners {
@@ -1568,17 +1412,14 @@ impl NetstatListenOwners {
     }
 }
 
-/// `netstat -a -n -o -p TCP`（または `TCPv6`）の出力から、`port` で LISTEN
-/// しているソケットの所有 PID を返す（TASK-84.6.4・#562。`measure.rs` の
-/// Windows 版 `lookup_port_owner_pids` が呼ぶ。`PERF-3`/`PERF-6`）。
+/// `netstat -a -n -o -p TCP`（または `TCPv6`）の出力から、`port` で LISTEN しているソケットの所有 PID を返す
+/// （TASK-84.6.4。`measure.rs` の Windows 版 `lookup_port_owner_pids` が呼ぶ。`PERF-3`/`PERF-6`）。
 ///
-/// 行は `TCP <local> <foreign> <state...> <pid>`。状態列（`LISTENING`）は
-/// ロケールで翻訳され複数語になり得るため、PID は最終フィールド、状態は
-/// 3 番目以降〜最終直前の連結として扱う。先頭トークンが `TCP` の行だけを対象にし、
-/// LISTEN は外部アドレスのポートが `0` の行から、`BOUND` 行（bind 済み・未 LISTEN。
-/// 外部アドレスが `0.0.0.0:0` になる）を除いて判定する。ローカライズされた
-/// `BOUND` は識別できないが、その場合は余分な PID が混ざり `Mismatch`
-/// （fail-closed）になるだけで誤って所有者一致とはならない。
+/// 行は `TCP <local> <foreign> <state...> <pid>`。状態列（`LISTENING`）はロケールで翻訳され複数語になり得るため、
+/// PID は最終フィールド、状態は 3 番目以降〜最終直前の連結として扱う。先頭トークンが `TCP` の行だけを対象にし、
+/// LISTEN は外部アドレスのポートが `0` の行から `BOUND` 行（bind 済み・未 LISTEN。外部アドレスが `0.0.0.0:0`）を除いて判定する。
+/// ローカライズされた `BOUND` は識別できないが、その場合は余分な PID が混ざり `Mismatch`（fail-closed）になるだけで
+/// 誤って所有者一致とはならない。
 /// 契約:
 /// - 127.0.0.1 宛ての probe に応答し得るアドレスだけを数える。`127.0.0.1`・
 ///   `0.0.0.0`・`[::ffff:127.0.0.1]` は [`NetstatListenOwners::ipv4_reachable`]、
@@ -1652,7 +1493,7 @@ pub fn parse_netstat_listen_owners(
 
 /// Windows のプロセス表（`Get-CimInstance Win32_Process` を「PID 親PID
 /// 作成時刻」の 3 数値・1 行 1 プロセスに整形した出力）を解析する
-/// （TASK-84.6.4・#562。`measure.rs` の Windows 版
+/// （TASK-84.6.4。`measure.rs` の Windows 版
 /// `collect_owner_candidate_pids` が呼ぶ）。空行は読み飛ばし、それ以外で 3 つの
 /// 数値でない行・`max_rows` 超過は `Err`（fail-closed）。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1688,7 +1529,7 @@ pub fn parse_windows_process_table(
 }
 
 /// 最大 `max_attempts` 回まで `attempt` を試し、最初の `Ok` を返す純関数
-/// （Issue #1051・TASK-84.6・PERF-3/PERF-6。Windows 版 `collect_owner_candidate_pids`
+/// （TASK-84.6・PERF-3/PERF-6。Windows 版 `collect_owner_candidate_pids`
 /// が、プロセス表照会の実行失敗〔spawn 失敗・期限超過〕だけを再試行するために使う）。
 ///
 /// `attempt` には 0 始まりの試行番号を渡す。全試行が失敗したら各試行の `Err` 文字列を
@@ -1711,7 +1552,7 @@ pub fn retry_on_err<T>(
 }
 
 /// プロセス表 `table`（PID・親 PID・作成時刻）から `root_pid` 自身と子孫の PID
-/// を幅優先で集める（TASK-84.6.4・#562。Windows 版
+/// を幅優先で集める（TASK-84.6.4。Windows 版
 /// `collect_owner_candidate_pids` が呼ぶ純関数）。
 ///
 /// Windows は PID を再利用するため、終了済みの親の PID を別プロセスが再利用
@@ -1766,7 +1607,7 @@ pub fn windows_descendant_pids(
 /// - 不一致なら [`PortOwnerError::Mismatch`]。`foreign_pids` は候補外の
 ///   PID だけを重複なしで、出現順に保持する
 ///
-/// `check_port_owner` の先行判定では候補を `[root_pid]` のみにして呼ぶ（Issue #698）。
+/// `check_port_owner` の先行判定では候補を `[root_pid]` のみにして呼ぶ。
 ///
 /// 件数は呼び出し側（照会・ツリー走査）が上限で縛る前提で、本関数は
 /// `contains` の線形比較のみを行う（添字アクセスなし）。
@@ -1799,33 +1640,23 @@ pub fn verify_port_owner(
     }
 }
 
-/// `spawn_and_wait_ready`（`measure.rs`）の 1 試行後、対象
-/// プロセス（グループ）を kill し `wait` で終了を確認したあと、同じポート
-/// へ短い期限で再接続を試みた結果から、その試行を計測値としてそのまま
-/// 使ってよいか（別プロセスによるポート競合を検出したか）を判定する。
+/// `spawn_and_wait_ready`（`measure.rs`）の 1 試行後、対象プロセス（グループ）を kill し `wait` で終了を確認したあと、
+/// 同じポートへ短い期限で再接続を試みた結果から、その試行を計測値としてそのまま使ってよいか
+/// （別プロセスによるポート競合を検出したか）を判定する。
 ///
-/// `reserve_port` はリスナーを解放してから子プロセスを起動するまでの間に
-/// 別プロセスが同じポートを奪える TOCTOU が残るため、readiness probe が
-/// 対象自身ではなく別プロセスの応答を拾っていた可能性がある。std だけでは
-/// ソケットの所有者（PID）を直接確認する手段が無いため、代わりに
-/// 「対象を kill して `wait` 済みのはずなのに、同じポートがまだ応答するか」
-/// を事後確認する（post-hoc な所有権確認）。この関数はその確認結果
-/// （`reprobe_still_responds`）だけを受け取り、`true`（まだ応答がある）
-/// なら計測を `Error` として扱うべき理由文字列を返す。
+/// `reserve_port` はリスナーを解放してから子を起動するまでの間に別プロセスが同じポートを奪える TOCTOU が残り、
+/// readiness probe が対象自身ではなく別プロセスの応答を拾った可能性がある。std だけではソケットの所有者（PID）を直接確認
+/// できないため、「kill して `wait` 済みなのに同じポートがまだ応答するか」を事後確認する（post-hoc な所有権確認）。
+/// この関数はその結果（`reprobe_still_responds`）だけを受け取り、`true` なら計測を `Error` として扱うべき理由文字列を返す。
 ///
-/// 役割分担（TASK-84.6）: 事前ゲートの [`verify_port_owner`]（readiness
-/// 成功時にポートの所有 PID を確認。Linux・macOS・Windows は実装済み
-/// （#560・#561・#562））と本事後確認は併用する。本確認は所有者確認が未対応の
-/// OS での唯一の防御であり、所有者確認の後に割り込んだプロセスや居残りも検出する。
+/// 役割分担（TASK-84.6）: 事前ゲートの [`verify_port_owner`]（readiness 成功時にポートの所有 PID を確認。
+/// Linux・macOS・Windows 実装済み）と併用する。本確認は所有者確認が未対応の OS での唯一の防御であり、
+/// 所有者確認の後に割り込んだプロセスや居残りも検出する。
 ///
-/// 限界（呼び出し元 `measure.rs` の `reprobe_after_kill` の
-/// ドキュメントにも記載）: (1) kill から再接続までの間に別のプロセスが
-/// 新たに同じポートを奪った場合、それを「元から居た別プロセス」と区別
-/// できない、(2) 対象が孫プロセスを起動していた場合、`wait` は直接の子
-/// までしか保証しない、(3) ソケットの所有者を PID で直接確認できない。
-/// これらの限界はあるが、少なくとも「対象を殺したのに同じポートがまだ
-/// 応答する」という明白な矛盾を検出でき、黙って誤った計測値を使うより
-/// 安全である。
+/// 限界（`measure.rs` の `reprobe_after_kill` のドキュメントにも記載）: (1) kill から再接続までの間に別プロセスが
+/// 同じポートを奪っても元から居た別プロセスと区別できない、(2) 孫プロセスについて `wait` は直接の子までしか保証しない、
+/// (3) ソケットの所有者を PID で直接確認できない。それでも「対象を殺したのに同じポートがまだ応答する」明白な矛盾は
+/// 検出でき、黙って誤った計測値を使うより安全である。
 pub fn port_conflict_error(
     target_name: &str,
     port: u16,
@@ -1846,16 +1677,10 @@ pub fn port_conflict_error(
 /// `Content-Length` ヘッダーの値（コロンの後ろ、前後の空白を含み得る）を
 /// 厳密に解釈する。
 ///
-/// 以前は `value.trim().parse::<usize>().ok()` で解釈しており、パースに
-/// 失敗した場合は素通りして `content_length` を `None`（＝ヘッダーが
-/// 無かった場合と同じ「長さ指定なし」）にしていた。しかし `Content-Length`
-/// ヘッダー自体は存在しているので、値が不正（非数値・空・符号付き等）
-/// なら「長さ指定なし」ではなく probe 失敗として扱うべきである
-/// （呼び出し元 `probe_once` はこの関数が `None` を返したら `Content-Length`
-/// が無かった場合とは区別して即座に probe 失敗にする契約とする）。
-/// `usize::parse` は非負整数でも `"+200"` のような符号付き表記を受理して
-/// しまうため、ここでは前後の空白を取り除いた後、ASCII 数字のみで構成
-/// された非空文字列であることを明示的に検証してから `parse` する。
+/// 値が不正（非数値・空・符号付き等）なら「長さ指定なし」ではなく `None` を返し、呼び出し元 `probe_once` は
+/// `Content-Length` が無い場合とは区別して即座に probe 失敗にする契約とする（ヘッダー自体は存在するため）。
+/// `usize::parse` は `"+200"` のような符号付き表記を受理してしまうため、前後の空白を取り除いた後、
+/// ASCII 数字のみで構成された非空文字列であることを明示的に検証してから `parse` する。
 pub fn parse_content_length(value: &str) -> Option<usize> {
     let trimmed = value.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -1868,39 +1693,24 @@ pub fn parse_content_length(value: &str) -> Option<usize> {
 /// （`measure.rs` の `PROBE_BODY_MAX_BYTES`）を超えているかを
 /// 判定する。
 ///
-/// 以前は `Content-Length` が上限を超えて
-/// いても `len.min(max_bytes)` で黙って切り詰め、その範囲だけ読めれば
-/// probe 成功として扱っていた（サーバーが実際に宣言した長さの応答を
-/// 確認しないまま成功と判定し得た）。呼び出し元（`probe_once`）は、この
-/// 関数が `true` を返したら読み取りを試みず即座に probe 失敗にする契約
-/// とする（「上限で黙って切り詰めて成功扱いする」経路を無くす）。
+/// 呼び出し元（`probe_once`）は、この関数が `true` を返したら読み取りを試みず即座に probe 失敗にする契約とする
+/// （上限で黙って切り詰めて成功扱いする経路を無くす）。
 pub fn content_length_exceeds_limit(content_length: Option<usize>, max_bytes: usize) -> bool {
     content_length.is_some_and(|len| len > max_bytes)
 }
 
-/// `TcpStream` を包み、`read`/`write` のたびに残り時間を
-/// `set_read_timeout`/`set_write_timeout` へ反映することで、個々の
-/// 呼び出しではなく「この接続・この probe」全体に対する絶対期限
-/// （`Instant`）を守らせる `Read`/`Write` 実装。
+/// `TcpStream` を包み、`read`/`write` のたびに残り時間を `set_read_timeout`/`set_write_timeout` へ反映することで、
+/// 個々の呼び出しではなく「この接続・この probe」全体に対する絶対期限（`Instant`）を守らせる `Read`/`Write` 実装。
 ///
-/// `set_read_timeout` は 1 回の
-/// `read` 呼び出しにしか効かない。相手が 1 バイトずつ小分けに送り続ける
-/// （slow-loris 型）と、個々の `read` は毎回タイムアウト内に完了して
-/// しまうため、`BufRead::read_line` 相当の呼び出し全体としては無期限に
-/// 時間を消費し得た。fixture サーバーの接続 1 本・readiness probe の
-/// 1 回それぞれで場当たり的にタイムアウトを設定し直すのではなく、この
-/// 1 つのプリミティブに統一する（`measure.rs` の
-/// `handle_fixture_connection`・`probe_once` の両方がこれ経由でのみ
-/// ソケットを読み書きする）。`read`/`write` のたびに
-/// `deadline.saturating_duration_since(Instant::now())` を計算し、
-/// 残りが 0 なら実際には OS の `read`/`write` を呼ばず
-/// `ErrorKind::TimedOut` を返す。`write_all`（`Write` トレイトの
-/// デフォルト実装が `write` を繰り返し呼ぶ）もこの仕組みに自動的に
-/// 従うため、書き込み側も同じプリミティブで期限を守る。
+/// `set_read_timeout` は 1 回の `read` にしか効かず、相手が 1 バイトずつ小分けに送り続ける（slow-loris 型）と
+/// `BufRead::read_line` 相当の呼び出し全体として無期限に時間を消費し得る。fixture サーバーの接続 1 本・readiness probe の
+/// 1 回それぞれでタイムアウトを設定し直さず、このプリミティブに統一する（`measure.rs` の `handle_fixture_connection`・
+/// `probe_once` はこれ経由でのみソケットを読み書きする）。
+/// `read`/`write` のたびに `deadline.saturating_duration_since(Instant::now())` を計算し、残りが 0 なら OS の
+/// `read`/`write` を呼ばず `ErrorKind::TimedOut` を返す。`write_all` も `write` を繰り返し呼ぶため同じ期限に従う。
 ///
-/// この型だけは実ソケット I/O を行う（モジュールドキュメント参照）。
-/// 外部プロセスを起動せずローカルの loopback ソケットだけで
-/// 動作を検証できるため、単体テストもこのファイルに置く。
+/// この型だけは実ソケット I/O を行う（モジュールドキュメント参照）。loopback ソケットだけで動作を検証できるため、
+/// 単体テストもこのファイルに置く。
 pub struct DeadlineReader {
     stream: TcpStream,
     deadline: Instant,
@@ -2066,23 +1876,14 @@ impl JsonValue {
 /// MCP サーバー（stdio 越しの JSON-RPC 2.0）からの応答 1 件が、要求した
 /// `method` に対する妥当な応答の形をしているかを検証する。
 ///
-/// 以前は `id` が一致し `result.isError` が
-/// `true` でなければ成功として扱っており、`result` が `null`・`{}` の
-/// ような空応答でも `goto` の成功と誤判定し得た（`goto` は本文を見ない
-/// ため、ページ遷移に失敗した応答をそのまま成功扱いにし、続く `html`・
-/// `tree` を別ページの結果として計測する経路になり得た）。ここで
-/// JSON-RPC 2.0 の封筒（`jsonrpc`・`id`・`error`/`result` の排他）と、
-/// `method` ごとに要求される `result` の最小限の形を検証する
-/// （`tools/call` は `content` が配列（MCP 2025-06-18 の仕様どおり空配列も
-/// 許す）で各要素に `type` を持ち、
-/// `type == "text"` なら `text` が文字列であること・`isError` があるなら
-/// bool であることまで。`initialize` は `result` がオブジェクトで、
-/// `protocolVersion` が文字列・`capabilities` がオブジェクトであることまで
-/// （`{}` のような空応答を成功とみなさない）。それ以外のメソッド
-/// （`tools/list` 等。現状このベンチからは呼ばない）は `result` が
-/// JSON オブジェクトであることまで）。`error` 応答は封筒として妥当なら
-/// `Ok(())` を返す（`error.message` の取り出しは呼び出し元
-/// `McpClient::call` の既存処理に委ねる）。
+/// JSON-RPC 2.0 の封筒（`jsonrpc`・`id`・`error`/`result` の排他）と、`method` ごとに要求される `result` の最小限の形を検証する。
+/// `goto` は本文を見ないため、`result` が `null`・`{}` のような空応答を成功と誤判定しないよう形まで確認する。
+/// - `tools/call`: `content` が配列（MCP 2025-06-18 の仕様どおり空配列も許す）で各要素に `type` を持ち、
+///   `type == "text"` なら `text` が文字列、`isError` があるなら bool であること
+/// - `initialize`: `result` がオブジェクトで、`protocolVersion` が文字列・`capabilities` がオブジェクトであること
+/// - それ以外（`tools/list` 等。現状このベンチからは呼ばない）: `result` が JSON オブジェクトであること
+///
+/// `error` 応答は封筒として妥当なら `Ok(())` を返す（`error.message` の取り出しは `McpClient::call` に委ねる）。
 pub fn validate_mcp_response(
     value: &JsonValue,
     expected_id: f64,
@@ -2111,12 +1912,8 @@ pub fn validate_mcp_response(
 fn validate_mcp_result_shape(result: &JsonValue, method: &str) -> Result<(), String> {
     match method {
         "tools/call" => {}
-        // 「`initialize` や `tools/list`
-        // など、ほかの MCP 呼び出しの応答の形も同じ方針で確認する」ため、
-        // `initialize` は MCP 2025-06-18 の `InitializeResult` が持つべき
-        // 必須フィールド（`protocolVersion`・`capabilities`）まで確認する
-        // （`result: {}` のような空応答をオブジェクトというだけで成功と
-        // みなさない）。
+        // `initialize` は MCP 2025-06-18 の `InitializeResult` が持つべき必須フィールド（`protocolVersion`・`capabilities`）
+        // まで確認する（`result: {}` のような空応答をオブジェクトというだけで成功とみなさない）。
         "initialize" => {
             if !matches!(result, JsonValue::Object(_)) {
                 return Err("initialize \"result\" is not a JSON object".to_string());
@@ -2653,7 +2450,7 @@ mod tests {
 
     #[test]
     fn perf3_verify_port_owner_root_only_candidates_cases() {
-        // check_port_owner の先行判定（Issue #698・TASK-84.6）が使う形。
+        // check_port_owner の先行判定（TASK-84.6）が使う形。
         assert_eq!(verify_port_owner(9222, 100, &[100], &[100]), Ok(()));
         assert_eq!(
             verify_port_owner(9222, 100, &[100, 555], &[100]),
@@ -2768,7 +2565,7 @@ mod tests {
         assert_eq!(reduction_pct(-1.0, 20.0), None);
     }
 
-    // PERF-6（TASK-84.2・Issue #212）: `CHROMIUM_IDLE_RSS_KB` の解析。
+    // PERF-6（TASK-84.2）: `CHROMIUM_IDLE_RSS_KB` の解析。
     // [`parse_trial_count`] のテストと同じ形式（fail-closed の各分岐を
     // 具体値で確認する）。
 
@@ -3043,10 +2840,8 @@ mod tests {
         ));
     }
 
-    // PERF-6（TASK-84.2・Issue #212 のレビュー指摘対応）: `parse_pgrep_pids`・
-    // `sum_ps_rss_kb_lines`・`sum_ps_rss_kb_lines_checked` はプロセスツリー
-    // 全体の RSS 合計（`measure.rs` の `sample_process_tree_rss_kb`）が
-    // 使う純粋関数。
+    // PERF-6（TASK-84.2）: `parse_pgrep_pids`・`sum_ps_rss_kb_lines`・`sum_ps_rss_kb_lines_checked` は
+    // プロセスツリー全体の RSS 合計（`measure.rs` の `sample_process_tree_rss_kb`）が使う純粋関数。
     #[cfg(unix)]
     #[test]
     fn parse_pgrep_pids_basic() {
@@ -3110,20 +2905,17 @@ mod tests {
         assert_eq!(sum_ps_rss_kb_lines("100\nnot-a-number\n"), None);
     }
 
-    // `sum_ps_rss_kb_lines_checked` 本体が `#[cfg(unix)]`（Windows は
-    // `parse_tasklist_mem_kb` 経路を使うため未使用・`dead_code` 回避。
-    // TASK-84.5）のため、これらのテストも同じ cfg で揃える。揃えないと
-    // Windows ビルドで「configured out（cfg(unix) で除外済み）の関数を
-    // 呼んでいる」E0425 になりビルドが通らない（PR #498 レビュー指摘対応）。
+    // `sum_ps_rss_kb_lines_checked` 本体が `#[cfg(unix)]`（Windows は `parse_tasklist_mem_kb` 経路を使うため未使用・
+    // `dead_code` 回避。TASK-84.5）のため、これらのテストも同じ cfg で揃える（揃えないと Windows ビルドで
+    // cfg で除外済みの関数を呼ぶ E0425 になる）。
     #[cfg(unix)]
     #[test]
     fn sum_ps_rss_kb_lines_checked_count_matches() {
         assert_eq!(sum_ps_rss_kb_lines_checked("100\n200\n300\n", 3), Some(600));
     }
 
-    /// `pgrep` で確定した pid 数より `ps` の出力行数が少ない場合
-    /// （対象プロセスが `pgrep` 後 `ps` 前に終了したレース）は、残りの行だけ
-    /// を合計せず `None` にする（TASK-84.2・Issue #212 のレビュー指摘対応）。
+    /// `pgrep` で確定した pid 数より `ps` の出力行数が少ない場合（対象プロセスが `pgrep` 後 `ps` 前に終了したレース）は、
+    /// 残りの行だけを合計せず `None` にする（TASK-84.2）。
     #[cfg(unix)]
     #[test]
     fn sum_ps_rss_kb_lines_checked_short_count_is_none() {
@@ -4042,7 +3834,7 @@ mod tests {
         assert_eq!(stdout.len(), 4);
     }
 
-    // --- parse_netstat_listen_owners（TASK-84.6.4・#562。3 OS で実行する） ---
+    // --- parse_netstat_listen_owners（TASK-84.6.4。3 OS で実行する） ---
 
     /// 単一出力を解析して [`NetstatListenOwners::resolve`] まで通す（既存テスト用）。
     #[allow(dead_code)] // bench ターゲットは #[test] を除外してコンパイルされるため
@@ -4168,7 +3960,7 @@ mod tests {
 
     // --- retry_on_err ---
 
-    /// PERF-3/PERF-6（TASK-84.6・Issue #1051）: 初回が成功なら再試行せず 1 回だけ呼ぶ。
+    /// PERF-3/PERF-6（TASK-84.6）: 初回が成功なら再試行せず 1 回だけ呼ぶ。
     #[test]
     fn retry_on_err_returns_first_success_without_retrying() {
         let mut calls = 0;
@@ -4180,7 +3972,7 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
-    /// PERF-3/PERF-6（TASK-84.6・Issue #1051）: 初回失敗・2 回目成功なら 2 回目の値を返す。
+    /// PERF-3/PERF-6（TASK-84.6）: 初回失敗・2 回目成功なら 2 回目の値を返す。
     #[test]
     fn retry_on_err_succeeds_on_second_attempt() {
         let r = retry_on_err(2, |n| {
@@ -4193,7 +3985,7 @@ mod tests {
         assert_eq!(r, Ok(1));
     }
 
-    /// PERF-3/PERF-6（TASK-84.6・Issue #1051）: 全試行失敗なら各試行の Err を試行順に集め、上限回数で止める。
+    /// PERF-3/PERF-6（TASK-84.6）: 全試行失敗なら各試行の Err を試行順に集め、上限回数で止める。
     #[test]
     fn retry_on_err_collects_all_errors_and_stops_at_max_attempts() {
         let mut calls = 0;
@@ -4205,7 +3997,7 @@ mod tests {
         assert_eq!(calls, 2);
     }
 
-    /// PERF-3/PERF-6（TASK-84.6・Issue #1051）: 上限 0 回なら一度も呼ばず空の Err を返す。
+    /// PERF-3/PERF-6（TASK-84.6）: 上限 0 回なら一度も呼ばず空の Err を返す。
     #[test]
     fn retry_on_err_with_zero_attempts_never_calls() {
         let mut calls = 0;
@@ -4275,7 +4067,7 @@ mod tests {
     }
 
     /// パイプ容量を大きく超える出力でも、待機中に読み出すため子が
-    /// ブロックせず期限内に完了し、上限で打ち切られる（TASK-84.6.4・#562）。
+    /// ブロックせず期限内に完了し、上限で打ち切られる（TASK-84.6.4）。
     #[cfg(unix)]
     #[test]
     fn run_capturing_output_with_deadline_drains_output_larger_than_pipe() {
@@ -4520,7 +4312,7 @@ mod tests {
         );
     }
 
-    // AISNAP-1・TASK-84.4（Issue #461）: PoC-13 相当の 5 類型と正確に一致する
+    // AISNAP-1・TASK-84.4: PoC-13 相当の 5 類型と正確に一致する
     // ことを具体値で固定する（coding-rust.md「テスト」: 「期待値は具体値で
     // 書く」）。
     #[test]
@@ -5035,7 +4827,7 @@ mod tests {
         );
     }
 
-    // PERF-3/PERF-6（TASK-84.6.3・#561）: lsof -F pn 出力の解析。
+    // PERF-3/PERF-6（TASK-84.6.3）: lsof -F pn 出力の解析。
     #[test]
     fn perf3_parse_lsof_listen_pids_accepts_reachable_addresses() {
         let out = "p123\nf5\nn127.0.0.1:9222\np456\nf6\nn*:9222\np789\nf7\nn[::]:9222\np10\nf8\nn[::ffff:127.0.0.1]:9222\n";

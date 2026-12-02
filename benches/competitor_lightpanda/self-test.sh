@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# record.sh の自己テスト（TASK-84.2・Issue #212）。合成 fixture
+# record.sh の自己テスト（TASK-84.2）。合成 fixture
 # （record-fixtures/*.json。実サイトの計測結果ではない。harness/
 # compat-regression/README.md の「fixture は合成データ」と同じ方針）に対して
 # `--input` 経由で record.sh を実行し、終了コードと追記内容を具体値で
@@ -72,7 +72,7 @@ fi
 CASES=$((CASES + 1))
 LAST_LINE=$(tail -n 1 "$HISTORY")
 # jq は Windows ネイティブ実行時に CRLF を出力しうる（harness/compat-regression/
-# check-matrix.sh 冒頭コメント・PR #452 と同じ既知の挙動）。以降の全ての jq 抽出
+# check-matrix.sh 冒頭コメントと同じ既知の挙動）。以降の全ての jq 抽出
 # 結果は `tr -d '\r'` で末尾の \r を除去してから文字列比較する。
 STATUS=$(printf '%s' "$LAST_LINE" | jq -r '.result."fandhe-browser".perf6.status' | tr -d '\r')
 if [ "$STATUS" != "skipped" ]; then
@@ -111,8 +111,8 @@ CASES=$((CASES + 1))
 
 # --- (c') measured-unsupported: idleRssKb/perf6 が unsupported でも
 # 追記され exit 0（Windows の idleRssKb 実測値と PERF-6 基準値の計測範囲が
-# 食い違う場合の正当な出力。TASK-84.2・Issue #212 のレビュー指摘対応で
-# status の許可値を絞ったため、unsupported の正例が無いと enum の
+# 食い違う場合の正当な出力。status の許可値を絞っているため（TASK-84.2）、
+# unsupported の正例が無いと enum の
 # typo（例: "unsupported" を弾いてしまう回帰）を検出できない） ---
 expect_exit "measured-unsupported appends and exits 0" 0 \
   --history "$HISTORY" --input "$FIXTURES/measured-unsupported.json" --source local
@@ -140,14 +140,12 @@ if [ "$(line_count)" != "5" ]; then
 fi
 CASES=$((CASES + 1))
 
-# --- (d') 終了コードと結果の整合性検証（TASK-84.2・Issue #212 のレビュー
-# 指摘対応の回帰テスト）。`--bench-exit-code` 省略時に常に 0 になっていた
-# ため、error-exit.json（coldStartMs が "error"）を終了コード省略で渡すと
-# 失敗した計測が benchExitCode 0（成功）として記録されてしまっていた ---
+# --- (d') 終了コードと結果の整合性検証（TASK-84.2）。`--bench-exit-code` 省略時に 0 を仮定すると、
+# error-exit.json（coldStartMs が "error"）を終了コード省略で渡した失敗が
+# benchExitCode 0（成功）として記録される ---
 
 # error を含む結果 + 終了コード省略: 結果から 1 を導出し、その値で追記・
-# 伝播する（レビュー指摘そのものの再現ケース。省略時に 0 を仮定して
-# 記録しないことの確認）。
+# 伝播する（省略時に 0 を仮定して記録しないことの確認）。
 expect_exit "error result with omitted --bench-exit-code derives 1" 1 \
   --history "$HISTORY" --input "$FIXTURES/error-exit.json" --source ci
 LAST_LINE=$(tail -n 1 "$HISTORY")
@@ -200,11 +198,10 @@ printf '[]' >"$ARRAY_JSON"
 expect_exit "non-object JSON is rejected" 2 \
   --history "$HISTORY" --input "$ARRAY_JSON"
 
-# 配列に続けてオブジェクトが並ぶ複数 JSON 値混在の出力（TASK-84.2・
-# Issue #212 のレビュー指摘対応の回帰テスト）: スラープなしの
+# 配列に続けてオブジェクトが並ぶ複数 JSON 値混在の出力（TASK-84.2）: スラープなしの
 # `jq -e 'type == "object"'` は各値を個別に評価し、最後の値（オブジェクト）
-# の真偽だけで判定してしまうため、以前はこの入力を誤って通過させ、
-# `--slurpfile` が先頭の配列を履歴へ記録していた。「ちょうど 1 個の JSON
+# の真偽だけで判定してしまうため、この入力を誤って通過させ、
+# `--slurpfile` が先頭の配列を履歴へ記録し得る。「ちょうど 1 個の JSON
 # オブジェクトだけであること」を件数と型の両方で検証することで拒否する。
 MULTI_JSON="$WORKDIR/multi-value.json"
 printf '[1,2]\n{"fandhe-browser":{}}\n' >"$MULTI_JSON"
@@ -219,8 +216,7 @@ fi
 CASES=$((CASES + 1))
 
 # 空オブジェクト・スキーマ欠落は「JSON オブジェクトが 1 個」の検証だけでは
-# 通過してしまっていた（TASK-84.2・Issue #212 のレビュー指摘対応の回帰
-# テスト）。README.md が定める対象キー・型を検証することで拒否する。
+# 通過してしまう（TASK-84.2）。README.md が定める対象キー・型を検証することで拒否する。
 EMPTY_OBJECT_JSON="$WORKDIR/empty-object.json"
 printf '{}' >"$EMPTY_OBJECT_JSON"
 BEFORE=$(line_count)
@@ -248,8 +244,7 @@ CASES=$((CASES + 1))
 
 # status が文字列であることしか見ない検証では、値・基準値・判定を欠いた
 # `{"status":"measured"}` を idleRssKb にそのまま指定しても通過し、壊れた
-# 行が履歴へ追記されてしまっていた（TASK-84.2・Issue #212 のレビュー指摘
-# 対応の回帰テスト）。status ごとの必須フィールドまで検証することで拒否する。
+# 行が履歴へ追記されてしまう（TASK-84.2）。status ごとの必須フィールドまで検証することで拒否する。
 MEASURED_NO_VALUE_JSON="$WORKDIR/measured-no-value.json"
 printf '{"fandhe-browser":{"binarySizeBytes":{"status":"skipped","reason":"x"},"coldStartMs":{"status":"skipped","reason":"x"},"idleRssKb":{"status":"measured"},"tokenReductionPct":{"status":"skipped","reason":"x"},"sitesCount":3,"perf6":{"status":"skipped","reason":"x"}}}' >"$MEASURED_NO_VALUE_JSON"
 BEFORE=$(line_count)

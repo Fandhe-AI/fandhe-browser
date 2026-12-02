@@ -1,28 +1,19 @@
 #!/usr/bin/env bash
-# 受入基準 2（許可外ライセンスが混入したら fail することをログで示す。TASK-9.1・REPAIR-8・OSS-3・
-# RENDER-1）の negative test。deny.toml の [licenses] allow は実依存グラフの現状に依存するため、
-# `deny`（実 workspace の依存監査）だけでは「許可外ライセンスを実際に reject できるか」を継続的に
-# 検証できない。本スクリプトは依存ゼロの canary crate を `mktemp -d`（リポジトリ外）に都度生成し、
-# 本リポの deny.toml をそのまま当てて `cargo deny check licenses` を実行して fail-closed 性自体を検証する。
-#
-# - `--config` はグローバルオプションのため `check` より前に置く（実機検証済み）
+# 受入基準 2（許可外ライセンスが混入したら fail することをログで示す。TASK-9.1・REPAIR-8・OSS-3・RENDER-1）の negative test。
+# 依存ゼロの canary crate を `mktemp -d`（リポジトリ外）に都度生成し、本リポの deny.toml をそのまま当てて
+# `cargo deny check licenses` を実行し、許可外ライセンスを reject できること（fail-closed）を検証する。
+# - `--config` はグローバルオプションのため `check` より前に置く
 # - canary は依存ゼロなので `--locked --offline` で実行でき、ネットワークも advisory DB も使わない
-# - canary の Cargo.toml には `publish` を書かない（脅威モデルはサードパーティ crate の混入であり、
-#   公開可能な crate と同じ扱いで監査対象に含めるため）
-# - 本体の deny.toml は MPL-2.0 を拒否し、Servo ホストの servo-host/deny.toml は MPL-2.0 を許可する
-#   （RENDER-1・licensing.md・TASK-38・#991）。本体の MPL-2.0 拒否と、ホストの GPL/AGPL/LGPL 拒否、
-#   ホストの webpki-roots 以外の CDLA-Permissive-2.0 拒否（OSS-2・OSS-3）を両設定で検証する
-# - ホストの webpki-roots 例外は版を固定しない。名前一致の canary で例外が効くことを示す
-#   （例外に版を足すと本ケースが壊れる）
-# - 陽性対照（MIT OR Apache-2.0）を先に走らせ、deny.toml の破損や実行環境の問題を
-#   「reject された」と取り違えないようにする
-# - `warning[license-not-encountered]` は正常なノイズ。判定は行全体で `error[rejected]` /
-#   `error[unlicensed]` を含むかで行う
-# - cargo-deny の出力は抑止せず `error[` 周辺を標準出力へ残す（受入基準 2 の CI ログ証跡）
-# - cargo-deny を上げて診断文字列が変わる場合は本スクリプトも確認する
-#   （CARGO_DENY_VERSION は scripts/versions.sh が単一の版管理箇所）
-# - `cargo deny` は `if out=$(...); then code=0; else code=$?; fi` の形で呼ぶ（errexit 下でも
-#   reject 期待ケースの非 0 終了から診断アサーションへ到達させるため）
+# - canary の Cargo.toml には `publish` を書かない（サードパーティ crate の混入を、公開可能な crate と同じ扱いで監査するため）
+# - 本体の deny.toml は MPL-2.0 を拒否し、servo-host/deny.toml は許可する（RENDER-1・licensing.md・TASK-38）。本体の
+#   MPL-2.0 拒否と、ホストの GPL/AGPL/LGPL 拒否・webpki-roots 以外の CDLA-Permissive-2.0 拒否（OSS-2・OSS-3）を両設定で検証する
+# - ホストの webpki-roots 例外は版を固定しない（名前一致の canary で例外が効くことを示す。版を足すと本ケースが壊れる）
+# - 陽性対照（MIT OR Apache-2.0）を先に走らせ、deny.toml の破損や環境の問題を「reject された」と取り違えない
+# - `warning[license-not-encountered]` は正常なノイズ。判定は行全体で `error[rejected]` / `error[unlicensed]` を含むかで行う
+# - cargo-deny の出力は抑止せず `error[` 周辺を標準出力へ残す（受入基準 2 の CI ログ証跡）。上げて診断文字列が変わる場合は
+#   本スクリプトも確認する（CARGO_DENY_VERSION は scripts/versions.sh が単一の版管理箇所）
+# - `cargo deny` は `if out=$(...); then code=0; else code=$?; fi` の形で呼ぶ（errexit 下でも reject 期待ケースの
+#   非 0 終了から診断アサーションへ到達させるため）
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib.sh

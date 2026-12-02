@@ -1,56 +1,24 @@
 #!/usr/bin/env bash
-#
-# PR の変更ファイル一覧から、CI の重いジョブ群を走らせる必要があるかを判定する正本
-# スクリプト（.claude/rules/ci.md「docs-only 判定」・XOS-1・REPAIR-5・REPAIR-6）。
-# 呼び出し元は .github/workflows/ci.yml の changes ジョブ。push（main）・
-# workflow_dispatch・merge_group の全実行扱いと git diff の失敗時 fail-closed は
-# ワークフロー側で扱い、本スクリプトは「ファイル一覧 -> rust= / harness= / servo=」の純粋な
-# 判定だけを担う（ローカルで --self-test できるようにするため）。
-#
-# 使い方:
-#   printf '%s\n' docs/a.md crates/x/src/lib.rs | scripts/ci-changes.sh
-#   scripts/ci-changes.sh --self-test
-#
-# 入力: 標準入力に 1 行 1 パス（リポジトリルート相対）。
-# 出力: 標準出力に `rust=true|false`・`harness=true|false`・`servo=true|false`・
-#       `native=true|false` の 4 行
-#       （GITHUB_OUTPUT へそのまま追記できる形式）。
-#       macOS・Windows ジョブを pull_request で走らせるかは本スクリプトの判定ではなく、
-#       ワークフロー側がイベント種別で決める（.claude/rules/ci.md「3 OS CI」）。
-#
+# PR の変更ファイル一覧から CI の重いジョブ群を走らせる必要があるかを判定する正本スクリプト（.claude/rules/ci.md「docs-only 判定」・
+# XOS-1・REPAIR-5・REPAIR-6）。呼び出し元は ci.yml の changes ジョブ。push（main）・workflow_dispatch・merge_group の全実行扱いと
+# git diff 失敗時の fail-closed はワークフロー側で扱い、本スクリプトは「ファイル一覧 -> rust= / harness= / servo= / native=」の純粋な判定だけを担う。
+# 使い方: printf '%s\n' docs/a.md crates/x/src/lib.rs | scripts/ci-changes.sh / scripts/ci-changes.sh --self-test（ローカルで検証できる）
+# 入力: 標準入力に 1 行 1 パス（ルート相対。1 行も無ければ 4 軸すべて true）。出力: `rust=` `harness=` `servo=` `native=`（各 true|false）の
+#   4 行（GITHUB_OUTPUT へ追記できる形式）。macOS・Windows ジョブを pull_request で走らせるかはワークフロー側が決める（.claude/rules/ci.md「3 OS CI」）。
 # 判定（fail-closed。どれにも当てはまらないパスは rust=true）:
-#   1. ビルド・検査に影響しうるパス（crates・Cargo.*・.github・scripts・Makefile・
-#      deny.toml・rust-toolchain.toml・benches・tests・Dockerfile・
-#      compose.yaml）-> rust=true
-#   2. harness/ 配下 -> harness=true。Rust から読まれないと確認済みのディレクトリ（binary-size・
-#      render-screenshot・cold-start・multi-instance-memory・container-memory・cli-conformance・
-#      endpoint-swap・egress-isolation）以外は rust=true も立てる
-#   3. docs 扱いの allowlist（*.md・docs/・.claude/・.agents/・LICENSE-*（LICENSE-THIRD-PARTY*
-#      を含む）・NOTICE・skills-lock.json・lint 設定ファイル類）-> どちらも変えない
-#   4. 上記以外 -> rust=true
-#   5. servo 判定（rust・harness とは独立の軸。TASK-38・RENDER-1・設計 servo-host-design.md §6.1）:
-#      servo-host/*・crates/fandhe-browser-render/*（契約 fixture を含む）・
-#      docs/design/render-host-protocol*・scripts/*・.github/*・rust-toolchain.toml
-#      -> servo=true。Servo ホストの重いビルドを走らせるかの判断材料で、消費する下流ジョブは別 Issue（#995）
-#      servo-host/* だけの変更は rust=false にする。servo-host/ は別 workspace・別 Cargo.lock で、
-#      ルート Cargo.toml が exclude しており、本体のビルド・テストは読まない（分離は
-#      scripts/check-servo-host-isolation.sh が検証。契約 fixture は crates/ 側に置く）。
-#      docs/design/render-host-protocol* は docs/design/* の rust 判定と両立する（rust=true かつ servo=true）。
-#   6. native 判定（rust・harness・servo とは独立の軸）: pull_request で macOS・Windows の
-#      rust-test ジョブ（rust-test-macos・rust-test-windows）まで走らせるかの判断材料。
-#      OS 依存のテスト失敗が main への push 後にしか分からない問題の再発防止（案 A）。
-#      次のいずれかで native=true にする。
-#        a. crates/fandhe-browser-profile/ 配下、または .cargo/ 配下（target 別 rustflags の +crt-static 等。
-#           リンク・テストの失敗が Windows でしか出ないため。#917）の変更
-#        b. 環境変数 CI_CHANGES_RS_DIFF_FILE が指す unified diff（`git diff -U0 -- '*.rs'` の出力）の
-#           追加・削除行に、単語境界つき（BSD grep でも動くよう \b ではなく POSIX 文字クラスで表現）の windows / unix トークン、または target_os / target_family
-#           が含まれる。cfg( の有無は問わない（複数行の #[cfg(any(\n windows,\n unix,\n))] で
-#           cfg( と windows が別行になっても拾うため。過検出は native=true 側＝安全側）
-#      diff ファイルが指定されているのに読めない場合は native=true（fail-closed）。未指定のときは
-#      パス判定だけを行う（自己テスト用。ワークフローは常に指定する）。
-# 入力が 1 行も無い場合は判定材料が無いため rust・harness・servo・native をすべて true にする。
-# bash の case パターンの `*` は `/` もまたぐため、`*.md` は任意階層、`docs/*` は
-# docs/spec（submodule ポインタ）を含む docs/ 配下全体に一致する。
+#   1. ビルド・検査に影響しうるパス（crates・Cargo.*・.github・scripts・Makefile・deny.toml・rust-toolchain.toml・benches・tests・
+#      Dockerfile・compose.yaml）-> rust=true
+#   2. harness/ 配下 -> harness=true。Rust から読まれないと確認済みのディレクトリ（binary-size・render-screenshot・cold-start・
+#      multi-instance-memory・container-memory・cli-conformance・endpoint-swap・egress-isolation）以外は rust=true も立てる
+#   3. docs 扱いの allowlist（*.md・docs/・.claude/・.agents/・LICENSE-*・NOTICE・skills-lock.json・lint 設定ファイル類）-> 変えない。4. 上記以外 -> rust=true
+#   5. servo（独立の軸。TASK-38・RENDER-1・servo-host-design.md §6.1）: servo-host/*・crates/fandhe-browser-render/*・
+#      docs/design/render-host-protocol*・scripts/*・.github/*・rust-toolchain.toml -> servo=true。servo-host/* だけの変更は
+#      rust=false（別 workspace・別 Cargo.lock でルート Cargo.toml が exclude。分離は check-servo-host-isolation.sh が検証）
+#   6. native（独立の軸。pull_request で rust-test-macos・rust-test-windows まで走らせるか）: crates/fandhe-browser-profile/ または
+#      .cargo/ 配下の変更、または環境変数 CI_CHANGES_RS_DIFF_FILE の diff（`git diff -U0 -- '*.rs'`）の追加・削除行に単語境界つき
+#      （POSIX 文字クラスで表現）の windows / unix / target_os / target_family を含むとき true（cfg( 行分割でも拾うため過検出は安全側）。
+#      diff が指定されて読めなければ true（fail-closed）、未指定ならパス判定のみ（自己テスト用）
+# bash の case の `*` は `/` もまたぐため、`*.md` は任意階層、`docs/*` は docs/spec（submodule）を含む docs/ 配下全体に一致する。
 set -euo pipefail
 
 # 追加・削除行に OS 分岐のキーワードを含むかを diff ファイルから判定する（native 軸 6b）。
@@ -96,7 +64,7 @@ classify() {
       # （servo 軸は下の 2 つ目の case で立てる）。未知のパスは従来どおり rust=true の *) に落ちるが、
       # servo-host/ だけはここで先に受けて rust=false を保つ
       # 例外: servo-host/deny.toml は make check-deny-license-reject（rust-lint）が読むため rust=true にする
-      # （rust=false だと deny.toml だけの変更で canary が走らない fail-open になる。#991）
+      # （rust=false だと deny.toml だけの変更で canary が走らない fail-open になる）
       servo-host/deny.toml)
         rust=true
         ;;

@@ -1,24 +1,20 @@
 #!/usr/bin/env bash
 #
-# egress プロキシ（本体 workspace）と servo-host の中継（別 workspace）で複製している
-# 上限値が一致していることを検査する（RENDER-3・SEC-2・TASK-38・#1450）。
-# 別 workspace のため import できず定数を複製しており、片側だけ緩める変更を CI で検出する。
-# 呼び出し元: scripts/check-render-isolation.sh の検査 F（CI の harness-* と servo-host-ubuntu の
-# [render-isolation] ステップ）と、Makefile の check-egress-constants。
 #
+# egress プロキシ（本体 workspace）と servo-host の中継（別 workspace）で複製している上限値が一致していることを検査する
+# （RENDER-3・SEC-2・TASK-38）。別 workspace のため import できず定数を複製しており、片側だけ緩める変更を CI で検出する。
+# 呼び出し元: scripts/check-render-isolation.sh の検査 F（CI の harness-* と servo-host-ubuntu の [render-isolation] ステップ）と
+# Makefile の check-egress-constants。
 # 比較する組（本体 = 左、ホスト relay.rs = 右）:
 #   egress_proxy.rs   MAX_CONCURRENT_CONNECTIONS <-> MAX_CONNECTIONS
 #   egress_proxy.rs   IDLE_TIMEOUT               <-> IDLE_TIMEOUT
 #   egress_proxy.rs   CONNECT_TIMEOUT            <-> CONNECT_TIMEOUT
 #   egress_proxy.rs   MAX_RESOLVER_THREADS       <-> MAX_DIAL_THREADS
 #   server.rs         REJECT_WRITE_TIMEOUT       <-> REJECT_WRITE_TIMEOUT
-# TUNNEL_TICK <-> TICK は対象外: relay.rs は複製と明記しておらず、アイドル判定の刻みは
-# 独立に変えてよい値のため。
-#
-# 値は 1 行の `const NAME: T = <式>;` から取り、整数リテラル・Duration::from_secs(N)・
-# Duration::from_millis(N) だけを解釈する（秒は ms に換算）。定義の欠落・重複・解釈不能は NG
-# （fail-closed）。BSD/Git Bash でも動くよう grep -E・sed -E・bash 算術だけを使う。
-#
+# TUNNEL_TICK <-> TICK は対象外（relay.rs は複製と明記しておらず、アイドル判定の刻みは独立に変えてよい値のため）。
+# 値は 1 行の `const NAME: T = <式>;` から取り、整数リテラル・Duration::from_secs(N)・Duration::from_millis(N) だけを
+# 解釈する（秒は ms に換算）。定義の欠落・重複・解釈不能は NG（fail-closed）。BSD/Git Bash でも動くよう grep -E・sed -E・
+# bash 算術だけを使う。
 # 使い方: 引数なし = 実ファイルで判定 / --self-test = 合成ファイルで判定関数を確認 / 他 = exit 2
 set -euo pipefail
 

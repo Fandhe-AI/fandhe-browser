@@ -1,27 +1,20 @@
-//! MCP 参照プラグイン（`fandhe-browser-mcp`）の性能計測: アイドル RSS 増分
-//! （TASK-95.1・Issue #375・`PLUG-3`・`MS-9`）。
+//! MCP 参照プラグイン（`fandhe-browser-mcp`）の性能計測: アイドル RSS 増分・cold start・呼び出しレイテンシ
+//! （TASK-95.1・TASK-95.2・TASK-95.3・TASK-95.4・`PLUG-3`・`MS-9`）。
 //!
 //! 実行: `make measure-plugin-overhead`（mcp の release ビルド後に
 //! `cargo bench -p fandhe-browser-ai --bench plugin_overhead -- [--metric idle-rss|cold-start|call-latency|all] [--format tsv|jsonl] [--samples N] [--trials N] ...`）。
-//! 詳細な手法・単位・PoC-15 との差は `benches/plugin_overhead/README.md`。
+//! 手法・単位・PoC-15 との差は `benches/plugin_overhead/README.md`。
 //!
-//! 指標: `idle-rss`（既定）・`cold-start`・`call-latency`。
-//! cold start（TASK-95.2・Issue #376）: `--metric cold-start [--trials N]` でプラグイン起動から MCP
-//! ハンドシェイク完了までの壁時計時間を試行ごと（新しいホスト・新しいプロセス）に ms で採取する。
-//! 呼び出しレイテンシ（TASK-95.3・Issue #377）: `--metric call-latency [--calls N]`。
-//! `tools/call snapshot` の往復を N 回（既定 30）計測し p50・p95 を ms で出す。
+//! 指標（`--metric`。`all` は 3 指標を固定順に計測）:
+//! - `idle-rss`（既定）: 本物の ai ルータを in-process で loopback 公開した本体（ベンチ自身）の RSS と、mcp を接続して
+//!   アイドル（登録・initialize 済み・ツール未呼び出し）にした状態の RSS を `ps` で採取し、中央値の差を MB（KiB ÷ 1024）で出す。
+//! - `cold-start [--trials N]`: プラグイン起動から MCP ハンドシェイク完了までの壁時計時間を、試行ごと（新しいホスト・プロセス）に ms で採取する。
+//! - `call-latency [--calls N]`: `tools/call snapshot` の往復を N 回（既定 30）計測し p50・p95 を ms で出す。
 //!
-//! idle-rss の計測: 本物の ai ルータを in-process で loopback 公開した本体（ベンチ自身）の RSS と、mcp を接続して
-//! アイドル（登録・initialize 済み・ツール未呼び出し）にした状態の RSS を `ps` で採取し、中央値の差を
-//! MB（KiB ÷ 1024）で TSV として stdout に出す。診断は stderr（英語）。
-//!
-//! 終了コード: 計測できれば値に関係なく 0（`PLUG-3` の達成判定は #379 の人間担当で、本ベンチは判定しない）。
+//! 出力: 既定は TSV。`--format jsonl` は TASK-10 形式で指標ごとに 1 行の JSON Lines を stdout へ出す（整形は `report.rs`）。診断は stderr（英語）。
+//! 終了コード: 計測できれば値に関係なく 0（`PLUG-3` の達成判定は人間担当で、本ベンチは判定しない）。
 //! バイナリ不在・登録失敗・採取失敗・引数不正・非 unix は非 0（fail-closed）。
-//!
-//! 将来仕様（REPAIR-3）: cli が引数（ポート・プロファイル）を持ったら in-process ホストを実バイナリへ
-//! 切り替える（TASK-47・`CLI-1`）。
-//! TASK-10 形式のレポート化（TASK-95.4・Issue #378）: `--format jsonl` で指標ごとに 1 行の JSON Lines を
-//! stdout へ出す（整形は `report.rs`）。`--metric all` で 3 指標を固定順に計測する。
+//! 将来仕様（REPAIR-3）: cli が引数（ポート・プロファイル）を持ったら in-process ホストを実バイナリへ切り替える（TASK-47・`CLI-1`）。
 
 #[cfg(unix)]
 #[path = "../crates/fandhe-browser-ai/benches/mcp_envelope/app_host.rs"]

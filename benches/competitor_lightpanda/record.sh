@@ -1,26 +1,19 @@
 #!/usr/bin/env bash
 #
-# competitor_lightpanda ベンチ（PERF-1・PERF-3・PERF-6・AISNAP-1。TASK-84.1・
-# Issue #211）の結果を時系列で JSONL へ追記する記録スクリプト（TASK-84.2・
-# Issue #212）。ベンチ本体は結果 JSON を stdout に出すだけで記録先を持たない
-# ため（../competitor_lightpanda.rs 参照）、本スクリプトが実行（または
-# --input で既存の JSON を読み込み）→ 検証 → 実行環境のメタデータで包んで
-# JSONL の 1 行として追記する、までを担う。
+# competitor_lightpanda ベンチ（PERF-1・PERF-3・PERF-6・AISNAP-1。TASK-84.1）の結果を時系列で JSONL へ
+# 追記する記録スクリプト（TASK-84.2）。ベンチ本体は結果 JSON を stdout に出すだけで記録先を持たないため
+# （../competitor_lightpanda.rs 参照）、本スクリプトが実行（または --input で既存の JSON を読み込み）→ 検証 →
+# 実行環境のメタデータで包んで JSONL の 1 行として追記する、までを担う。
 #
-# harness/compat-regression/check-matrix.sh・self-test.sh と同じ方針（bash +
-# jq のみ。新規 Cargo 依存・新規サードパーティ action は追加しない。
-# dependency-policy.md）で、3 OS（Linux/macOS/Windows の git-bash）で同一に
-# 動くことを前提にする。
+# harness/compat-regression/check-matrix.sh・self-test.sh と同じ方針（bash + jq のみ。新規 Cargo 依存・
+# 新規サードパーティ action は追加しない。dependency-policy.md）で、3 OS（Linux/macOS/Windows の git-bash）で
+# 同一に動くことを前提にする。
+# 呼び出し元: Makefile の bench-record / check-bench-record ターゲット、.github/workflows/bench-competitor.yml（定期実行）。
 #
-# 呼び出し元: Makefile の bench-record / check-bench-record ターゲット、
-# .github/workflows/bench-competitor.yml（定期実行）。
-#
-# 現状の限界（REPAIR-3「実装済みを装わない」）: fandhe-browser-cli
-# （TASK-41.5・#616 で追加済み）は存在するが、CI では対象バイナリ
-# （FANDHE_BROWSER_BIN）を渡していないため、CI 実行では
-# lightpanda・fandhe-browser の両方が skipped になり、実際の数値は記録
-# されない。数値を記録できるのは対象バイナリを用意したローカル・計測マシンで
-# 実行したときに限る（benches/competitor_lightpanda/README.md 参照）。
+# 現状の限界（REPAIR-3「実装済みを装わない」）: fandhe-browser-cli（TASK-41.5）は存在するが、CI では対象バイナリ
+# （FANDHE_BROWSER_BIN）を渡していないため、CI 実行では lightpanda・fandhe-browser の両方が skipped になり、
+# 実際の数値は記録されない。数値を記録できるのは対象バイナリを用意したローカル・計測マシンで実行したときに
+# 限る（benches/competitor_lightpanda/README.md 参照）。
 set -euo pipefail
 
 usage() {
@@ -158,45 +151,22 @@ if [ "$SIZE" -gt 1048576 ]; then
   exit 2
 fi
 
-# ベンチが失敗（設定エラー等）すると JSON を一切出さないことがある
-# （../competitor_lightpanda.rs モジュールドキュメントの終了コード契約
-# 参照）。壊れた・空の出力を履歴へ追記して汚さないよう、"トップレベルが
-# JSON オブジェクトであること" を明示的に検証する。
-#
-# `jq -e 'type == "object"'`（スラープなし）は入力中の JSON 値を 1 つずつ
-# 個別に評価し、`-e` の終了コードは*最後の*出力値の真偽だけで決まる。
-# そのため配列の後にオブジェクトが続くような複数値混在の出力（例:
-# `[1,2]\n{"a":1}`）でも、最後の値（オブジェクト）が真になり誤って通過
-# してしまう。その後の `--slurpfile`（下記）は全件を配列として読み込み
-# `$result[0]`（先頭の値。この例では配列）を履歴へ記録するため、検証を
-# 通過したはずのオブジェクトではなく無関係な先頭の値が保存され得た
-# （TASK-84.2・Issue #212 のレビュー指摘対応）。
-# `-s`（slurp）で全件を読み込んだ配列の長さが 1、かつその唯一の要素が
-# オブジェクトであることを併せて検証することで、「ちょうど 1 個の JSON
-# オブジェクトだけが出力されている」ことを件数と型の両方で保証する。
-#
-# 上記は「JSON オブジェクトが 1 個」であることしか見ておらず、`{}` の
-# ような空オブジェクトや、対象キーが欠落・型違いの壊れた出力もそのまま
-# 履歴へ追記されてしまう（TASK-84.2・Issue #212 のレビュー指摘対応）。
-# README.md「スキーマ（JSONL）」が定める `result` の形（`{"<target>": {...}}`
-# で、各 target が `binarySizeBytes`/`coldStartMs`/`idleRssKb`/
-# `tokenReductionPct`（いずれも文字列の `status` を持つオブジェクト）・
-# `sitesCount`（数値）・`perf6`（文字列の `status` を持つオブジェクト）を
-# 全て持つこと）まで検証し、対象キーの欠落・型違いは追記せずエラーにする。
-#
-# 上記もなお `status` が文字列であることしか見ておらず、例えば
-# `{"status":"measured"}`（値・基準値・判定を欠く）を `idleRssKb` や
-# `perf6` に指定しても検証を通過し、壊れた行が履歴へ追記されてしまう
-# （TASK-84.2・Issue #212 のレビュー指摘対応）。`status` の許可値を
-# `measured`/`skipped`/`unsupported`/`error` の 4 つに限定し、`status` ごとに
-# 実装（`benches/competitor_lightpanda/support.rs` の `Outcome::to_json`・
-# `perf6_comparison`）が実際に出力するフィールドまで検証する。
-# `binarySizeBytes`/`coldStartMs`/`idleRssKb`/`tokenReductionPct` は
-# `measured` のとき数値の `value` を、それ以外（`skipped`/`unsupported`/
-# `error`）のとき文字列の `reason` を必須とする。`perf6` は `measured` のとき
-# 数値の `baselineKb`/`reductionPct`/`targetPct` と `met`/`below_target` の
-# いずれかの `verdict` を、それ以外のとき文字列の `reason` を必須とする
-# （README.md「`perf6` フィールド」参照）。
+# ベンチが失敗（設定エラー等）すると JSON を一切出さないことがある（../competitor_lightpanda.rs モジュール
+# ドキュメントの終了コード契約参照）。壊れた・空の出力を履歴へ追記して汚さないよう、以下を検証する（TASK-84.2）。
+# - 出力がちょうど 1 個の JSON オブジェクトであること。`jq -e 'type == "object"'`（スラープなし）は値ごとに評価し、
+#   終了コードが最後の出力値の真偽で決まるため、`[1,2]\n{"a":1}` のような複数値混在でも通過する。後段の
+#   `--slurpfile` は先頭の値を履歴へ記録するので、無関係な先頭の値が保存され得る。`-s` で全件を配列にし、
+#   長さ 1 かつ唯一の要素がオブジェクトであることを件数と型の両方で確かめる。
+# - README.md「スキーマ（JSONL）」の `result` の形（`{"<target>": {...}}`。各 target が `binarySizeBytes`/
+#   `coldStartMs`/`idleRssKb`/`tokenReductionPct`〔いずれも文字列の `status` を持つオブジェクト〕・
+#   `sitesCount`〔数値〕・`perf6`〔文字列の `status` を持つオブジェクト〕を全て持つこと）。欠落・型違いは
+#   追記せずエラーにする。
+# - `status` の許可値は `measured`/`skipped`/`unsupported`/`error` の 4 つで、`status` ごとに実装
+#   （`benches/competitor_lightpanda/support.rs` の `Outcome::to_json`・`perf6_comparison`）が出力する
+#   フィールドまで見る。`binarySizeBytes`/`coldStartMs`/`idleRssKb`/`tokenReductionPct` は `measured` なら
+#   数値の `value`、それ以外（`skipped`/`unsupported`/`error`）なら文字列の `reason` を必須とする。
+#   `perf6` は `measured` なら数値の `baselineKb`/`reductionPct`/`targetPct` と `met`/`below_target` の
+#   いずれかの `verdict`、それ以外なら文字列の `reason` を必須とする（README.md「`perf6` フィールド」参照）。
 SCHEMA_CHECK='
   def valid_reason: (.reason | type == "string");
   def valid_metric: (type == "object") and
@@ -237,29 +207,19 @@ if ! jq -e -s "$SCHEMA_CHECK" "$TMP_OUTPUT" >/dev/null 2>&1; then
   exit 2
 fi
 
-# 上記までのスキーマ検証は各フィールドの形だけを見ており、`--bench-exit-code`
-# と結果の中身が食い違っていても素通しする。`--input` で `--bench-exit-code`
-# を省略すると常に 0 になっていたため、例えば同梱の error-exit.json
-# （coldStartMs が "error"）を終了コード省略で渡すと `benchExitCode: 0` の
-# 行が追記され、失敗した計測を成功として記録してしまっていた（実装済みを
-# 装う。AGENTS.md「品質ゲートの破壊」に反する。TASK-84.2・Issue #212 の
-# レビュー指摘対応）。
+# 上記までのスキーマ検証は各フィールドの形だけを見ており、`--bench-exit-code` と結果の中身が食い違っても
+# 素通しする。失敗した計測（例: 同梱の error-exit.json の coldStartMs が "error"）を `benchExitCode: 0` で
+# 追記して成功として記録しないため（実装済みを装わない。AGENTS.md「品質ゲートの破壊」。TASK-84.2）、
+# 結果 JSON から期待される終了コードを導出して照合する。
 #
-# `../competitor_lightpanda.rs` の終了コード契約（`support::bench_exit_code`）
-# は「対象ごとの binarySizeBytes/coldStartMs/idleRssKb/tokenReductionPct の
-# いずれかが status=="error" なら 1、それ以外（skipped/unsupported のみ）は
-# 0」で決まる（`measure.rs` の `run_all` が `outcomes` へ集めるのはこの 4
-# フィールドのみで、`perf6` は判定対象に含めない。`perf6_comparison` の
-# ドキュメント参照。below_target は計測結果の一種であり失敗ではないため、
-# `perf6` 側にも exit code への影響はない）。この契約に従って結果 JSON から
-# 期待される終了コードを導出する。
+# `../competitor_lightpanda.rs` の終了コード契約（`support::bench_exit_code`）は「対象ごとの
+# binarySizeBytes/coldStartMs/idleRssKb/tokenReductionPct のいずれかが status=="error" なら 1、
+# それ以外（skipped/unsupported のみ）は 0」。`measure.rs` の `run_all` が集めるのはこの 4 フィールドのみで、
+# `perf6` は判定対象に含めない（`perf6_comparison` のドキュメント参照。below_target は失敗ではない）。
 #
-# `--bench-exit-code` を省略した場合（`--input` 経由のみ。実行時の暫定値は
-# 上記で 0 にしていた）はこの導出値をそのまま使う。明示的に指定された場合
-# （`--bench-exit-code` 経由、または `cargo bench` を実行した場合の実際の
-# 終了コード）は導出値と一致することを確認し、一致しなければ「結果とその
-# 終了コードが矛盾している」壊れた入力とみなし、追記せずエラー（exit 2）に
-# する。
+# `--bench-exit-code` を省略した場合（`--input` 経由のみ）は導出値をそのまま使う。明示的に指定された場合
+# （`--bench-exit-code` 経由、または `cargo bench` の実際の終了コード）は導出値と一致することを確認し、
+# 一致しなければ「結果とその終了コードが矛盾している」壊れた入力とみなし、追記せずエラー（exit 2）にする。
 DERIVE_EXIT_CODE_CHECK='
   def target_has_error:
     ([.binarySizeBytes, .coldStartMs, .idleRssKb, .tokenReductionPct] | any(.status == "error"));
@@ -279,7 +239,7 @@ fi
 GIT_COMMIT="${GITHUB_SHA:-}"
 if [ -z "$GIT_COMMIT" ]; then
   # git は Windows ネイティブ実行時に CRLF を出力しうる（jq と同じ既知の挙動。
-  # harness/compat-regression/check-matrix.sh 冒頭コメント・PR #452 参照）。
+  # harness/compat-regression/check-matrix.sh 冒頭コメント参照）。
   # 末尾の \r を除去してから 40 桁 hex 判定する（除去し忘れると Windows でだけ
   # 正当なコミットハッシュが常に "unknown" 扱いになる）。
   GIT_COMMIT="$(git rev-parse HEAD 2>/dev/null | tr -d '\r' || true)"
@@ -314,7 +274,7 @@ fi
 # jq --arg/--argjson で全ての値を渡し、シェルでの文字列連結を一切しない
 # （jq インジェクション対策。harness/compat-regression/check-matrix.sh と
 # 同じ方針。security.md「インジェクション」）。jq は Windows ネイティブ
-# 実行時に CRLF を出力しうる（check-matrix.sh 冒頭コメント・PR #452 と同じ
+# 実行時に CRLF を出力しうる（check-matrix.sh 冒頭コメントと同じ
 # 既知の挙動）ため、`tr -d '\r'` を挟んで末尾の \r を除去してから履歴へ
 # 追記する（除去し忘れると history.jsonl の各行に \r が混入し、
 # coding-rust.md「内部データファイルの改行は LF 固定」に反する）。
