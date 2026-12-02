@@ -1,63 +1,23 @@
-//! CDP `DOM` ドメイン（TASK-42（42.4）・#242、ビヘイビア `CDP-1`・`SEC-2`・`REPAIR-3`・MS-4）。
+//! CDP `DOM` ドメイン（TASK-42（42.4）、ビヘイビア `CDP-1`・`CDP-5`・`SEC-2`・MS-4）。
 //!
-//! `protocol::builtin_handlers` から `DOM.getDocument` として登録され、ws.rs 経由で
-//! 呼ばれる。`Page.navigate`（42.2）が core の `AppState::navigation()` へ保存した
-//! 最終 URL と HTML を読み、core の `parse_document` で DOM 化して CDP の `DOM.Node`
-//! 形式の JSON へ変換する。読み取り専用で状態は変更しない。
-//! `DOM.querySelector`（TASK-42.5・#243、`CDP-1`・`CDP-5`）・`DOM.requestChildNodes`
-//! （TASK-42・#657、`CDP-1`・`SEC-2`・`REPAIR-3`）も同じ文書・採番を使う。
+//! `getDocument`・`querySelector`〔TASK-42.5〕・`requestChildNodes`〔TASK-42〕・`describeNode`・`resolveNode` を持つ。
+//! `AppState::navigation()` の最終 URL と HTML を `parse_document` で DOM 化し `DOM.Node` 形式へ変換する（読み取り専用）。
 //!
-//! # nodeId の採番（TASK-42.5 `DOM.querySelector` が依存する契約）
+//! - nodeId（`DOM.querySelector` が依存する契約。TASK-42.5）: [`number_nodes`] が root を `base + 1` として
+//!   文書順に採番する（`backendNodeId` は同値で、JS の安全整数 [`MAX_BACKEND_NODE_ID`] 超は checked 演算で拒否）。
+//!   `base` は [`IssuedDocuments`] が単調増加で割り当てて再利用せず、払い出し済みでない・遷移後の古い nodeId は
+//!   `NODE_NOT_FOUND`（`CDP-1`）。`describeNode`・`resolveNode` は `Runtime` の `objectId` と DOM の ID を行き来させる（`CDP-2`・`CDP-3`）
+//! - 文書の取得元: `sessionId` 付きはそのターゲットが最後に確定した文書（無ければ `TARGET_DOCUMENT_UNAVAILABLE`）、
+//!   なしは共有の直近 navigate 結果（無ければエラー）。空文書を捏造しない
 //!
-//! core の `NodeId` は数値を取り出せないため、cdp 側で [`number_nodes`] が決定的に採番する。
-//! root を `base + 1` とし、続いて `descendants(root)` の文書順に 1 ずつ増やす。`base` は
-//! [`IssuedDocuments`] が払い出しごとに単調増加で割り当て、文書（払い出し）をまたいで
-//! nodeId を再利用しない（旧文書の nodeId が新文書の別ノードに当たらない。`CDP-1`）。
-//! 同じ払い出し済み文書への再 `DOM.getDocument` は同じ `base` を再利用する。
-//! `backendNodeId` は `nodeId` と同値。
+//! # スタブ・差異（`REPAIR-3`）
 //!
-//! # `DOM.describeNode`・`DOM.resolveNode`（#1348）
-//!
-//! `Runtime` の `objectId` と DOM ドメインの ID を行き来させる（`CDP-2`・`CDP-3`。実装は
-//! `runtime/evaluate/dom_node.rs`、ID 空間の払い出しは [`describe_issued_node`]）。`backendNodeId` は上の採番の値で、
-//! JS の安全整数（[`MAX_BACKEND_NODE_ID`]）を超える払い出し・採番は checked 演算で拒否する。world 間で DOM の変更は
-//! 共有されず、`describeNode` の `Node` は確定 HTML の初期状態から組む（詳細は `dom_node.rs` の差異節）。
-//!
-//! # スタブについて（実装済みを装わない。`REPAIR-3`）
-//!
-//! - `pierce: true` は明示エラー（`UNSUPPORTED_PARAMS`）。iframe の `contentDocument`・shadow DOM・`<template>` の `templateContent` は返さない
-//! - クライアントが `depth` で要求した深さに達したノードは `children` を付けず
-//!   `childNodeCount` だけ返す（CDP の契約どおり）。一方、サーバー上限
-//!   （[`MAX_TREE_DEPTH`]・[`MAX_NODES_PER_RESPONSE`]）で要求どおりに展開できない場合は、
-//!   切り詰めず `DOCUMENT_TOO_LARGE` を返す（`DOM.requestChildNodes` を実装した後も、
-//!   サイレントな切り詰めで成功を装わないためこの方針を維持する）
-//! - `sessionId` 付きの要求は、そのセッションのターゲットが最後に確定した文書
-//!   （`CdpState::navigations()`。#658）だけを返す。未遷移・遷移中・取得失敗は
-//!   `TARGET_DOCUMENT_UNAVAILABLE`（空文書を捏造しない）。DOM 応答は `frameId` を出さない（frame ID は targetId。`CDP-2`・TASK-43.3o）。接続単位の nodeId 分離は実装済み。
-//!   `sessionId` なし（ブラウザレベル）は共有の直近 navigate 結果を読む
-//! - `<base href>` の解決は未実装。`href` 付き `base` 要素を持つ文書では `baseURL` を省略する
-//! - 採番は文書全体を走査するため、ノード数が [`MAX_NUMBERED_NODES`] を超える文書は
-//!   `DOCUMENT_TOO_LARGE` エラーにする（切り詰めない）
-//! - 呼び出しごとに再パースするが、nodeId の世代は [`IssuedDocuments`] で管理する。
-//!   `DOM.getDocument` が払い出した文書（`Arc<NavigationResult>` の同一性）を要求元セッション別に
-//!   記録し、`DOM.querySelector` は最新の確定文書がその記録と同一のときだけ nodeId を解決する。
-//!   getDocument 未呼び出し・遷移後の古い nodeId は `NODE_NOT_FOUND`（別文書の別ノードへ
-//!   解決しない。`CDP-1`）。ノード表そのものの保持（再パースの削減）は後続（`CDP-2`・TASK-43）
-//! - `DOM.querySelector`: 一致なしは `{"nodeId": 0}`（`CDP-5`）。構文不正は `INVALID_PARAMS`、
-//!   未対応構文（core のサブセット外）は `UNSUPPORTED_PARAMS`、解決できない nodeId は
-//!   `NODE_NOT_FOUND`（0 を捏造しない。`SEC-2`）。テキスト等の非コンテナを起点にした場合は
-//!   子孫要素が無いため 0 を返す（Chrome はエラー。差異）
-//! - `DOM.requestChildNodes`: `nodeId` の子ノードを `DOM.setChildNodes` イベント
-//!   （`{"parentId", "nodes"}`）で返し、応答の `result` は `{}`。`depth` は起点からの相対深さ
-//!   （省略時 1・`-1` は上限まで・0 は `INVALID_PARAMS`）。未知・遷移後の nodeId は
-//!   `NODE_NOT_FOUND`、上限超過は `DOCUMENT_TOO_LARGE`。Chrome との差異: (1) Chrome は
-//!   イベントを応答より先に送るが、本実装は dispatcher の方針どおり応答を先に送る（並べ替えは
-//!   `CDP-2`・TASK-43）、(2) 子を持たない・非コンテナのノードでも Chrome は何も送らないが、
-//!   本実装は `nodes: []` のイベントを必ず送る（無応答で成功を装わない。`REPAIR-3`）
-//! - 払い出し記録は [`MAX_ISSUED_DOCUMENTS`] 件で頭打ちとし、超過した新規払い出しは
-//!   `ISSUED_LIMIT_EXCEEDED`（`SEC-2`）。破棄は、遷移後の別文書の再取得で置き換え・接続切断で
-//!   解放（同じ確定文書への再 `DOM.getDocument` は同じ nodeId を返す既存契約を維持する）
-//! - 直近の navigate 結果が無い場合は空ドキュメントを捏造せずエラーを返す（`SEC-2`）
+//! - 未対応: `pierce: true`（`UNSUPPORTED_PARAMS`）・iframe の `contentDocument`・shadow DOM・`<template>` の `templateContent`・`<base href>`（`baseURL` を省略）
+//! - 上限超過（[`MAX_NUMBERED_NODES`]・[`MAX_TREE_DEPTH`]・[`MAX_NODES_PER_RESPONSE`]）は切り詰めず `DOCUMENT_TOO_LARGE`。
+//!   払い出し記録は [`MAX_ISSUED_DOCUMENTS`] 件までで、超過は `ISSUED_LIMIT_EXCEEDED`
+//! - `querySelector` の非コンテナ起点は `{"nodeId": 0}`（Chrome はエラー）。`requestChildNodes` は応答を先に送り
+//!   （並べ替えは `CDP-2`・TASK-43）、子を持たないノードでも `nodes: []` を必ず送る。
+//!   応答に `frameId` は出さない（`CDP-2`・TASK-43.3o）
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -443,28 +403,19 @@ fn parse_navigation(latest: &NavigationResult) -> Result<ParsedDocument, CdpErro
 
 /// `DOM.getDocument` が nodeId を払い出した文書の記録（`CDP-1`）。
 ///
-/// キーは（WebSocket 接続 ID, 要求元の `sessionId`（ブラウザレベルは `None`））の組。
-/// 別セッション・別接続が同じターゲットへ attach していても、`DOM.getDocument` を呼んだ
-/// 接続・セッションの nodeId だけが有効になる（ブラウザレベルも接続ごとに分離）。接続が閉じたら
-/// [`IssuedDocuments::release_connection`] でその接続の記録を解放する。
-/// 接続 ID（[`ConnId`]）は `crate::ws` が `WsConnContext` の接続単位で割り当てて渡す。`None` は WebSocket を介さない
-/// 直接 dispatch（テスト）専用。
-/// 値は払い出し時点の確定文書と nodeId の `base`（[`number_nodes`]）で、
-/// `Arc` を保持するためアドレスが再利用されず `Arc::ptr_eq` で同一文書を判定できる。
-/// 遷移が確定すると新しい `Arc` に置き換わり、旧 nodeId は無効になる。保持件数は
-/// [`MAX_ISSUED_DOCUMENTS`] 以下（detach・ターゲット閉鎖で消えたセッションは記録時に破棄し、
-/// 上限超過の新規払い出しは他の記録を追い出さず [`RecordOutcome::LimitExceeded`]。`SEC-2`）。
+/// - キー: （WebSocket 接続 ID, 要求元の `sessionId`（ブラウザレベルは `None`））。`DOM.getDocument` を呼んだ
+///   接続・セッションの nodeId だけが有効で、別セッション・別接続とは分離する。接続 ID（[`ConnId`]）は
+///   `crate::ws` が割り当て、`None` は WebSocket を介さない直接 dispatch（テスト）専用。
+///   接続が閉じたら [`IssuedDocuments::release_connection`] で解放する
+/// - 値: 払い出し時点の確定文書（`Arc` を保持するので `Arc::ptr_eq` で同一文書を判定できる）と nodeId の `base`
+///   （[`number_nodes`]）。遷移が確定すると新しい `Arc` に置き換わり、旧 nodeId は無効になる
+/// - 件数: [`MAX_ISSUED_DOCUMENTS`] 以下。消えたセッションの記録は記録時に破棄し、上限超過の新規払い出しは
+///   他の記録を追い出さず [`RecordOutcome::LimitExceeded`]（`SEC-2`）
+/// - `base`: 全セッション共通の単調増加カウンタから払い出し、一度割り当てた範囲を再利用しない。同じ払い出し済み
+///   文書への再 `DOM.getDocument` だけが既存の `base` を使う
 ///
-/// `base` は全セッション共通の単調増加カウンタから払い出し、一度割り当てた範囲を
-/// 再利用しない。これにより、遷移後に再度 `DOM.getDocument` しても旧文書の nodeId は
-/// 新文書のどのノードにも解決されず、別セッションの nodeId とも重ならない（`CDP-1`）。
-/// 同じ払い出し済み文書に対する再 `DOM.getDocument` は既存の `base` を再利用する。
-///
-/// 記録は文書（世代）単位で、ノード単位では持たない。払い出し済み文書に対しては、
-/// `DOM.getDocument` が（深さ制限で）返していない範囲の nodeId も `number_nodes` の
-/// 採番内なら検索起点として受理する（採番が決定的で、同じ文書をセレクタで辿れる範囲を
-/// 超える情報は得られないため。Chrome の「要求済みノードのみ有効」とは差異。`CDP-1`）。
-/// 一度も払い出していない範囲の nodeId は `NODE_NOT_FOUND`。
+/// 記録は文書単位でノード単位ではない。払い出し済み文書では、深さ制限で返していない範囲の nodeId も採番内なら
+/// 検索起点として受理する（Chrome の「要求済みノードのみ有効」とは差異。`CDP-1`）。範囲外は `NODE_NOT_FOUND`。
 pub(crate) struct IssuedDocuments {
     inner: Mutex<IssuedState>,
 }

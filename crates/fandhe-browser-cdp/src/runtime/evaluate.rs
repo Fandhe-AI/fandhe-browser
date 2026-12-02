@@ -1,95 +1,23 @@
-//! `Runtime.evaluate`・`Runtime.releaseObject`・`Runtime.callFunctionOn` と RemoteObject の最小表現
-//! （TASK-44.7・#1218・TASK-44.8・#1219、ビヘイビア `CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・関連 `JS-6`・`PERF-7`・MS-4）。
+//! `Runtime.evaluate`・`releaseObject`（TASK-44.7）・`callFunctionOn`（TASK-44.8）と RemoteObject の最小表現
+//! （`CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・`JS-6`・`PERF-7`・MS-4）。
 //!
-//! 親モジュール [`super`] の contextId の表（[`super::ExecutionContextTable`]）で解決した isolated world の
-//! 評価コンテキスト（core の `ScriptContextHandle`。確定文書の上で JS ランタイムを保持する。#1216）の上で、
-//! クライアントの式を評価して CDP の RemoteObject に整える。`Page.createIsolatedWorld`・`Runtime.enable` が
-//! 告知した contextId を Playwright が utility world として使う経路の評価側にあたる。呼び出し元は
-//! ディスパッチャ（`protocol::builtin_handlers_with`）で、cli への配線と Playwright の実測は #1220。
-//!
-//! # 仕組み
-//!
-//! - **ハンドル表は JS の中に置く**。`helper.js`（`include_str!`）をコンテキストごとに 1 回だけ注入し
-//!   （`__fandheCdpHelper`。書き換え不可・再定義不可・freeze 済み）、ユーザー式の評価（間接 eval）・
-//!   結果の整形・ハンドル（`objectId` の `<contextId>.<n>` の `n`）の払い出し・解放をそこで行う。
-//!   core の評価は「完了値が文字列のときだけ成功」なので、ヘルパーは常に JSON 文字列（封筒）を返す。
-//! - **インジェクション対策**。式・設定値を JS ソースへ連結しない。ペイロードを serde_json で JSON にし、
-//!   さらにそれを JSON 文字列リテラル 1 個にして渡し、ヘルパーの中で `JSON.parse` してから評価する
-//!   （[`js_string_literal`]）。ソースの残りは固定の定数だけ。
-//! - **多層防御**。封筒は core の上限で抑えた文字列だけを解析し、RemoteObject は許可リストの項目だけから
-//!   Rust 側で組み立て直す（[`remote_object`]）。CDP エラーは固定文言で、入力・JS のメッセージ・core の
-//!   `Display` を反映しない（JS 由来のメッセージは `exception.description` にだけ、切り詰めて入る）。
-//! - **epoch**。ヘルパーの注入ごとに払い出す番号で、注入結果を表へ記録する。ペイロードの epoch がヘルパーの
-//!   epoch と違う・ヘルパーが無い（コンテキストが作り直された）場合は「リセット」として contextId を失効
-//!   させる（親モジュールの「差異・スタブ」参照。黙って再注入しない）。
-//!
-//! `DOM.describeNode`・`DOM.resolveNode`（#1348）は子モジュール `dom_node` が同じ評価経路で実装する（world をまたぐ
-//! ノード同一性。検証順・差異はそのモジュールのドキュメント）。
-//!
-//! # 検証順
-//!
-//! `Runtime.evaluate`: `sessionId` なし → `UNSUPPORTED_PARAMS` → `params` が非オブジェクト → `INVALID_PARAMS`
-//! → 未知キー（既知は `expression`・`contextId`・`returnByValue`・`awaitPromise`・`silent`・`userGesture`）→
-//! `UNSUPPORTED_PARAMS` → 型の誤り → `INVALID_PARAMS` →
-//! 式が 1 MiB 超 → `EXPRESSION_TOO_LARGE`（評価器を起動しない）→ 未知セッション → `INVALID_PARAMS` →
-//! 止めたターゲット → `TARGET_WAITING_FOR_DEBUGGER` → 評価器が無効 → `EXECUTION_CONTEXTS_UNAVAILABLE` →
-//! 確定文書なし・世代の食い違い → `TARGET_DOCUMENT_UNAVAILABLE` → contextId の解決失敗（未知・他セッションは
-//! `INVALID_PARAMS`、世代違いは `EXECUTION_CONTEXT_STALE`）。`contextId` 省略時はセッションの現在の文書の
-//! main world を対象にする（無ければ作る。ID 枯渇は `SERVER_ERROR`。#1347）。
-//!
-//! `Runtime.callFunctionOn`（`call_function_on` モジュール）: `sessionId` なし → `UNSUPPORTED_PARAMS` →
-//! 非オブジェクト → `INVALID_PARAMS` → 未知キー → `UNSUPPORTED_PARAMS` → `functionDeclaration` の型の誤り →
-//! `objectId` と `executionContextId` が両方ある・どちらも無い（排他）→ 各キーの型の誤り（`executionContextId` は
-//! `1..=MAX_CONTEXT_ID` の整数）・`objectId` の書式不正 → `INVALID_PARAMS` →
-//! `arguments` が 64 件超 → `TOO_MANY_CALL_ARGUMENTS`（要素を走査する前）→ 引数要素の誤り →
-//! `INVALID_PARAMS` → 引数の `objectId` が呼び出し対象と別の contextId → `ARGUMENT_CONTEXT_MISMATCH`（Rust 側の比較だけ）
-//! → `functionDeclaration` が 1 MiB 超 → `EXPRESSION_TOO_LARGE` → 未知セッション → `INVALID_PARAMS` →
-//! 止めたターゲット → `TARGET_WAITING_FOR_DEBUGGER` → 評価器が無効 → `EXECUTION_CONTEXTS_UNAVAILABLE` →
-//! 確定文書なし → `TARGET_DOCUMENT_UNAVAILABLE` → contextId の解決。`objectId` 経路は `Runtime.releaseObject` と同じ
-//! （未知・他セッション・ヘルパー未注入は `REMOTE_OBJECT_NOT_FOUND`、世代違いは `EXECUTION_CONTEXT_STALE`）。
-//! `executionContextId` 経路は未知・他セッションが `INVALID_PARAMS`、世代違いが `EXECUTION_CONTEXT_STALE` で、
-//! main world も isolated world と同じに扱い（#1347）、ヘルパー未注入なら引数にハンドルがあれば
-//! `REMOTE_OBJECT_NOT_FOUND`、無ければ注入してから評価する。
-//!
-//! `Runtime.releaseObject`: `sessionId` なし → `UNSUPPORTED_PARAMS` → 非オブジェクト → `INVALID_PARAMS` →
-//! `objectId` 以外のキー → `UNSUPPORTED_PARAMS` → `objectId` 無し・非文字列・書式不正 → `INVALID_PARAMS` →
-//! 未知セッション → `INVALID_PARAMS` → 評価器が無効 → `EXECUTION_CONTEXTS_UNAVAILABLE` → 確定文書なし →
-//! `TARGET_DOCUMENT_UNAVAILABLE` → contextId の解決（未知・他セッション・ヘルパー未注入は
-//! `REMOTE_OBJECT_NOT_FOUND` で存在を区別せず、評価もしない。世代違いは `EXECUTION_CONTEXT_STALE`）。
-//!
-//! # 差異・スタブ（`REPAIR-3`）
-//!
-//! - main world（#1347・段階 1。設計 `docs/design/main-world-evaluation.md` §3）: isolated world と同じく、core が
-//!   確定 HTML を再パースしたコンテキスト（キーの world は main の contextId）で評価する。ページ JS のヒープ
-//!   （グローバル・クロージャ・リスナー）は持たず、ページのグローバルの参照は `ReferenceError` 等が
-//!   `exceptionDetails` に出る（偽の値は返さない。`SEC-2`）。DOM の変更は world 間で共有せず `NavigationResult` へ
-//!   書き戻さない。`execute_page_scripts = false` では元の HTML を見る（`JS-4`）。ページスクリプトは実行しないので、
-//!   ヘルパーが退避する組込みは改竄されていない。1 セッションで main と utility の 2 コンテキストを使い、core の
-//!   上限（scope あたり 4 枠）には 2 セッションで届き得る（以後の初回評価は `EVALUATION_RESOURCE_LIMIT`）。
-//!   `auxData` に非標準のフィールドは足さない（オーナー判断 2026-10-30）。
-//! - `awaitPromise: true`（#1219）: 結果が native Promise なら、別の評価で microtask checkpoint
-//!   （shim の `__fandheRunMicrotasks`）を 1 回流してから決着を読む。checkpoint の後も pending なら
-//!   `PROMISE_NOT_SETTLED`（`-32000`。偽の値を返さない）。待機スロットは決着・未決着のどちらでも削除する。
-//!   native Promise の反応ジョブ自体を流せるかはエンジンに依存する（`call_function_on` モジュールの差異節）。
-//!   所要時間は評価が最大 3 回（本体・checkpoint・決着）になるため `timeout` の最大 3 倍になり得る。
-//!   `userGesture`・`silent` は受け入れるが効果は無い（ユーザー活性化・ポップアップ許可・フォーカスの概念を持たず、
-//!   値は評価に渡さない。型〔bool〕だけ検査する。`callFunctionOn` と同じ。#1357・`REPAIR-3`）。
-//!   `getProperties`・`releaseObjectGroup` は未登録（`-32601`）。`objectGroup`・
-//!   `generatePreview`・`includeCommandLineAPI` 等の未知キーも `UNSUPPORTED_PARAMS`（成功を装わない。`CDP-6`）。
-//! - `exceptionDetails` の `lineNumber`・`columnNumber` は 0 固定で
-//!   `text` は固定文言 `uncaught exception`（Chromium の文言は使わない）。
-//! - `returnByValue` で関数・symbol は `VALUE_NOT_SERIALIZABLE`（Chromium は `{}`）。循環参照・入れ子の
-//!   bigint も同じ。入れ子が 128 を超える値は serde の再帰上限で `SERVER_ERROR`。
-//! - 結果の長さ上限は 1,000,000 UTF-16 単位（エンジンの天井 1,048,576 未満。超過は
-//!   `EVALUATION_RESULT_TOO_LARGE`）。包んだソースが core の 1 MiB 上限を超える（`"` ばかりの式は
-//!   エスケープで膨らむ）場合も `EXPRESSION_TOO_LARGE` で、実効の式長の上限は 1 MiB より小さくなり得る。
-//! - core の scope あたりのコンテキスト数の上限は 4。isolated world は 8 個まで作れるが、5 つ目以降の
-//!   初回評価は `EVALUATION_RESOURCE_LIMIT` になり得る。
-//! - `description` は決定的な簡易表現（エラーは「名前: メッセージ」でスタックは載せない・ノードは nodeName〔無ければ
-//!   localName・tagName、それも無ければ className〕の小文字・関数はソースの先頭 4,096 単位）。
-//!   `preview`・`customPreview` は返さない。
-//! - UA・ヘッダ・`navigator` 等の識別面には触れない（`SEC-2`）。評価器が無効な構成では
-//!   `EXECUTION_CONTEXTS_UNAVAILABLE` で、偽の成功を返さない。
+//! 親 [`super`] の表（[`super::ExecutionContextTable`]）で解決した評価コンテキスト（core の `ScriptContextHandle`）上で
+//! 式を評価し RemoteObject に整える（呼び出し元は `protocol::builtin_handlers_with`）。`DOM.describeNode`・`resolveNode` は子モジュール `dom_node` が同じ経路で実装する。
+//! - ハンドル表は JS 内: `helper.js` をコンテキストごとに 1 回注入し（`__fandheCdpHelper`。freeze 済み）、式の評価・
+//!   整形・`objectId`（`<contextId>.<n>`）の払い出しと解放をそこで行う。core は完了値が文字列のときだけ成功なので、
+//!   ヘルパーは常に JSON 文字列（封筒）を返す。epoch は注入ごとの番号で、不一致・ヘルパー消失なら contextId を失効させる。
+//! - インジェクション対策: 式・設定値を JS ソースへ連結せず、JSON 文字列リテラル 1 個にして渡しヘルパー内で
+//!   `JSON.parse` する（[`js_string_literal`]）。封筒は core の上限内の文字列だけを解析し、RemoteObject は許可リストの
+//!   項目から Rust 側で組み立て直す（[`remote_object`]）。CDP エラーは固定文言で、入力・JS・core の `Display` を反映しない。
+//! - 検証順: 引数の形（`UNSUPPORTED_PARAMS`・`INVALID_PARAMS`）→ 式の 1 MiB 上限（`EXPRESSION_TOO_LARGE`。評価器を
+//!   起動しない）→ セッション・ターゲット・評価器・確定文書 → contextId の解決（世代違いは `EXECUTION_CONTEXT_STALE`）。
+//! - 差異（`REPAIR-3`）: main world は親の「差異」参照（ページ JS のヒープは無く偽の値は返さない。ページスクリプトは動かさないので
+//!   ヘルパーが退避する組込みは改竄されない。`SEC-2`）。
+//!   `awaitPromise: true` は別の評価で microtask checkpoint を 1 回流して決着を読み、pending なら `PROMISE_NOT_SETTLED`
+//!   （評価は最大 3 回で `timeout` の最大 3 倍）。`userGesture`・`silent` は型だけ検査し効果は無い。`getProperties`・
+//!   `releaseObjectGroup`・未知キーは成功を装わず `-32601`・`UNSUPPORTED_PARAMS`。`returnByValue` の関数・symbol・循環は
+//!   `VALUE_NOT_SERIALIZABLE`、結果は 1,000,000 UTF-16 単位まで（`EVALUATION_RESULT_TOO_LARGE`）。isolated world は 8 個まで
+//!   作れるが、core の scope あたり 4 コンテキストを超える初回評価は `EVALUATION_RESOURCE_LIMIT`。UA・`navigator` 等の識別面には触れない。
 
 use std::sync::Arc;
 use std::time::Duration;

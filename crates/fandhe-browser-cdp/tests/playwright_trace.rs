@@ -36,20 +36,20 @@ const TRACE: &str = include_str!("../../../harness/playwright-trace/results/newp
 const MAX_TRACE_LINES: usize = 1024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
-/// 現状のトレースが示す到達点（2026-10 時点・TASK-43.3o・43.3m 後）。`connectOverCDP(noDefaults:true)` は
+/// 現状のトレースが示す到達点（TASK-43.3o・43.3m 後。`docs/design/playwright-compat.md`）。`connectOverCDP(noDefaults:true)` は
 /// `Target.setAutoAttach`（`waitForDebuggerOnStart:true`）・`Target.getTargetInfo` を経て成功し、
 /// `newContext({acceptDownloads:false})` は `Target.createBrowserContext` と
 /// `browserContextId` 付き `Browser.setDownloadBehavior` を経て成功する。`newPage()` は
 /// `Target.createTarget` が成功して `Target.attachedToTarget`（`waitingForDebugger:true`）を応答の前に受け、
-/// セッション付きの初期化で、`Page.enable`・`Page.getFrameTree`（43.3i）が成功する（`docs/design/playwright-compat.md`）。
-/// `Log.enable`・`Runtime.enable`・`Network.enable`（43.3j）は有効フラグを立てて `{}` を返す（イベントは送らない。`REPAIR-3`）。
-/// `Page.setLifecycleEventsEnabled`（43.3k）は有効フラグを立てて `{}` を返す。この trace は遷移を含まないため
-/// `Page.lifecycleEvent` は現れない。`Page.addScriptToEvaluateOnNewDocument`（空 `source` と sourceURL コメントだけの `source` のみ。43.3l・#1325）は
-/// `{"identifier":"1"}`、セッション付き `Target.setAutoAttach`（43.3l）は状態を保持して `{}`（子 attach は 0 件）を返す。
-/// `Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia`（43.3m・#1041）は Playwright 既定値だけを受理して保持し
+/// セッション付きの初期化で、`Page.enable`・`Page.getFrameTree` が成功する。
+/// `Log.enable`・`Runtime.enable`・`Network.enable` は有効フラグを立てて `{}` を返す（イベントは送らない。`REPAIR-3`）。
+/// `Page.setLifecycleEventsEnabled` は有効フラグを立てて `{}` を返す。この trace は遷移を含まないため
+/// `Page.lifecycleEvent` は現れない。`Page.addScriptToEvaluateOnNewDocument`（空 `source` と sourceURL コメントだけの `source` のみ）は
+/// `{"identifier":"1"}`、セッション付き `Target.setAutoAttach` は状態を保持して `{}`（子 attach は 0 件）を返す。
+/// `Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia` は Playwright 既定値だけを受理して保持し
 /// `{}` を返す（保持値は読まれない。`REPAIR-3`）。収集は `newContext({viewport:null})` で行うため `Browser.getWindowForTarget`・
-/// `Emulation.setDeviceMetricsOverride` は送られない。`getFrameTree` の `frame.id` は targetId に一致し（43.3o・#1050）、
-/// `newPage()` は成功する。直後に送られる `Page.createIsolatedWorld` は実装済み（TASK-44.6・#1217。評価器が無効な構成ではエラー）だが、`newPage()` は応答を待たず、
+/// `Emulation.setDeviceMetricsOverride` は送られない。`getFrameTree` の `frame.id` は targetId に一致し、
+/// `newPage()` は成功する。直後に送られる `Page.createIsolatedWorld` は実装済み（TASK-44.6。評価器が無効な構成ではエラー）だが、`newPage()` は応答を待たず、
 /// トレースには応答が記録されない（`Target.closeTarget` も送られない）。
 ///
 /// 注意: `Browser.getVersion` の応答に `CARGO_PKG_VERSION` が入るため、workspace の版を上げたら
@@ -375,15 +375,15 @@ async fn cdp2_playwright_trace_replay_matches_recorded_responses() {
             json!({"id": 8, "sessionId": sid, "result": {"frameTree": {"frame": {
                 "id": tid, "loaderId": "2", "url": "about:blank", "mimeType": "text/html"
             }}}}),
-            // `Log.enable`・`Runtime.enable`・`Network.enable`（43.3j）は受理して `{}`（イベントなし）。
+            // `Log.enable`・`Runtime.enable`・`Network.enable` は受理して `{}`（イベントなし）。
             json!({"id": 9, "sessionId": sid, "result": {}}),
-            // `Page.setLifecycleEventsEnabled`（43.3k）は有効フラグを立てて `{}`（この trace は遷移を含まず lifecycle は現れない）。
+            // `Page.setLifecycleEventsEnabled` は有効フラグを立てて `{}`（この trace は遷移を含まず lifecycle は現れない）。
             json!({"id": 10, "sessionId": sid, "result": {}}),
             json!({"id": 11, "sessionId": sid, "result": {}}),
             // 空 `source` の `Page.addScriptToEvaluateOnNewDocument`（43.3l）は no-op で、最初の identifier は "1"。
             json!({"id": 12, "sessionId": sid, "result": {"identifier": "1"}}),
             json!({"id": 13, "sessionId": sid, "result": {}}),
-            // セッション付き `Target.setAutoAttach`（43.3l）は状態を保持するだけ。子ターゲットは作らず `{}`。
+            // セッション付き `Target.setAutoAttach` は状態を保持するだけ。子ターゲットは作らず `{}`。
             json!({"id": 14, "sessionId": sid, "result": {}}),
             // `Emulation.setFocusEmulationEnabled`・`setEmulatedMedia`（43.3m・#1041）は既定値を受理して `{}`（保持のみ）。
             json!({"id": 15, "sessionId": sid, "result": {}}),

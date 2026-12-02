@@ -1,63 +1,23 @@
-//! CDP `Page` ドメインのハンドラ（TASK-42（42.2）・#240、ビヘイビア `CDP-1`・`SEC-2`・MS-4）。
+//! CDP `Page` ドメインのハンドラ（TASK-42（42.2）、`Page.navigate`。ビヘイビア `CDP-1`・`SEC-2`・MS-4）。
 //!
-//! `crate::protocol::builtin_handlers` が [`PageNavigate`] を `Page.navigate` として登録し、
-//! ws.rs 経由のディスパッチャから呼ばれる。取得（core の [`Fetcher`]。SSRF 防御・サイズ／時間上限）・ページ JS の
-//! 処理・[`NavigationState`]（`AppState::navigation()`）の直近結果（最終 URL と HTML）の世代付きの更新は core の
-//! [`navigate_static`] が行い（#1630）、本モジュールはその結果を CDP の応答・イベントへ写す。後続の
-//! `DOM.getDocument`（42.4）などが同じ状態を読む。
+//! 取得（core の [`Fetcher`]。SSRF 防御・サイズ／時間上限）・ページ JS の処理・[`NavigationState`] の直近結果の
+//! 世代付き更新は core の [`navigate_static`] が行い、[`PageNavigate`] がその結果を CDP の応答・イベントへ写す。
 //!
 //! # スタブ・範囲外（`REPAIR-3`）
 //!
-//! - イベントは確定した遷移（結果が公開されたもの）に限り `Page.frameNavigated` →
-//!   `Page.loadEventFired` を送出する（TASK-42.3・#241）。失敗・中断・追い越された遷移では
-//!   送出しない。残るスタブは [`navigation_events`] を参照。
-//! - `Network.enable` 済みセッションには、実際に取得した文書の `Network.requestWillBeSent`・`responseReceived`・
-//!   `loadingFinished` を送る（`page.goto()` の `Response` のステータス用。#1364・`CDP-4`。差異は [`navigation_events`]）。
-//! - 評価器（core の `ScriptContextHandle`）が有効で、要求セッションが `Runtime.enable` 済みなら、確定時に
-//!   `Runtime.executionContextsCleared` を `frameNavigated` の前、`Runtime.executionContextCreated`
-//!   （main と `worldName` の isolated world）を後ろに挟む（TASK-44.6・#1217。順序は [`navigation_events`]）。
-//!   無効な構成・`Runtime` 無効のセッションでは従来どおり `frameNavigated` → `loadEventFired` のみ。
-//! - HTML の文字列化の簡易実装は core の [`navigate_static`] を参照。
-//! - メインフレームの frame ID は、ターゲットあり（`sessionId` 付き）なら targetId と同じ値
-//!   （Chrome と同じ約束事。Playwright の `CRPage._sessionForFrame` が前提とする。TASK-43.3o・#1050・
-//!   `CDP-2`）。ターゲットを持たないブラウザレベルの遷移は [`MAIN_FRAME_ID`] を使う。子フレームは持たない。
-//! - `transitionType`・`referrer`・`frameId` 等の他パラメータは現時点では無視する。
-//!
-//! # ページ JS 実行の接続（TASK-112・`JS-4`・`JS-6`）
-//!
-//! `AppState::page_scripts()`（`[js] execute_page_scripts`）が有効なとき、[`navigate_gated`]（core の
-//! [`navigate_static`]）は HTML 取得後・確定（commit）前に core のページスクリプト実行アクターを呼び、実行後の HTML を
-//! `NavigationResult` として確定する。`DOM.getDocument` などは確定済みの HTML を読むだけなので、
-//! 有効時は実行後の DOM を返す。無効（既定）時は従来のコードパスだけを通り、応答・イベント順・
-//! DOM は変わらない。
-//!
-//! - アクターの待機中に `gate`・`published` のロックを保持しない（他ターゲットを塞がない）。
-//! - 上限超過・失敗・`Busy`・`Cancelled` でもナビゲーション自体は成功とし、実行前の HTML
-//!   （打ち切り時はその時点の DOM）で確定する。診断は [`ScriptStage`] と stderr の固定 1 行のみ。
-//! - `Page.loadEventFired` 等のイベントは [`navigate_gated`] の戻り後に組み立てるため、
-//!   スクリプト実行（打ち切り含む）の完了後に送出される。追い越された遷移の分は送出しない。
-//!
-//! スタブ・差異（`REPAIR-3`）: 有効化は設定のみ（`Page.navigate` のオプションは未対応）。
-//! ES module も同様で、`[js] execute_page_scripts` と `[js] execute_modules` が共に真のときだけ
-//! 実行される（`JS-4`・Issue #1118。ゲートの適用は core の `PageScriptHandle::with_options`）。
-//! `Page.frameStoppedLoading` は未送出（`CDP-2`・TASK-43）。`Page.lifecycleEvent` は `Page.enable` と
-//! `Page.setLifecycleEventsEnabled` の両方が有効なセッションに `init`・`DOMContentLoaded`・`load` を送る
-//! （43.3k・#1039、`DOMContentLoaded` は #1322。`DOMContentLoaded` は core が発火を記録した文書だけで、
-//! `Page.domContentEventFired` は `Page.enable` 済みセッションに限る。条件は [`navigation_events`]、
-//! 送らない名前は [`lifecycle_event`] を参照）。
-//! `Page.navigate` の応答自体もスクリプト完了後になる（実 Chromium との差異）。JS 段の全体期限は
-//! cdp 側には無く、アクターの待ち行列上限とランナーの実時間上限に依存する。
+//! - イベントは確定した遷移だけに送る（TASK-42.3・TASK-44.6。順序・条件・残るスタブは [`navigation_events`]）。
+//!   メインフレームの frame ID は `sessionId` 付きなら targetId と同じ値（Playwright の `CRPage._sessionForFrame` の前提。
+//!   TASK-43.3o・`CDP-2`）、ブラウザレベルは [`MAIN_FRAME_ID`]。子フレーム・`Page.frameStoppedLoading`（`CDP-2`・TASK-43）は未対応
+//! - ページ JS（TASK-112・`JS-4`・`JS-6`）: `[js] execute_page_scripts` が有効なとき [`navigate_gated`] が確定前に core の
+//!   スクリプト実行アクターを呼び、実行後の HTML を確定する（ES module は `[js] execute_modules` も真のとき）。
+//!   上限超過・失敗・`Busy`・`Cancelled` でも遷移は成功とし、実行前（打ち切り時はその時点）の HTML で確定する。
+//!   診断は [`ScriptStage`] と stderr の固定 1 行のみ。イベントと応答はスクリプト完了後になる（実 Chromium との差異）
 //!
 //! # 失敗時の応答方針（`SEC-2`）
 //!
-//! パラメータ不正は JSON-RPC エラー（`-32602`）。取得失敗は CDP 仕様どおり `result` に
-//! `errorText` を付けて返す。これは仕様上の失敗通知であり、Puppeteer / Playwright は
-//! 失敗として扱う（一律 success を返して検出を回避する挙動ではない）。`errorText` は
-//! [`fetch_error_text`] の閉じた固定文言表のみで、URL・アドレス等の入力由来文字列を含めない。
-//!
-//! 検証段階で弾いた遷移（不正 URL・許可外 scheme）は状態を変えず、ターゲット表の URL も維持する。
-//! 世代を払い出した後の取得失敗は直近結果を無効化するため、ターゲット表の URL も試行した URL
-//! へ更新し、文書を持たない共有状態と食い違わせない（`CDP-1`）。
+//! パラメータ不正は `-32602`。取得失敗は CDP 仕様どおり `result` に `errorText` を付ける（[`fetch_error_text`] の
+//! 固定文言表のみで入力由来文字列を含めない）。検証段階で弾いた遷移は状態を変えない。世代を払い出した後の
+//! 取得失敗は、ターゲット表の URL も試行した URL へ更新し、文書を持たない共有状態と食い違わせない（`CDP-1`）。
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -294,55 +254,26 @@ struct NavigationEventOptions<'a> {
     network: Option<&'a DocumentResponse>,
 }
 
-/// 確定した遷移の CDP イベント列を作る（TASK-42.3・`CDP-1`）。`PageNavigate::handle` が、遷移が確定し
-/// 結果が公開された場合のみ呼ぶ。`session_id` は `Dispatcher::dispatch` がリクエストの値で補完するため
-/// `None` で返す。
-///
-/// 順序の正本はここ。括弧付きは条件付きで、次の順に並べる。
+/// 確定した遷移（結果が公開されたもの）の CDP イベント列を作る（TASK-42.3・`CDP-1`）。`session_id` は
+/// `Dispatcher::dispatch` が補完するため `None` で返す。応答とイベントの順は `DispatchOutcome` の「応答 → イベント列」
+/// （`frameNavigated` を応答より前へ出す並べ替えの要否は TASK-43・`CDP-2` で判断する）。順序の正本はここ（括弧付きは条件付き）。
 /// `[Network.requestWillBeSent]` → `[Network.responseReceived]` → `[lifecycle{init}]` →
-/// `[Runtime.executionContextsCleared]` → `Page.frameNavigated` →
-/// `[Runtime.executionContextCreated…]` → `[Network.loadingFinished]` → `[Page.domContentEventFired]` →
-/// `[lifecycle{DOMContentLoaded}]` → `Page.loadEventFired` → `[lifecycle{load}]`。
+/// `[Runtime.executionContextsCleared]` → `Page.frameNavigated` → `[Runtime.executionContextCreated…]` →
+/// `[Network.loadingFinished]` → `[Page.domContentEventFired]` → `[lifecycle{DOMContentLoaded}]` →
+/// `Page.loadEventFired` → `[lifecycle{load}]`。`init` は `load` より前、`DOMContentLoaded`・`load` は
+/// `frameNavigated` より後（Playwright は commit で lifecycle をクリアし、Puppeteer は `init` で集合をリセットする。推定）。
 ///
-/// - `Network.*`（#1364・`CDP-4`・`CDP-6`）: `Network.enable` 済みセッションで、core が実際に文書を取得して
-///   commit した場合のみ（`about:blank`・取得失敗では送らない）。Playwright・Puppeteer の `page.goto()` の
-///   `Response`（ステータス）はこれらから作られる。`requestId` は `loaderId` と同じ値、`hasExtraInfo` は
-///   `false`。`requestWillBeSent` は同じ `loaderId` の `frameNavigated` より前（Playwright が保留文書へ結び付ける
-///   ため）。値は取得結果の実測のみで、観測していないヘッダ等は出さない（`SEC-2`）。差異（`REPAIR-3`）:
-///   リダイレクトの途中ホップは通知しない（core がチェーンを畳むため `redirectChain()` は空。`request.url` と
-///   `response.url` は最終 URL と最終ステータスの組）、`response.headers` は `Content-Type` のみ、
-///   `statusText` は空、`responseReceived` の時刻は応答全体の取得完了時刻、`encodedDataLength` は本文のみ、
-///   取得失敗時の `Network.loadingFailed` は未実装、要求元セッションにだけ送る。
-///   ソース読解（playwright-core 1.63.0・puppeteer-core 25.12.0）で `timing`・`remoteIPAddress` 等の欠落が
-///   許容されることを確認済み。
-///
-/// - `lifecycle{*}`: `Page.enable` 済みかつ lifecycle 有効のセッション（43.3k・#1039）。
-/// - `Page.domContentEventFired`・`lifecycle{DOMContentLoaded}`: `DOMContentLoaded` が `Fired` の場合のみ。
-///   `domContentEventFired` はさらに `Page.enable` 済みのセッションに限る（Chromium の規則。新しいイベントは
-///   既存の利用を壊さないためのゲート免除を持たない。#1322・`CDP-2`・`CDP-4`）。打ち切りで発火しなかった文書には
-///   送らない（偽の値で埋めない。`SEC-2`）。Playwright の `waitUntil: 'domcontentloaded'` と Puppeteer の
-///   `LifecycleWatcher` はこのイベントで満たされる。
-/// - Runtime 列: `runtime` が `Some`（評価器が有効で、要求セッションが `Runtime.enable` 済み。TASK-44.6・#1217）。
-///   `loadEventFired` と DOMContentLoaded 系はその後に置く（Playwright が新文書のコンテキストを `load` 前に
-///   揃える前提のため）。
-/// - `init` は `load` より前、`DOMContentLoaded`・`load` は `frameNavigated` より後でなければならない
-///   （Playwright は新文書の commit で lifecycle をクリアし、Puppeteer は `init` で集合をリセットするため。
-///   ソース読解による推定で未実測）。
-///
-/// 送出順は `DispatchOutcome` の「レスポンス → イベント列」で確定とする。実 Chromium のように
-/// `frameNavigated` を応答より前へ出す並べ替えの要否は TASK-43（`CDP-2`）で判断する。
-///
-/// # スタブ（`REPAIR-3`）
-///
-/// - `frame.mimeType` は固定値 `text/html`（`NavigationResult` が Content-Type を保持しないため。
-///   実値化は `CORE-5`・TASK-25 以降）。
-/// - `securityOrigin` 等の他フィールドは出さない。
-/// - `timestamp` は送出時刻（[`NavigationTimestamps`]）。JS を実行しない構成（既定）や `Skipped`・`Failed` では
-///   取得した HTML が解析済みのため `DOMContentLoaded` は `Fired` とみなして送る。JS 実行時に load が
-///   打ち切られても `loadEventFired` は従来どおり送る（DOMContentLoaded との非対称。既存挙動）。
-/// - `Page.enable` は実装済み（43.3i）だが、`Page.frameNavigated`・`Page.loadEventFired` は意図的に
-///   購読ゲートしない（Chromium との差異。`Page.enable` を送らない既存の利用を壊さないため。`REPAIR-3`）。
-///   `frameStartedLoading`・`frameStoppedLoading` 等は未実装（TASK-43・`CDP-2`）。
+/// - `Network.*`（`CDP-4`・`CDP-6`）: `Network.enable` 済みで、core が実際に文書を取得して commit した場合のみ
+///   （`about:blank`・取得失敗では送らない）。`page.goto()` の `Response` の元になり、`requestWillBeSent` は
+///   `frameNavigated` より前（Playwright が保留文書へ結び付けるため）。値は取得結果の実測のみ（`SEC-2`）。
+///   差異（`REPAIR-3`）: リダイレクトの途中ホップ・`Network.loadingFailed` は無く、`response.headers` は `Content-Type` のみ
+/// - `lifecycle{*}`: `Page.enable` 済みかつ lifecycle 有効のセッションだけ。Runtime 列: 評価器が有効で、要求セッションが `Runtime.enable` 済みのとき（TASK-44.6）
+/// - `Page.domContentEventFired`・`lifecycle{DOMContentLoaded}`: `DOMContentLoaded` が `Fired` の場合のみ（打ち切りで
+///   発火しなかった文書には送らない。`SEC-2`）。前者はさらに `Page.enable` 済みに限る（Chromium の規則。`CDP-4`）。
+///   JS を実行しない構成や `Skipped`・`Failed` では `Fired` とみなす。load が打ち切られても `loadEventFired` は送る
+/// - `frame.mimeType` は固定値 `text/html`（`NavigationResult` が Content-Type を保持しないため。`CORE-5`・TASK-25 以降で実値化）。
+///   `Page.frameNavigated`・`Page.loadEventFired` は `Page.enable` で購読ゲートしない（Chromium との差異。
+///   `Page.enable` を送らない既存の利用を壊さないため）。`frameStartedLoading`・`frameStoppedLoading` は未実装（TASK-43・`CDP-2`）
 fn navigation_events(
     frame_id: &str,
     loader_id: &str,
@@ -2792,8 +2723,7 @@ mod tests {
         }
 
         /// 保留中の確定は、解放時にターゲットが閉じられていれば、または同一ターゲットの後続遷移で
-        /// 無効化されていれば共有状態へ反映しない（TASK-42.3・`CDP-1`。レビュー指摘
-        /// 「保留した結果の反映前にターゲットの状態を再確認する」）。
+        /// 無効化されていれば共有状態へ反映しない（TASK-42.3・`CDP-1`）。
         #[tokio::test]
         async fn cdp1_page_navigate_pending_mirror_skipped_when_target_closed_or_superseded() {
             use crate::target::TargetKind;
@@ -2866,7 +2796,7 @@ mod tests {
 
         /// ブラウザレベル遷移の確定後〜イベント送出前にターゲット遷移が確定しても、共有状態への
         /// ミラーは進行中記録で見送られ、ブラウザレベル遷移のイベントは落ちない
-        /// （TASK-42.3・`CDP-1`。レビュー指摘「Target mirror drops browser events」）。
+        /// （TASK-42.3・`CDP-1`）。
         #[tokio::test]
         async fn cdp1_page_navigate_browser_events_survive_target_mirror_before_emit() {
             use crate::target::TargetKind;
@@ -2911,8 +2841,7 @@ mod tests {
             assert_eq!(bf[2]["method"], json!("Page.loadEventFired"));
             assert_eq!(tf.len(), 3);
             assert_eq!(h.published.lock().unwrap().browser_in_flight, 0);
-            // ガード解放後、共有状態は確定順が最新の割り込んだターゲット遷移の結果になる
-            // （レビュー指摘「イベント送出待ちの間に確定したターゲット遷移が反映されない」）。
+            // ガード解放後、共有状態は確定順が最新の割り込んだターゲット遷移の結果になる。
             let latest = st.app_state().navigation().latest().unwrap();
             assert_eq!(latest.html(), "target");
             assert_eq!(latest.url(), ut);

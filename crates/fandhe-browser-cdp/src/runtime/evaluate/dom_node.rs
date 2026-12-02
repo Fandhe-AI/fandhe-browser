@@ -1,54 +1,23 @@
-//! `DOM.describeNode` と `DOM.resolveNode`（#1348、ビヘイビア `CDP-2`・`CDP-3`・`CDP-6`・`CDP-7`・`SEC-2`・`JS-4`・
+//! `DOM.describeNode` と `DOM.resolveNode`（ビヘイビア `CDP-2`・`CDP-3`・`CDP-6`・`CDP-7`・`SEC-2`・`JS-4`・
 //! `REPAIR-3`・`REPAIR-4`、TASK-45・TASK-46・MS-4。設計 `docs/design/main-world-evaluation.md` §5・§6）。
 //!
-//! Puppeteer の `page.$` は、取得したハンドルを world 間で受け渡すときに
-//! `DOM.describeNode {objectId}` → `DOM.resolveNode {backendNodeId, executionContextId}` を送る。DOM ドメインの
-//! 採番（`backendNodeId = nodeId = base + 文書順番号`。`dom.rs`）と Runtime のハンドル（`objectId`）を 1 つの
-//! ID 空間で行き来させる。親モジュール [`super`]（`evaluate.rs`）の評価経路を共有する子モジュールで、
-//! 呼び出し元はディスパッチャ（`protocol::builtin_handlers_with`）。
-//!
-//! # 仕組み
-//!
-//! - ノードの同一性は core の `DomBridge` が評価コンテキストへ出す `__fandheDomIdentity`（`orderOf` / `nodeAt`。#1346）で
-//!   引く。ヘルパー（`helper.js`）の `nodeOrder`（ハンドル → 初期の文書順番号。ハンドルは作らない）と
-//!   `adoptNode`（番号 → ハンドル。ちょうど 1 つ払い出す）がそれを包む。
-//! - 数値は検証済みの整数として JSON ペイロードに入れ、JSON 文字列リテラル 1 個にして渡す（`SEC-2`。
-//!   `backendNodeId` を文字列化してソースへ連結しない）。
+//! Puppeteer の `page.$` が world 間でハンドルを受け渡すときの `DOM.describeNode {objectId}` →
+//! `DOM.resolveNode {backendNodeId, executionContextId}` を実装する。DOM ドメインの採番
+//! （`backendNodeId = nodeId = base + 文書順番号`。`dom.rs`）と Runtime の `objectId` を 1 つの ID 空間で行き来させる。
+//! 親 [`super`] の評価経路を共有し、呼び出し元は `protocol::builtin_handlers_with`。
+//! - ノードの同一性は core の `DomBridge` の `__fandheDomIdentity`（`orderOf` / `nodeAt`）で引き、ヘルパーの
+//!   `nodeOrder`（ハンドル → 初期の文書順番号）と `adoptNode`（番号 → ハンドル）が包む。数値は検証済みの整数として
+//!   JSON ペイロードに入れ、ソースへ連結しない（`SEC-2`）。
 //! - `describeNode` は評価文書に ID 範囲が未払い出しなら払い出す（`DOM.getDocument` なしで送られるため）。
-//!   `resolveNode` は払い出さない: 要求元（接続・セッション）が現在の世代の文書に払い出した範囲だけを受理し、
-//!   他セッション・旧世代・未払い出し・範囲外は `NODE_NOT_FOUND` で区別せず拒否する（存在を漏らさない）。
-//!
-//! # 検証順
-//!
-//! `DOM.describeNode`: `sessionId` なし → `UNSUPPORTED_PARAMS` → 非オブジェクト → `INVALID_PARAMS` → 未知キー
-//! （既知は `objectId`・`nodeId`・`backendNodeId`・`depth`・`pierce`）・`nodeId`/`backendNodeId` の指定 →
-//! `UNSUPPORTED_PARAMS` → `objectId` の欠落・型・書式の誤り・`depth` の誤り → `INVALID_PARAMS` → `pierce: true` →
-//! `UNSUPPORTED_PARAMS` → 未知セッション → `INVALID_PARAMS` → 止めたターゲット → `TARGET_WAITING_FOR_DEBUGGER` →
-//! 評価器が無効 → `EXECUTION_CONTEXTS_UNAVAILABLE` → 確定文書なし → `TARGET_DOCUMENT_UNAVAILABLE` → contextId の解決
-//! （未知・他セッション・ヘルパー未注入は `REMOTE_OBJECT_NOT_FOUND`、世代違いは `EXECUTION_CONTEXT_STALE`）→
-//! ハンドルの確認（無い `REMOTE_OBJECT_NOT_FOUND`・ノードでない `OBJECT_NOT_A_NODE`・確定後に作られた／木に属さない
-//! `NODE_HAS_NO_BACKEND_ID`）。
-//!
-//! `DOM.resolveNode`: `sessionId` なし → `UNSUPPORTED_PARAMS` → 非オブジェクト → `INVALID_PARAMS` → 未知キー
-//! （既知は `backendNodeId`・`nodeId`・`executionContextId`・`objectGroup`）・`objectGroup` → `UNSUPPORTED_PARAMS` →
-//! `backendNodeId` と `nodeId` の一方だけ（両方・どちらも無しは `INVALID_PARAMS`。値は `1..=2^53-1` の整数）・
-//! `executionContextId`（`1..=MAX_CONTEXT_ID`）の誤り → `INVALID_PARAMS` → 未知セッション・止めたターゲット・
-//! 評価器が無効（describeNode と同じ）→ 確定文書なし → `TARGET_DOCUMENT_UNAVAILABLE` → contextId の解決（`contextId` 省略時は
-//! main world。未知・他セッションは `INVALID_PARAMS`、世代違いは `EXECUTION_CONTEXT_STALE`）→ ID 範囲の照合
-//! （`NODE_NOT_FOUND`。評価器を起動しない）→ ハンドルの払い出し（上限超過は `TOO_MANY_REMOTE_OBJECTS`）。
-//!
-//! # 差異・スタブ（`REPAIR-3`）
-//!
-//! - **world 間で DOM の変更は共有されない**。main・isolated world はそれぞれ確定 HTML を再パースした独立の DOM を持ち
-//!   （`NavigationResult` へ書き戻さない。`JS-4`）、`resolveNode` が返すのは「同じ初期の文書順番号」の別 world のノード。
-//!   ある world で `setAttribute` した結果は別 world のノードに現れない。
-//! - `describeNode` の `Node` は確定 HTML の初期状態から組み、world 内の変更（属性の書き換え・子の追加）は反映しない。
-//!   `nodeId` は Chromium の「未 push なら 0」ではなく本実装の ID 空間の値（`DOM.querySelector` 等で使える）。
-//!   `frameId`・`contentDocument`・shadow DOM は返さない。
-//! - `describeNode` の `nodeId`・`backendNodeId` 入力、`pierce: true`、`resolveNode` の `objectGroup` は
-//!   `UNSUPPORTED_PARAMS`（成功を装わない。`CDP-6`）。`Runtime.addBinding` は未登録（`-32601`）のまま。
-//! - 確定後に作られたノード（`document.createElement` 等）は ID 空間に無く、偽の ID を返さず
-//!   `NODE_HAS_NO_BACKEND_ID`。
+//!   `resolveNode` は払い出さず、要求元が現在の世代の文書に払い出した範囲だけを受理する。他セッション・旧世代・
+//!   未払い出し・範囲外は `NODE_NOT_FOUND` で区別せず拒否する（存在を漏らさない。評価器を起動しない）。
+//! - 検証順: 引数の形（`UNSUPPORTED_PARAMS`・`INVALID_PARAMS`）→ セッション・ターゲット・評価器・確定文書 →
+//!   contextId の解決（世代違いは `EXECUTION_CONTEXT_STALE`）→ ハンドル・ID 範囲の確認（`REMOTE_OBJECT_NOT_FOUND`・
+//!   `OBJECT_NOT_A_NODE`・`NODE_NOT_FOUND`・`TOO_MANY_REMOTE_OBJECTS` 等）。
+//! - 差異（`REPAIR-3`）: world 間で DOM の変更は共有されない（確定 HTML を再パースした独立の DOM。`NavigationResult` へ
+//!   書き戻さない。`JS-4`）。`describeNode` の `Node` は初期状態から組み、`nodeId` は Chromium の「未 push なら 0」ではなく
+//!   本実装の値で、`frameId`・`contentDocument`・shadow DOM は返さない。確定後に作られたノードは偽の ID を返さず
+//!   `NODE_HAS_NO_BACKEND_ID`。`nodeId`・`backendNodeId` 入力・`pierce: true`・`objectGroup` は `UNSUPPORTED_PARAMS`（`CDP-6`）。
 
 use serde_json::{Map, Value, json};
 

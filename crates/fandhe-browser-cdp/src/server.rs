@@ -321,7 +321,7 @@ impl std::error::Error for WsConfigError {
     }
 }
 
-/// WS の受信メッセージ上限（バイト。`CDP-7` の確定値 1 MiB。2026-10-21 のオーナー判断）。
+/// WS の受信メッセージ上限（バイト。`CDP-7` の確定値 1 MiB）。
 ///
 /// バックエンド既定値の将来の変更に引きずられないよう、既定と同じ値でも明示的に設定する。
 pub(crate) const WS_MAX_MESSAGE_SIZE: usize = 1024 * 1024;
