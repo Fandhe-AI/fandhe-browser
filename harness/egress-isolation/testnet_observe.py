@@ -2,27 +2,22 @@
 """Windows のランナー側で TEST-NET-1 宛てのパケットを観測する（pktmon と WFP net events）。
 
 役割・責務境界:
-    Issue #1515（TASK-38・`RENDER-3`・`XOS-1`・`SEC-2`・予備実験 #1427）。AppContainer の中から TEST-NET-1 へ試した経路が
+    TASK-38・`RENDER-3`・`XOS-1`・`SEC-2`。AppContainer の中から TEST-NET-1 へ試した経路が
     「NIC から出たか」を `pktmon`（etl2pcap で pcapng にして `testnet_parse` で解析）で、「遮断された試行が起きたか」を
     WFP の net events（`netsh wfp set options netevents=on` -> 試行 -> `netsh wfp show netevents`）で観測する。
     採取 1 回で baseline と appcontainer の両方を覆う（管理者操作と片付けを 1 回にするため）。
     判定は `judge.judge_testnet` が行い、ここは観測と片付けだけを担う。解析は `testnet_parse.py`（純粋関数）。
-
-管理者操作（オーナー承認 2026-11-05・#1427。Windows の xos-measure ジョブだけが `--appcontainer-testnet-observe` で呼ぶ）:
+管理者操作（オーナー承認済み。Windows の xos-measure ジョブだけが `--appcontainer-testnet-observe` で呼ぶ）:
     使うのは `pktmon`（filter add / remove / list、start / stop / status、etl2pcap）と `netsh wfp`
     （show options / set options netevents / show netevents / show filters）だけ。`netsh wfp capture` は使わない。
     他人の状態を壊さないため、採取の前に pktmon が動いていない・filter が無いことを確かめ、そうでなければ何もしない
     （理由つきの unavailable）。netevents は元の設定を記録して on にし、終わりに元へ戻して確認する。
 
 外部コマンドの規則: 実行ファイルは `<SystemRoot>\\System32\\` 配下の絶対パス・固定 argv・`shell=False`。動く部分は
-    ハーネスが作った一時ディレクトリのパスと定数だけ。標準出力・標準エラーはパイプではなく一時ファイルへ書き（kill 後に孫が
-    握るハンドルで読み取りが戻らなくなるのを避ける）、上限つきで読み、timeout を超えたら木ごと止める。
-
-生データ（etl・pcapng・net events の xml・filters の xml）: アーティファクトの外の一時ディレクトリ（`--out` の外）に置き、
-    集計後に必ず削除して `raw_removed` に成否を記録する。結果に出すのは宛先で絞った件数・種類と形の診断だけ。
-
-テスト: `run` と `sysroot` を差し替えられるため、Linux でも偽のコマンド実行で順序と失敗時の記録を自己テストできる
-    （`test_testnet_observe.py`）。win32 のコマンドは関数の中でだけ組み立てる。
+    ハーネスが作った一時ディレクトリのパスと定数だけ。標準出力・標準エラーは一時ファイルへ書き（kill 後に孫が握るハンドルで
+    読み取りが戻らなくなるのを避ける）、上限つきで読み、timeout を超えたら木ごと止める。
+生データ（etl・pcapng・net events・filters の xml）: `--out` の外の一時ディレクトリに置き、集計後に削除して `raw_removed` に成否を記録する。結果に出すのは件数・種類と形の診断だけ。
+テスト: `run` と `sysroot` を差し替えられるため、Linux でも偽のコマンド実行で順序と失敗時の記録を自己テストできる（`test_testnet_observe.py`）。
 """
 
 from __future__ import annotations
@@ -255,7 +250,7 @@ class TestnetObserver:
             self._fail("netsh wfp set options netevents=on failed")
 
     def _record_pktmon_shapes(self, status_key: str, filter_key: str) -> None:
-        """実機の出力形を次の実測で確かめるための診断（判定には使わない。失敗しても観測を止めない。Issue #1515）。"""
+        """実機の出力形を次の実測で確かめるための診断（判定には使わない。失敗しても観測を止めない）。"""
         for key, args in ((status_key, ("status",)), (filter_key, ("filter", "list"))):
             try:
                 self.diag[key] = _shapes(str(self._pm(*args, timeout=SHORT_TIMEOUT_S).get("out") or ""))

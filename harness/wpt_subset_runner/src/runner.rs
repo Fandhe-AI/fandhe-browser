@@ -1,43 +1,23 @@
-//! runner: WPT サブセットのテストファイルを core 経由で実行し、ファイル単位の結果を
-//! 分類するランナー本体（`PLUG-10`・TASK-101.2.2・MS-8・Issue #554）。
+//! runner: WPT サブセットのテストファイルを core 経由で実行し、ファイル単位の結果を分類するランナー本体
+//! （`PLUG-10`・TASK-101.2.2・MS-8）。
 //!
-//! 位置づけ: `fetch-wpt.sh` が固定リビジョンの WPT を取得して `subset.tsv` を書き出し、
-//! 本モジュールが [`parse_subset_tsv`] でそれを読み、[`run_entry`] / [`run_subset`] が
-//! 1 ファイルずつ次の順で実行する（呼び出し順の契約は [`crate::environment`] 参照）。
-//!
-//! 1. 種別が testharness 以外（reftest・other）なら読まずに [`FileOutcome::Skipped`]
-//! 2. HTML を core の `parse_document` でパースし、`<script>` を文書順に取り出す
-//! 3. ファイルごとに新しい `JsRuntime` を作り、`install_testharness_globals` →
-//!    testharness.js の評価 → `attach_result_reporter` → テスト側スクリプトの評価
-//! 4. `ResultCollector::take` の結果から [`Verdict`] を決める
-//!
-//! プロファイル別の実行指定（[`WptProfile`]・[`run_subset_for_profiles`]。TASK-101.3・#275）は
-//! 配線のみを提供し、プロファイルによる挙動差は TASK-100（`PLUG-8`）完了後に配線する。
-//! 合格率の集計・レポート（#276）、実行不能項目の記録（#277）は [`crate::report`] が担い、
-//! 本モジュールは [`FileOutcome`] を返すだけで集計しない。
+//! `fetch-wpt.sh` が書いた `subset.tsv` を [`parse_subset_tsv`] で読み、[`run_entry`] / [`run_subset`] が 1 ファイルずつ実行する
+//! （呼び出し順の契約は [`crate::environment`] 参照）。種別が testharness 以外（reftest・other）なら読まずに [`FileOutcome::Skipped`]。
+//! それ以外は HTML を core の `parse_document` でパースして `<script>` を文書順に取り出し、ファイルごとに新しい `JsRuntime` で
+//! testharness.js とテスト側スクリプトを評価し、`ResultCollector::take` の結果から [`Verdict`] を決める。
+//! プロファイル別の実行指定（[`WptProfile`]・[`run_subset_for_profiles`]。TASK-101.3）は配線のみ（挙動差は TASK-100・`PLUG-8` 後）。集計・実行不能項目の記録は [`crate::report`] が担う。
 //!
 //! # 外部入力の扱い（fail-closed）
 //!
-//! `subset.tsv` の `file` とテスト HTML 中の `src` は untrusted として扱う。文字種・`..`・
-//! URL 形式を検証して字句的に正規化したうえで `Path::join` し、さらに canonicalize 後に
-//! WPT ルート配下であることを確認する（symlink 経由の脱出を断つ。open 後の差し替えへの
-//! 対策と残存リスクは [`open_under_root`] 参照）。ネットワーク取得は
-//! 一切行わず、URL 形式の `src` は [`FileOutcome::ScriptRejected`] にする。
+//! `subset.tsv` の `file` とテスト HTML 中の `src` は untrusted。字句的に検証・正規化して `Path::join` し、canonicalize 後に
+//! WPT ルート配下であることを確認して symlink 経由の脱出を断つ（残存リスクは [`open_under_root`] 参照）。ネットワーク取得は行わず、URL 形式の `src` は [`FileOutcome::ScriptRejected`]。
 //!
-//! # 制限（簡易実装。実装済みを装わない。REPAIR-3）
+//! # 制限（簡易実装。REPAIR-3）
 //!
-//! - DOM・タイマーが無いため、DOM を要するテストや `async_test` 系は testharness.js 自身の
-//!   判定で失敗するか結果なし（[`Verdict::NoResults`]）になる。偽の DOM で通さない
-//! - `type="module"` のスクリプトは評価できないため、含むファイルは実行せず
-//!   [`FileOutcome::UnsupportedScript`] にする（classic だけの結果で Pass を装わない）。
-//!   JSON などのデータブロックは実行対象ではないため読み飛ばす
-//! - `src` 付きの `defer` / `async` classic script も、実行順（defer は文書末・async は
-//!   到着順）を再現できないため同様に [`FileOutcome::UnsupportedScript`] にする
-//! - スクリプトが 1 つでも評価に失敗したらそのファイルは [`FileOutcome::ScriptFailed`]
-//!   として打ち切る（WPT 本来の「失敗しても続行」とは異なる）
-//! - プロファイル指定（[`RunOptions::profile`]）は現時点で実行内容を変えない。ランナーは
-//!   CSSOM 経路を通らず、core の gating API（TASK-100.2〜100.4・`PLUG-8`）も未提供のため、
-//!   chrome と safari の結果内容は同一になる。偽の差分を作らない
+//! - DOM・タイマーが無いため、DOM を要するテストや `async_test` 系は失敗するか [`Verdict::NoResults`] になる。偽の DOM で通さない
+//! - `type="module"` と `src` 付き `defer` / `async` classic script は評価・順序再現ができず [`FileOutcome::UnsupportedScript`]
+//! - スクリプトが 1 つでも評価に失敗したらそのファイルは [`FileOutcome::ScriptFailed`] として打ち切る。[`RunOptions::profile`] は
+//!   実行内容を変えない（core の gating API が未提供。TASK-100.2〜100.4・`PLUG-8`）。偽の差分を作らない
 
 use std::collections::HashSet;
 use std::fs;
@@ -131,9 +111,9 @@ impl HarnessKind {
 /// 結果の識別に使うプロファイル名の最大バイト数（エラー値の切り詰め上限）。
 const MAX_PROFILE_NAME_BYTES: usize = 64;
 
-/// 測定対象のブラウザ振る舞いプロファイル（`PLUG-10`・TASK-101.3・Issue #275）。
+/// 測定対象のブラウザ振る舞いプロファイル（`PLUG-10`・TASK-101.3）。
 ///
-/// ハーネスの `--profile chrome|safari` 相当の指定値。#276 の合格率集計が
+/// ハーネスの `--profile chrome|safari` 相当の指定値。合格率集計が
 /// [`ProfileRun::profile`] と [`WptProfile::as_str`] をレポートキー値として使う。
 /// 将来 core の `BrowserProfile`（TASK-100・`PLUG-8`）へ変換または置換する。
 /// 名前は PROF 系（保存先ディレクトリ）の `Profile` と区別するため `WptProfile` とする。
@@ -553,7 +533,7 @@ pub enum FileOutcome {
     },
 }
 
-/// サブセット全体を順に実行する。集計はしない（合格率は [`crate::report::WptReport`]・#276）。
+/// サブセット全体を順に実行する。集計はしない（合格率は [`crate::report::WptReport`]）。
 pub fn run_subset(
     options: &RunOptions,
     entries: &[SubsetEntry],
@@ -566,7 +546,7 @@ pub fn run_subset(
 
 /// 1 プロファイル分の独立した実行結果（`PLUG-10`・TASK-101.3）。
 ///
-/// [`run_subset_for_profiles`] が返し、[`crate::report::WptReport::from_runs`]（#276）が
+/// [`run_subset_for_profiles`] が返し、[`crate::report::WptReport::from_runs`] が
 /// プロファイル別合格率を集計する入力になる。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -935,7 +915,7 @@ enum CollectError {
 ///
 /// 集めながら件数（`limits.max_steps`）とインライン本文の合計バイト数
 /// （`limits.max_total_bytes`）を逐次判定し、超えた時点で打ち切って `Limit` を返す。
-/// 上限を超えるスクリプトを `Vec` に積まない（`PLUG-10`・Issue #554 のレビュー指摘）。
+/// 上限を超えるスクリプトを `Vec` に積まない（`PLUG-10`）。
 /// `testharnessreport.js` は `attach_result_reporter` が代替し手順にならないため、
 /// 件数にも `Vec` にも含めない。評価できない種別（`type="module"`、`src` 付きの
 /// `defer` / `async`）を見つけたら、その場で `Unsupported` 1 件だけを返す。
@@ -1051,30 +1031,24 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// ルート配下の通常ファイルを開き、ハンドルとサイズを返す（上限超過は TooLarge）。
 ///
-/// # TOCTOU 対策（`PLUG-10`・Issue #554 のレビュー指摘）
+/// # TOCTOU 対策（`PLUG-10`）
 ///
-/// 脅威モデル: 取得ディレクトリは本ツール（`fetch-wpt.sh`）が毎回新しく作り、書き込めるのは
-/// ローカル利用者だけである。そのうえで、canonicalize から open までの間に symlink を
-/// 差し替えられてもルート外のファイルを読まないよう、検証の順序を「open → ハンドル基準の
-/// 種別・サイズ判定 → canonicalize → ルート配下確認 → ハンドルと canonical パスの同一性照合」
-/// にする。サイズ判定・読み取り上限も開いたハンドル基準で行う（パスを開き直さない）。
+/// 取得ディレクトリは `fetch-wpt.sh` が毎回新しく作り、書き込めるのはローカル利用者だけである。canonicalize から
+/// open までの間に symlink を差し替えられてもルート外を読まないよう、「open → ハンドル基準の種別・サイズ判定 →
+/// canonicalize → ルート配下確認 → ハンドルと canonical パスの同一性照合」の順で検証する（パスは開き直さない）。
 ///
-/// - Unix: ハンドルの `(dev, ino)` と canonical パスの `(dev, ino)` が一致しなければ拒否する
-/// - Windows: ハンドルが再解析ポイントなら拒否する。`(dev, ino)` 相当を std だけでは取れない
-///   ため、open 後に途中のディレクトリが差し替えられる残存リスクが Windows に残る
-///   （canonicalize 後のルート配下確認で緩和するのみ）
+/// - Unix: ハンドルと canonical パスの `(dev, ino)` が一致しなければ拒否する
+/// - Windows: ハンドルが再解析ポイントなら拒否する。`(dev, ino)` 相当を std だけでは取れないため、open 後に途中の
+///   ディレクトリが差し替えられる残存リスクが残る（canonicalize 後のルート配下確認で緩和するのみ）
 /// - その他の OS: 同一性を確認できないため fail-closed（`ReadFailed`）
 ///
 /// # 特殊ファイル（FIFO・ソケット・デバイス）の拒否
 ///
-/// FIFO を `open` すると書き手が現れるまで停止し得るため、open の前に `metadata`（symlink は
-/// 解決先で判定）で種別を確認し、通常ファイル以外は open せずに拒否する（ディレクトリは従来どおり
-/// `Missing`、それ以外は `ReadFailed`）。open 後もハンドルの種別を再確認する。
+/// FIFO を `open` すると書き手が現れるまで停止し得るため、open の前に `metadata`（symlink は解決先で判定）で種別を確認し、
+/// 通常ファイル以外は open せずに拒否する（ディレクトリは `Missing`、それ以外は `ReadFailed`）。open 後もハンドルの種別を再確認する。
 ///
-/// 残存リスク: 種別確認から open までの間に FIFO へ差し替えられると open が停止し得る。これを
-/// 塞ぐには `O_NONBLOCK` での open が必要だが std だけでは指定できず（libc 等の依存追加か
-/// unsafe が必要）、本ツールでは採らない。攻撃にはローカルで WPT チェックアウトへの書き込み権限が
-/// 必要で、チェックアウトは `fetch-wpt.sh` が固定 SHA から作る（README「制限」参照）。
+/// 残存リスク: 種別確認から open までの間に FIFO へ差し替えられると open が停止し得る。塞ぐには `O_NONBLOCK` での open
+/// （libc 等の依存追加か unsafe）が要り、本ツールでは採らない。攻撃にはチェックアウトへの書き込み権限が要る（README「制限」参照）。
 fn open_under_root(root: &Path, rel: &str, max_bytes: u64) -> Result<(fs::File, u64), FileOutcome> {
     let mut path = root.to_path_buf();
     for seg in rel.split('/') {

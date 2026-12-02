@@ -2,46 +2,22 @@
 """代表サイト群を Servo / Chromium の両エンジンで撮影し、PNG と結果 JSON を揃えるスクリプト。
 
 役割・責務境界:
-    TASK-37.1（ビヘイビア RENDER-5・関連 MEAS-3・MS-1）が受け持つのは
-    「両エンジンで同じ条件の PNG を揃える取得スクリプト」のみ。
-    RENDER-5 が求める SSIM・境界ボックス比較の算出は本モジュールの範囲外で、
-    #54（TASK-37.2）の measure_ssim.py が本モジュールの出力する結果 JSON
-    （`schema_version: 1`）を入力として読む契約になる。
+    TASK-37.1（ビヘイビア RENDER-5・関連 MEAS-3・MS-1）が受け持つのは「両エンジンで同じ条件の PNG を揃える取得スクリプト」のみ。
+    SSIM・境界ボックス比較の算出は範囲外で、TASK-37.2 の measure_ssim.py が結果 JSON（`schema_version: 1`）を読む。
 
 呼び出し文脈:
-    Servo 側の撮影コマンドは `--servo-cmd` で外から差し込む形にしてある。
-    TASK-36（#50。Linux 実機での Servo ヘッドレスキャプチャ検証、人間が担当）は
-    本 Issue の時点でまだ完了していないため、PoC-6 の `servo-embed` バイナリや
-    servoshell 等の確定コマンドが決まっていなくても本スクリプトは完成させられる。
-    実機で両エンジンの PNG が実際に撮れることの確認は #55（TASK-37.h1、人間が担当）
-    の範囲であり、本モジュール自身はオフラインの偽エンジン（fixtures/fake_engine.py）
-    を使った結合テストでしか検証していない（実機で撮れたとは主張しない。REPAIR-3）。
+    Servo 側の撮影コマンドは `--servo-cmd` で外から差し込む（TASK-36 の確定コマンドに依存しない）。
+    実機で両エンジンの PNG が撮れることの確認は TASK-37.h1（人間が担当）の範囲で、本モジュールはオフラインの偽エンジン
+    （fixtures/fake_engine.py）の結合テストでしか検証していない（REPAIR-3）。Python 標準ライブラリのみで完結する（TASK-38 には依存しない）。
 
-    `crates/fandhe-browser-render`（TASK-38 の本実装）や将来のスクリーンショット API
-    には依存しない。本モジュールは Python 標準ライブラリのみで完結する
-    （依存最小方針・Cargo.toml には触れない）。
-
-保存済みページモード（`--saved-pages`。Issue #1281・#55 のオーナー判断 2026-10-27）:
-    本ハーネスは Servo を cli `screenshot` で撮る。このように本体（`fandhe-browser`）経由で起動した
-    現行の `fandhe-browser-servo-host`（servo 0.8.0）は、proxy 系の Preferences を
-    本体の egress 隔離が渡す出口（`--egress-proxy-port` のループバックのプロキシか、
-    Linux の bwrap 隔離で `--egress-relay-uds` を受けてホストが名前空間内に立てる
-    ループバックの中継）にしか向けず、任意の検証プロキシを指定する手段（`--proxy` 対応の差分を当てた
-    `servo-embed` にあった指定）を持たない。
-    そのため、検証プロキシ経由で実サイトを撮る従来経路は Servo では成り立たない。
-    ホストを単体で起動した場合は `--egress-proxy-port` に 1〜65535 の任意のポートを渡せ、
-    Servo の proxy はそのポートのループバック（`127.0.0.1:<port>`）に向くが
-    （`servo-host/src/args.rs`・`servo-host/src/main.rs`）、本ハーネスはホストを単体で起動しない。
-    本ハーネスでは、オフラインで保存したページを `docker run --network none` のコンテナ内で
-    隔離撮影する運用とする。コンテナ内の loopback HTTP サーバー（`serve_pages.py`）から配り、Servo（cli `screenshot`）と
-    Chromium の両方に同じ `http://pages.test:<port>/...` を渡して撮る。
-    隔離は撮影直前に `isolation_check.py` をプロセス内で実行して確かめ、不合格なら
-    エンジンを 1 つも起動しない（fail-closed。外部レポートファイルは信用しない）。
-    `pages.test` は `/etc/hosts` の別名で 127.0.0.1 に向ける運用で、cli が DNS 名の
-    解決先を検査しない既知の制約（`servo-host-design.md` §2.5・§13）に依存する。
-    #1003（出口の通信制御）で cli が解決先を検査するようになれば使えなくなるため、
-    cli・ハーネスに loopback を許す経路は作らない（#1003 とまとめて決める）。
-"""
+保存済みページモード（`--saved-pages`。RENDER-5）:
+    cli `screenshot` 経由の `fandhe-browser-servo-host`（servo 0.8.0）は proxy 系の Preferences を本体の egress 隔離が渡す出口
+    （`--egress-proxy-port` のループバックのプロキシ、または bwrap 隔離の `--egress-relay-uds` 中継）にしか向けず、任意の検証プロキシを
+    指定できない。そのため検証プロキシ経由で実サイトを撮る経路は Servo では成り立たず、保存したページを `docker run --network none` の
+    コンテナ内で撮る。コンテナ内の loopback HTTP サーバー（`serve_pages.py`）から配り、両エンジンに同じ `http://pages.test:<port>/...` を渡す。
+    隔離は撮影直前に `isolation_check.py` をプロセス内で実行して確かめ、不合格ならエンジンを 1 つも起動しない（fail-closed。外部レポートは信用しない）。
+    `pages.test` は `/etc/hosts` の別名で 127.0.0.1 に向け、cli が DNS 名の解決先を検査しない既知の制約（`servo-host-design.md` §2.5・§13）に依存する。
+    cli が解決先を検査するようになれば使えなくなるため、cli・ハーネスに loopback を許す経路は作らない。"""
 
 from __future__ import annotations
 
@@ -89,7 +65,7 @@ MIN_VIEWPORT = 1
 MAX_VIEWPORT = 10000
 MAX_SITES = 50
 
-# `--sites` で指定される JSON ファイルの読み込み上限（codex P1）。`MAX_SITES`
+# `--sites` で指定される JSON ファイルの読み込み上限。`MAX_SITES`
 # はパース後のサイト件数にしか適用されないため、巨大な `--sites` ファイルを
 # 指定すると `read_text`/`json.loads` が上限なくメモリを消費してしまう。
 # `sites.json` は数十件のサイト情報を持つだけの小さな設定ファイルであり、
@@ -109,21 +85,21 @@ SNAPSHOT_USER_AGENT = "fandhe-browser-harness/0.1 (+https://github.com/Fandhe-AI
 SNAPSHOT_TIMEOUT_SEC = 30
 SNAPSHOT_MAX_BYTES = 5 * 1024 * 1024
 
-# 撮影済み PNG を検証のため読み込む際の上限（Cursor/codex P1）。エンジンが暴走・
+# 撮影済み PNG を検証のため読み込む際の上限。エンジンが暴走・
 # 破損して巨大ファイルを書き出した場合でも `read_png_size` が `read_bytes()` で
 # 無制限にメモリへ確保しないよう、サイズ超過は `stat` の時点で `failed` として
 # 弾く（security.md OWASP「不安全な設計」）。1280x800 相当の非圧縮 RGBA
 # （約 4 MiB）を大きく上回る値として 64 MiB を採用する。
 MAX_PNG_BYTES = 64 * 1024 * 1024
 
-# IDAT を展開した生ピクセルデータの上限（codex P1: 解凍爆弾対策）。IHDR の
+# IDAT を展開した生ピクセルデータの上限（解凍爆弾対策）。IHDR の
 # 幅・高さ・色タイプ・ビット深度から計算される期待展開サイズがこれを超える
 # 場合は展開を試みずに拒否する。1280x800 の RGBA（フィルタバイト込み）で
 # 約 4.1 MiB なので、代表サイトの viewport を大きく上回る余裕を見て 256 MiB
 # とする。
 MAX_PNG_RAW_BYTES = 256 * 1024 * 1024
 
-# PNG チャンクの走査回数の上限（codex P1）。`MAX_PNG_BYTES` の範囲内でも、
+# PNG チャンクの走査回数の上限。`MAX_PNG_BYTES` の範囲内でも、
 # 最小サイズ（12 バイト: 長さ 4 + 型 4 + CRC 4、データ 0 バイト）のチャンクを
 # 大量に並べたファイルは、CRC 検証だけでも走査に時間がかかる。実際の PNG が
 # 必要とするチャンク数（数個〜数十個）を大きく上回る値として 10000 とする。
@@ -132,8 +108,8 @@ MAX_PNG_CHUNKS = 10_000
 STDERR_TAIL_CHARS = 2000
 
 # ローカル転送プロキシ（`start_filtering_proxy`）の設定。撮影プロセス（Chromium 等）
-# の全通信をここで宛先フィルタする（codex P0 再指摘: 最初の URL だけを検証しても
-# ページが読み込むサブリソース・リダイレクト・以後の遷移までは防げない）。
+# の全通信をここで宛先フィルタする（最初の URL だけを検証しても
+# ページが読み込むサブリソース・リダイレクト・以後の遷移までは防げないため）。
 PROXY_BIND_HOST = "127.0.0.1"
 # CONNECT（https）・絶対 URI の HTTP フォワードのいずれも、代表サイトの通常の
 # Web 閲覧で使う 80/443 のみに限定する（fail-closed。それ以外のポートは 403）。
@@ -179,11 +155,11 @@ DEFAULT_CHROMIUM_TEMPLATE = [
     "--window-size={width},{height}",
     # HiDPI ホスト（`--force-device-scale-factor` 既定 1 でない環境）で撮影すると
     # PNG が要求した viewport の DPR 倍の寸法になり、`read_png_size` 後の寸法一致
-    # 検証（capture_one）で全サイトが `failed` になる（Cursor Bugbot Medium）。
+    # 検証（capture_one）で全サイトが `failed` になる。
     # デバイススケールを 1 に固定し、`{width}x{height}` の PNG を安定して得る。
     "--force-device-scale-factor=1",
     # `start_filtering_proxy` が起動するローカル転送プロキシへ全通信を強制する
-    # （codex P0 再指摘: 最初の URL の検証だけではサブリソース・リダイレクト先を
+    # （最初の URL の検証だけではサブリソース・リダイレクト先を
     # 防げない）。`--proxy-bypass-list=<-loopback>` は Chromium が暗黙に持つ
     # loopback 宛のプロキシ除外を無効化し、`127.0.0.1` 等への接続もプロキシ経由に
     # する（除外したままだと内部の loopback サービスへ直接到達できてしまう）。
@@ -194,7 +170,7 @@ DEFAULT_CHROMIUM_TEMPLATE = [
     "{url}",
 ]
 
-# 保存済みページモード（`--saved-pages`。Issue #1281）の固定値。ホスト名は引数で
+# 保存済みページモード（`--saved-pages`）の固定値。ホスト名は引数で
 # 変えさせない（任意ホストへの http 到達を許す SSRF 経路を作らないため）。
 SAVED_PAGES_HOST = "pages.test"
 SAVED_PAGES_MIN_PORT = 1024
@@ -222,7 +198,7 @@ SAVED_PAGES_CHROMIUM_TEMPLATE = [
 SAVED_PAGES_CHROMIUM_TEMPLATE.insert(SAVED_PAGES_CHROMIUM_TEMPLATE.index("--no-first-run"), "--no-sandbox")
 
 # `{url}` を直接エンジンへ渡す直接ナビゲーション経路（既定 Chromium テンプレート等）で
-# 許可する URL の固定リスト（codex P0）。`_check_public_host` はエンジン起動前の
+# 許可する URL の固定リスト。`_check_public_host` はエンジン起動前の
 # 一時点の名前解決に基づくベストエフォートに過ぎず、別プロセスのブラウザが公開
 # ホストから内部アドレスへリダイレクトされた場合の遷移までは検証できない。
 # `--sites` を差し替えれば任意の https URL がこの経路を通ってしまうと SSRF 防御の
@@ -321,27 +297,17 @@ def load_sites(
 ) -> tuple[dict[str, Any], list[Site]]:
     """サイト一覧 JSON を読み込み、検証済みの `Site` 一覧を返す。
 
-    cdp や render 側の実撮影コマンドではなく、このスクリプト自身が入力として読む
-    唯一の外部データ（サイト URL 一覧）であり、fetch 先を本リポ管理のこのファイルに
-    限定することで SSRF（任意 URL への到達）を防ぐ（security.md OWASP A10）。
-    `allow_file_url` は `--allow-file-url`（テスト用途）から渡され、`file:` の
-    サイト URL を許可する（`capture_one` 側で `{html_path}` テンプレート・
-    `fetch_snapshot` に既にある同名オプションと揃える。P2: これが無いと
-    `--allow-file-url` を指定してもサイト一覧の https 限定検証で常に弾かれ、
-    README が案内するテスト用フラグが機能しなかった）。
+    このスクリプト自身が入力として読む唯一の外部データ（サイト URL 一覧）であり、fetch 先を本リポ管理の
+    このファイルに限定することで SSRF（任意 URL への到達）を防ぐ（security.md OWASP A10）。
+    `allow_file_url`（`--allow-file-url`。テスト用途）は `file:` のサイト URL を許可し、`capture_one` の
+    `{html_path}` テンプレート・`fetch_snapshot` の同名オプションと揃える。
 
-    `MAX_SITES` はパース後のサイト件数にしか効かないため、`--sites` に巨大な
-    ファイルを指定されると `read_text`/`json.loads` が上限なくメモリを消費
-    してしまう（codex P1）。`stat` でのサイズ確認（速い足切り）に加え、
-    読み込み自体も `MAX_SITES_FILE_BYTES + 1` バイトまでに制限する
-    （`stat` と実際の読み込みの間にファイルが差し替えられて大きくなる
-    TOCTOU にも fail-closed に対応できるよう、確認だけでなく読み込み量にも
-    上限を課す）。
+    `MAX_SITES` はパース後の件数にしか効かないため、巨大な `--sites` が `json.loads` で無制限にメモリを
+    使わないよう、`stat` のサイズ確認（足切り）に加えて読み込み自体も `MAX_SITES_FILE_BYTES + 1` バイトに制限する
+    （`stat` と読み込みの間にファイルが差し替えられる TOCTOU にも fail-closed）。
 
-    `url_policy="saved-pages"`（`--saved-pages`。Issue #1281）では https の代わりに
-    `check_saved_pages_url` の規則（`http://pages.test:<port>`・全サイト同一 origin）を
-    課し、`allow_file_url` を指定していても `file:` は拒否する。既定の `"https"` は
-    従来の挙動のまま。
+    `url_policy="saved-pages"`（`--saved-pages`）では https の代わりに `check_saved_pages_url` の規則
+    （`http://pages.test:<port>`・全サイト同一 origin）を課し、`allow_file_url` を指定していても `file:` は拒否する。
     """
     if url_policy not in ("https", SAVED_PAGES_MODE_NAME):
         raise SiteListError(f"unknown url_policy: {url_policy}")
@@ -386,7 +352,7 @@ def load_sites(
         raise SiteListError(f"viewport width out of range [{MIN_VIEWPORT}, {MAX_VIEWPORT}]")
     if not isinstance(height, int) or not (MIN_VIEWPORT <= height <= MAX_VIEWPORT):
         raise SiteListError(f"viewport height out of range [{MIN_VIEWPORT}, {MAX_VIEWPORT}]")
-    # codex P2: `MIN_VIEWPORT`〜`MAX_VIEWPORT` の範囲自体は許可していても、
+    # `MIN_VIEWPORT`〜`MAX_VIEWPORT` の範囲内でも、
     # `read_png_size`（`MAX_PNG_RAW_BYTES` = 256 MiB）が展開後サイズで拒否する
     # 組み合わせでは、撮影が成功しても検証段階で必ず `failed` になる
     # （例: 10000x10000 の RGBA は非圧縮で約 400 MiB）。RGBA 16bit（PNG が
@@ -499,7 +465,7 @@ def _write_bytes_nofollow(path: Path, data: bytes) -> None:
 
     `--out-dir` を使い回す再実行で `snapshots/<site_id>.html`（や結果 JSON）が
     既に外部ファイルへの symlink になっていた場合、素朴な `Path.write_bytes` は
-    リンクをたどってそのファイルを取得データで上書きしてしまう（codex P0）。
+    リンクをたどってそのファイルを取得データで上書きしてしまう。
     `os.open` に `O_NOFOLLOW`（Linux/macOS）を渡すことで最終コンポーネントの
     symlink 追随を OS レベルで拒否する。Windows には `O_NOFOLLOW` が無いため、
     そちらでは事前の `Path.is_symlink()`（`lstat` 相当）で明示的に拒否する
@@ -510,8 +476,8 @@ def _write_bytes_nofollow(path: Path, data: bytes) -> None:
     if path.is_symlink():
         raise OSError(f"refusing to write through an existing symlink: {path}")
     # 既存ファイルを `O_TRUNC` で開き直すと、ハードリンクで別ディレクトリの
-    # ファイルと inode を共有している場合にリンク先の内容まで破壊してしまう
-    # （codex P0）。同一ディレクトリに新規の一時ファイルを `O_EXCL` で作って
+    # ファイルと inode を共有している場合にリンク先の内容まで破壊してしまう。
+    # 同一ディレクトリに新規の一時ファイルを `O_EXCL` で作って
     # 書き込み、`os.replace` で名前だけを差し替える。差し替えで旧 inode は
     # 名前から外れるだけなので、他のハードリンクの内容は変わらない。
     # `O_EXCL` は一時名の事前作成 symlink も追随せず拒否する。
@@ -593,7 +559,7 @@ def _check_public_host(hostname: str | None, *, context: str) -> None:
     アドレスの一覧は使わない呼び出し元（`fetch_snapshot` の最初の URL・直接
     ナビゲーションの最初の URL）向けの薄いラッパー。これらは「最初の 1 リクエスト」
     しか見ておらず、撮影されたページが読み込むサブリソースやリダイレクト・
-    エンジンが以後たどる遷移までは検証できない（codex P0 再指摘）。撮影プロセス
+    エンジンが以後たどる遷移までは検証できない。撮影プロセス
     （Chromium 等）が行う全通信の宛先を制限するのは、この関数ではなく
     `start_filtering_proxy` が起動するローカル転送プロキシの役目である。
     """
@@ -610,7 +576,7 @@ class _ForcedProxyHandler(urllib.request.ProxyHandler):
     CI や開発機で `NO_PROXY=*`（あるいは対象ホストを含む値）が設定されている
     だけで `fetch_snapshot` の「撮影プロセス（この場合はスナップショット取得
     自体）の通信を必ずローカル転送プロキシへ強制する」という意図を無効化
-    しうる（codex P0 再指摘の実質的な迂回経路）。本ハーネスが渡す
+    しうる。本ハーネスが渡す
     `proxy_url` は常に認証なしの `http://127.0.0.1:<port>` である前提で、
     `no_proxy` チェックを行わない最小限の実装に置き換える。
     """
@@ -643,11 +609,10 @@ def _open_url(request: urllib.request.Request, timeout_sec: float, *, proxy_url:
 
     `proxy_url`（`start_filtering_proxy` が起動したローカル転送プロキシの URL）を
     `_ForcedProxyHandler`（`no_proxy` 環境変数を無視する `ProxyHandler`）で
-    http/https の両方に強制する（codex P0 再指摘）。`_check_public_host` は
-    DNS 解決結果を検証するだけで、実際の接続は `opener.open` が改めて名前
-    解決して行っていたため、検証後に DNS 応答が内部アドレスへ変わる（DNS
-    リバインディング）と `{html_path}` 経由で内部サービスへ到達できてしまって
-    いた。プロキシ経由にすることで、実際の接続先 IP の検証と接続を同じ場所
+    http/https の両方に強制する。`_check_public_host` は DNS 解決結果を検証するだけで、
+    実際の接続は `opener.open` が改めて名前解決するため、検証後に DNS 応答が内部アドレスへ
+    変わる（DNS リバインディング）と `{html_path}` 経由で内部サービスへ到達しうる。
+    プロキシ経由にすることで、実際の接続先 IP の検証と接続を同じ場所
     （プロキシの `_resolve_public_addresses` → 検証済み IP への直接接続）に
     一本化する。https は `CONNECT` になるため、TLS の SNI・`Host` ヘッダは
     元のホスト名のまま維持され、プロキシは宛先ホスト名の妥当性のみを判定して
@@ -674,27 +639,17 @@ def fetch_snapshot(
 ) -> None:
     """`{html_path}` を使うエンジンテンプレート向けに、対象 URL の HTML を 1 回取得して保存する。
 
-    PoC-6 の `servo-embed` は HTML ファイルしか受け付けないため、URL を直接渡せる
-    Chromium と条件を揃える目的でこの前処理を行う。SSRF を避けるため既定では https
-    かつループバック・プライベート・リンクローカル等の内部アドレスではないホストのみを
-    許可する（`_check_public_host`。事前検査で、内部アドレス宛の無駄なプロキシ
-    往復を避けつつ分かりやすい理由を返す）。実際の取得は `proxy_url`
-    （`start_filtering_proxy` が起動したローカル転送プロキシ。必須引数）を必ず
-    経由し、直接 `socket` へ接続する経路は残さない（codex P0 再指摘。DNS
-    リバインディング対策の詳細は `_open_url` 参照）。`file:` はテスト用途で
-    `allow_file_url=True` を明示したときだけ許可し、`file:` はプロキシの対象外
-    （`ProxyHandler` は http/https のみを差し替える）のため通常どおり
-    `FileHandler` で読む。
+    PoC-6 の `servo-embed` は HTML ファイルしか受け付けないため、URL を直接渡せる Chromium と条件を揃える前処理。
+    SSRF を避けるため既定では https かつ内部アドレス（ループバック・プライベート・リンクローカル等）ではない
+    ホストのみを許可する（`_check_public_host`。内部宛の無駄なプロキシ往復を避け、分かりやすい理由を返す）。
+    実際の取得は必須引数 `proxy_url`（`start_filtering_proxy` のローカル転送プロキシ）を必ず経由し、直接
+    `socket` へ接続する経路は残さない（DNS リバインディング対策は `_open_url` 参照）。`file:` は
+    `allow_file_url=True` のときだけ許可し、プロキシの対象外（`ProxyHandler` は http/https のみ）なので `FileHandler` で読む。
 
-    保存した HTML はファイル URL（`file://` 経由の相対パス基準）になるため、
-    Chromium が直接開く元の https URL とは相対リンク・相対リソースの解決基準が
-    異なる。この差を縮めるため保存後の HTML へ `<base href="...">` を注入する
-    （`inject_base_href`）。`url` がリダイレクトされた場合、埋め込むのは
-    `response.geturl()` が返す最終 URL であって最初の `url` ではない
-    （Cursor Medium 再指摘: 最終的な本文を保存するのに base href が
-    リダイレクト前の URL のままだと、相対 URL のリソースが誤った場所を
-    基準に解決される）。JS が動的に発行するリクエストの起点までは揃わない
-    ため完全な条件一致ではない（実装済みを装わない。REPAIR-3）。
+    保存した HTML は `file://` 基準になり Chromium が開く元の https URL と相対リソースの解決基準が異なるため、
+    `<base href="...">` を注入する（`inject_base_href`）。リダイレクト時に埋め込むのは最初の `url` ではなく
+    `response.geturl()` の最終 URL（本文が最終 URL のものなので）。JS が動的に発行するリクエストの起点までは
+    揃わず完全な条件一致ではない（実装済みを装わない。REPAIR-3）。
     """
     parsed = urlparse(url)
     if parsed.scheme == "https":
@@ -707,7 +662,7 @@ def fetch_snapshot(
     request = urllib.request.Request(url, headers={"User-Agent": SNAPSHOT_USER_AGENT})
     try:
         with _open_url(request, timeout_sec, proxy_url=proxy_url) as response:
-            # リダイレクトを辿った後の最終 URL（Cursor Medium 再指摘）。
+            # リダイレクトを辿った後の最終 URL。
             # `inject_base_href` に常に最初の `url` を渡すと、リダイレクト先の
             # ページなのに相対 URL がリダイレクト前の場所を基準に解決されてしまう。
             final_url = response.geturl() or url
@@ -725,9 +680,8 @@ def fetch_snapshot(
 
 
 # `(?![a-zA-Z0-9_-])` は `<head>` 直後がタグ名を構成する文字でないことを要求し、
-# `<header>` のような別要素まで拾わないようにする（codex/Bugbot P2: 素朴な
-# `<head[^>]*>` は `<header>` にも一致し、`<head>` を持たず `<header>` を含む
-# HTML で `<base>` の挿入位置がずれていた）。
+# `<header>` のような別要素まで拾わないようにする（素朴な `<head[^>]*>` は
+# `<header>` にも一致し、`<head>` を持たず `<header>` を含む HTML で `<base>` の挿入位置がずれる）。
 HEAD_TAG_RE = re.compile(rb"<head(?![a-zA-Z0-9_-])[^>]*>", re.IGNORECASE)
 
 
@@ -752,30 +706,20 @@ def inject_base_href(html_bytes: bytes, url: str) -> bytes:
 
 # --- 撮影プロセス向けローカル転送プロキシ ---------------------------------
 #
-# codex P0 再指摘: `_check_public_host` は撮影対象の「最初の URL」しか検証
-# しない。`{html_path}` 経由で保存したスナップショットが読み込む外部の
-# script/img/css・`{url}` 直接ナビゲーションのリダイレクト先には、起動後の
-# 撮影プロセス（Chromium 等）自身がそのままアクセスできてしまう。固定 URL
-# リストもページの内容や遷移先までは制限しない。
+# `_check_public_host` が検証するのは撮影対象の最初の URL だけで、`{html_path}` のスナップショットが読む外部の
+# script/img/css や `{url}` 直接ナビゲーションのリダイレクト先には、撮影プロセス（Chromium 等）自身がそのまま
+# アクセスできる。そこで撮影プロセスの通信経路そのものをこのローカル転送プロキシへ強制する
+# （Chromium は `--proxy-server={proxy}` + `--proxy-bypass-list=<-loopback>`）。宛先ホストを都度
+# `_resolve_public_addresses` で検証し、検証で得た IP（ホスト名の再解決はしない。DNS リバインディング対策）へ
+# 直接接続する。非公開アドレスは CONNECT・HTTP フォワードのいずれも 403 で拒否する。
 #
-# そこで「最初の URL の検証を積み増す」のではなく、撮影プロセスの通信経路
-# そのものをこのローカル転送プロキシへ強制する（Chromium は
-# `--proxy-server={proxy}` + `--proxy-bypass-list=<-loopback>`）。宛先ホストを
-# 都度 `_resolve_public_addresses` で検証し、検証で得た IP （ホスト名の再解決
-# はしない。DNS リバインディング対策）へ直接接続する。非公開アドレスは
-# CONNECT・HTTP フォワードのいずれも 403 で拒否する。
-#
-# 正直に書いておくべき限界（README にも記載）:
-#   - UDP（WebRTC/STUN・QUIC 等）はこのプロキシを経由しないため制限できない
-#   - `file:` 等プロキシの対象外のスキームは制限できない
+# 限界（README にも記載）:
+#   - UDP（WebRTC/STUN・QUIC 等）と、`file:` 等プロキシの対象外のスキームは制限できない
 #   - エンジンがプロキシ設定を無視・迂回する実装だった場合は防げない
-#     （`capture_one` は `{proxy}` を使わないテンプレートでの実行を既定で
-#     拒否する fail-closed 側の対策を別途持つ）
-#   - プロキシは認証なしで loopback にバインドするため、実行中は同じホスト上の
-#     他プロセスからも到達できる（開発機でのローカル実行を前提とし、認証・
-#     TLS 終端までは実装しない。将来必要になれば追加のユーザー承認事項とする）
-#   - 宛先の到達可否のみをフィルタし、TLS で暗号化された CONNECT トンネルの
-#     中身（実際にどの URL が取得されたか等）までは検査しない
+#     （`capture_one` は `{proxy}` を使わないテンプレートでの実行を既定で拒否する fail-closed の対策を別に持つ）
+#   - プロキシは認証なしで loopback にバインドするため、実行中は同じホスト上の他プロセスからも到達できる
+#     （開発機でのローカル実行を前提とし、認証・TLS 終端は実装しない）
+#   - 宛先の到達可否のみをフィルタし、TLS で暗号化された CONNECT トンネルの中身は検査しない
 
 
 def _split_host_port(hostport: str, default_port: int) -> tuple[str, int]:
@@ -940,12 +884,10 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         """CONNECT トンネル確立後、クライアント・upstream 間を双方向に中継する。
 
         両ソケットはブロッキングのままにし、読み取り可能かどうかの待ち合わせ
-        だけ `select` に任せる（Cursor Medium 再指摘: 両ソケットを
-        non-blocking にして `sendall` していると、相手の送信バッファが
+        だけ `select` に任せる（non-blocking にして `sendall` すると、相手の送信バッファが
         埋まった時点で `BlockingIOError`（`OSError` のサブクラス）が飛び、
-        `except OSError: return` がトンネルを即座に閉じてしまう。大きな
-        転送の途中で欠落する）。ブロッキングソケットの `sendall` は送信し
-        きるまで内部でブロックし続けるため、この問題が起きない。書き込み側にも
+        `except OSError: return` がトンネルを即座に閉じて大きな転送が途中で欠落する。
+        ブロッキングソケットの `sendall` は送信しきるまでブロックするため起きない）。書き込み側にも
         `PROXY_IDLE_TIMEOUT_SEC` のタイムアウトを設定し、相手が全く読み出さない
         まま固着した接続だけを打ち切る。
         """
@@ -1173,7 +1115,7 @@ def _validate_color_type_and_bit_depth(color_type: int, bit_depth: int) -> int:
     """color_type と bit_depth の組み合わせを検証し、1 ピクセルあたりのチャンネル数を返す。
 
     `read_png_size`（IHDR 解析直後）・`_expected_raw_size` の両方から呼ばれる
-    共通の検証ロジック（codex P1: 検証の重複・漏れを避けるため 1 箇所にまとめる）。
+    共通の検証ロジック（重複・漏れを避けるため 1 箇所にまとめる）。
     """
     info = _PNG_COLOR_TYPE_INFO.get(color_type)
     if info is None:
@@ -1188,7 +1130,7 @@ def _expected_raw_size(width: int, height: int, color_type: int, bit_depth: int,
     """IHDR の値から、フィルタバイトを含む展開後の生データサイズ（バイト）を計算する。
 
     `read_png_size` が IDAT を展開した結果の妥当性（解凍できるだけでなく画像
-    サイズと矛盾しないこと）を検証するために使う（codex P1）。インターレース
+    サイズと矛盾しないこと）を検証するために使う。インターレース
     （Adam7）は 7 パスそれぞれが独立した行を持つため、パスごとに計算して
     合算する。
     """
@@ -1215,7 +1157,7 @@ def _expected_raw_size(width: int, height: int, color_type: int, bit_depth: int,
 class _RowFilterByteChecker:
     """展開結果を逐次受け取りながら、各走査行の先頭（フィルタタイプバイト）が
     PNG 仕様の定める 0〜4（None・Sub・Up・Average・Paeth）のいずれかであることを
-    確認する（codex P1: 「可能なら」求められた追加検証）。
+    確認する。
 
     行の内容そのものは保持せず、パスごとの行数・行長（`_expected_raw_size` と
     同じ計算）だけを保持して現在位置を算術的に追跡するため、`height` が
@@ -1273,39 +1215,21 @@ class _RowFilterByteChecker:
 def read_png_size(path: Path) -> tuple[int, int]:
     """PNG のシグネチャ・チャンク構造・IDAT の展開可否を検証し、IHDR の (width, height) を返す。
 
-    撮影プロセスがクラッシュ・途中終了して壊れた PNG を残した場合でも、寸法だけが
-    偶然一致すれば `capture_one` が "ok" と誤判定してしまう（codex P1）。そこで
-    先頭 33 バイトの IHDR だけでなく、シグネチャ直後から全チャンクを順に走査し、
-    各チャンクの CRC32（`zlib.crc32`）を検証しつつ末尾が `IEND` チャンクで
-    ちょうど終わっている（トレイリングの欠落・余剰データが無い）ことまで確認する。
+    撮影プロセスが途中終了して壊れた PNG を残しても、寸法だけが一致すれば `capture_one` が "ok" と誤判定する。
+    そこで先頭 33 バイトの IHDR だけでなく全チャンクを順に走査し、各チャンクの CRC32（`zlib.crc32`）を検証して、
+    末尾が `IEND` でちょうど終わっている（欠落・余剰データが無い）ことまで確認する。
+    IDAT は連結して `zlib.decompressobj` で逐次展開し、Adler-32 検証を含めて完走することと、展開後のバイト数が
+    IHDR から計算した期待値と一致することを確認する。画素の内容比較（SSIM 等）は measure_ssim.py が担う（REPAIR-3）。
 
-    さらに、IHDR と IEND だけが揃っていて IDAT が無い（＝画素データが存在しない）
-    ファイルや、IDAT はあっても zlib として展開できない・展開結果が IHDR の
-    寸法と矛盾するファイルを "ok" と誤判定しないよう、IDAT チャンクを連結して
-    `zlib.decompressobj` で逐次展開し、Adler-32 検証（`decompressobj` が内部で
-    行う）を含めて完走することと、展開後のバイト数が IHDR から計算した期待値と
-    一致することまで確認する（codex P1 再指摘）。画素の内容比較（SSIM 等）は
-    引き続き #54 の measure_ssim.py が担う（REPAIR-3）。
+    展開後サイズが `MAX_PNG_RAW_BYTES` を超えた時点で打ち切り、細工した IHDR（巨大な width/height）による解凍爆弾を防ぐ。
+    内容を読む前に `stat` で `MAX_PNG_BYTES` を超えていれば `PngError` として拒否し、巨大な PNG でメモリを無制限に確保しない。
 
-    展開後サイズは IHDR の値から `MAX_PNG_RAW_BYTES` 超過を検知した時点で
-    打ち切り、細工した IHDR（巨大な width/height）による解凍爆弾を防ぐ。
-
-    エンジンが暴走・破損して巨大な PNG を書き出した場合に `read_bytes()` で
-    無制限にメモリへ確保しないよう、内容を読む前に `stat` でサイズを確認し
-    `MAX_PNG_BYTES` を超えていれば `failed` 相当の `PngError` として拒否する
-    （Cursor/codex P1）。
-
-    さらに codex P1 再指摘に基づき、以下を網羅的に検証する:
-    シグネチャ直後の最初のチャンクが IHDR であり長さがちょうど 13 バイトで
-    あること／IHDR の幅・高さが 1 以上・色タイプとビット深度の組み合わせが
-    PNG 仕様で許されたもの・圧縮方式 0・フィルタ方式 0・インターレース法が
-    0 か 1 であること／IHDR と IEND が 1 回だけであること／PLTE が
-    色タイプ 3 では IDAT より前に必須（長さ 3 の倍数で 3〜768・エントリ数が
-    2^ビット深度以下）で色タイプ 0・4 では禁止であること／IDAT が連続して
-    現れること／IEND の長さが 0 で最後のチャンクであり直後に余分なバイトが
-    無いこと／全チャンクの CRC／先頭文字が大文字の未知の critical チャンクを
-    拒否すること／チャンク数が `MAX_PNG_CHUNKS` を超えないこと／展開後データの
-    各走査行のフィルタタイプバイトが 0〜4 であること。
+    構造の検証項目:
+    最初のチャンクが長さ 13 バイトの IHDR／幅・高さが 1 以上／色タイプとビット深度の組み合わせが PNG 仕様内／
+    圧縮方式 0・フィルタ方式 0・インターレース法 0 か 1／IHDR と IEND が 1 回だけ／PLTE は色タイプ 3 で
+    IDAT より前に必須（長さ 3 の倍数で 3〜768・エントリ数が 2^ビット深度以下）、色タイプ 0・4 では禁止／
+    IDAT が連続／IEND の長さが 0 で最後のチャンク／未知の critical チャンク（先頭文字が大文字）を拒否／
+    チャンク数が `MAX_PNG_CHUNKS` 以下／展開後の各走査行のフィルタタイプバイトが 0〜4。
     """
     try:
         file_size = path.stat().st_size
@@ -1338,7 +1262,7 @@ def read_png_size(path: Path) -> tuple[int, int]:
     while offset < len(data):
         chunk_count += 1
         if chunk_count > MAX_PNG_CHUNKS:
-            # codex P1: チャンク数にも上限を設ける。最小サイズのチャンクを
+            # チャンク数にも上限を設ける。最小サイズのチャンクを
             # 大量に並べた `MAX_PNG_BYTES` 以内のファイルでも走査を打ち切る。
             raise PngError(f"too many PNG chunks (> {MAX_PNG_CHUNKS}): {path}")
         if offset + 8 > len(data):
@@ -1357,7 +1281,7 @@ def read_png_size(path: Path) -> tuple[int, int]:
             raise PngError(f"CRC mismatch in {chunk_type!r} chunk (corrupted PNG): {path}")
 
         if is_first_chunk and chunk_type != b"IHDR":
-            # codex P1: シグネチャ直後の最初のチャンクは必ず IHDR（PNG 仕様）。
+            # シグネチャ直後の最初のチャンクは必ず IHDR（PNG 仕様）。
             raise PngError(f"first chunk after signature must be IHDR, got {chunk_type!r}: {path}")
         is_first_chunk = False
 
@@ -1376,8 +1300,7 @@ def read_png_size(path: Path) -> tuple[int, int]:
             if width == 0 or height == 0:
                 raise PngError(f"PNG has zero width or height: {path}")
             # 色タイプ・ビット深度は IHDR 解析の時点で検証する（`_expected_raw_size`
-            # 呼び出しまで遅延させない。codex P1: IHDR の各フィールドを網羅的に
-            # 検証する）。
+            # 呼び出しまで遅延させない。IHDR の各フィールドを網羅的に検証する）。
             channels = _validate_color_type_and_bit_depth(color_type, bit_depth)
             if compression_method != 0:
                 raise PngError(f"unsupported PNG compression method: {compression_method}")
@@ -1425,7 +1348,7 @@ def read_png_size(path: Path) -> tuple[int, int]:
             if idat_chunks:
                 seen_non_idat_after_idat = True
             if chunk_type[0:1].isupper():
-                # codex P1: 未知の critical チャンク（先頭文字が大文字。PNG
+                # 未知の critical チャンク（先頭文字が大文字。PNG
                 # 仕様上、リーダーが無視してよいのは ancillary チャンク
                 # （先頭文字が小文字）のみで、critical チャンクを無視すると
                 # 画像の意味が変わりうる）は fail-closed に拒否する。
@@ -1471,8 +1394,7 @@ def read_png_size(path: Path) -> tuple[int, int]:
         # バッファに残っていることがある。`decompressobj.flush()` は残りを
         # 無制限に返す（`max_length` を取らない）ため使わず、代わりに
         # `max_length` 付きの `decompress(b"", ...)` を `eof` になるか進捗が
-        # 止まるまで繰り返す（Cursor Bugbot 再指摘: `flush()` だけが解凍爆弾
-        # 対策の外側に残っていた）。`allowance` は残り許容量ちょうど + 1 とし、
+        # 止まるまで繰り返す（`flush()` だけが解凍爆弾対策の外側に残るため）。`allowance` は残り許容量ちょうど + 1 とし、
         # 1 バイトでも超過すれば検出できるようにする。
         while not decompressor.eof:
             allowance = expected_raw_size - decoded_size + 1
@@ -1526,9 +1448,8 @@ def _read_tail(path: Path, max_chars: int) -> str:
 
 def _process_group_popen_kwargs() -> dict[str, Any]:
     """撮影エンジンの子孫プロセスをまとめて終了できるよう、`Popen` にプロセスグループ／
-    ジョブを与える引数を返す（Cursor Medium: `subprocess.run(..., timeout=)` は
-    タイムアウト時に直接の子しか kill せず、Chromium のレンダラー・GPU プロセス
-    等の子孫が残ってしまう）。
+    ジョブを与える引数を返す（`subprocess.run(..., timeout=)` はタイムアウト時に
+    直接の子しか kill せず、Chromium のレンダラー・GPU プロセス等の子孫が残るため）。
 
     POSIX では `start_new_session=True` で新しいセッション（プロセスグループ
     リーダー）にし、後で `os.killpg` によりグループ全体へシグナルを送れるように
@@ -1541,7 +1462,7 @@ def _process_group_popen_kwargs() -> dict[str, Any]:
 
 
 def _kill_process_tree(proc: subprocess.Popen) -> None:
-    """タイムアウトした撮影プロセスを、子孫を含めて終了させる（Cursor Medium）。
+    """タイムアウトした撮影プロセスを、子孫を含めて終了させる。
 
     直接の子だけを kill すると、Chromium のレンダラー・GPU プロセス等の子孫が
     残り、以後の撮影でプロキシの接続枠・CPU を取り合ったり、`capture_one` の
@@ -1579,7 +1500,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
 
 
 def _raise_keyboard_interrupt_on_sigterm(signum: int, frame: object) -> None:  # noqa: ARG001
-    """SIGTERM を `KeyboardInterrupt` に変換する signal handler（Cursor Medium 再指摘）。
+    """SIGTERM を `KeyboardInterrupt` に変換する signal handler。
 
     既定では SIGTERM はハンドラなしで即座にプロセスを終了させ、Python の
     `except`/`finally` を経由しないため、撮影中の子プロセス（と、新しい
@@ -1599,7 +1520,7 @@ def _count_common_ok_sites(captures: list[dict[str, Any]], engines: list[str]) -
 
     RENDER-5 が求めるのは「同じサイトを両エンジンで撮って比較する」ことなので、
     エンジンごとの ok 件数を独立に数えて `--min-sites` と比べるだけでは判定を
-    誤る（codex P1）。例えば Servo がサイト 1〜5・Chromium がサイト 2〜6 で
+    誤る。例えば Servo がサイト 1〜5・Chromium がサイト 2〜6 で
     成功した場合、独立集計ではどちらも 5 件で `--min-sites 5` を満たすが、
     実際に両エンジンで比較できる（同じ site_id で両方 "ok" の）サイトは
     サイト 2〜5 の 4 件のみである。`engines` が 1 件のみの場合は、その 1
@@ -1732,29 +1653,21 @@ def capture_one(
 ) -> dict[str, Any]:
     """1 サイト × 1 エンジンの撮影を実行し、結果レコード（dict）を返す。
 
-    `dry_run=True` の場合は実際のプロセス実行・ファイル書き込み（スナップショット取得を
-    含む）を一切行わず、展開済みコマンドだけを含む結果を返す（out-dir 配下には何も作らない）。
+    `dry_run=True` ではプロセス実行・ファイル書き込み（スナップショット取得を含む）を行わず、展開済みコマンドだけを返す。`proxy_url` は `start_filtering_proxy` が起動したローカル転送プロキシの URL（`http://127.0.0.1:<port>`）。
+    テンプレートが `{proxy}` を使う場合のみ `values["proxy"]` へ渡す。`allow_unproxied_engine=True` を明示しない限り、
+    実行時（非 dry-run）に `{proxy}` を使わないテンプレートでの撮影は拒否する（最初の URL の検証だけでは
+    撮影プロセスが読むサブリソースやリダイレクト先を制限できないため、通信経路そのものをプロキシへ強制する）。
 
-    `proxy_url` は `start_filtering_proxy` が起動したローカル転送プロキシの
-    URL（`http://127.0.0.1:<port>`）。テンプレートが `{proxy}` を使う場合のみ
-    `values["proxy"]` へ渡す。`allow_unproxied_engine=True` を明示しない限り、
-    実行時（非 dry-run）に `{proxy}` を使わないテンプレートでの撮影は拒否する
-    （codex P0 再指摘: 最初の URL だけの検証では、撮影プロセス自身が読み込む
-    サブリソースやリダイレクト先を制限できないため、通信経路そのものを
-    プロキシへ強制することを既定にする）。
-
-    `proxy_audit` が渡され、テンプレートが `{proxy}` と `{html_path}` を使う場合は、
-    エンジン実行中のプロキシ許可・拒否件数を結果の `proxy` キーへ載せる。
-    スナップショットが外部サブリソースを参照するのにエンジンがプロキシを一度も
-    使わなかった場合、または `egress_guard_mode` の対象エンジンが検証プロキシ以外へ
-    直接接続した場合（Linux のみ。`egress_guard.py`）は PNG が出ていても `failed` にする（fail-closed。RENDER-5 /
+    `proxy_audit` が渡され、テンプレートが `{proxy}` と `{html_path}` を使う場合は、エンジン実行中のプロキシ
+    許可・拒否件数を結果の `proxy` キーへ載せる。スナップショットが外部サブリソースを参照するのにエンジンが
+    プロキシを一度も使わなかった場合、または `egress_guard_mode` の対象エンジンが検証プロキシ以外へ直接接続した場合
+    （Linux のみ。`egress_guard.py`）は PNG が出ていても `failed` にする（fail-closed。RENDER-5 /
     TASK-37。一部だけ迂回するケースは検出できない）。
 
-    `saved_pages=True`（`--saved-pages`。Issue #1281）では `{url}` の直接ナビゲーション
-    検査を `pages.test` 完全一致の規則（`check_saved_pages_url`）に置き換える。
-    `_check_public_host` と `DIRECT_NAVIGATION_ALLOWED_URLS` はここでは使わない
-    （隔離コンテナ内の loopback 宛が前提のため）。`saved_pages=False` では従来どおりで、
-    `http://pages.test` は `unsupported scheme` で skipped になる。
+    `saved_pages=True`（`--saved-pages`）では `{url}` の直接ナビゲーション検査を `pages.test` 完全一致の規則
+    （`check_saved_pages_url`）に置き換え、`_check_public_host` と `DIRECT_NAVIGATION_ALLOWED_URLS` は使わない
+    （隔離コンテナ内の loopback 宛が前提のため）。`saved_pages=False` では `http://pages.test` は
+    `unsupported scheme` で skipped になる。
     """
     out_path = out_dir / engine / f"{site.site_id}.png"
     # `resolve()` した出力先が out-dir 配下にあることを確認する（パストラバーサル対策）。
@@ -1821,17 +1734,13 @@ def capture_one(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # 再実行で --out-dir を使い回した際、今回のプロセスが PNG を出力しなくても
     # 前回分が残っていて「成功」と誤判定されないよう、実行前に必ず消しておく
-    # （P1: 再実行時の残置ファイル誤判定対策）。
+    # （再実行時の残置ファイル誤判定対策）。
     out_path.unlink(missing_ok=True)
 
-    # codex P2: `{html_path}` と `{url}` を併用するテンプレート（エンジンへ
-    # スナップショットのパスと元 URL の両方を渡すもの）では、実際には両方が
-    # エンジンに渡っているにもかかわらず `"snapshot"` としてしまうと、
-    # 結果 JSON の `input`（README が撮影条件の判別契約として説明する値）が
-    # 実態と食い違い、後続の比較処理（#54 の measure_ssim.py 等）が撮影条件を
-    # 誤認しうる。併用時は既存の 2 値のいずれとも異なる `"snapshot+url"` を
-    # 用いる（既存の `"url"`/`"snapshot"`/`null` の意味は変えない追加的な値
-    # にとどめ、まだ実装されていない #54 側との互換性の判断もしやすくする）。
+    # `{html_path}` と `{url}` を併用するテンプレート（エンジンへスナップショットのパスと元 URL の
+    # 両方を渡すもの）を `"snapshot"` とすると、結果 JSON の `input`（README が撮影条件の判別契約として
+    # 説明する値）が実態と食い違い、後続の比較処理（measure_ssim.py 等）が撮影条件を誤認しうる。
+    # 併用時は `"snapshot+url"` を用いる（既存の `"url"`/`"snapshot"`/`null` の意味は変えない）。
     if needs_html and needs_url:
         input_kind = "snapshot+url"
     elif needs_html:
@@ -1848,8 +1757,8 @@ def capture_one(
 
         if not needs_proxy and not allow_unproxied_engine:
             # fail-closed: `{proxy}` を使わないテンプレートは、撮影プロセスの
-            # 通信経路を一切フィルタしないまま実プロセスを起動することになる
-            # （codex P0 再指摘）。`--allow-unproxied-engine` はネットワークを
+            # 通信経路を一切フィルタしないまま実プロセスを起動することになる。
+            # `--allow-unproxied-engine` はネットワークを
             # 完全に遮断した環境やテスト専用の意図的なオプトインに限る。
             return _skip_result(
                 site,
@@ -1877,7 +1786,7 @@ def capture_one(
 
         if needs_html:
             # `snapshots/<site_id>.html` の保存先が out-dir 配下にあることを
-            # `resolved_out`（PNG 出力先）と同じ方針で確認する（codex P0）。
+            # `resolved_out`（PNG 出力先）と同じ方針で確認する。
             # `resolve()` は途中・末尾の symlink をすべて解決するため、
             # `snapshots_dir` 自体や `snapshot_path` が out-dir 外を指す symlink
             # の場合はここで検出できる。書き込み時点の TOCTOU は
@@ -1888,8 +1797,7 @@ def capture_one(
                 raise CaptureError(f"refusing to write outside out-dir: {resolved_snapshot}")
             snapshot_path.parent.mkdir(parents=True, exist_ok=True)
             if proxy_url is None:
-                # `fetch_snapshot` は必ずローカル転送プロキシを経由させる
-                # （codex P0 再指摘）。エンジン自身のテンプレートが `{proxy}` を
+                # `fetch_snapshot` は必ずローカル転送プロキシを経由させる。エンジン自身のテンプレートが `{proxy}` を
                 # 使うかどうか（`--allow-unproxied-engine`）とは独立に、この
                 # スナップショット取得だけは常にプロキシが必要（`main` は
                 # dry-run 以外で必ずプロキシを起動するため、実運用でここへは
@@ -1901,24 +1809,15 @@ def capture_one(
                 return _skip_result(site, engine, argv, str(exc))
 
         if needs_url:
-            # Chromium 既定テンプレート等、`{url}` をエンジンへ渡す（直接
-            # ナビゲーション）テンプレート向けの SSRF 対策（codex P0:
-            # `fetch_snapshot` 経路にしか掛かっておらず `--sites` に内部アドレスの
-            # https URL を指定すると迂回できた）。旧実装は `elif needs_url` で
-            # `needs_html` と排他にしていたため、`{html_path}` と `{url}` を両方
-            # 使うテンプレート（撮影対象は `{html_path}` のスナップショットでも、
-            # 参照元 URL として `{url}` も渡すもの等）ではこの検証を素通りできた
-            # （codex P0 再指摘）。`{url}` が使われる限り `needs_html` の有無に
-            # かかわらず必ずここを通す。
+            # Chromium 既定テンプレート等、`{url}` をエンジンへ渡す（直接ナビゲーション）テンプレート向けの SSRF 対策。
+            # `fetch_snapshot` 経路だけでは `--sites` に内部アドレスの https URL を指定すると迂回できるため、
+            # `{url}` が使われる限り `needs_html` の有無にかかわらず必ずここを通す。
             #
-            # `fetch_snapshot` と同じ `_check_public_host` で内部アドレスを拒否する
-            # が、これはエンジン起動前の一時点の名前解決に基づくベストエフォート
-            # に過ぎず、別プロセスのブラウザ自身がその後たどるリダイレクト先までは
-            # 検証できない（`fetch_snapshot` の `_PublicOnlyRedirectHandler` と異なり
-            # 介入できない）。そのため `{url}` を渡すテンプレートは
-            # `DIRECT_NAVIGATION_ALLOWED_URLS`（sites.json の既定サイトのみを
-            # 複製した固定リスト）に完全一致する URL に限定し、それ以外は
-            # `{html_path}` のみを使うテンプレートに回す（REPAIR-3）。
+            # `fetch_snapshot` と同じ `_check_public_host` で内部アドレスを拒否するが、これはエンジン起動前の
+            # 一時点の名前解決に基づくベストエフォートに過ぎず、別プロセスのブラウザ自身がその後たどる
+            # リダイレクト先までは検証できない（`fetch_snapshot` の `_PublicOnlyRedirectHandler` と異なり介入できない）。
+            # そのため `{url}` を渡すテンプレートは `DIRECT_NAVIGATION_ALLOWED_URLS`（sites.json の既定サイトのみを
+            # 複製した固定リスト）に完全一致する URL に限定し、それ以外は `{html_path}` のみを使うテンプレートに回す（REPAIR-3）。
             parsed_url = urlparse(site.url)
             try:
                 if saved_pages:
@@ -1955,11 +1854,11 @@ def capture_one(
             ) as stderr_file:
                 stderr_path = Path(stderr_file.name)
                 # `subprocess.run(..., timeout=...)` はタイムアウト時に直接の
-                # 子プロセスしか kill しない（Cursor Medium 再指摘）。Chromium は
+                # 子プロセスしか kill しない。Chromium は
                 # レンダラー・GPU プロセス等の子孫を持つため、直接の子だけを
                 # 殺しても子孫が残り、プロキシの接続枠・CPU を奪い合い、後続の
                 # `user_data_dir` 削除（Windows ではファイルロック）とも競合しうる。
-                # `Popen` + 明示的な `wait`/プロセスツリー kill に置き換える。
+                # そのため `Popen` + 明示的な `wait`/プロセスツリー kill を使う。
                 proc = subprocess.Popen(  # noqa: S603
                     argv,
                     stdout=subprocess.DEVNULL,
@@ -1986,7 +1885,7 @@ def capture_one(
                 except BaseException:
                     # `KeyboardInterrupt`（Ctrl-C）・`SystemExit` 等、タイムアウト
                     # 以外の理由で `wait` が中断された場合も、プロセスツリーを
-                    # 終了してから再送出する（Cursor Medium 再指摘）。エンジンは
+                    # 終了してから再送出する。エンジンは
                     # `_process_group_popen_kwargs` で新しいセッション／
                     # プロセスグループとして起動しているため、端末の割り込み
                     # （SIGINT）はこのプロセスグループには届かない。ここで
@@ -2006,8 +1905,7 @@ def capture_one(
         except OSError as exc:
             # エンジンバイナリ不在（FileNotFoundError）・実行権限なし等。プロセスを
             # 起動できなかった場合も他サイト・他エンジンの撮影を継続できるよう、
-            # ここで捕捉して「failed」として結果 JSON に記録する（クラッシュさせない。
-            # Bugbot Medium: FileNotFoundError 未捕捉で main が異常終了する問題への対応）。
+            # ここで捕捉して「failed」として結果 JSON に記録する（`main` をクラッシュさせない）。
             duration_ms = int((time.monotonic() - start) * 1000)
             exit_code = None
             stderr_tail = str(exc)[-STDERR_TAIL_CHARS:]
@@ -2165,11 +2063,11 @@ def write_result(
     mode: str | None = None,
     isolation: dict[str, Any] | None = None,
 ) -> Path:
-    """撮影結果を `<out-dir>/capture-result.json` へ書き出す（#54 の入力契約）。
+    """撮影結果を `<out-dir>/capture-result.json` へ書き出す（measure_ssim.py の入力契約）。
 
     `--out-dir` を使い回す再実行で `capture-result.json` が外部ファイルへの
     symlink になっていた場合の上書きを防ぐため、`_write_bytes_nofollow` で
-    追随せずに書き込む（codex P0。`fetch_snapshot` の HTML 保存と同じ問題）。
+    追随せずに書き込む（`fetch_snapshot` の HTML 保存と同じ理由）。
     """
     result_path = out_dir / "capture-result.json"
     payload: dict[str, Any] = {
@@ -2190,7 +2088,7 @@ def write_result(
     if partial:
         payload["partial"] = True
     if mode is not None:
-        # 保存済みページモード（Issue #1281）のみ。schema_version は 1 のままキーを追加する。
+        # 保存済みページモードのみ。schema_version は 1 のままキーを追加する。
         payload["mode"] = mode
     if isolation is not None:
         payload["isolation"] = isolation
@@ -2216,7 +2114,7 @@ def _parse_command_template(raw: str, *, arg_name: str) -> list[str]:
 
 
 def _timeout_sec_type(raw: str) -> float:
-    """`--timeout-sec` の値検証（0 以下・NaN・inf・上限超過を拒否。P1）。"""
+    """`--timeout-sec` の値検証（0 以下・NaN・inf・上限超過を拒否）。"""
     try:
         value = float(raw)
     except ValueError as exc:
@@ -2229,7 +2127,7 @@ def _timeout_sec_type(raw: str) -> float:
 
 
 def _settle_ms_type(raw: str) -> int:
-    """`--settle-ms` の値検証（負数・上限超過を拒否。P1）。"""
+    """`--settle-ms` の値検証（負数・上限超過を拒否）。"""
     try:
         value = int(raw)
     except ValueError as exc:
@@ -2364,7 +2262,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(engines) != len(set(engines)):
             # 重複指定（例: `servo,servo`）を許すと ok_counts の集計対象と
             # captures の件数が食い違い、`partial` 判定が実態と合わなくなるため
-            # fail-closed に拒否する（P2）。
+            # fail-closed に拒否する。
             raise CaptureError(f"--engines must not contain duplicates: {args.engines}")
 
         templates: dict[str, list[str]] = {}
@@ -2444,7 +2342,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # `{proxy}` を使うテンプレート（既定 Chromium テンプレートを含む）向けに、
     # 撮影プロセスの全通信を宛先フィルタするローカル転送プロキシを起動する
-    # （codex P0 再指摘）。`--dry-run` はプロセスを実行しないため起動しない。
+    # `--dry-run` はプロセスを実行しないため起動しない。
     proxy_server: _FilteringProxyServer | None = None
     proxy_thread: threading.Thread | None = None
     proxy_url: str | None = None
@@ -2459,7 +2357,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if isolation_report.get("isolated"):
             # 保存されていないページ（404）は隔離不合格ではなく skipped。撮影対象から外し、
-            # 残りが --min-sites 未満なら fail-closed（#1285）。
+            # 残りが --min-sites 未満なら fail-closed。
             missing = set(isolation_report.get("missing_urls", []))
             sites = [site for site in sites if site.url not in missing]
             if len(sites) < args.min_sites:
@@ -2506,7 +2404,7 @@ def main(argv: list[str] | None = None) -> int:
         proxy_server, proxy_thread, proxy_url = start_filtering_proxy()
 
     # SIGTERM を Ctrl-C（SIGINT/KeyboardInterrupt）と同じ後片付け経路に合流させる
-    # （Cursor Medium 再指摘）。signal handler はメインスレッドでしか登録できない
+    # signal handler はメインスレッドでしか登録できない
     # ため、`main` がメインスレッド以外（将来 GUI やテストランナーに組み込まれる
     # 場合等）から呼ばれても失敗させない。
     previous_sigterm_handler: Any = None
@@ -2580,10 +2478,10 @@ def main(argv: list[str] | None = None) -> int:
     # 件数を独立に --min-sites と比べるだけでは、例えば Servo がサイト 1〜5・
     # Chromium がサイト 2〜6 で成功したケース（両エンジンで共通して比較できる
     # のはサイト 2〜5 の 4 件のみ）でも `--min-sites 5` を満たしたと誤判定して
-    # しまう（codex P1）。指定した全エンジンで "ok" だった site_id の共通集合の
+    # しまう。指定した全エンジンで "ok" だった site_id の共通集合の
     # 件数を数え、それが --min-sites 以上であることを要求する（`--engines
     # chromium` のように 1 エンジンだけを指定した実行では、共通集合はそのまま
-    # そのエンジンの ok 件数になるため従来の判定と一致する。その場合は結果 JSON
+    # そのエンジンの ok 件数と一致する。その場合は結果 JSON
     # に "partial": true を付け、受入基準そのものは両エンジンでの実行が必要で
     # ある旨を README に明記する）。
     ok_counts = {engine: 0 for engine in engines}

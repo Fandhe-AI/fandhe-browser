@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 計測用コンテナのエントリポイント（Issue #1281・TASK-37・RENDER-5）。
+# 計測用コンテナのエントリポイント（TASK-37・RENDER-5）。
 #
 # 役割: `--network none` のコンテナ内で、保存済みページの loopback 配信、隔離確認、
 # 両エンジンの撮影を順に実行する。`Dockerfile` の ENTRYPOINT から呼ばれる。
@@ -9,10 +9,10 @@
 #   OUT_DIR     出力先（既定 /out）
 #   EXTRA_ARGS  capture_screenshots.py へ渡す追加引数（空白区切り。例: "--min-sites 5"）
 #   BBOX_SELECTORS  任意。境界ボックス取得用セレクタファイルの**コンテナ内パス**（読み取り専用マウント想定。
-#               Issue #1282）。指定すると Servo の撮影を cli `screenshot` から `servo_bbox_driver.py` に
+#               指定すると Servo の撮影を cli `screenshot` から `servo_bbox_driver.py` に
 #               切り替え、PNG と `<site_id>.bboxes.json` を同じホストセッションで書く。Chromium 側も
-#               `chromium_bbox_driver.py`（Issue #1288）に切り替わり、CDP `Page.captureScreenshot` の PNG と
-#               bbox を同じセッションで書く。未指定なら従来どおり（Chromium は `--screenshot`）
+#               `chromium_bbox_driver.py` に切り替わり、CDP `Page.captureScreenshot` の PNG と
+#               bbox を同じセッションで書く。未指定なら Servo は cli `screenshot`、Chromium は `--screenshot`
 #
 # 配信ポートは 8080 固定（sites.saved-pages.json の URL と一致させるため、環境変数では変えられない）。
 #
@@ -72,7 +72,7 @@ if [ -n "${BBOX_SELECTORS:-}" ]; then
     exit 2
   fi
   SERVO_CMD="[\"python3\",\"${SCRIPT_DIR}/servo_bbox_driver.py\",\"--host-bin\",\"${BIN_DIR}/fandhe-browser-servo-host\",\"--selectors\",\"${BBOX_SELECTORS}\",\"--assume-isolated\",\"{url}\",\"{out}\"]"
-  # Chromium 側（オーナー判断 2026-10-27・#1288）: bbox を取る実行では SSIM の基準 PNG も CDP で撮る
+  # Chromium 側: bbox を取る実行では SSIM の基準 PNG も CDP で撮る
   # （`png_sha256` の契約に合わせ、bbox と同じセッションで撮るため）。`--screenshot` は使わない。
   # {chromium_bin}・{width}・{height} は capture_screenshots.py が展開する（フラグは駆動スクリプトが
   # SAVED_PAGES_CHROMIUM_TEMPLATE から作る）。

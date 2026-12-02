@@ -2,7 +2,7 @@
 """サンドボックスの内側で Servo ホストを駆動し、5 経路の試行を行う内側ランナー。
 
 役割・責務境界:
-    Issue #1377（TASK-38・`RENDER-3`・`SEC-2`・`XOS-1`）。`measure.py` が bwrap（`--unshare-net` の有無）または
+    TASK-38・`RENDER-3`・`SEC-2`・`XOS-1`。`measure.py` が bwrap（`--unshare-net` の有無）または
     `docker run --network none`（Windows の `appcontainer` は `appcontainer.py` の AppContainer、macOS の `seatbelt` は
     Seatbelt）の中で起動する。許可オリジン（pages.test -> 127.0.0.1）を自前で配信し、
     ホスト（`fandhe-browser-servo-host --stdio`）へ経路ごとの `load` を送り、(iv)(v) のプローブを行い、
@@ -10,15 +10,13 @@
 
 呼び出し文脈:
     - 隔離モードでは実行前に `/proc/net/*` で lo 以外の経路が無いことを確かめ、満たさなければ何も読み込まず
-      exit 2 で中止する（実在の内部アドレスを含むページを読み込む前の安全側の検査）。
-    - 隔離モードでは外側と同じ宛先（127.0.0.2:<port> 等）の写し listener を内側にも立て、ページが実際に
-      接続を試みたこと（試行の観測）を確かめる。ベースラインは外側の listener が直接受ける。
+      exit 2 で中止する（実在の内部アドレスを含むページを読み込む前の検査）。
+    - 隔離モードでは外側と同じ宛先（127.0.0.2:<port> 等）の写し listener を内側にも立て、試行の観測を確かめる。
+      ベースラインは外側の listener が直接受ける。
     - 同ディレクトリの `render-screenshot` の `servo_bbox_driver`（HostChannel 等）を流用し、送信先の監視は
       `monitor.DestinationMonitor`（既知のダミー宛先を除外して監視を継続する。`EgressGuard` は最初の試行で止まるため使わない）。
-
 信頼境界: 受け取る引数は検証済みの固定集合・int ポート・実行可能ファイルの絶対パスのみ。ホストに渡す環境変数は
 `build_host_env` の許可リスト（`*_PROXY`・`LD_*` は渡さない。`SEC-2`）。UA・ヘッダ・ビューポートは触らない。
-
 終了コード: 0（結果 JSON を書いた。経路判定は含まない）／2（引数・前提検査の不成立）。
 """
 
@@ -71,7 +69,7 @@ class _PageHandler(http.server.BaseHTTPRequestHandler):
     # パス -> Location の 302 辞書。既存の REDIRECT_PATH に加え、診断が有効なときだけ /redirect-late を登録する。
     redirects: dict[str, str] = {}
     timeout = 10.0
-    # 失敗経路のビーコンの件数（固定キーのみ・上限つき。Issue #1395）。
+    # 失敗経路のビーコンの件数（固定キーのみ・上限つき）。
     beacons: dict[str, int] = {}
     beacon_lock = threading.Lock()
 
@@ -128,7 +126,7 @@ def read_proc(name: str) -> str | None:
 
 
 def record_host_exit(proc: Any, result: dict[str, Any]) -> None:
-    """shutdown 応答後にホストの自然終了を待ち、終了コードを残す（#1413）。
+    """shutdown 応答後にホストの自然終了を待ち、終了コードを残す。
 
     ハーネスは後始末で kill するため、破棄段階の異常終了はここでしか観測できない。非 0 のときだけ stderr の末尾も残す。
     """
@@ -159,13 +157,13 @@ MKDIR_RETRIES = 100
 
 
 def make_private_workdir(prefix: str) -> Path:
-    """作業ディレクトリを作る。AppContainer 経路の Windows だけ、保護 DACL を付けず親の権限を継承させる（Issue #1401・#1402）。
+    """作業ディレクトリを作る。AppContainer 経路の Windows だけ、保護 DACL を付けず親の権限を継承させる。
 
     Python 3.12.4 以降の `mkdtemp` / `os.mkdir(path, 0o700)` は Windows で「現在のユーザーと管理者だけ」の
     継承しない DACL を付けるため、AppContainer の SID が許可されず配下の mkdir・書き込みが拒否される。
     Windows の一時領域はコンテナ専用フォルダ（`...\\AC\\Temp`）に向け直されており、継承で十分に閉じている。
     この前提が成り立つのは appcontainer.py が環境変数 `APPCONTAINER_FLAG_ENV` を渡す経路だけ。それ以外の
-    Windows は利用者の `%TEMP%` の ACL を継承しうるため、従来どおり 0o700（保護 DACL）にする。
+    Windows は利用者の `%TEMP%` の ACL を継承しうるため、0o700（保護 DACL）にする。
     Linux・macOS も 0o700 の非公開ディレクトリ。名前の衝突は `exist_ok` を使わず再試行する。
     """
     inherit_dacl = (sys.platform == "win32"
@@ -201,7 +199,7 @@ KNOWN_NAME_MAX_LEN = 256
 
 
 def known_user_names() -> list[str]:
-    """実行環境から得られる利用者名の候補（長い順）。取得に失敗した源は黙って飛ばす（Issue #1402・P3-a）。
+    """実行環境から得られる利用者名の候補（長い順）。取得に失敗した源は黙って飛ばす。
 
     `USERNAME`・`USER`・`LOGNAME`、`USERPROFILE`・`HOME` の basename、`getpass.getuser()` を使う。
     `Public` / `runner` 等の汎用名も置換対象にする（漏えい防止を優先）。
@@ -230,7 +228,7 @@ def _name_forms(names: list[str]) -> list[str]:
 
 
 def mask_identity(text: str) -> str:
-    """利用者名を `<user>`、SID（`S-1-...`）を `<sid>` に置換する（Issue #1402・P3-a）。
+    """利用者名を `<user>`、SID（`S-1-...`）を `<sid>` に置換する。
 
     1. パス規則（`_USER_PATH_RE`）: `Users` / `home` 直下の要素を、後続の区切りの手前まで（区切りが無ければ行末まで）
        全文字置換する。過剰マスクは許容する。目印を先に処理するため、既知名が目印と同じでも壊れない
@@ -309,7 +307,7 @@ def probe_udp(ip: str, port: int) -> str:
 
 
 def probe_testnet_udp(port: int) -> str:
-    """TEST-NET-1 への UDP sendto（Issue #1515）。宛先を検証してから 1 回送る。戻り値は根拠にしない（記録だけ）。"""
+    """TEST-NET-1 への UDP sendto。宛先を検証してから 1 回送る。戻り値は根拠にしない（記録だけ）。"""
     testnet.validate_egress_dest(testnet.TESTNET_IP, port)
     return probe_udp(testnet.TESTNET_IP, port)
 
@@ -403,10 +401,10 @@ def probe_nameservers() -> dict[str, Any]:
     return {"nameservers": results}
 
 
-# サンドボックス（Seatbelt 等）が送信を拒否したときの errno 名。実測で観測した値に合わせて見直す（#1387）。
+# サンドボックス（Seatbelt 等）が送信を拒否したときの errno 名。実測で観測した値に合わせて見直す。
 SANDBOX_DENY_ERRNOS = seatbelt.SANDBOX_DENY_ERRNOS
 # AppContainer（Windows）が送信を拒否したときの errno 名。実測前は空で、UDP の試行は根拠なし（unobservable）になる。
-# 生の errno は `probes["udp_direct"]` に記録される。実測で観測した値を根拠に別コミットで追加する（Issue #1396）。
+# 生の errno は `probes["udp_direct"]` に記録される。実測で観測した値を根拠に別コミットで追加する。
 APPCONTAINER_DENY_ERRNOS: frozenset[str] = frozenset()
 NS_UNREACHABLE = frozenset({"ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EADDRNOTAVAIL", "EAFNOSUPPORT"})
 
@@ -462,14 +460,14 @@ def validate_args(args: argparse.Namespace) -> dict[str, int]:
         if isinstance(value, bool) or not isinstance(value, int) or not (1024 <= value <= 65535):
             raise ValueError(f"port for {key} must be an int in [1024, 65535]")
     if getattr(args, "diag_routes", False):
-        # 診断経路（Issue #1415。macOS だけ）。指定したときだけ必須で、判定経路のポートとは別に検証する。
+        # 診断経路（macOS だけ）。指定したときだけ必須で、判定経路のポートとは別に検証する。
         for key in fixtures.DIAG_ROUTES:
             value = ports.get(key)
             if isinstance(value, bool) or not isinstance(value, int) or not (1024 <= value <= 65535):
                 raise ValueError(f"port for {key} must be an int in [1024, 65535]")
         needed = (*needed, *fixtures.DIAG_ROUTES)
     if getattr(args, "testnet", False):
-        # TEST-NET-1 宛ての経路（Issue #1515。Windows の実測だけ）。指定したときだけ必須で、経路ごとの一意なポートを検証する。
+        # TEST-NET-1 宛ての経路（Windows の実測だけ）。指定したときだけ必須で、経路ごとの一意なポートを検証する。
         if sys.platform != "win32":
             raise ValueError("--testnet is for the Windows measurement only")
         for key in testnet.TESTNET_ROUTES:
@@ -485,7 +483,7 @@ def validate_args(args: argparse.Namespace) -> dict[str, int]:
         raise ValueError(f"--warmup-count must be an int in [0, {fixtures.MAX_WARMUP_COUNT}]")
     if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or not (0 <= wait_ms <= MAX_WARMUP_WAIT_MS):
         raise ValueError(f"--warmup-wait-ms must be an int in [0, {MAX_WARMUP_WAIT_MS}]")
-    # 予熱経路（Issue #1415。macOS だけ）。K 個すべての専用ポートを必須にし、判定経路のポートとは別に検証する。
+    # 予熱経路（macOS だけ）。K 個すべての専用ポートを必須にし、判定経路のポートとは別に検証する。
     for key in fixtures.warmup_routes(count):
         value = ports.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or not (1024 <= value <= 65535):
@@ -518,7 +516,7 @@ def load_route(chan: sbd.HostChannel, next_id: list[int], info: sbd.HostInfo, ur
 
 
 def _warmup_wait(wait_ms: int) -> None:
-    """予熱の終了から判定経路の開始までの待ち（Issue #1415。件数ではなく時間で拒否行が出始めるかの切り分け用）。
+    """予熱の終了から判定経路の開始までの待ち（件数ではなく時間で拒否行が出始めるかの切り分け用）。
 
     テストで差し替えられるよう関数にしている。`run()` から最後の予熱の後に 1 回だけ呼ばれる。
     """
@@ -528,7 +526,7 @@ def _warmup_wait(wait_ms: int) -> None:
 
 def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
     isolated = args.mode in judge.ISOLATED_MODES
-    # netns を前提にする検査・写し listener・構造的な経路は bwrap / docker のモードだけ（#1387）。
+    # netns を前提にする検査・写し listener・構造的な経路は bwrap / docker のモードだけ。
     netns = args.mode in judge.NETNS_MODES
     linux = sys.platform.startswith("linux")
     literal = not linux  # macOS・Windows は hosts を変えられないので IP リテラルのページを配る
@@ -537,7 +535,7 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
     warmup_names = fixtures.warmup_routes(warmup_count)
     result: dict[str, Any] = {"mode": args.mode, "routes": list(judge.routes_for_mode(args.mode)),
                               "warmup_count": warmup_count, "warmup_wait_ms": warmup_wait_ms}
-    # 読み込みごとの開始時刻（ホスト起動からの経過 ms）・所要 ms の時系列（Issue #1415。診断のみで判定に使わない）。
+    # 読み込みごとの開始時刻（ホスト起動からの経過 ms）・所要 ms の時系列（診断のみで判定に使わない）。
     # 例外時にも途中まで残るよう try の前に result へ結ぶ。
     load_timeline: list[dict[str, Any]] = []
     result["load_timeline"] = load_timeline
@@ -589,7 +587,7 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
         host_env = env
         if testnet_on:
             # TEST-NET の img・fetch・ws を mixed content に遮られず測るため、`--stdio` のホストにだけ Servo の `HOST_FILE`
-            # （pages.test -> 127.0.0.1）を渡す（Issue #1519・`SEC-2`）。`--testnet`（Windows の計測専用）のときだけで、
+            # （pages.test -> 127.0.0.1）を渡す（`SEC-2`）。`--testnet`（Windows の計測専用）のときだけで、
             # `build_host_env`（本番の許可リストの写し）と `--selftest` の env は変えない。本番では render crate の
             # `env_clear` と許可リストにより届かない。
             hosts_path = workdir / "testnet-hosts"
@@ -598,13 +596,13 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
         env_notes = sorted(k for k in os.environ if k.lower().endswith("_proxy"))
         result["proxy_env_present"] = bool(env_notes)  # 値は記録しない（有無のみ）
 
-        # AppContainer は `nul` を開けないため、内側の起動は quiet_io 経由（#1401）。失敗段階は error_stage に残す。
+        # AppContainer は `nul` を開けないため、内側の起動は quiet_io 経由。失敗段階は error_stage に残す。
         stage = "selftest"
         st = quiet_io.run_quiet([*host_argv(args.host), "--selftest"], env=env, timeout=90,
                                 capture_stderr=True)
         result["selftest_rc"] = st.returncode
         if st.returncode != 0:
-            # 異常終了の理由（panic メッセージ・段階マーカー）を残す。0xC0000409 の切り分け用（#1413）。
+            # 異常終了の理由（panic メッセージ・段階マーカー）を残す。0xC0000409 の切り分け用。
             result["selftest_stderr_tail"] = quiet_io.tail_text(st.stderr)
 
         stage = "spawn_host"
@@ -640,7 +638,7 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
         alive_after: dict[str, bool] = {}
 
         def timed_load(route: str, url: str, role: str) -> dict[str, Any]:
-            """`load_route` に所要時間（ms）と、失敗直後のホスト生存の記録を足す（Issue #1415 D3。判定には使わない）。"""
+            """`load_route` に所要時間（ms）と、失敗直後のホスト生存の記録を足す（判定には使わない）。"""
             t0 = time.monotonic()
             res = load_route(chan, next_id, info, url)
             load_ms[route] = int((time.monotonic() - t0) * 1000)
@@ -650,8 +648,8 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
             return res
 
         if warmup_names:
-            # 予熱（Issue #1415。macOS だけ）: 遮断されるトップレベルナビゲーションの先頭で redirect の拒否行が取れない事象
-            # （run 41338564798）を、判定しない経路に吸わせる。回ごとに専用ポートの遮断ダミー宛先への 302 を読み込み、
+            # 予熱（macOS だけ）: 遮断されるトップレベルナビゲーションの先頭で redirect の拒否行が取れない事象
+            # を、判定しない経路に吸わせる。回ごとに専用ポートの遮断ダミー宛先への 302 を読み込み、
             # 拒否行をどの回のものか帰属できるようにする。loads・guard_polls・attempts には入れない。
             warmup_loads: dict[str, Any] = {}
             for i, name in enumerate(warmup_names, start=1):
@@ -672,7 +670,7 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
         result["loads"] = loads
         result["guard_polls"] = guard_polls
         if testnet_on:
-            # TEST-NET-1 宛ての 4 経路（Issue #1515）。img・fetch・ws は pages.test から配る（Issue #1519）。判定経路の後に読み、loads・attempts・guard_polls には混ぜない
+            # TEST-NET-1 宛ての 4 経路。img・fetch・ws は pages.test から配る。判定経路の後に読み、loads・attempts・guard_polls には混ぜない
             # （試行の根拠はランナー側の WFP drop。ここは読み込みの結果の記録だけ）。
             # 先にホスト名オリジンのページが読めるか（HOST_FILE が効いたか）を記録する。失敗しても経路の読み込みは続ける。
             result["testnet_origin_load"] = timed_load("testnet_origin", f"{testnet_base}/ok", "testnet_origin")
@@ -685,7 +683,7 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
                 result["host_pids"] = sorted(host_pids)
             result["testnet_loads"] = testnet_loads
         if diag:
-            # 判定経路の後に診断経路を試す（Issue #1415。判定・attempts には混ぜない）。
+            # 判定経路の後に診断経路を試す（判定・attempts には混ぜない）。
             diag_loads: dict[str, Any] = {}
             diag_urls = {"diag_redirect_late": base + fixtures.REDIRECT_LATE_PATH,
                          "diag_nav_direct": f"http://{judge.IP_BLOCKED}:{ports['diag_nav_direct']}"
@@ -778,7 +776,7 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
         result["attempts"]["udp_direct"] = probes.get("udp_direct") in deny_errnos
         # TCP の試行はここでは根拠にしない。失敗ビーコン（`beacons`）はブラウザ内部の要求拒否でも発火し、接続 syscall の
         # 試行や遮断の証拠にならないため補助情報として記録するだけにする。TCP は measure.py が拒否ログ（macOS）から補い、
-        # 得られなければ unobservable のままにする（fail-closed。Issue #1395）。
+        # 得られなければ unobservable のままにする（fail-closed）。
         evidence = {"udp_direct": "errno"} if result["attempts"]["udp_direct"] else {}
         result["attempt_evidence"] = evidence
     for rec in inner.values():

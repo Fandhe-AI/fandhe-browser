@@ -1,34 +1,22 @@
 #!/usr/bin/env python3
 """Servo ホストの `bounding_box` を stdio で呼び、PNG と境界ボックス JSON を書き出す駆動スクリプト。
 
-役割（Issue #1282・TASK-37・`RENDER-5`・`MEAS-3`）:
-    #55 の境界ボックス一致率には Servo 側の要素矩形が要るが、cli・CDP からは
-    ホストの `bounding_box` を呼べない。2026-10-27 のオーナー判断で本体（cli・render・
-    servo-host）は変えず、ハーネス側でホスト（`fandhe-browser-servo-host --stdio`）を直接駆動する。
-    プロトコルは `docs/design/render-host-protocol.schema.json`（`RENDER-3`）に従い、
-    hello 受信 -> `load` -> `screenshot` -> `bounding_box` x N -> `shutdown` の順に送る。
-
-呼び出し文脈:
-    - `capture_screenshots.py --saved-pages` の `--servo-cmd` として差し込む（`{url}`・`{out}` を受ける）。
-      同じホストセッションで撮った PNG を `{out}` へ書き、その SHA-256 を持つ
-      `<stem>.bboxes.json` を隣へ書く。`measure_ssim.py` は PNG と bbox の対応を
-      `png_sha256` で照合する（`_bbox_png_binding_mismatch`）ため、cli `screenshot` の
-      別撮影の PNG とは紐付けられず、PNG も本スクリプトが撮る必要がある。
-    - 単体でも実行できる（`--assume-isolated` が必須）。
-    - 使い方・信頼境界は README「`servo_bbox_driver.py`」と RUNBOOK §6.1 を参照。
-
+役割（TASK-37・`RENDER-5`・`MEAS-3`）: 境界ボックス一致率には Servo 側の要素矩形が要るが、cli・CDP からはホストの
+    `bounding_box` を呼べない。本体（cli・render・servo-host）は変えず、ハーネス側でホスト
+    （`fandhe-browser-servo-host --stdio`）を直接駆動する。プロトコルは `docs/design/render-host-protocol.schema.json`
+    （`RENDER-3`）に従い、hello 受信 -> `load` -> `screenshot` -> `bounding_box` x N -> `shutdown` の順に送る。
+呼び出し文脈: `capture_screenshots.py --saved-pages` の `--servo-cmd` として差し込む（`{url}`・`{out}` を受ける）。
+    同じホストセッションで撮った PNG を `{out}` へ書き、その SHA-256 を持つ `<stem>.bboxes.json` を隣へ書く。
+    `measure_ssim.py` は PNG と bbox を `png_sha256` で照合する（`_bbox_png_binding_mismatch`）ため、PNG も本スクリプトが撮る。
+    単体でも実行できる（`--assume-isolated` が必須）。使い方・信頼境界は README「`servo_bbox_driver.py`」と RUNBOOK §6.1。
 信頼境界:
     - URL は `capture_screenshots.check_saved_pages_url`（`http://pages.test:<port>` のみ）を共有する。
-    - ホストはシェルを介さず `[host, "--stdio"]` で起動し、環境変数は
-      `crates/fandhe-browser-render/src/host_process/env.rs` と同じ許可リストに限る（`SEC-2`）。
-    - ホストの応答は untrusted として検証する（id・result/error の排他・型・範囲・フレーム長）。
-      未知フィールドは無視する（`REPAIR-4`）。
-    - UA・ヘッダ・ビューポート等のパラメータは送らない（スキーマにも無い。`SEC-2`）。
-
-未実装（実装済みを装わない。`REPAIR-3`）:
-    - Chromium 側の bbox 抽出は `chromium_bbox_driver.py`（Issue #1288）。対象要素（セレクタ）の選定は範囲外（#55）。
-    - 実ホストでの動作は未検証。偽ホスト（`fixtures/fake_render_host.py`）によるオフライン検証のみ。
-
+    - ホストはシェルを介さず `[host, "--stdio"]` で起動し、環境変数は `crates/fandhe-browser-render/src/host_process/env.rs` と
+      同じ許可リストに限る（`SEC-2`）。
+    - ホストの応答は untrusted として検証する（id・result/error の排他・型・範囲・フレーム長）。未知フィールドは無視する
+      （`REPAIR-4`）。UA・ヘッダ・ビューポート等のパラメータは送らない（スキーマにも無い。`SEC-2`）。
+未実装（`REPAIR-3`）: Chromium 側の bbox 抽出は `chromium_bbox_driver.py`。対象要素（セレクタ）の選定は範囲外。
+    実ホストでの動作は未検証（偽ホスト `fixtures/fake_render_host.py` のオフライン検証のみ）。
 終了コード: 0（PNG を書いた）／1（ホスト・プロトコル・ページ読み込みの失敗）／2（引数・入力・URL 規則の違反）。
 """
 
@@ -558,7 +546,7 @@ def write_bbox_outputs(
 ) -> None:
     """PNG -> bboxes の順に書く。どちらかが失敗したら両方消す。
 
-    エンジン非依存の書き出し（`chromium_bbox_driver.py` も呼ぶ。Issue #1288）。`source` は
+    エンジン非依存の書き出し（`chromium_bbox_driver.py` も呼ぶ）。`source` は
     エンジンごとの出所情報（ツール名・版・最終 URL 一致）で、ページ由来の文字列を含めない。
 
     `write_bboxes=False`（セレクタ未定義のサイト）では PNG のみ書く。空の bbox JSON は

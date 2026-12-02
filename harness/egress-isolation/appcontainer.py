@@ -2,28 +2,22 @@
 """Windows の AppContainer で内側ランナーを起動するランチャー（ctypes。標準ライブラリのみ）。
 
 役割・責務境界:
-    Issue #1396（TASK-38・`RENDER-3`・`SEC-2`・`XOS-1`。親判断 #1003・設計 `docs/design/servo-host-egress-isolation.md` §3.3・§7）。
+    TASK-38・`RENDER-3`・`SEC-2`・`XOS-1`（設計 `docs/design/servo-host-egress-isolation.md` §3.3・§7）。
     `measure.py` の Windows `appcontainer` モードが、capability を持たない AppContainer の中で
     `in_sandbox.py`（ひいては Servo ホスト）を起動するための Win32 FFI を閉じ込める。
-    オーナー承認（2026-11-01）の範囲は「`harness/egress-isolation/` の Python 計測ハーネスに限る ctypes の Win32 FFI」。
-    本体 crate（Rust）への FFI・`unsafe` の追加、依存の追加は範囲外で、行わない。
-    管理者権限が要る操作は、Issue #1401 のオーナー承認（2026-11-01）の範囲だけ行う。範囲は `xos-measure.yml` の Windows ジョブ
-    （使い捨て runner）で opt-in（`loopback_exempt=True`）のときに、ハーネスが作ったプロファイルの SID へ
-    `CheckNetIsolation LoopbackExempt` を付け、計測後に必ず解除すること。既定では呼ばない。
+    範囲は `harness/egress-isolation/` の Python 計測ハーネスに限る ctypes の Win32 FFI（オーナー承認済み）。本体 crate（Rust）への FFI・`unsafe` の追加、依存の追加は行わない。
+    管理者権限が要る操作は、`xos-measure.yml` の Windows ジョブ（使い捨て runner）で opt-in（`loopback_exempt=True`）のときだけ
+    ハーネスが作ったプロファイルの SID へ `CheckNetIsolation LoopbackExempt` を付け、計測後に必ず解除する。既定では呼ばない。
 
 方式:
     - AppContainer プロファイルを作り、`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` で `CreateProcessW` する。
       容器から読めるのは AppContainer 専用フォルダ（`GetAppContainerFolderPath`）だけなので、Python ランタイム・
       ハーネス・ホスト（exe と同階層の DLL）をそこへ複製して使う。toolcache・チェックアウト・`D:\\sr` の ACL は変えない。
-      専用フォルダのパスが取れない場合だけ、ハーネスが作った一時ディレクトリに `icacls` で当該 SID の権限と継承する low integrity ラベルを付与し、
-      finally で除去する（フォールバック）。
+      専用フォルダのパスが取れない場合だけ、一時ディレクトリに `icacls` で当該 SID の権限と low integrity ラベルを付け、finally で除去する。
     - プロセスは一時停止で作って Job（`KILL_ON_JOB_CLOSE`）に入れてから再開する。タイムアウト・失敗時もツリーごと止まる。
     - 環境変数は許可リストのみ（`SystemRoot`・`TMP`・`TEMP`・`PYTHONIOENCODING`。`PATH`・`*_PROXY` は渡さない。`SEC-2`）。
-    - プロファイル・ハンドル・属性リスト・SID・複製先は入れ子の `try/finally` で必ず片付け、各段の成否を `cleanup` に記録する。
-      片付けの失敗は握りつぶさず記録し、判定を合格側へ倒さない。
-
-非 Windows: 構造体・純粋関数は import できる（自己テスト用）。Win32 API の読み込みは Windows のときだけ関数内で行う。
-呼び出し文脈: `measure.py`（`run_appcontainer_mode`）、`test_appcontainer.py`。
+    - プロファイル・ハンドル・属性リスト・SID・複製先は入れ子の `try/finally` で片付け、各段の成否を `cleanup` に記録する。失敗は握りつぶさず、判定を合格側へ倒さない。
+非 Windows でも構造体・純粋関数は import できる（Win32 API の読み込みは Windows のときだけ関数内）。呼び出し元: `measure.py`（`run_appcontainer_mode`）。
 """
 
 from __future__ import annotations
@@ -144,7 +138,7 @@ def drain_job(api: Any, job: Any, *, limit_s: float = JOB_DRAIN_LIMIT_S, poll_s:
     """Job の ActiveProcesses が 0 になるまで上限時間つきで待つ。0 になれば True、超過・照会失敗は False。
 
     TerminateJobObject は終了を要求するだけで完了を待たない。実行中のプロセスが複製先やプロファイルを
-    掴んだまま rmtree・DeleteAppContainerProfile が走ると残骸が出るため、片付けの前に呼ぶ（#1396）。
+    掴んだまま rmtree・DeleteAppContainerProfile が走ると残骸が出るため、片付けの前に呼ぶ。
     False のときは呼び出し側が cleanup に未完了として記録する（fail-closed）。
     """
     sleep = sleep or time.sleep
@@ -168,7 +162,7 @@ CHECKNETISOLATION_TIMEOUT_S = 60
 
 
 def checknetisolation_args(action: str, sid: str | None, system_root: str) -> list[str]:
-    """`CheckNetIsolation LoopbackExempt` の argv（Issue #1401）。実行ファイルは SystemRoot 配下の絶対パス（PATH 検索なし）。
+    """`CheckNetIsolation LoopbackExempt` の argv。実行ファイルは SystemRoot 配下の絶対パス（PATH 検索なし）。
 
     add / delete はハーネスが作ったプロファイルの SID だけを `-p=` で渡す（検証済みの文字列のみ）。show は全体の一覧。
     """
@@ -188,7 +182,7 @@ def trusted_system_root() -> str:
     """管理者で実行する exe の基準になる Windows ディレクトリ（例 `C:\\Windows`）。
 
     環境変数 `SystemRoot` は差し替えられうるため、Windows では `GetSystemDirectoryW`（`...\\System32`）の親を使う
-    （Issue #1401 の監査 P3-3。既存の ctypes 承認の範囲）。Windows 以外は自己テスト用に環境変数へ退避する。
+    （既存の ctypes 承認の範囲）。Windows 以外は自己テスト用に環境変数へ退避する。
     """
     if sys.platform == "win32":
         buf = ctypes.create_unicode_buffer(520)
@@ -259,12 +253,12 @@ def build_environment_block(env: dict[str, str]) -> str:
 
 # ホストから値を写す変数（仮説・未検証）。AppContainer で CreateProcessW を呼ぶと kernelbase が環境ブロックを
 # 容器向けに書き換える（LOCALAPPDATA・TEMP・TMP をコンテナフォルダへ向け直す）とみられ、LOCALAPPDATA 等が
-# ブロックに無いと ERROR_ENVVAR_NOT_FOUND(203) で失敗した（run 41284448458・#1396）。いずれもシステムの
+# ブロックに無いと ERROR_ENVVAR_NOT_FOUND(203) で失敗する。いずれもシステムの
 # パス・アカウント名で、秘密でも経路制御でもない。値が無い変数は渡さない。
 HOST_PATH_ENV_NAMES = ("LOCALAPPDATA", "USERPROFILE", "APPDATA", "HOMEDRIVE", "HOMEPATH", "USERNAME")
 
 
-# 容器内側の `in_sandbox.py` へ「AppContainer 経路である」ことを伝えるフラグ（Issue #1402・P2-1）。
+# 容器内側の `in_sandbox.py` へ「AppContainer 経路である」ことを伝えるフラグ。
 # 値は固定の定数で、経路制御・識別面には使わない。`in_sandbox.APPCONTAINER_FLAG_ENV` / `_VALUE` と同一にする
 # （両者は別プロセスで import し合わないため、一致は test_appcontainer が検査する）。
 APPCONTAINER_FLAG_ENV = "FANDHE_EGRESS_APPCONTAINER"
@@ -410,7 +404,7 @@ class AppContainerSession:
         self._created = False
         self._granted = False
         self._root: Path | None = None  # 片付けで丸ごと削除する複製先の根
-        # Issue #1401: opt-in のループバック免除。部分適用を除外できないため、付与を試みたら解除も必ず試す。
+        # opt-in のループバック免除。部分適用を除外できないため、付与を試みたら解除も必ず試す。
         self.loopback_exempt = loopback_exempt
         self.loopback_exempt_state: dict[str, Any] = {"requested": loopback_exempt}
         self._exempt_attempted = False
@@ -480,7 +474,7 @@ class AppContainerSession:
         return sid.lower() in out.lower()
 
     def _add_loopback_exempt(self) -> None:
-        """Issue #1401: ハーネスが作ったプロファイルの SID にだけループバック免除を付ける（opt-in・要管理者）。"""
+        """ハーネスが作ったプロファイルの SID にだけループバック免除を付ける（opt-in・要管理者）。"""
         st = self.loopback_exempt_state
         args = checknetisolation_args("add", self.sid_string, trusted_system_root())
         self._exempt_attempted = True

@@ -1,31 +1,21 @@
 """撮影エンジンのプロキシ迂回（直接接続）を Linux の /proc から検出する best-effort ガード。
 
-役割・責務境界:
-    `capture_screenshots.py` が撮影エンジン（Servo 等）を起動した後、そのプロセスツリー
-    が検証プロキシ以外へ TCP / UDP で接続していないかを `/proc` のソケット表から
-    ポーリングで調べる（RENDER-5 / TASK-37）。Servo の WebSocket は
-    `servo-net/websocket_loader.rs` が `TcpStream::connect` で直接接続し、
-    `Preferences` のプロキシ設定を通らないため、pref だけでは防げない経路を補う目的。
-
-    検出時は `on_violation`（`capture_screenshots._kill_process_tree`）でツリーを
-    終了し、呼び出し側が撮影を `failed` にする。
-
+役割: `capture_screenshots.py` が撮影エンジン（Servo 等）を起動した後、そのプロセスツリーが検証プロキシ以外へ
+    TCP / UDP で接続していないかを `/proc` のソケット表からポーリングで調べる（RENDER-5 / TASK-37）。Servo の WebSocket は
+    `servo-net/websocket_loader.rs` が `TcpStream::connect` で直接接続し `Preferences` のプロキシ設定を通らないため、
+    pref だけでは防げない経路を補う。検出時は `on_violation`（`capture_screenshots._kill_process_tree`）でツリーを終了し、
+    呼び出し側が撮影を `failed` にする。
 限界（実装済みを装わない。REPAIR-3）:
-    - ポーリング（既定 25 ms）のため、それより短命な接続は取りこぼす
-    - 接続先が見えるのは接続済みソケットのみ（未接続 UDP の送信先は見えない）
-    - Linux 専用。macOS / Windows と `/proc`（ソケット表・自プロセスの FD）が読めない環境
-      では `egress_guard_supported()` が False を返し、呼び出し側が撮影を skipped にする（fail-closed）
-    - 監視中に FD・ソケット表を読めなくなった場合（権限等）は `GuardUnavailable` を送出し、
-      `EgressGuard.unavailable` に理由を残してツリーを終了する。呼び出し側は撮影を
-      `failed` にし、`egress_guard` を `enforced` と記録しない。プロセス終了による
-      正常な消失（ENOENT / ESRCH）は監視不能として扱わない
-    - プロセス一覧・FD 一覧・ソケット表が上限（MAX_*）を超える、または stat 等の読み取りに
-      失敗した場合は、切り捨てて正常扱いにせず `GuardUnavailable`（撮影は failed）とする
+    - ポーリング（既定 25 ms）より短命な接続は取りこぼす。見えるのは接続済みソケットのみ（未接続 UDP の送信先は見えない）
+    - Linux 専用。`/proc`（ソケット表・自プロセスの FD）が読めない環境では `egress_guard_supported()` が False を返し、
+      呼び出し側が撮影を skipped にする（fail-closed）
+    - 監視中に FD・ソケット表を読めなくなった場合（権限等）や、プロセス・FD・ソケット表が上限（MAX_*）を超える・stat 等の
+      読み取りに失敗した場合は、切り捨てて正常扱いにせず `GuardUnavailable` を送出し、`EgressGuard.unavailable` に理由を残して
+      ツリーを終了する。呼び出し側は撮影を `failed` にし、`egress_guard` を `enforced` と記録しない（プロセス終了による
+      ENOENT / ESRCH は監視不能として扱わない）
     - `/proc/net/tcp6`・`udp6` が無い（IPv6 無効）環境では IPv4 表のみで監視する
-    - ソケット表は監視プロセス自身のネットワーク名前空間の `/proc/net/*` を読むため、
-      監視対象ツリーのプロセスが別のネットワーク名前空間（`/proc/<pid>/ns/net` の readlink 値が
-      監視プロセスと異なる）にいる場合は inode が表に現れず迂回を検出できない。この場合は
-      `GuardUnavailable` を送出し、`enforced` と記録しない（fail-closed）
+    - ソケット表は監視プロセス自身のネットワーク名前空間の `/proc/net/*` を読むため、対象ツリーが別の名前空間
+      （`/proc/<pid>/ns/net` の readlink 値が異なる）にいると inode が表に現れない。この場合も `GuardUnavailable`（fail-closed）
     - 完全な保証ではなく、ネットワーク名前空間による隔離の代わりにはならない
 """
 

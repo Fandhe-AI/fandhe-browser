@@ -2,8 +2,8 @@
 #
 # feature 無効（既定）でリリースビルドしたバイナリのサイズが RENDER-2（基準は
 # CORE-2 と同じ「Chromium 比 80% 以上削減」）の水準を保っているか検査する
-# （TASK-34.2・Issue #466）。呼び出し元は Makefile の check-binary-size ターゲット、
-# および `.github/workflows/ci.yml` の `harness-*` ジョブの `[binary-size]` ステップ（TASK-34.3・#467）。
+# （TASK-34.2）。呼び出し元は Makefile の check-binary-size ターゲット、
+# および `.github/workflows/ci.yml` の `harness-*` ジョブの `[binary-size]` ステップ（TASK-34.3）。
 # 上限値の根拠・出力形式の契約・終了コードは同じディレクトリの README.md を参照。
 #
 # 依存は bash + cargo + jq + rustc + coreutils のみ（新規 Cargo 依存を避けるため。
@@ -78,8 +78,7 @@ if [ -n "$FILE" ] && [ -n "$PACKAGE" ]; then
 fi
 # --bin は --file モード専用の契約（README.md の Usage 参照。package モードは
 # 対象 package の bin target をすべて判定する仕様のため、--bin を渡されても
-# 黙って無視すると「指定した 1 個だけを計測した」と CLI 利用者に誤認させる。
-# codex レビュー指摘, PR #563）。
+# 黙って無視すると「指定した 1 個だけを計測した」と CLI 利用者に誤認させる）。
 if [ -n "$PACKAGE" ] && [ -n "$BIN" ]; then
   echo "error: --bin is only valid with --file (--package judges every bin target of the package)" >&2
   usage
@@ -95,8 +94,8 @@ fi
 
 # host / package / bin ラベルは binary-size: 行としてそのまま CI ログへ出力される
 # ため、改行・制御文字・`::` を含む値を許すと GitHub Actions のワークフロー
-# コマンドとして誤解釈されるおそれがある（harness/compat-regression の cat 検証・
-# codex review 指摘, PR #452 と同じ考え方）。安全な文字種に限定する。
+# コマンドとして誤解釈されるおそれがある（harness/compat-regression の cat 検証と
+# 同じ考え方）。安全な文字種に限定する。
 LABEL_RE='^[A-Za-z0-9._-]{1,64}$'
 if [ -n "$HOST" ] && ! [[ "$HOST" =~ $LABEL_RE ]]; then
   echo "error: --host must match ${LABEL_RE} (got: $HOST)" >&2
@@ -174,7 +173,7 @@ fi
 # cargo metadata の JSON は常に stdout のみへ出る（警告・診断は stderr）。
 # 2>&1 で混ぜると warning 行が JSON へ混入して jq のパースが壊れるため、
 # stdout だけを METADATA に取り込み、stderr はそのまま呼び出し元の端末 /
-# CI ログへ流す（cargo build 側の同種の修正と同じ方針。レビュー指摘対応）。
+# CI ログへ流す（cargo build 側も同じ方針）。
 if ! METADATA=$(cargo metadata --no-deps --format-version 1); then
   echo "error: cargo metadata failed (see stderr above)" >&2
   exit 2
@@ -187,8 +186,7 @@ fi
 # 存在する場合に指定した workspace package と異なる ID を拾いうる
 # （`--no-deps` により通常は workspace member のみが `.packages[]` に載るが、
 # 将来 `--no-deps` を外す変更が入っても取り違えないよう、`.workspace_members`
-# に id が含まれる package だけへ明示的に限定する。codex レビュー指摘, PR
-# #563）。
+# に id が含まれる package だけへ明示的に限定する）。
 PKG_FOUND=$(printf '%s' "$METADATA" | jq -r --arg pkg "$PACKAGE" '
     .workspace_members as $wm
     | [.packages[] | select(.name == $pkg) | select(.id as $id | $wm | index($id) != null)]
@@ -197,7 +195,7 @@ PKG_FOUND=$(printf '%s' "$METADATA" | jq -r --arg pkg "$PACKAGE" '
 if [ "$PKG_FOUND" -eq 0 ]; then
   # package 不在は既定値かどうかに関係なく入力・使用エラー（exit 2）。cli の
   # 削除・リネームや package 名の誤記が「未導入のためスキップ」として黙って
-  # 通過する fail-open を防ぐ（fail-closed・REPAIR-5・RENDER-2・#633）。
+  # 通過する fail-open を防ぐ（fail-closed・REPAIR-5・RENDER-2）。
   echo "error: package $PACKAGE not found in workspace (check --package / BINARY_SIZE_PACKAGE for a typo)" >&2
   exit 2
 fi
@@ -213,7 +211,7 @@ fi
 # ため、`.executable != null` だけで絞ると依存の build script（build-script-build
 # 等。これも "kind": ["custom-build"] の実行ファイルとして .executable を持つ）
 # まで拾ってしまい、それらのサイズで誤って不合格・出力の package/bin ラベルが
-# 実体と一致しなくなる（codex / cursor レビュー指摘, PR #563）。cargo metadata
+# 実体と一致しなくなる。cargo metadata
 # の package id（上記と同じ workspace member 限定フィルタで解決）で対象
 # package に限定し、target.kind に "bin" を含むものだけを対象とする。
 PKG_ID=$(printf '%s' "$METADATA" | jq -r --arg pkg "$PACKAGE" '
@@ -242,7 +240,7 @@ fi
 # 化けて原因不明の誤検知になる（warm cache では Compiling 行が出ないか artifact 行
 # より前に来ないことがあるため偶然通ってしまう）。JSON は常に stdout のみへ出る
 # ため、stdout だけを BUILD_JSON に取り込み、stderr はそのまま呼び出し元の端末 /
-# CI ログへ流す（レビュー指摘対応）。
+# CI ログへ流す。
 if ! BUILD_JSON=$(cargo build --release -p "$PACKAGE" --message-format=json-render-diagnostics); then
   echo "error: cargo build --release -p $PACKAGE failed (see stderr above)" >&2
   exit 2
@@ -256,7 +254,7 @@ fi
 # jq をパイプの右辺にしたままプロセス置換 `< <(...)` へ渡すと、途中で jq が
 # 失敗しても非ゼロ終了がプロセス置換に握り潰され、途中まで解析できた分だけで
 # 後続の件数確認（0 件チェック）を通過し「一部だけ判定して合格」と誤認しうる
-# （codex / cursor レビュー指摘, PR #563）。jq の出力をコマンド置換 `$(...)` で
+# jq の出力をコマンド置換 `$(...)` で
 # 直接受け取り、`if ! ...` でその終了コードを明示的に確認してから使う。
 if ! EXTRACTED=$(
   printf '%s\n' "$BUILD_JSON" \
@@ -275,7 +273,7 @@ EXTRACTED=$(printf '%s' "$EXTRACTED" | tr -d '\r')
 
 # `mapfile`/`readarray` は bash 4 以降の組み込みで、macOS（GitHub Actions
 # macos-latest 含む）が同梱する /bin/bash 3.2 には存在せず command not found
-# になる（cursor レビュー指摘, PR #563。compat-regression の while-read 方式に
+# になる（compat-regression の while-read 方式に
 # 合わせる）。3 OS で同一に動く `while IFS= read -r` ループへ置き換える。
 EXECUTABLES=()
 while IFS= read -r exe_line; do

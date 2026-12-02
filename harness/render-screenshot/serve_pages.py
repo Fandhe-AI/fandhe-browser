@@ -1,27 +1,20 @@
 #!/usr/bin/env python3
 """保存済みページを loopback（127.0.0.1）の HTTP で静的配信する最小サーバー。
 
-役割・責務境界:
-    Issue #1281（TASK-37・`RENDER-5`）。`--network none` の計測用コンテナの中で、
-    保存済みページ（`<root>/<site_id>/index.html` とそのサブリソース）を
-    `http://pages.test:<port>/...` として Servo と Chromium の両方へ配る。
-    用途はコンテナ内に限る（コンテナ外で動かしても害はないが、想定した運用ではない）。
-
-呼び出し文脈:
-    `container/run-in-container.sh` が撮影の前にバックグラウンドで起動し、
-    `isolation_check.py` が到達性を確かめ、`capture_screenshots.py --saved-pages` が
-    エンジンへ URL を渡す。
-
+役割（TASK-37・`RENDER-5`）: `--network none` の計測用コンテナの中で、保存済みページ（`<root>/<site_id>/index.html` と
+    そのサブリソース）を `http://pages.test:<port>/...` として Servo と Chromium の両方へ配る。用途はコンテナ内に限る。
+呼び出し文脈: `container/run-in-container.sh` が撮影の前にバックグラウンドで起動し、`isolation_check.py` が到達性を確かめ、
+    `capture_screenshots.py --saved-pages` がエンジンへ URL を渡す。
 制約:
     - bind は 127.0.0.1 固定（引数で変えさせない。外部インターフェースへ公開しない）。
     - GET・HEAD 以外は 405、配信ルートの外（`..`・symlink）は 404、ディレクトリ一覧は返さない。
-    - 1 ファイルの配信サイズは `MAX_FILE_BYTES` 以下に限り、超えたら 413。本文は固定長チャンクで
-      ストリーム配信し、全量をメモリへ読まない。HEAD は本文を読まない（stat のみ）。
-    - 同時接続数は `MAX_CONCURRENT_REQUESTS` まで。上限はスレッド生成の前（`process_request`）で
-      判定し、超えた接続は 503 を返して即切断する（要求を送らず保持する接続でスレッド・FD を
-      使い尽くす DoS を防ぐ）。接続ごとにソケット読み取り期限（`REQUEST_TIMEOUT_SEC`）を設ける。
-    - 末尾スラッシュのないディレクトリ要求は、`index.html` を返す前に末尾スラッシュ付きの
-      同一オリジン相対 URL へ 301 で転送する（相対参照のサブリソースを正しい場所へ解決させるため）。
+    - 1 ファイルの配信サイズは `MAX_FILE_BYTES` 以下に限り、超えたら 413。本文は固定長チャンクでストリーム配信し、
+      全量をメモリへ読まない。HEAD は本文を読まない（stat のみ）。
+    - 同時接続数は `MAX_CONCURRENT_REQUESTS` まで。上限はスレッド生成の前（`process_request`）で判定し、超えた接続は
+      503 を返して即切断する（要求を送らず保持する接続でスレッド・FD を使い尽くす DoS を防ぐ）。
+      接続ごとにソケット読み取り期限（`REQUEST_TIMEOUT_SEC`）を設ける。
+    - 末尾スラッシュのないディレクトリ要求は、`index.html` を返す前に末尾スラッシュ付きの同一オリジン相対 URL へ 301 で
+      転送する（相対参照のサブリソースを正しい場所へ解決させるため）。
 Python 標準ライブラリのみ。
 """
 

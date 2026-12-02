@@ -2,33 +2,22 @@
 """隔離下の実 Servo ホストの DNS・UDP・直接 TCP 送信を、host netns の外側から観測して判定する（Linux 専用）。
 
 役割・責務境界:
-    Issue #1461（TASK-38・`RENDER-3`・`SEC-2`）。設計文書 `servo-host-egress-isolation.md` §6.4・§9.2 の
-    残課題「Servo 自身の DNS・UDP 送信の外部観測」を、`xos-measure.yml` の `egress-host-ubuntu`
-    （使い捨てランナー）で埋める。`dns` / `udp_direct`（measure.py）はハーネス自身のプローブと構造検査で、
-    Servo の送信そのものは見ていない。ここでは次の 2 つを突き合わせる。
+    TASK-38・`RENDER-3`・`SEC-2`。設計文書 `servo-host-egress-isolation.md` §6.4・§9.2 の残課題
+    「Servo 自身の DNS・UDP 送信の外部観測」を、`xos-measure.yml` の `egress-host-ubuntu`（使い捨てランナー）で埋める。
+    `dns` / `udp_direct`（measure.py）はハーネス自身のプローブと構造検査で、Servo の送信そのものは見ていない。次の 2 つを突き合わせる。
       - `sample`（非特権）: Servo ホスト pid・その netns・host netns のソケット所有 pid を jsonl に記録する。
-      - tcpdump のテキスト（`sudo tcpdump -i any` の pcap を `tcpdump -r -nn -tt` で変換したもの。sudo は
-        tcpdump の起動・停止だけ。ワークフロー側で実行する）。
-      - `judge`（非特権）: パケットの送信元ソケットを所有 pid に帰属させ、隔離下の Servo に帰属する
-        外向き DNS・UDP・直接 TCP SYN が 0 件かを fail-closed で判定する。
-    ワークフロー（xos-measure.yml の `[egress-host] host-capture *`）から呼ばれる。本体のコード
-    （crates/・servo-host/）には触れない。
+      - tcpdump のテキスト（`sudo tcpdump -i any` の pcap を `tcpdump -r -nn -tt` で変換したもの。sudo は起動・停止だけ。ワークフロー側で実行する）。
+      - `judge`（非特権）: パケットの送信元ソケットを所有 pid に帰属させ、隔離下の Servo に帰属する外向き DNS・UDP・直接 TCP SYN が 0 件かを fail-closed で判定する。
+    ワークフロー（xos-measure.yml の `[egress-host] host-capture *`）から呼ばれる。本体のコード（crates/・servo-host/）には触れない。
 
 帰属の方法と限界:
-    - Servo ホスト pid は `/proc/<pid>/exe` の実体パスが `--servo-exe` と一致するもので同定する
-      （本体コードを変えずに済ませるため。`HostProcess` の pid API は使わない）。
-    - 隔離は「bwrap の祖先がいる」または「netns がサンプラーと異なる」で判定する。bwrap の祖先がいるのに
-      netns が host と同じなら隔離破れとして fail。
-    - bwrap 配下の Servo のソケットは別 netns にあり、host netns の外向きインターフェースには原理的に出ない。
-      そのため判定の柱は (a) netns 構造検査 (b) host 側パケットに隔離下 Servo の帰属が 0 件、の併用。
-    - サンプル間隔より短命なソケットは帰属できない（unattributed）。root のプロセス（systemd-resolved 等）の
-      ソケットも `/proc/<pid>/fd` が読めず帰属できない。これらは件数を記録するだけで合否に使わない。
-    - 同定済み Servo pid の fd が一時的に読めない競合（#1493）は、診断（fd-diag 記録）を残しつつ上限つきで読み直す。
-      読み直しでも読めなければ従来どおり観測不能（`_socket_owners` の docstring）。
-    - 隔離下のホストのスタブ問い合わせは ns 内の `lo` で閉じ、host には届かない（観測対象外）。
-    - 陽性対照（カナリア）: サンプラーが 127.0.0.1 の UDP で自分宛てに送り、`lo` の記録に現れて自分の pid に
-      帰属することを要求する。観測できなければ unobservable（合格にしない）。
-    - Linux 専用。宛先は 127.0.0.0/8 のカナリアのみで、外部アドレスへのプローブは送らない。
+    - Servo ホスト pid は `/proc/<pid>/exe` の実体パスが `--servo-exe` と一致するもので同定する（`HostProcess` の pid API は使わない）。
+    - 隔離は「bwrap の祖先がいる」または「netns がサンプラーと異なる」で判定する。bwrap の祖先がいるのに netns が host と同じなら隔離破れで fail。
+    - bwrap 配下の Servo のソケットは別 netns にあり host の外向きインターフェースには出ない。判定の柱は (a) netns 構造検査 (b) host 側パケットへの帰属 0 件の併用。
+    - サンプル間隔より短命なソケットや、root のプロセス（systemd-resolved 等）の `/proc/<pid>/fd` が読めないソケットは帰属できない（unattributed）。件数の記録のみで合否に使わない。
+    - 同定済み Servo pid の fd が一時的に読めない競合は、診断（fd-diag 記録）を残しつつ上限つきで読み直す。読み直しでも読めなければ観測不能（`_socket_owners` の docstring）。
+    - 隔離下のホストのスタブ問い合わせは ns 内の `lo` で閉じ host には届かない（観測対象外）。宛先は 127.0.0.0/8 のカナリアのみで、外部へのプローブは送らない。
+    - 陽性対照（カナリア）: サンプラーが 127.0.0.1 の UDP で自分宛てに送り、`lo` の記録に現れて自分の pid に帰属することを要求する。観測できなければ unobservable。
 """
 
 from __future__ import annotations
@@ -65,11 +54,11 @@ MAX_SAMPLE_BYTES = 64 * 1024 * 1024
 MAX_SOCKETS_PER_SAMPLE = 512
 MAX_JSONL_LINE_CHARS = 262_144
 MAX_PACKET_LINE_CHARS = 1024
-# Servo と同定した pid の `/proc/<pid>/fd` が PermissionError になったときの読み直し（#1493・#1497）。run 41819946868 で
-# 同定済み pid の fd が一時的に読めず unobservable になった。読み直しは「一時的な状態」を吸収するための上限つきの
-# 措置で、予算内に読めなければ従来どおり記録して観測不能にする（fail-closed）。
+# Servo と同定した pid の `/proc/<pid>/fd` が PermissionError になったときの読み直し。
+# 同定済み pid の fd が一時的に読めず unobservable になりうる。読み直しは「一時的な状態」を吸収するための上限つきの
+# 措置で、予算内に読めなければ記録して観測不能にする（fail-closed）。
 # 時間予算は pid ごと（最初の denied から FD_READ_RETRY_BUDGET_SECONDS）。走査全体の締切を 1 回だけ計算すると、
-# 走査が遅いとき・先頭の pid が使い切ったときに後ろの Servo pid が読み直し 0 回になるため（#1497）。
+# 走査が遅いとき・先頭の pid が使い切ったときに後ろの Servo pid が読み直し 0 回になるため。
 # 1 回の走査で読み直しに使う時間の累計は FD_READ_RETRY_SAMPLE_BUDGET_SECONDS で抑える（走査の時間は数えない）。
 # 大小関係は pid ごと <= 累計 < サンプル間隔の既定（workflow の --interval-ms 200）で、denied の pid が多くても
 # 1 サンプルの延びを有界に保つ。累計を使い切った後の pid は読み直し 0 回で persistent（観測不能）になる。
@@ -95,7 +84,7 @@ FD_DIAG_STOPS = (
 
 
 class _Clock:
-    """時刻・待ちの注入点。既定は呼び出し時点の `time` を引く（テストが偽の時計を渡して実 sleep を避ける。#1497）。
+    """時刻・待ちの注入点。既定は呼び出し時点の `time` を引く（テストが偽の時計を渡して実 sleep を避ける）。
 
     モジュール内のキーワード引数でだけ差し替えられ、CLI・環境変数からは変えられない。
     """
@@ -121,20 +110,20 @@ FD_DIAG_OUTCOMES = ("recovered", "vanished", "persistent")
 FD_DIAG_STAGES = ("listdir", "readlink")
 FD_DIAG_MAX_ERRNO = 4095  # Linux の MAX_ERRNO
 # judge() の kwarg 既定値（純関数のテスト・関数呼び出し用）。CLI は既定値を持たず、workflow が job env の
-# HOST_CAPTURE_MAX_PACKETS を tcpdump の -c と judge の --max-packets の両方へ明示で渡す（二重管理のずれを防ぐ。#1473）。
+# HOST_CAPTURE_MAX_PACKETS を tcpdump の -c と judge の --max-packets の両方へ明示で渡す（二重管理のずれを防ぐ）。
 DEFAULT_MAX_PACKETS = 300_000
 UNATTRIBUTED_TOP_N = 10
 ATTRIBUTION_WINDOW_SECONDS = 0.5
 # 帰属できない DNS・UDP を数える Servo の観測区間の両端に足す余裕（秒）。サンプリング間隔（200ms）より広く、
 # 起動直後・終了直前の送信が [最初のサンプル, 最後のサンプル] から漏れるのを防ぐ。件数（参考値）にだけ効かせ、
-# 陽性対照（canary_in_window）と最終カナリアの閾値は生の区間のまま（広げると pass しやすくなる・閾値が最終カナリアを追い越す。#1473）。
+# 陽性対照（canary_in_window）と最終カナリアの閾値は生の区間のまま（広げると pass しやすくなる・閾値が最終カナリアを追い越す）。
 WINDOW_SLACK_SECONDS = ATTRIBUTION_WINDOW_SECONDS
 # wait-final-canary の待ち時間の既定と上限（秒）
 WAIT_CANARY_DEFAULT_TIMEOUT = 15.0
 WAIT_CANARY_MAX_TIMEOUT = 60.0
 WAIT_CANARY_DEFAULT_INTERVAL = 0.5
-# ポーリング 1 回（tcpdump -r の起動から読み切りまで）の待ちの上限・下限と、kill 後の wait の猶予（秒。#1476）。
-# 上限は従来の timeout=10。下限は残り時間が 0 以下でも最低 1 回は読みに行くための小さな正の値。
+# ポーリング 1 回（tcpdump -r の起動から読み切りまで）の待ちの上限・下限と、kill 後の wait の猶予（秒）。
+# 上限は timeout=10。下限は残り時間が 0 以下でも最低 1 回は読みに行くための小さな正の値。
 WAIT_CANARY_POLL_MAX_SECONDS = 10.0
 WAIT_CANARY_POLL_MIN_SECONDS = 0.1
 WAIT_CANARY_KILL_GRACE_SECONDS = 1.0
@@ -281,7 +270,7 @@ def count_category(pkt: dict) -> str | None:
 
 
 def _fd_diag_verdict_record(rec: dict) -> dict:
-    """fd-diag 記録を verdict.json に載せる許可キーへ絞る（#1497）。生の記録は samples.jsonl に残る。
+    """fd-diag 記録を verdict.json に載せる許可キーへ絞る。生の記録は samples.jsonl に残る。
 
     値は整数・有限な数値・固定カテゴリに丸め、/proc 由来の生文字列を verdict と Step Summary に入れない。
     first / last の許可キーは fd_dir_owner・state・exe・stage（FD_DIAG_STAGES か unknown）・errno（1..4095 の整数か None。0 は失敗の errno ではないので None）。
@@ -335,7 +324,7 @@ class SampleIndex:
         self._open: dict[tuple[str, int, str], list] = {}
         self._starts: dict[tuple[str, int], list[float]] = {}
         self.last_t: float | None = None
-        # fd-diag 記録（#1493）。合否には使わない診断で、件数は outcome 別に数え、記録本体は先頭の数件だけ保持する。
+        # fd-diag 記録。合否には使わない診断で、件数は outcome 別に数え、記録本体は先頭の数件だけ保持する。
         self.fd_diag_counts: Counter = Counter()
         self.fd_diags: list[dict] = []
 
@@ -454,7 +443,7 @@ def attribute(index: SampleIndex, pkt: dict, window: float = ATTRIBUTION_WINDOW_
 def _valid_final_canary_t(
     end: dict | None, window: tuple[float, float] | None
 ) -> tuple[float | None, str | None]:
-    """end 記録の final_canary_t を検証して (値, 不正理由) を返す。judge と wait-final-canary が共用する（#1473）。
+    """end 記録の final_canary_t を検証して (値, 不正理由) を返す。judge と wait-final-canary が共用する。
 
     キー無し・None は (None, None)。bool・非数値・NaN/inf・最後の Servo サンプルより前（window[1] 未満）は
     (None, 理由) で、呼び出し側は観測不能にする（-inf で閾値が window[1] に落ち通常のカナリアが通るのを防ぐ）。
@@ -518,7 +507,7 @@ def judge(
 
     観測しきれていないものは unobservable にする: 解析できない行・proto=other の行に UDP・DNS の痕跡がある、
     最終カナリア（end 記録の final_canary_t 以降のサンプラー帰属カナリア）が観測されない、カナリアが Servo の観測区間内に無い、sample 行の欠損。
-    帰属できない DNS・UDP は verdict に使わず、観測区間内の件数・宛先上位を記録する（#1457 案 A）。
+    帰属できない DNS・UDP は verdict に使わず、観測区間内の件数・宛先上位を記録する。
     """
     fails: list[str] = []
     unobs: list[str] = []
@@ -1022,7 +1011,7 @@ def _read_fd_inodes(pid: int) -> tuple[str, list[int], bool, str | None, int | N
 
 
 def _fd_denied_snapshot(pid: int, servo_exe: str | None, stage: str | None, errno_: int | None) -> dict:
-    """fd が読めなかった瞬間の対象 pid の状態（#1493）。値は整数・真偽値・固定カテゴリに限る。
+    """fd が読めなかった瞬間の対象 pid の状態。値は整数・真偽値・固定カテゴリに限る。
 
     uid・パス・コマンド名などの生の文字列は出さない（samples.jsonl・Step Summary への注入と機微値の露出を防ぐ）。
     `fd_dir_owner=root` は、その瞬間タスクが dumpable でなかった（または mm が無かった）ことを示す。
@@ -1097,15 +1086,13 @@ def _socket_owners(
     消えたプロセス（FileNotFoundError・ProcessLookupError）は通常の競合で記録しない。他ユーザーの pid は帰属不能が
     前提で記録せず、読み直しもしない。
 
-    #1493: 従来は「`/proc/<pid>/exe` の readlink と fd の listdir は同じ ptrace-read 検査を通るため、`_exe` で同定
-    できた pid の fd が EACCES になることは通常ない」と見ていたが、run 41819946868（ubuntu-noaa）で同定済み pid の
-    fd が一時的に読めず unobservable になった。原因は未確認の仮説で、`fs/proc/base.c` の task_dump_owner は
+    同定済み pid の fd が一時的に読めず unobservable になる事象がある。原因は未確認の仮説で、`fs/proc/base.c` の task_dump_owner は
     dumpable でない（または mm が無い）タスクの /proc/<pid>/ 配下の所有者を root にし、fd ディレクトリは DAC だけで
     判定されるため、exec 中・終了処理中の瞬間に exe は読めても fd は読めない非対称が起きうる、というもの。
     そこで Servo pid の denied に限り、診断を採ってから FD_READ_RETRIES 回・pid ごとに最初の denied から
     FD_READ_RETRY_BUDGET_SECONDS 以内（1 回の走査の待ちの累計は FD_READ_RETRY_SAMPLE_BUDGET_SECONDS まで。最後の読み取り時間は超えうる）で読み直す
-    （#1497: 走査全体で 1 つの締切にすると後ろの pid が読み直されない）。結果は recovered（読めた。結果を使う）・vanished（消えた、または starttime が変わった）・
-    persistent（読めないまま。従来どおり記録して観測不能）で、診断は diag に fd-diag 記録として足す。
+    （走査全体で 1 つの締切にすると後ろの pid が読み直されない）。結果は recovered（読めた。結果を使う）・vanished（消えた、または starttime が変わった）・
+    persistent（読めないまま。記録して観測不能）で、診断は diag に fd-diag 記録として足す。
     starttime が初回・再読みのどちらかで読めないときは pid の再利用を判別できないため recovered にせず persistent
     にする。fd-diag の stop は読み直しを止めた理由（FD_DIAG_STOPS）。
     persistent を合格に変えることはない（持続する失敗の経路は変えない）。
@@ -1178,7 +1165,7 @@ def _socket_owners(
                     outcome, stop, kind, inodes, over = "vanished", "gone", "gone", [], False
                 elif kind == "ok":
                     if start_time is None or now_start is None:
-                        # pid の再利用を判別できない。recovered にせず fail-closed（#1497）
+                        # pid の再利用を判別できない。recovered にせず fail-closed
                         stop = "starttime-unknown"
                     elif now_start != start_time:
                         outcome, stop, kind, inodes, over = "vanished", "reused", "gone", [], False
@@ -1260,7 +1247,7 @@ def take_sample(
 
     limits は走査上限に到達した理由（空なら完全な走査）。呼び出し側のサンプラーが
     end.truncated へ累積し、judge が unobservable にする（観測の欠落を合格にしない）。
-    diag を渡すと Servo pid の fd 読み直しの診断（fd-diag 記録。#1493）がそこへ足される。
+    diag を渡すと Servo pid の fd 読み直しの診断（fd-diag 記録）がそこへ足される。
     """
     limits: list[str] = []
     pids, hit, failed = _list_pids()
@@ -1433,7 +1420,7 @@ def run_sampler(
         # 最終カナリアまで続くため、judge が自己帰属として数えられる。送信直前の時刻を final_canary_t として
         # end 記録に残す（pcap 上の時刻は送信後なので、これ以上になる）。judge は Servo の最後のサンプル以降に
         # final_canary_t 以降のカナリアが観測されたことで「キャプチャが観測区間の終端を覆う」ことを確かめる
-        # （#1470 の回帰。終端を runner の通常通信ではなく自前のカナリアで確かめる。#1473 P3 の一部）。
+        # （終端を runner の通常通信ではなく自前のカナリアで確かめる）。
         # workflow は end 記録を確認した後、有界の猶予を置いてから tcpdump を止める。
         do_sample()
         n += 1
@@ -1460,11 +1447,11 @@ def run_sampler(
     return 0
 
 
-# 1 回のポーリングで、MAX_PACKET_LINE_CHARS を超えた行の読み捨てに使ってよい総量（文字数。#1481）。
+# 1 回のポーリングで、MAX_PACKET_LINE_CHARS を超えた行の読み捨てに使ってよい総量（文字数）。
 # text モードの readline(n) は文字数で数える。tcpdump の出力は ASCII のためほぼバイト数と同じ。
 # 改行のない出力が続いても kill されるまで CPU を使い続けないための上限で、通常の pcap の出力量には届かない。
 WAIT_CANARY_MAX_DISCARD_CHARS = 1 << 20
-# 時間切れの診断に載せる tcpdump の stderr の読み取り量（末尾のバイト数）と、載せる文字数の上限（#1481）
+# 時間切れの診断に載せる tcpdump の stderr の読み取り量（末尾のバイト数）と、載せる文字数の上限
 WAIT_CANARY_STDERR_TAIL_BYTES = 4096
 WAIT_CANARY_STDERR_NOTE_CHARS = 256
 
@@ -1480,7 +1467,7 @@ POLL_READ_ERROR = "read-error"
 
 @dataclass(frozen=True)
 class PollResult:
-    """_poll_pcap_once の結果（REPAIR-4: 真偽値だけを返さない。#1481）。
+    """_poll_pcap_once の結果（REPAIR-4: 真偽値だけを返さない）。
 
     cmd_wait_final_canary が分岐に使い、時間切れの診断メッセージに reason・detail を載せる。
     dataclass は常に truthy なので `if result:` が常に成功扱い（fail-open）になる。
@@ -1502,7 +1489,7 @@ def _read_bounded_line(stream, discard_remaining: int = WAIT_CANARY_MAX_DISCARD_
     """1 行を MAX_PACKET_LINE_CHARS までだけ保持して返す。超過分は改行・EOF・discard_remaining まで読み捨てる。
 
     戻り値は (保持した行, 今回読み捨てた文字数)。読み捨てた量が discard_remaining を超えたら打ち切るので、
-    呼び出し側（_poll_pcap_once）は累計が上限を超えたかで POLL_DISCARD_LIMIT を判定できる（#1481）。
+    呼び出し側（_poll_pcap_once）は累計が上限を超えたかで POLL_DISCARD_LIMIT を判定できる。
     """
     raw = stream.readline(MAX_PACKET_LINE_CHARS + 1)
     discarded = max(0, len(raw) - MAX_PACKET_LINE_CHARS)
@@ -1516,7 +1503,7 @@ def _read_bounded_line(stream, discard_remaining: int = WAIT_CANARY_MAX_DISCARD_
 
 
 class _StderrTail:
-    """tcpdump の stderr を読み続け、末尾 WAIT_CANARY_STDERR_TAIL_BYTES バイトだけをメモリに保持する（#1483）。
+    """tcpdump の stderr を読み続け、末尾 WAIT_CANARY_STDERR_TAIL_BYTES バイトだけをメモリに保持する。
 
     _poll_pcap_once から使う。PIPE は読まないと詰まって tcpdump の stdout も止まるため専用スレッドで読む。
     ディスクには書かず、メモリは「末尾の上限 + 1 チャンク」で頭打ちになる。select を使わないので 3 OS で動く。
@@ -1578,7 +1565,7 @@ class _StderrTail:
 
 
 def _summarize_stderr(data: bytes) -> str:
-    """tcpdump の stderr の末尾を 1 行・短い文字列にする（外部由来なので印字可能 ASCII 以外を除く。#1481・#1483）。
+    """tcpdump の stderr の末尾を 1 行・短い文字列にする（外部由来なので印字可能 ASCII 以外を除く）。
 
     戻り値はサニタイズ後も信頼できない参考情報（`[31m` や `::error::` は残る）。判定・コマンド・パスに使わない。
     """
@@ -1589,7 +1576,7 @@ def _summarize_stderr(data: bytes) -> str:
 
 
 def _kill_if_running(proc, killed: threading.Event) -> None:
-    """予算切れの Timer から呼ぶ。まだ動いている tcpdump だけを kill して killed を立てる（#1483）。
+    """予算切れの Timer から呼ぶ。まだ動いている tcpdump だけを kill して killed を立てる。
 
     自然 EOF（プロセス終了済み）の直後に発火しても budget-killed と誤分類しないよう、poll() で生死を見てから立てる。
     残る競合（stdout は閉じたがプロセスは未終了の一瞬、poll と kill の間の終了）は診断の分類だけの話で、
@@ -1613,7 +1600,7 @@ def _poll_pcap_once(
     budget: float = WAIT_CANARY_POLL_MAX_SECONDS,
     max_packets: int = DEFAULT_MAX_PACKETS,
 ) -> PollResult:
-    """pcap を tcpdump -r で 1 回読み、最終カナリアがあるかを理由つきで返す（#1476・#1481・#1483）。
+    """pcap を tcpdump -r で 1 回読み、最終カナリアがあるかを理由つきで返す。
 
     stdout を 1 行ずつ有界に読み、最終カナリアを見つけた時点か件数上限（max_packets）で打ち切る。
     `budget` 秒を過ぎたら Timer が tcpdump を kill して EOF にする（select は Windows のパイプで使えないため）。
@@ -1697,11 +1684,11 @@ def _poll_pcap_once(
 
 
 def cmd_wait_final_canary(args: argparse.Namespace) -> int:
-    """workflow の stop ステップから SIGINT の前に呼ばれる。最終カナリアが pcap に入るまで待つ（#1473 P2）。
+    """workflow の stop ステップから SIGINT の前に呼ばれる。最終カナリアが pcap に入るまで待つ。
 
-    0: 観測した / 1: 時間切れ（メッセージに最後のポーリングの理由を付ける。#1481） / 2: samples から port・final_canary_t を得られない。いずれも合否は judge が決める。
+    0: 観測した / 1: 時間切れ（メッセージに最後のポーリングの理由を付ける） / 2: samples から port・final_canary_t を得られない。いずれも合否は judge が決める。
     ポーリング 1 回の待ちは min(WAIT_CANARY_POLL_MAX_SECONDS, 締切までの残り)（下限 WAIT_CANARY_POLL_MIN_SECONDS）で、
-    実時間の上限は概ね timeout + POLL_MIN + KILL_GRACE（#1476）。
+    実時間の上限は概ね timeout + POLL_MIN + KILL_GRACE。
     """
     out_dir = Path(args.out_dir)
     timeout = max(0.0, min(float(args.timeout), WAIT_CANARY_MAX_TIMEOUT))

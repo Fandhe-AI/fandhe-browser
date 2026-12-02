@@ -1,20 +1,17 @@
-//! compat_page_script_probe: 本番と同じ経路でページ内スクリプトの実行結果を
-//! script 単位に観測する診断プローブ（TASK-71・Issue #964・`MEAS-4`・`JS-4`・`JS-6`）。
+//! compat_page_script_probe: 本番と同じ経路でページ内スクリプトの実行結果を script 単位に観測する診断プローブ
+//! （TASK-71・`MEAS-4`・`JS-4`・`JS-6`）。
 //!
-//! b5（Trello）が JS 有効でも `no_match` になる原因を切り分けるために使う。本番の
-//! `Page.navigate` 後のスクリプト実行（core の `run_page_scripts`）は、打ち切り・busy
-//! 以外の結果を stderr に出さないため、「実行して成功した」のか「実行対象が無かった」のかを
-//! 外から区別できない。このプローブは同じ関数を同じ既定の上限・同じ `src` 取得設定
-//! （`page_script_fetch_options()`）で呼び、script ごとの outcome と、初期 HTML・実行後 HTML
-//! の `h1` 件数を JSON Lines で出す。
+//! b5（Trello）が JS 有効でも `no_match` になる原因の切り分け用。本番の `Page.navigate` 後のスクリプト実行
+//! （core の `run_page_scripts`）は打ち切り・busy 以外の結果を stderr に出さず、「実行して成功した」のか
+//! 「実行対象が無かった」のかを外から区別できない。このプローブは同じ関数を同じ既定の上限・同じ `src` 取得設定
+//! （`page_script_fetch_options()`）で呼び、script ごとの outcome と、初期 HTML・実行後 HTML の `h1` 件数を JSON Lines で出す。
 //!
 //! 呼び出し元: 人間が手動実行する（実サイトへ出るため CI・`cargo test` では実行しない）。
 //! 手順は `harness/compat-practical/README.md` の「page_script_probe」節。
 //!
-//! 出力に載せるのは件数・分類名・種別だけで、HTML・script 本文・URL・例外メッセージの
-//! 本文は載せない（`--debug-raw-exception`〔別名 `--debug-messages`〕指定時の stderr だけ、
-//! 切り詰め・制御文字除去したうえで classic・module 評価失敗・動的 import の評価失敗の生メッセージを出す。
-//! stderr は端末で読むだけにし、ファイルへ保存・REPORT へ転記しない。Issue #1152）。
+//! 出力に載せるのは件数・分類名・種別だけで、HTML・script 本文・URL・例外メッセージの本文は載せない
+//! （`--debug-raw-exception`〔別名 `--debug-messages`〕指定時の stderr だけ、切り詰め・制御文字除去したうえで
+//! classic・module 評価失敗・動的 import の評価失敗の生メッセージを出す。stderr は端末で読むだけにし、ファイルへ保存・REPORT へ転記しない）。
 //!
 //! 終了コード: 0 = 記録完了（失敗はデータでありゲートではない）/ 1 = 書き込み失敗 /
 //! 2 = 入力・使用エラー（引数不正・エンジン未同梱・ランタイム構築失敗）。
@@ -302,7 +299,7 @@ async fn measure(
             },
             _ => Origin::Unknown,
         };
-        // 生メッセージは stderr だけへ（JSONL の `script_line` には渡さない。Issue #1152）。
+        // 生メッセージは stderr だけへ（JSONL の `script_line` には渡さない）。
         // module の評価失敗は outcome が固定文のため、core が保持した生メッセージを使う。
         if let ScriptOutcome::Exception { message, .. } = rec.outcome() {
             let (source, raw) = match rec.raw_exception_message() {
@@ -336,8 +333,7 @@ async fn measure(
         v
     };
     // callback 例外（タイマー・リスナー・fetch / XHR）の生メッセージと先頭フレームは stderr だけへ
-    // （JSONL は要約ラベルのまま。--debug-raw-exception が無ければ core が stack を保持しない。
-    // Issue #1156・#1168・#1172）。
+    // （JSONL は要約ラベルのまま。--debug-raw-exception が無ければ core が stack を保持しない）。
     let emit_raw = |kind: &str, n: usize, source: &str, message: &str, stack: Option<&str>| {
         let label = format!("{} {kind}#{n} {source}", args.id);
         if let Some(line) = debug_stderr_line(args.debug_raw_exception, &label, Some(message)) {
@@ -353,7 +349,7 @@ async fn measure(
         }
     };
     // console.error / warn の本文も stderr だけへ（JSONL は件数のみ。--debug-raw-exception 時のみ。
-    // 長さ上限・制御文字の除去は debug_stderr_line が行う。Issue #1173）。
+    // 長さ上限・制御文字の除去は debug_stderr_line が行う）。
     for (n, m) in diag
         .console_messages
         .iter()
@@ -365,7 +361,7 @@ async fn measure(
         if let Some(line) = debug_stderr_line(args.debug_raw_exception, &label, Some(&m.text)) {
             eprintln!("{line}");
         }
-        // Error が渡されたときだけ先頭フレームも出す（Issue #1183。形式は emit_raw と同じ）。
+        // Error が渡されたときだけ先頭フレームも出す（形式は emit_raw と同じ）。
         let frame_label = format!("{label} frame");
         if let Some(line) = debug_stderr_line(
             args.debug_raw_exception,
@@ -471,7 +467,7 @@ async fn measure(
         .map(|k| k.as_str().to_string())
         .collect();
     fail_kinds.sort();
-    // 評価失敗の要約（分類名・識別子のラベルのみ。生メッセージ・URL は出さない。Issue #1133）
+    // 評価失敗の要約（分類名・識別子のラベルのみ。生メッセージ・URL は出さない）
     let mut eval_errors: Vec<String> = dyn_imp
         .evaluation_errors()
         .iter()
@@ -509,7 +505,7 @@ async fn measure(
         .line();
     let ev = out.event_loop();
     // 保留中タイマー（上限で打ち切ったとき残るもの）の遅延・期限は数値だけを JSONL へ、登録元の先頭
-    // フレームは --debug-raw-exception のときだけ stderr へ（Issue #1176。stack の URL は取得しない）。
+    // フレームは --debug-raw-exception のときだけ stderr へ（stack の URL は取得しない）。
     let pending_ms =
         |f: fn(&fandhe_browser_core::PendingTimer) -> std::time::Duration| -> Vec<u64> {
             ev.pending_timers()

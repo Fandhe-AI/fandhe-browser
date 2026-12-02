@@ -1,16 +1,16 @@
-// Playwright 基本操作の段階実行ロジック（TASK-44.1・#476、ビヘイビア CDP-2・MS-4）。
+// Playwright 基本操作の段階実行ロジック（TASK-44.1、ビヘイビア CDP-2・MS-4）。
 //
 // 役割: connect.mjs から呼ばれ、connectOverCDP → newContext → newPage → goto → セレクタ取得を順に実行して
 // 段階別の到達結果（stages）を返す純粋ロジック。chromium を注入できるため、self-test.mjs と
 // contract-sample.mjs が偽クライアントでオフライン検証する。最初の失敗で止め、残りは not_reached。
-// goto・セレクタ取得は TASK-44.3（#478）。セレクタ段階は FIXTURE_EXPECT（テキスト・属性の具体値）と
+// goto・セレクタ取得は TASK-44.3。セレクタ段階は FIXTURE_EXPECT（テキスト・属性の具体値）と
 // 比較し、不一致は SelectorMismatch の段階失敗で表す（結果行のスキーマは変えない）。UA・フィンガープリントを変える
 // オプションは渡さない（SEC-2）。Playwright 既定オプションは Browser.setDownloadBehavior 等で
 // 失敗するため noDefaults / acceptDownloads:false を指定する（harness/playwright-trace/README.md）。
 // ビューポートは既定（1280x720）のまま。newPage が送る Emulation.setDeviceMetricsOverride は既定の値だけ受理される
-// （#1623・TASK-133・RENDER-8。docs/decisions/2026-11-25-device-metrics-exception.md）。
+// （TASK-133・RENDER-8。docs/decisions/2026-11-25-device-metrics-exception.md）。
 // goto 段階は waitUntil: "domcontentloaded" で遷移し、続けて waitForLoadState("load") を待つ。
-// DOMContentLoaded の lifecycleEvent を cdp が送ること（#1322・CDP-2・CDP-4）の実クライアントでの確認。
+// DOMContentLoaded の lifecycleEvent を cdp が送ること（CDP-2・CDP-4）の実クライアントでの確認。
 // screenshot 段階は表示範囲の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が、既定の大きさ（1280x720）の
 // PNG を返すことを IHDR の幅・高さで確かめる。fullPage・要素の撮影は cdp が未対応のため試さない。
 
@@ -96,7 +96,7 @@ export async function runStages({
     },
     async () => {
       const resp = await page.goto(fixtureUrl, { waitUntil: "domcontentloaded", timeout: stageTimeoutMs });
-      // 文書取得時のステータスが Response に届くこと（#1364・CDP-4）。null は Network イベント未通知。
+      // 文書取得時のステータスが Response に届くこと（CDP-4）。null は Network イベント未通知。
       if (resp === null || resp === undefined) {
         throw stageError("StatusMismatch", "goto returned no Response (document status not reported)");
       }

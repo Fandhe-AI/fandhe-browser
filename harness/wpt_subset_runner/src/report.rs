@@ -1,41 +1,23 @@
-//! report: 合格率の集計・レポート出力（TASK-101.4・Issue #276）と実行不能項目の記録
-//! （TASK-101.5・Issue #277）。ともに `PLUG-10`・MS-8。
+//! report: 合格率の集計・レポート出力（TASK-101.4）と実行不能項目の記録（TASK-101.5）。ともに `PLUG-10`・MS-8。
 //!
 //! # 合格率レポート（TASK-101.4）
 //!
-//! [`WptReport::from_runs`] が [`run_subset_for_profiles`](crate::runner::run_subset_for_profiles)
-//! の戻り値（[`ProfileRun`]）をプロファイル別に集計し、[`WptReport::to_json`] がスキーマ固定の
-//! 機械可読 JSON（`schemaVersion: 1`）を書き出す。分母は「実行を試みた件数」
-//! （testharness 種別。実行に失敗したファイルも含める）、分子は [`Verdict::Pass`] のみで、
-//! 実行失敗を分母から外して合格率を良く見せない（REPAIR-3）。
-//! 現時点では TASK-100（`PLUG-8`）の gating が未提供のため、chrome と safari の数値は同一になる。
+//! [`WptReport::from_runs`] が [`run_subset_for_profiles`](crate::runner::run_subset_for_profiles) の戻り値
+//! （[`ProfileRun`]）をプロファイル別に集計し、[`WptReport::to_json`] がスキーマ固定の JSON（`schemaVersion: 1`）を書き出す。
+//! 分母は「実行を試みた件数」（testharness 種別。実行に失敗したファイルも含める）、分子は [`Verdict::Pass`] のみで、
+//! 実行失敗を分母から外して合格率を良く見せない（REPAIR-3）。TASK-100（`PLUG-8`）の gating が未提供のため chrome と safari は同一になる。
 //!
 //! # 実行不能項目の記録（TASK-101.5）
 //!
-//! WPT サブセット（PoC-16 が選んだ 257 件）のうち、本ハーネスが実行できない
-//! reftest・other を「なぜ実行しないか」と「その確度」付きで機械可読に書き出す。
-//! [`WptReport`] の `"unrunnable"` キーへ [`UnrunnableReport::to_json`] の出力をそのまま
-//! 埋め込む。このセクション単体のスキーマは [`UnrunnableReport`] が決める。
+//! WPT サブセット（PoC-16 が選んだ 257 件）のうち本ハーネスが実行できない reftest・other を「なぜ実行しないか」と
+//! 「その確度」付きで書き出し、[`WptReport`] の `"unrunnable"` キーへ [`UnrunnableReport::to_json`] の出力を埋め込む。
+//! `Skipped` 判定は harness ラベル単位のまま、分母（`executed`）は分類で変わらない。JSON は手書きで書き出す（パーサーを持たない）。
 //!
-//! # 確度の区別
-//!
-//! - reftest: `match`/`mismatch` は同一ブラウザーで描画して比較すれば原理上は実行できる。
-//!   実行できないのは本ハーネスが描画比較（ピクセル比較等）を実装していないという実装上の制約のため
-//!   （ハーネスの機能範囲から確認できる事実。[`Basis::Confirmed`]。第 2 エンジンが要るとは主張しない）
-//! - other のうち実サブセットの 17 件: 固定リビジョンのファイル内容を確認済み（#811）。
-//!   `testharness.js` を読み込むものは 0 件で、crashtest・内容上の reftest・visual・manual のいずれか
-//!   （[`Basis::Confirmed`]。静的表 `OTHER_CLASSIFICATION` に判定根拠を残す）
-//! - other のうち表に無いファイル: 内容未確認のため、実行できない可能性が高いという推測のまま
-//!   （[`Basis::Speculative`]。安全側の受け皿。実サブセットでは 0 件）。推測を確認済みに見せかけない（REPAIR-3）
-//!
-//! # 方針との関係
-//!
-//! ここで記録するのは理由と根拠だけ。reftest・other を実行対象外にする方針は人間担当の #279
-//! （TASK-101.h1）が 2026-10-10 に承認済みで、other 17 件の確認と分類は #811 で行った。
-//! ランナーの `Skipped` 判定は harness ラベル単位のままで、分母（`executed`）は分類で変わらない。
-//!
-//! 入力は `wpt-subset.json` の `harness` 列挙文字列と `file` の組。JSON パーサーを
-//! 持たない（依存最小）ので、ライブラリは JSON を読まず手書きで書き出すだけにする。
+//! - [`Basis::Confirmed`]: reftest は描画比較を実装していないという実装上の制約（第 2 エンジンが要るとは主張しない）。
+//!   other の実サブセット 17 件は内容を確認済みで、crashtest・内容上の reftest・visual・manual のいずれか（根拠は `OTHER_CLASSIFICATION`）
+//! - [`Basis::Speculative`]: 表に無い other は内容未確認で、実行できない可能性が高いという推測のまま
+//!   （安全側の受け皿。実サブセットでは 0 件）。推測を確認済みに見せかけない（REPAIR-3）
+//! - 実行対象外にする方針は人間担当（TASK-101.h1）が承認済み
 
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
@@ -76,13 +58,13 @@ pub enum UnrunnableReason {
     /// reftest: 本ハーネスが描画比較を実装していない（実装上の制約。確認済み）。
     ReftestComparisonNotImplemented,
     /// other の crashtest: 読み込みとレイアウト完了でクラッシュしないことが判定条件で、
-    /// レイアウト・描画エンジンが要る（確認済み。#811）。
+    /// レイアウト・描画エンジンが要る（確認済み）。
     CrashtestRequiresRendering,
-    /// other だが内容上は `rel=match` を持つ reftest: 描画比較が要る（確認済み。#811）。
+    /// other だが内容上は `rel=match` を持つ reftest: 描画比較が要る（確認済み）。
     ReftestLinkComparisonNotImplemented,
-    /// other の visual: 描画結果を人が見て判定する（確認済み。#811）。
+    /// other の visual: 描画結果を人が見て判定する（確認済み）。
     VisualTestRequiresHumanJudgment,
-    /// other の manual: 人の操作と目視が要る（確認済み。#811）。
+    /// other の manual: 人の操作と目視が要る（確認済み）。
     ManualTestRequiresInteraction,
     /// other のうち表に無いもの: 内容未検証で、実行できない可能性が高い（推測。受け皿）。
     UnverifiedLikelyUnrunnable,
@@ -247,7 +229,7 @@ impl fmt::Display for ReportError {
 
 impl std::error::Error for ReportError {}
 
-/// 実サブセットの other 17 件の確定分類（#811・TASK-101・`PLUG-10`）。パスの昇順。
+/// 実サブセットの other 17 件の確定分類（TASK-101・`PLUG-10`）。パスの昇順。
 ///
 /// 固定リビジョン（`wpt-subset.json` の `source.wptRevision`）のファイル内容を読んで決めた。
 /// 17 件とも `testharness.js` を読み込まないため、本ハーネス（DOM・レイアウト・描画なし）では
@@ -364,7 +346,7 @@ pub fn classify_unrunnable(
     }
 }
 
-/// 理由ごとにまとめた実行不能項目。#276 のレポートが埋め込む。
+/// 理由ごとにまとめた実行不能項目。合格率レポートが埋め込む。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnrunnableReport {
     files: [Vec<String>; UnrunnableReason::ALL.len()],
@@ -623,7 +605,7 @@ impl ProfileSummary {
     }
 }
 
-/// プロファイル別合格率レポート全体（`PLUG-10`・TASK-101.4・MS-8・Issue #276）。
+/// プロファイル別合格率レポート全体（`PLUG-10`・TASK-101.4・MS-8）。
 ///
 /// 入力は [`run_subset_for_profiles`](crate::runner::run_subset_for_profiles) の戻り値。
 /// [`WptReport::to_json`] はキー名・型・順序が実行結果に依存しない JSON を返す。

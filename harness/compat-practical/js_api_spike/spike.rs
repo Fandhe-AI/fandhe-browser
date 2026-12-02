@@ -1,28 +1,22 @@
-//! js_api_spike の純ロジック（引数検証・URL ポリシー・script 抽出・例外分類・
-//! JSON 書き出し・集計）。
+//! js_api_spike の純ロジック（引数検証・URL ポリシー・script 抽出・例外分類・JSON 書き出し・集計）。
 //!
-//! 呼び出し元: 同ディレクトリの `main.rs`（ネットワーク取得・JS 評価・出力の
-//! 配線を担う）。本ファイルはネットワークにも JS エンジンにも触れない関数と、
-//! `Fetcher` 経由の薄い取得関数 [`fetch_script`] だけを持ち、自己テストが
-//! オフラインで決定的に走るようにしている。
+//! 呼び出し元: 同ディレクトリの `main.rs`（ネットワーク取得・JS 評価・出力の配線）。本ファイルはネットワークにも
+//! JS エンジンにも触れない関数と、`Fetcher` 経由の薄い取得関数 [`fetch_script`] だけを持ち、自己テストがオフラインで決定的に走る。
 //!
-//! 役割: TASK-106・MS-6・`JS-5`（最小 DOM バインディングの対象 API 範囲を、
-//! b5・d2・d3 の bundle が実際に要求する API の実測で確定する）。素の JS エンジンで
-//! 文書順に評価し、script ごとの最初の未定義 API 名と例外分類を記録する。
+//! 役割: TASK-106・MS-6・`JS-5`（最小 DOM バインディングの対象 API 範囲を、b5・d2・d3 の bundle が実際に要求する API の
+//! 実測で確定する）。素の JS エンジンで文書順に評価し、script ごとの最初の未定義 API 名と例外分類を記録する。
 //!
 //! 守る不変条件:
 //! - 取得は `fandhe_browser_core::Fetcher` 経由のみ。独自 HTTP クライアントは作らない
 //!   （`reqwest::Url` は URL の解析・解決だけに使う。自己テストがソースを検査する）
-//! - 出力（JSONL）に script の URL・本文・ページテキスト・ヘッダ・生の例外メッセージを
-//!   載せない。URL はクエリにトークンを含み得るため同一オリジンかの真偽値だけ残す
+//! - 出力（JSONL）に script の URL・本文・ページテキスト・ヘッダ・生の例外メッセージを載せない。
+//!   URL はクエリにトークンを含み得るため同一オリジンかの真偽値だけ残す
 //! - 外部入力（HTML・例外メッセージ・引数）の経路で `unwrap`/`expect`/添字を使わない
 //!
 //! 制約（REPAIR-3: 実測用の簡易実装であることを明示する）:
-//! - 評価 1 回あたり 2 秒の上限は変更できない（`JsRuntime::execute` が評価オプションを
-//!   取らない。#775・#776 が未完了）。setTimeout・イベントループは無い
+//! - 評価 1 回あたり 2 秒の上限は変更できない（`JsRuntime::execute` が評価オプションを取らない）。setTimeout・イベントループは無い
 //! - 文書の文字コードは `body_text_lossy`（UTF-8 lossy）固定
-//! - 文書順の script 収集は #774（TASK-109）が core 側で正式化する予定で、本実装は
-//!   harness 内に閉じた最小実装
+//! - 文書順の script 収集は TASK-109 が core 側で正式化する予定で、本実装は harness 内に閉じた最小実装
 
 use std::path::PathBuf;
 
@@ -592,7 +586,7 @@ mod tests {
         assert_eq!((e.len(), over), (2, 1));
     }
 
-    /// `JS-5`・`REPAIR-4`・Issue #1145: Minified React error は番号だけを取り、検証外は None。
+    /// `JS-5`・`REPAIR-4`: Minified React error は番号だけを取り、検証外は None。
     /// boa 形式（接頭辞なし）は Error と推定する。
     #[test]
     fn classify_minified_react_error_code() {
@@ -646,7 +640,7 @@ mod tests {
             "read_property",
             None,
         );
-        // Issue #1140: `in` 演算子・プロパティ設定の分類と検証済みプロパティ名。
+        // `in` 演算子・プロパティ設定の分類と検証済みプロパティ名。
         let c = classify(
             "Uncaught TypeError: Cannot use 'in' operator to search for 'WebkitAnimation' in undefined (line 1)",
         );

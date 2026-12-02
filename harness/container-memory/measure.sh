@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
 # 配布コンテナを N 個同時に起動したときの集約メモリを、ホスト側の cgroup v2 から測定して
-# JSON で出力する（TASK-67・Issue #929・CTR-3・CTR-7・MEAS-6・MS-5。実測の実行と判定は #306・#308）。
+# JSON で出力する（TASK-67・CTR-3・CTR-7・MEAS-6・MS-5）。
 # 呼び出し元は scripts/harness.sh の measure-container-memory（Makefile の同名ターゲット）。
 # 同じスクリプトを TASK-69（Chromium 側との比較）でも使う。出力の読み手は後続の測定レポート。
 # `--target chromium` で比較対象の Chromium（CTR-1 と同じ Playwright 公式イメージ。tag + digest 固定）を
-# 同じ指標・同じ条件・同じ破綻判定で測る（Issue #930・CTR-6）。2 つの結果の比較は compare.sh。
+# 同じ指標・同じ条件・同じ破綻判定で測る（CTR-6）。2 つの結果の比較は compare.sh。
 #
 # 測定の要点（詳細は README.md）:
 #   - fandhe の測定対象イメージは scratch でシェルが無いため、コンテナ内でコマンドを実行しない。
@@ -16,8 +16,7 @@
 #     `--network host` も使わない（SEC-2・SEC-4）。
 #   - 破綻（OOM kill・起動失敗・起動待ち超過・停止・navigate 失敗）を N ごとに数え、1 件でも出たら
 #     それ以上 N を増やさない。ホストの使用メモリが上限の割合に達した場合も止まる。
-#   - 起動したコンテナはラベル（fandhe-ctrmem.run=<実行 ID>）で識別し、終了時・中断時にそのラベルに
-#     一致するものだけを削除する。他のコンテナには触れない。
+#   - 起動したコンテナはラベル（fandhe-ctrmem.run=<実行 ID>）で識別し、終了時・中断時にそのラベルに一致するものだけを削除する。
 #
 # 依存は bash + docker + jq + awk + coreutils のみ（dependency-policy）。Linux 専用。
 set -euo pipefail

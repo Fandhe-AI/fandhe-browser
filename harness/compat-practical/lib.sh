@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # compat-practical ハーネス共通関数（TASK-71.1・MEAS-4）。
-# access_check.sh と、後続の run_core.sh（TASK-71.2・#311）から `source` して使う。
+# access_check.sh と、後続の run_core.sh（TASK-71.2）から `source` して使う。
 # 本ファイルは関数定義のみで、source した時点では何も実行しない。
 
 # jq ラッパー。Windows（Git Bash）のネイティブ jq は行末を CRLF で出力し、`$(...)` や

@@ -1,4 +1,4 @@
-// stages.mjs のオフライン自己テスト（TASK-45.2・#481、ビヘイビア CDP-3）。
+// stages.mjs のオフライン自己テスト（TASK-45.2、ビヘイビア CDP-3）。
 // 偽 puppeteer で段階別結果を具体値検証する。Puppeteer・ネットワーク不要。
 import assert from "node:assert/strict";
 import { runStages } from "./stages.mjs";
@@ -70,7 +70,7 @@ const run = (f, ms = 200) =>
   assert.equal(r.step, "disconnect");
   assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:ok", "selector:ok", "screenshot:ok", "disconnect:ok"]);
   assert.equal(f.calls.disconnect, 1);
-  // 測定条件: defaultViewport は既定のまま渡さない（#1623・RENDER-8）。
+  // 測定条件: defaultViewport は既定のまま渡さない（RENDER-8）。
   assert.equal("defaultViewport" in f.calls.connectOpts, false);
   assert.equal(f.calls.connectOpts.browserWSEndpoint, "ws://127.0.0.1:1/x");
 }
@@ -122,7 +122,7 @@ for (const [at, expected] of [
   assert.equal(f.calls.disconnect, 1);
 }
 {
-  // ガード（#691 Bugbot。Promise.race が敗者を購読するため修正前も通る防御的テスト）: 期限後に遅れて reject する段階が unhandledRejection を起こさず、
+  // ガード（Promise.race が敗者を購読するため防御的テスト）: 期限後に遅れて reject する段階が unhandledRejection を起こさず、
   // stages（StageTimeout の到達結果）が保持されること。
   let unhandled = 0;
   process.on("unhandledRejection", () => {
@@ -137,7 +137,7 @@ for (const [at, expected] of [
   assert.deepEqual(statuses(r), ["connect:ok", "newPage:ok", "goto:failed", "selector:not_reached", "screenshot:not_reached", "disconnect:not_reached"]);
 }
 {
-  // 切断が応答しなくても stages を返す（切断にも期限。#691 codex）。
+  // 切断が応答しなくても stages を返す（切断にも期限）。
   const f = fake({ failAt: "goto", hangDisconnect: true });
   const r = await run(f, 50);
   assert.equal(r.step, "goto");
@@ -145,7 +145,7 @@ for (const [at, expected] of [
   assert.equal(f.calls.disconnect, 1);
 }
 {
-  // 全段階成功でも切断の失敗・時間切れは成功扱いにしない（#691 codex）。
+  // 全段階成功でも切断の失敗・時間切れは成功扱いにしない。
   const r = await run(fake({ failDisconnect: true }));
   assert.equal(r.ok, false);
   assert.equal(r.step, "disconnect");
@@ -156,7 +156,7 @@ for (const [at, expected] of [
   assert.equal(h.error.name, "StageTimeout");
 }
 {
-  // 切断中も onStage が通知され、想定外の reject が disconnect 段階へ帰属する（#691 Bugbot）。
+  // 切断中も onStage が通知され、想定外の reject が disconnect 段階へ帰属する。
   const seen = [];
   await runStages({
     puppeteer: fake().puppeteer,
