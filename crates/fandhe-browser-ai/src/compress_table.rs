@@ -1,43 +1,23 @@
-//! 表・一覧の規則的な行列構造の検出ロジック（`AISNAP-2`・`TASK-12.1`・`MS-2`・
-//! Issue #79）。
+//! 表・一覧の規則的な行列構造の検出（`AISNAP-2`・`TASK-12.1`・`MS-2`）。
 //!
-//! 表・一覧類型のページでは、単純なアクセシビリティツリー変換が生 HTML より
-//! トークンを増やす逆転現象が起きる。これを避けるため「ヘッダ行のみ個別 ref、
-//! データ行は圧縮 1 行表現」へ変換する戦略（PoC-4 `reduce.mjs` の
-//! `renderCompactTable` が土台）の第一段として、本モジュールは
-//! `table`・`ul`・`ol` 要素が規則的な行列構造かを **判定するだけ**の層を担う。
+//! 単純なアクセシビリティツリー変換は表・一覧でトークンが増えるため、ヘッダ行のみ個別 ref・
+//! データ行は圧縮 1 行表現へ変換する（PoC-4 `reduce.mjs` が土台）。
 //!
-//! 呼び出し文脈: `snapshot::build_snapshot`（TASK-12.5・Issue #83）が table/ul/ol ごとに
-//! [`detect_regular_structure`] を呼び、`Regular` なら [`assign_header_refs`]・
-//! [`compress_rows`] で `Node::table` を組み立てる。データ行の圧縮 1 行表現
-//! （[`compress_rows`]・TASK-12.3・Issue #81）、ヘッダの個別 ref 付与
-//! （[`assign_header_refs`]・TASK-12.2・Issue #80）、超過行数
-//! （`CompressedRows::truncated_rows`・TASK-12.4・Issue #82）は統合済み。
-//! 行選択は固定の先頭 20 行ではなく `retention` の優先保持
-//! （`AISNAP-12`・TASK-16.4・Issue #107）で行う。
-//! `tfoot` 行は統合時に除外と決めた（`rows`・`truncated_rows` に含めない）。
-//! 列数が [`MAX_COLUMNS`] を超えるだけの表は [`detect_wide_table`] で構造を取り出し、
-//! 葉セル行を [`fold_wide_table_rows`] で畳む（TASK-23.7・Issue #829）。
+//! - 呼び出し元: `snapshot::build_snapshot`（TASK-12.5）が table/ul/ol ごとに
+//!   [`detect_regular_structure`] を呼び、`Regular` なら [`assign_header_refs`]（TASK-12.2）・
+//!   [`compress_rows`]（TASK-12.3）で `Node::table` を組み立てる
+//! - 超過行数は `CompressedRows::truncated_rows`（TASK-12.4）。行選択は `retention` の優先保持
+//!   （`AISNAP-12`・TASK-16.4）。`tfoot` 行は除外する
+//! - 列数だけが [`MAX_COLUMNS`] 超の表は [`detect_wide_table`] で構造を取り出し、葉セル行を
+//!   [`fold_wide_table_rows`] で畳む（TASK-23.7）
 //!
-//! # 判定規則（table）
+//! 判定規則（table）: role が `table`・子孫に別の `table` なし・`rowspan` が 2 以上または 0 の
+//! セルなし・`thead` の非空行は 1 行以下・全行の実効列数（`colspan` の合計）が一致し [`MAX_COLUMNS`]
+//! 以下（行は直下の `tr` と `thead`/`tbody`/`tfoot` 直下の `tr`、セル 0 個は除外）。`list` は `li` のみを
+//! 直下に持ち、`li` 内に `ul`/`ol`/`table` を含まないものを規則的とする。
 //!
-//! 1. role が `table` であること（`role="presentation"` 等のレイアウト用は不規則）
-//! 2. 子孫に別の `table` を含まない（入れ子はレイアウト用とみなす）
-//! 3. 行は直下の `tr` と `thead`/`tbody`/`tfoot` 直下の `tr`。セル 0 個の行は除外
-//! 4. `rowspan` が 2 以上または 0 のセルを含まない
-//! 5. `thead` の非空行は 1 行以下
-//! 6. 全行の実効列数（`colspan` の合計）が一致し、[`MAX_COLUMNS`] 以下
-//!
-//! `list` は `li` のみを直下に持ち、`li` 内に `ul`/`ol`/`table` を含まないものを
-//! 規則的とする。
-//!
-//! # スコープ外
-//!
-//! ARIA `role="table"`/`"grid"`/`"list"` を付けた非ネイティブ要素・`dl`・
-//! `rowspan` を含む表のグリッド展開・多段ヘッダは対象外（不規則扱いまたは
-//! 未検出）。HTML 要素名判定・非負整数解析は `snapshot` 配下にも private 実装が
-//! あるが、共通化は統合時（TASK-12.5）に検討する（波及範囲を本モジュールに
-//! 閉じるため複製している）。
+//! スコープ外: ARIA `role="table"`/`"grid"`/`"list"` の非ネイティブ要素・`dl`・`rowspan` 表の展開・多段ヘッダ。
+//! HTML 要素名判定・非負整数解析は波及範囲を閉じるため `snapshot` 配下と複製（共通化は TASK-12.5 で検討）。
 
 use crate::retention::{RetentionPolicy, priority_candidates, select_retained_with_priority};
 use crate::snapshot::element_ref::ElementSignature;
@@ -703,33 +683,25 @@ fn compress_one_row(
 }
 
 /// 規則的と判定済みの構造から、データ行を最大 [`MAX_TABLE_ROWS`] 行まで
-/// 優先保持（`AISNAP-12`・TASK-16.4・Issue #107）で選び 1 行 1 文字列へ圧縮する（`AISNAP-2`・`TASK-12.3`・Issue #81）。
+/// 優先保持（`AISNAP-12`・TASK-16.4）で選び 1 行 1 文字列へ圧縮する（`AISNAP-2`・`TASK-12.3`）。
 ///
-/// 呼び出し文脈: `build_snapshot`（TASK-12.5・Issue #83）が、
-/// [`detect_regular_structure`] が `Regular` を返した表・一覧に対して呼ぶ。
+/// 呼び出し元: `build_snapshot`（TASK-12.5）が、`Regular` と判定された表・一覧に対して呼ぶ。
 ///
-/// - Table は行 `tr` 直下の `td`/`th` を文書順に `" | "` で連結する。空セルは
-///   空文字列にして列位置を保つ。`colspan` 分の空セル埋めはしない（セル数基準）
-/// - List は `li` 自身を 1 セルとする
-/// - `hidden`/`aria-hidden="true"` の行、およびそれらを祖先（`tbody`・表自身を含む）に
-///   持つ行は除外し、20 行の予算も消費しない
-/// - セル文字列は `hidden`/`aria-hidden="true"` 配下と `script`/`style`/
-///   `noscript`/`template` を除き、HTML 空白と U+00A0 を 1 つの半角スペースへ
-///   畳んで trim し、[`MAX_CELL_TEXT_CHARS`] 文字で切る。走査は
-///   [`MAX_CELL_SCAN_STEPS`] ノード・[`MAX_CELL_SCAN_CHARS`] 文字で打ち切る。CSS による非表示はスタイル未評価
-///   のため対象外
-/// - ヘッダ行・`tfoot` 行は含めない（`tfoot` は統合時（TASK-12.5）に除外と決めた）
-/// - 行選択は固定の先頭 20 行ではなく `retention` の予算モデルによる（先頭
-///   [`TABLE_HEAD_KEEP`] 行の確保 → ページネーション・送信ボタンを含む行 → 文書順の
-///   充填）。表示対象行が 20 行以下なら全行を文書順で返す。`build_snapshot` 経由では
-///   リンク・ボタンだけの表・一覧は本関数で圧縮し（行内操作要素は呼び出し側が
-///   `CompressedRow::row` から別途収集する。Issue #632）、入力欄等を含む表・一覧は全体を
-///   圧縮できない（`can_compress`）ため本関数には渡らず、展開側で `rows_to_fold` が同じ
-///   予算モデルで畳む行を選ぶ
-/// - 表示対象のデータ行のうち保持されなかった件数を `truncated_rows` に返す
-///   （非表示行・`tfoot`・ヘッダは数えない。TASK-12.4・Issue #82）
-/// - セル内に `" | "` が含まれると区切りが曖昧になる（エスケープの要否は
-///   出力形式が決まる統合時に判断する既知の制約）
+/// - Table は行 `tr` 直下の `td`/`th` を文書順に `" | "` で連結する。空セルは空文字列にして
+///   列位置を保つ（`colspan` 分の空セル埋めはしない）。List は `li` 自身を 1 セルとする。
+///   セル内に `" | "` が含まれると区切りが曖昧になる（既知の制約）
+/// - `hidden`/`aria-hidden="true"` の行、およびそれらを祖先（`tbody`・表自身を含む）に持つ行は
+///   除外し、行数の予算も消費しない。ヘッダ行・`tfoot` 行は含めない（TASK-12.5）
+/// - セル文字列は非表示配下と `script`/`style`/`noscript`/`template` を除き、HTML 空白と U+00A0 を
+///   半角スペース 1 つへ畳んで trim し、[`MAX_CELL_TEXT_CHARS`] 文字で切る。走査は
+///   [`MAX_CELL_SCAN_STEPS`] ノード・[`MAX_CELL_SCAN_CHARS`] 文字で打ち切る（CSS による非表示は未評価）
+/// - 行選択は `retention` の予算モデル（先頭 [`TABLE_HEAD_KEEP`] 行の確保 → ページネーション・
+///   送信ボタンを含む行 → 文書順の充填）。表示対象行が 20 行以下なら全行を文書順で返す
+/// - リンク・ボタンだけの表・一覧は本関数で圧縮する（行内操作要素は呼び出し側が
+///   `CompressedRow::row` から収集）。入力欄等を含むもの（`can_compress` 偽）は渡らず、
+///   展開側で `rows_to_fold` が同じ予算モデルで畳む行を選ぶ
+/// - 保持されなかった表示対象行の件数を `truncated_rows` に返す（非表示行・`tfoot`・ヘッダは
+///   数えない。TASK-12.4）
 pub fn compress_rows(doc: &Document, structure: &RegularStructure) -> CompressedRows {
     let visible = visible_body_rows(doc, structure);
     // 予算内に収まるなら全行が残るため、検出コストを払わず候補を空にする。
@@ -879,34 +851,23 @@ fn is_cell_hidden(doc: &Document, container: NodeId, cell: NodeId) -> bool {
 
 /// 規則的な表のヘッダ行の各セルへ個別 ref を付与する（`AISNAP-2`・`TASK-12.2`）。
 ///
-/// 戻り値は `structure.header_cells` のうち表示されるセルだけを同じ順序で並べた
-/// もの（`colspan` があっても列数ではなくセル数）。`hidden` 属性・
-/// `aria-hidden="true"` を持つセル、またはそのような祖先（表要素自身より内側）の
-/// 配下のセルは、`build_snapshot` が除外する要素と食い違わないよう ref を発行せず
-/// 出力しない。元セルとの対応は [`HeaderCellRef::cell`]・
-/// [`HeaderCellRef::cell_index`] で保つ。ヘッダ行が無い表・`List` では空の
-/// `Vec` を返す。
-/// ref の scope は呼び出し側が先に発行した `table_ref`（テーブル要素自身）に
-/// 固定する。scope を失うと別の表の同名ヘッダが出現番号だけで区別され、表の
-/// 挿入で既存 ref が変わるため、`table_ref` は必須にして契約を型で保証する。
-/// `thead`/`tr` を経由しないのは、圧縮表現ではそれらのノードが消えるため
-/// （マークアップの包み方（`thead` の有無）で ref が変わらない）。
-///
-/// 安定性の契約: [`ElementSignature`] は scope として親 ref の `digest` と
-/// `variant` だけを折り込み、親の出現番号は折り込まない（`element_ref.rs`
-/// の `hashes` 参照。折り込むと同名祖先の挿入が全子孫の ref へ波及するため）。
-/// 従って role・name・識別属性がすべて同じ表（例: 同名 caption・同 id なしの
-/// 複数表）はヘッダの digest が一致し、ヘッダ ref は出現番号（先行順）で区別
-/// される。この場合、そのような同一シグネチャの表を文書の前方へ挿入すると、
-/// 後続表のヘッダの出現番号と ref が変わる。表ごとの ref 安定性が保証される
-/// のは、表が識別属性（`id` 等）・accessible name（caption 等）で区別できる
-/// 場合に限る（`AISNAP-2`・`AISNAP-3`）。
-///
-/// 呼び出し文脈: `build_snapshot`（TASK-12.5・#83）が、table ノードの ref を
-/// 発行した直後に、スナップショット全体で共有する `refs` / `index` を渡して呼ぶ。
-///
-/// ref 発行の失敗は [`RefError`] をそのまま返す。件数は `header_cells.len()`
-/// （検出時に [`MAX_COLUMNS`] 以下へ制限済み）で上限が決まる。
+/// - 戻り値: `structure.header_cells` のうち表示されるセルだけを同じ順序で並べたもの
+///   （`colspan` があっても列数ではなくセル数）。ヘッダ行が無い表・`List` では空の `Vec`
+/// - 非表示: `hidden` 属性・`aria-hidden="true"` を持つセル、またはそのような祖先（表要素自身より
+///   内側）の配下のセルは、`build_snapshot` が除外する要素と食い違わないよう ref を発行せず
+///   出力しない。元セルとの対応は [`HeaderCellRef::cell`]・[`HeaderCellRef::cell_index`] で保つ
+/// - scope: 呼び出し側が先に発行した `table_ref`（テーブル要素自身）に固定する。scope を失うと
+///   別の表の同名ヘッダが出現番号だけで区別され、表の挿入で既存 ref が変わるため必須にしている。
+///   `thead`/`tr` を経由しないのは、圧縮表現ではそれらのノードが消えるため
+/// - 安定性: [`ElementSignature`] は scope として親 ref の `digest` と `variant` だけを折り込み、
+///   親の出現番号は折り込まない（`element_ref.rs` の `hashes` 参照）。role・name・識別属性が
+///   すべて同じ表はヘッダの digest が一致し、ヘッダ ref は出現番号（先行順）で区別されるため、
+///   同一シグネチャの表を文書の前方へ挿入すると後続表のヘッダ ref が変わる。表ごとの ref 安定性は、
+///   `id` 等の識別属性・accessible name（caption 等）で区別できる場合に限る（`AISNAP-2`・`AISNAP-3`）
+/// - 呼び出し元: `build_snapshot`（TASK-12.5）が、table ノードの ref を発行した直後に、
+///   スナップショット全体で共有する `refs` / `index` を渡して呼ぶ
+/// - エラー: ref 発行の失敗は [`RefError`] をそのまま返す。件数は `header_cells.len()`
+///   （検出時に [`MAX_COLUMNS`] 以下へ制限済み）で上限が決まる
 pub fn assign_header_refs(
     doc: &Document,
     index: &NameIndex<'_>,

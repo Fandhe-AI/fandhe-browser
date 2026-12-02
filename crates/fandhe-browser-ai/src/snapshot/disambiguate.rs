@@ -1,23 +1,20 @@
 //! 同じ `(role, name)` を持つ ref 保持要素へ出現順の区別子 ` #n` を付ける後段パス
-//! （`AISNAP-10`・TASK-17・MS-2・Issue #1221。設計は `docs/design/reference-disambiguation.md` の案 A2）。
+//! （`AISNAP-10`・TASK-17・MS-2。設計は `docs/design/reference-disambiguation.md` の案 A2）。
 //!
-//! `build.rs` の `build_snapshot_inner` が木の構築（残余縮約・折り畳みを含む）を終えた直後に
-//! [`apply_disambiguation`] を呼ぶ。文書順（ノード → 表ヘッダ → 行内コントロール → 子）で
-//! 同じキーの 2 件目以降の name にだけ ` #2`・` #3`… を付け、先頭は素の name のまま残す。
-//! ref・accname（ref シグネチャ）・role・state 等は一切変えない。参照安定性の測定
-//! （`reference_stability`）が、変化前後で同じ `(role, name)` の候補を区別できるようにするのが目的。
+//! `build.rs` の `build_snapshot_inner` が木の構築を終えた直後に [`apply_disambiguation`] を呼ぶ。
+//! 文書順（ノード → 表ヘッダ → 行内コントロール → 子）で同じキーの 2 件目以降の name にだけ
+//! ` #2`・` #3`… を付け、先頭は素の name のまま残す。ref・accname・role・state 等は変えない。
+//! 参照安定性の測定（`reference_stability`）が、同じ `(role, name)` の候補を区別できるようにするのが目的。
 //!
-//! # 既知の制約（REPAIR-3。将来仕様は後続 Issue）
+//! # 既知の制約（REPAIR-3）
 //!
-//! - ページ由来の name と区別子付き name の衝突（元から `alpha #2` がある等）や、base の切り詰めで
-//!   生じる別グループとの衝突は、次の番号へ進めて解消する（Issue #1222）。番号は飛ぶことがある。
-//!   試行は 1 要素あたり [`MAX_SUFFIX_ATTEMPTS`] 回までで、使い切った要素は区別子を付けず base の
-//!   まま残す（成功を装わない fail-closed）。先頭の要素が素の base なので `(role, name)` の重複が
-//!   確実に残り、`reference_stability` が判定表 A1 の `Ambiguous` として検出する。
-//! - 同じ `(role, name)` の要素が対象より前に挿入されると出現番号がずれ、別要素が素の name と元の
-//!   ref を得る。この変化は `reference_stability` が、順序を決める集合（同グループ・同 ref
-//!   ファミリ）が変わる変化として `Ambiguous` で検出し、`Stable` にはしない（誤同定を成功として
-//!   固定しない。判定表 A4）。`id`・`href` 等で ref が出現順に依存しない対象は `Stable`（A2）。
+//! - ページ由来の name と区別子付き name の衝突（元から `alpha #2` がある等）や、base の切り詰めで生じる
+//!   別グループとの衝突は、次の番号へ進めて解消する（番号は飛ぶことがある）。試行は 1 要素あたり
+//!   [`MAX_SUFFIX_ATTEMPTS`] 回までで、使い切った要素は区別子を付けず base のまま残す（fail-closed）。
+//!   先頭の要素が素の base なので重複が残り、`reference_stability` が判定表 A1 の `Ambiguous` で検出する。
+//! - 同じ `(role, name)` の要素が対象より前に挿入されると出現番号がずれ、別要素が素の name と元の ref を得る。
+//!   `reference_stability` は順序を決める集合が変わる変化として `Ambiguous` で検出し `Stable` にしない
+//!   （判定表 A4）。`id`・`href` 等で ref が出現順に依存しない対象は `Stable`（A2）。
 //! - 重複時の [`super::Node::name`] はアクセシブルネームそのものではなくなる（出力 name の補完）。
 
 use std::collections::{HashMap, HashSet};

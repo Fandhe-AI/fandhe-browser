@@ -1,101 +1,23 @@
-//! `snapshot::Node::name` フィールドの算出ロジック（`AISNAP-1`・`TASK-11.4`・
-//! `MS-2`）。
-//!
-//! 本ファイルが実装する accessible name の出所は次の 3 系統である。
-//!
-//! - **ARIA 属性による明示的な命名**（TASK-11.4.1・Issue #544）:
-//!   `aria-labelledby`（IDREF リストの参照先テキストをトークン順に連結）と
-//!   `aria-label`。accname 1.2 の step 2B・2C に相当し、全要素で下記の
-//!   ネイティブ規則より**前**に評価する
-//! - **HTML ネイティブのラベル付け**（TASK-11.4.2・Issue #545）: `alt`・
-//!   `title`・`value`・`placeholder`・submit/reset/image の既定ラベル・
-//!   `label[for]`・label による包含
-//! - **子孫テキストと文書ルート**（TASK-11.4.3・Issue #546）: name-from-content
-//!   role（button・link・heading・cell 等）の子孫テキスト（accname 2F。
-//!   `hidden`/`aria-hidden="true"` の除外・子孫 `aria-label`・`img` の `alt`・
-//!   埋め込みコントロールの値を含む）と、文書ルートの最初の HTML `<title>`
-//!
-//! 全体の算出順序は `aria-labelledby` → `aria-label` → ネイティブ
-//! （label 等 → 子孫テキスト → `title`。[`compute_name_with_index`]）。ただし `input[type=hidden]` は
-//! アクセシビリティツリーへ公開されないため ARIA より前に常に名前なしとする。
-//!
-//! `aria-labelledby` の参照先の扱い（#544 の範囲）: 参照先自身の
-//! `aria-label` があれば子孫テキストより優先し、参照先自身の
-//! `aria-labelledby` は辿らない（連鎖・循環を構造的に避ける）。参照先が
-//! `img` なら `alt` を使い、それ以外は子孫テキスト（テキストノードと
-//! 子孫 `img` の `alt`。`script`/`style`/`noscript`/`template` は除く）を使う。
-//!
-//! 以下は未実装とし、後続へ引き継ぐ（実装済みを装わない。REPAIR-3）。
-//!
-//! - 再帰中の子孫 `aria-labelledby` の追跡・子孫の `title` フォールバック
-//!   （accname 2I の再帰適用）・`aria-valuetext`/range の値・参照先の label/`title`
-//!   の適用・display に基づく block/inline の区切り分け（要素境界は一律に区切る。TASK-17・#835）と生成コンテンツ: 担当 Issue 未確定
-//! - `option`・`summary`・`menuitem` 等の暗黙 role が role.rs で未対応のため、
-//!   これらの要素は name from content の対象にならない（role.rs 側の課題）
-//! - `fieldset`→`legend`・`table`→`caption`・`figure`→`figcaption`・SVG の
-//!   `<title>`・`aria-describedby`: 担当 Issue 未確定（out-of-scope-tracking
-//!   に従いユーザー承認を得てから追跡する）
-//! - DOM から `Snapshot`/`Node` へのツリー構築配線: TASK-11.7（Issue #76）で実装済み（`build.rs`）。
-//!   `id`/`label` の索引化自体は本ファイルが [`NameIndex`] として提供する
-//!   （PR #567 レビュー指摘: 要素ごとに文書全体を再走査すると計算量が
-//!   二乗になるため）。`aria-labelledby` の IDREF 解決も同じ索引の `id`
-//!   マップを使う。TASK-11.7 は文書ごとに [`NameIndex::build`] を
-//!   **1 回だけ**呼び、要素ごとには [`compute_name_with_index`] を使う
-//!   ことで、文書走査を索引構築の 1 回に抑える（[`compute_name`] は単発
-//!   呼び出し向けの簡易版で、内部で毎回 `NameIndex` を構築するため複数
-//!   要素へ連続して使うと同じ問題が再発する）。
-//!
-//! 走査量の上限: 子孫走査は 1 回あたり [`MAX_CONTENT_STEPS`] で頭打ちにし、
-//! 打ち切りは `truncated` で伝える。既定の索引では上限は要素ごとに固定で、共有索引の
-//! 呼び出し順に結果が依存しない（[`compute_name`] と
-//! [`compute_name_with_index`] は同じ結果を返す）。文書全体の総量は
-//! 最悪 `node_count * MAX_CONTENT_STEPS` で、`node_count` はパーサーの
-//! ノード数上限（`ParseOptions::max_nodes`）で抑えられる。スナップショット構築
-//! （`build_snapshot`）は [`NameIndex::with_content_budget`] で索引全体の共有予算
-//! [`MAX_TOTAL_CONTENT_STEPS`] を有効にし、入れ子要素による重複走査の総量を頭打ちにする
-//! （超過後の name from content は空の名前＋`truncated`。この場合のみ算出順に依存する）。`input[type=password]` の `value` は名前へ取り込まない。
-//!
-//! 残余 name（TASK-23.6・Issue #828）: row・cell の出力 name を子孫ノードに出ないテキストへ縮める
-//! [`compute_residual_content_name`] は、被覆済み要素の部分木を飛ばして同じ規則で再走査する。
-//! 専用予算 `dedup_steps_left` を使い、`content_steps_left`（後続 name の打ち切り位置が変わり
-//! ref がずれる）と `judge_steps_left`（圧縮判定が変わる）には影響させない。
-//!
-//! 呼び出し文脈: `snapshot::build::build_snapshot`（TASK-11.7・Issue #76）が、
-//! 文書ごとに [`NameIndex::build`] を 1 回呼んだうえで、ツリー構築時に要素ごとへ
-//! [`compute_name_with_index`] を呼ぶ。
-//!
-//! # HTML-AAM による要素ごとの算出順序
-//!
-//! 出典: [HTML Accessibility API Mappings — Accessible Name Computations By
-//! HTML Element](https://w3c.github.io/html-aam/#accessible-name-and-description-computation)
-//! （ソース: <https://github.com/w3c/aria> の `html-aam/index.html`。各節の
-//! 見出しを下表に併記する）。下表は ARIA（`aria-label`/`aria-labelledby`）の
-//! 段を省いてある（全要素で ARIA の 2 段が下表より前に来る。
-//! [`compute_name_with_index`] 参照）。
-//!
-//! | 要素 | 節見出し | 出所の順序（ARIA を除く） | 空・空白だけの属性値 |
-//! | ---- | -------- | -------------------------- | -------------------- |
-//! | `img` | `img` Element Accessible Name Computation | `alt` → （`alt` 属性が **無い場合のみ**）`title` → （どちらも無い場合の `figcaption` 経由は担当 Issue 未確定）→ 名前なし | **`alt` は値が空文字列（trim 後）でも確定して使う**（`title` へは落ちない）。仕様注記: 「An `img` with an `alt` attribute whose value ... is the empty string is mapped to the `presentation` role. It has no accessible name.」`title` へ落ちるのは `alt` 属性自体が無いときだけ |
-//! | `area` | `area` Element Accessible Name Computation | `alt` → `title` → 名前なし | `img` と異なり "even if empty" の注記がないため、一般則（trim 後に空なら次点へ）に従う |
-//! | `input` テキスト系（`text`/`password`/`search`/`tel`/`url`/`email`/`number`、`type` 省略・未知の値を含む） | `input type="text"`, ... `textarea` Elements Accessible Name Computation | label → `title` → `placeholder` → （`aria-placeholder` は ARIA・スコープ外）→ 名前なし | いずれも trim 後に空なら次点へ |
-//! | `textarea` | 同上（`input` テキスト系と同じ節） | 同上 | 同上 |
-//! | `input` `checkbox`/`radio`・`range`/`color`/`date`/`datetime-local`/`month`/`week`/`time`/`file`（text 系節に明示列挙されない他の type）・`select`・`meter`・`output`・`progress` | `Other Form Elements Accessible Name Computation`（`output` のみ専用節あり。同じ実質順序） | label → `title` → 名前なし（`placeholder` 段はない） | trim 後に空なら次点へ |
-//! | `input` `button` | `input type="button"`, `input type="submit"` and `input type="reset"` Elements Accessible Name Computation | label → `value` → `title` → 名前なし（**`button` には既定ラベルの段がない**。仕様: 「For `input type=submit` and `type=reset`: ...」と `submit`/`reset` に限定） | `value` は trim 後に空でも「指定あり」として扱われ、次段（既定ラベル。`button` には無い）ではなく直接 `title` に進む |
-//! | `input` `submit`/`reset` | 同上 | label → `value`（属性が**指定されている**場合。空文字列でも指定扱い） → （`value` 属性が**未指定のときだけ**）既定ラベル（`"Submit"`/`"Reset"`） → `title` → 名前なし | `value=""` は「指定あり」なので既定ラベル段を飛ばし `title` へ進む。`value` 属性が全く無いときだけ既定ラベルを使う |
-//! | `input` `image` | `input type="image"` Element Accessible Name Computation | label → `alt`（trim 後に非空の場合のみ） → `title`（非空の場合のみ） → 既定ラベル `"Submit Query"` → 名前なし | `value` 属性は本節のアルゴリズムに含まれない（仕様のコメント注記は「もし規定されるなら」という将来の余地であり、現行の算出手順には無い。本実装も `value` を使わない） |
-//! | `input` `hidden` | 本 spec に個別記載なし | 常に名前なし | `hidden` はアクセシビリティツリーへ公開されない要素のため、本実装の判断で常に空とする（W3C 未規定の部分） |
-//! | `button`（`<button>` 要素） | `button` Element Accessible Name Computation | label → 子孫テキスト（`NameSource::Content`）→ `title` → 名前なし | trim 後に空なら次点へ |
-//! | その他の要素 | 各種 Section/Grouping・Text-level 等の節 | name-from-content role（link・heading・cell 等）なら 子孫テキスト → `title`、それ以外は `title` のみ → 名前なし | trim 後に空なら名前なし |
-//!
-//! 補足（本実装独自・TASK-17・Issue #834）: `checkbox`/`radio` は accname が空のとき、出力 name にだけ
-//! 直後の兄弟テキストを補う（[`compute_adjacent_text_name`]。`NameSource::AdjacentText`）。
-//! accname と ref シグネチャは上表のまま（空）で、ref は不変。
-//!
-//! ラベル関連付け（HTML Standard の labeled control 規則。上表の「label」段）
-//! は `for` 属性（文書順で最初に一致する `id` を持つ要素が対象と同じ場合の
-//! み）または label による包含（label の子孫のうち文書順で最初の
-//! ラベル付け可能な要素が対象と同じ場合）で判定する。詳細は
-//! [`label_name`] を参照。
+//! `snapshot::Node::name` フィールドの算出ロジック（`AISNAP-1`・`TASK-11.4`・`MS-2`）。
+//! - 呼び出し元: `snapshot::build::build_snapshot`（TASK-11.7）が文書ごとに [`NameIndex::build`] を 1 回呼び、要素ごとに
+//!   [`compute_name_with_index`] を呼ぶ（単発向けの [`compute_name`] は毎回索引を構築するため連続使用は二乗になる）
+//! - 算出順: `aria-labelledby` → `aria-label` → ネイティブ（label 等 → 子孫テキスト → `title`）。`input[type=hidden]` は常に名前なし。
+//!   ARIA は accname 1.2 の 2B・2C（TASK-11.4.1）で、参照先は自身の `aria-label` を優先し自身の `aria-labelledby` は辿らない
+//! - ネイティブ・子孫テキスト（TASK-11.4.2・11.4.3）: `alt`・`title`・`value`・`placeholder`・既定ラベル・label の関連付け
+//!   （[`label_name`]）と、name-from-content role の子孫テキスト（accname 2F）・文書ルートの最初の `<title>`。
+//!   `input[type=password]` の `value` は名前へ取り込まない
+//! - 走査量: 子孫走査は 1 回あたり [`MAX_CONTENT_STEPS`] で打ち切り `truncated` で伝える。`build_snapshot` は
+//!   [`NameIndex::with_content_budget`] で共有予算 [`MAX_TOTAL_CONTENT_STEPS`] を有効にする（超過後は空の名前＋`truncated`）。
+//!   row・cell の残余 name（TASK-23.6）は専用予算 `dedup_steps_left` を使い、他の予算に影響させない
+//! - HTML-AAM の要素ごとの順序（出典: <https://w3c.github.io/html-aam/#accessible-name-and-description-computation>。
+//!   空白だけの属性値は trim 後に空なら次点へ進む。`img` の `alt`・`input` の `value` を除く）:
+//!   `img`: `alt`（`alt=""` は確定）→ `alt` 属性が無いときだけ `title`。`input` テキスト系・`textarea`: label → `title` → `placeholder`。
+//!   他のフォーム部品: label → `title`。`input[type=button]`: label → `value` → `title`。`submit|reset`: label → `value` →
+//!   `value` 無しのときだけ既定ラベル → `title`。`image`: label → `alt` → `title` → 既定ラベル `Submit Query`。`button`: label → 子孫テキスト → `title`
+//! - 補足（TASK-17）: `checkbox`/`radio` は accname が空のとき、出力 name にだけ直後の兄弟テキストを補う
+//!   （[`compute_adjacent_text_name`]。`NameSource::AdjacentText`）。accname と ref シグネチャは空のままで ref は不変
+//! - 未実装（REPAIR-3）: 再帰中の子孫 `aria-labelledby`・子孫の `title`・`aria-valuetext`/range の値・display に基づく block/inline の
+//!   区切り（TASK-17）・生成コンテンツ・`fieldset`→`legend`・`table`→`caption`・`figure`→`figcaption`・SVG の `<title>`・`aria-describedby`
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -148,48 +70,25 @@ const MAX_CACHEABLE_REFERENT_SCANS: usize = 256;
 
 /// 1 つのコントロールに関連付ける `<label>` の数の上限（`AISNAP-1`）。
 ///
-/// 外部入力の HTML に大量の `<label for="...">` を並べられても、文書走査を
-/// 定数個で打ち切るための上限（security.md「不安全な設計」対策）。超えた
-/// 分は切り捨て、`truncated` へ反映する（黙って捨てない）。
+/// 外部入力の HTML に大量の `<label for="...">` を並べられても、文書走査を定数個で打ち切るための
+/// 上限（security.md「不安全な設計」対策）。超えた分は切り捨て、`truncated` へ反映する（黙って捨てない）。
 ///
-/// この上限は「名前に実際に寄与した（テキストが空でない）label の数」を
-/// 数える（PR #567 レビュー指摘の P1 修正: 空・空白だけの label が上限枠を
-/// 占めてしまうと、それより後にある名前入りの label が切り捨てられ、
-/// 結果として空の名前が確定して `title` 等の次点へ誤ってフォールバック
-/// する不具合があった。[`label_name`] を参照）。
+/// 数えるのは「名前に実際に寄与した（テキストが空でない）label」だけ。空・空白だけの label が上限枠を
+/// 占めると、後ろの名前入り label が切り捨てられ、空の名前が確定して `title` 等の次点へ誤って
+/// フォールバックするため（[`label_name`] を参照）。
 const MAX_LABELS: usize = 16;
 
-/// `label_name` が 1 回の呼び出しで実際に走査（[`collect_content_text`] を
-/// 呼び出す）する label の総数の上限（`AISNAP-1`）。
+/// `label_name` が 1 回の呼び出しで実際に走査（[`collect_content_text`] を呼び出す）する label の総数の
+/// 上限（`AISNAP-1`）。
 ///
-/// [`MAX_LABELS`] は「名前に寄与した label の数」だけを数える上限であり、
-/// 寄与しない（空・空白だけの）label はこの上限の対象外である。この
-/// ため、1 つの対象コントロールに `for` 属性で大量の空・空白だけの
-/// `<label>` を関連付けると、[`MAX_LABELS`] にはいつまでも達しないまま
-/// `collect_content_text` の呼び出し（文書走査を伴う）が際限なく増え続け、
-/// 処理量が外部入力（label の個数）に比例して無制限に増大する
-/// （security.md「不安全な設計」対策。PR #567 レビュー指摘の P1 修正）。
+/// [`MAX_LABELS`] は寄与した label だけを数えるため、空・空白だけの `<label for>` を大量に関連付けられると
+/// `collect_content_text`（文書走査を伴う）の呼び出しが外部入力に比例して増える（security.md「不安全な設計」対策）。
+/// 寄与の有無に関わらず走査した総数を [`MAX_LABELS`] の数倍で打ち切る（空の label が混ざっても後続の名前入り
+/// label に届く余裕を持たせる）。
 ///
-/// 本定数は「寄与したかどうかに関わらず走査した label の総数」を打ち切る
-/// ことで、この処理量を定数（`MAX_LABELS_SCANNED` 件分の
-/// `collect_content_text` 呼び出し）で頭打ちにする。[`MAX_LABELS`] の
-/// 何倍か（空・空白だけの label がある程度混ざっていても、後続の名前
-/// 入り label まで届くだけの余裕を持たせる）に設定する。
-///
-/// 上限に達した時点で以降の label は未走査のまま切り捨てる。この時点で
-/// 寄与する label を 1 つも見つけていなければ（[`MAX_LABELS_SCANNED`] 件
-/// すべてが空・空白だけの label だった場合）、[`label_name`] は
-/// `None`（「寄与する label が無い」＝次点の `title`/`placeholder` へ
-/// フォールバックしてよい）ではなく、`truncated: true` を立てた空の
-/// `AccessibleName`（`source: NameSource::None`）を返す。呼び出し元は
-/// これを `Some` として受け取るため次点へフォールバックせず、実際には
-/// 走査上限より後ろに名前入りの label が存在するかもしれない（＝
-/// 「名前なし」と確定できない）状態を、誤って `title`/`placeholder` の
-/// 値へすり替えずに呼び出し元へ伝える（`AISNAP-1`・PR #567 レビュー
-/// 指摘の P1 再修正: 空・空白だけの label が [`MAX_LABELS_SCANNED`] 件
-/// 先行すると、それより後ろの唯一の名前入り label に到達できないまま
-/// `matched_labels == 0` で `None` が返り、誤って `title`/`placeholder`
-/// へフォールバックしていた不具合の修正）。
+/// 上限で打ち切られ寄与する label が 1 つも無かった場合、[`label_name`] は `None`（次点の `title`/`placeholder` へ
+/// フォールバックしてよい）ではなく、`truncated: true` の空の `AccessibleName`（`source: NameSource::None`）を返す。
+/// 未走査の後ろに名前入り label があるかもしれず「名前なし」と確定できないため、次点の値へすり替えない。
 const MAX_LABELS_SCANNED: usize = MAX_LABELS * 4;
 
 /// 対象要素自身の子孫（name from content。TASK-11.4.3）を 1 回走査するときに
@@ -198,7 +97,7 @@ const MAX_LABELS_SCANNED: usize = MAX_LABELS * 4;
 /// 行・セル・リンク・見出しなど content role の要素はすべて自分の部分木を
 /// 走査するため、入れ子では走査量の総和が文書サイズの二乗になりうる。1 回あたりを
 /// 定数で打ち切る（security.md「不安全な設計」対策）。上限は要素ごとに固定で、
-/// 共有索引を使う呼び出しの順序に結果が依存しない（PR #574 レビュー指摘）。
+/// 共有索引を使う呼び出しの順序に結果が依存しない。
 /// 文書全体の総量は最悪 `node_count * 本値` で、パーサーのノード数上限で
 /// 抑えられる。打ち切ったら `truncated` を立てる。
 const MAX_CONTENT_STEPS: usize = 1024;
@@ -559,7 +458,7 @@ fn is_labelable(doc: &Document, id: NodeId) -> bool {
 /// どのキーワードにも一致しない無効値として扱われ、既定の text 状態へ
 /// フォールバックする。前後の空白を除去してから照合すると
 /// `type=" submit "` を `submit` 状態、`type=" hidden "` を `hidden` 状態と
-/// 誤判定してしまう（PR #567 レビュー指摘の P1 修正）。
+/// 誤判定してしまう。
 pub(super) fn normalized_input_type(doc: &Document, id: NodeId) -> String {
     doc.attribute(id, "type")
         .map(|value| value.to_ascii_lowercase())
@@ -691,7 +590,7 @@ fn embedded_control_text(
         let mut chosen: Option<NodeId> = None;
         // 選択状態の探索へ予算の半分までを割り当て、残りは選択候補のテキスト収集へ
         // 確保する。後続の `option` が大量でも、確定済みの候補（最初の `option`）の
-        // 名前が予算枯渇で失われないようにする（PR #574 レビュー指摘）。
+        // 名前が予算枯渇で失われないようにする。
         let scan_limit = max_steps - max_steps / 2;
         while let Some(top) = stack.last_mut() {
             let Some(current) = top.next() else {
@@ -735,39 +634,23 @@ fn embedded_control_text(
     None
 }
 
-/// `start` の子孫のテキストを収集し、`out` へ HTML ASCII 空白の連続を
-/// 1 個の区切りへ畳みながら追記する（`AISNAP-1`。TASK-11.4.2 の label 用走査を
-/// TASK-11.4.3 で name from content・参照先にも共有できるよう拡張）。
-///
-/// 呼び出し元: [`label_name`]（label の子孫）・[`referent_text`]
-/// （`aria-labelledby` の参照先）・[`content_name`]（対象要素自身の子孫）・
-/// 文書ルートの `<title>`（[`compute_name_with_index`]）。
-///
-/// 取り込む内容: テキストノード・子孫 `img` の `alt`（accname 2D の代替テキスト。
-/// 子へは降りない）・子孫の `aria-label`（空白以外を含むとき。accname 2C の
-/// 再帰適用。その部分木へは降りない）・埋め込みコントロールの値
-/// （[`embedded_control_text`]）。`script`・`style`・`noscript`・`template` と
-/// `exclude`（名前を算出している対象自身）の部分木、および
-/// [`ContentWalk::include_hidden`] が `false` のときの hidden 部分木は除外する。
-///
-/// 要素境界の区切り（TASK-17・Issue #835）: [`ContentWalk::separate_elements`] が
-/// `true` のとき、要素の開始・終了で区切りの空白を予約し、語が連結されないようにする
-/// （連続は 1 個へ畳み、先頭・末尾には出ない）。
-///
-/// 未実装（実装済みを装わない。REPAIR-3）: 再帰中の子孫 `aria-labelledby` の
-/// 追跡・子孫の `title` フォールバック・display に基づく block/inline の区別
-/// （要素境界は一律に区切るため `<b>H</b>ello` は `H ello` になる）。
-///
-/// 明示スタックで非再帰に走査し、訪問数を [`ContentWalk::max_steps`] で上限する
-/// ため、深いネストでも必ず停止する（security.md「不安全な設計」対策）。
-/// 打ち切ったかどうかは戻り値の [`ContentScan::cut`] で明示的に返す。
-///
-/// **前提**: `out` は呼び出し時点で空文字列であること。
-///
-/// 上限判定は**折り畳み後**の文字数（[`NORMALIZED_LABEL_TEXT_CHAR_LIMIT`]）で
-/// 行う。生バイト数で打ち切ると、本体の前に大量の HTML 空白がある入力で本体が
-/// 収集されず「空」と誤判定され次点へ誤ってフォールバックする
-/// （PR #567 レビュー指摘の P1 修正）。
+/// `start` の子孫のテキストを収集し、`out` へ HTML ASCII 空白の連続を 1 個の区切りへ畳みながら追記する
+/// （`AISNAP-1`。TASK-11.4.2 の label 用走査を TASK-11.4.3 で name from content・参照先にも共有できるよう拡張）。
+/// - 前提: `out` は呼び出し時点で空文字列
+/// - 呼び出し元: [`label_name`]・[`referent_text`]（`aria-labelledby` の参照先）・[`content_name`]・文書ルートの
+///   `<title>`（[`compute_name_with_index`]）
+/// - 取り込む内容: テキストノード・子孫 `img` の `alt`（accname 2D。子へは降りない）・子孫の `aria-label`（空白以外を
+///   含むとき。accname 2C の再帰適用で、その部分木へは降りない）・埋め込みコントロールの値
+///   （[`embedded_control_text`]）。`script`・`style`・`noscript`・`template` と `exclude`（名前を算出している対象自身）の
+///   部分木、および [`ContentWalk::include_hidden`] が `false` のときの hidden 部分木は除外する
+/// - 要素境界（TASK-17）: [`ContentWalk::separate_elements`] が `true` のとき、要素の開始・終了で区切りの空白を予約し
+///   語の連結を防ぐ（連続は 1 個へ畳み、先頭・末尾には出ない）
+/// - 未実装（REPAIR-3）: 再帰中の子孫 `aria-labelledby` の追跡・子孫の `title` フォールバック・display に基づく
+///   block/inline の区別（要素境界は一律に区切るため `<b>H</b>ello` は `H ello` になる）
+/// - 停止: 明示スタックで非再帰に走査し、訪問数を [`ContentWalk::max_steps`] で上限する（security.md「不安全な設計」対策）。
+///   打ち切りは戻り値の [`ContentScan::cut`] で返す
+/// - 文字数上限は折り畳み後の文字数（[`NORMALIZED_LABEL_TEXT_CHAR_LIMIT`]）で判定する。生バイト数だと、本体の前に大量の
+///   HTML 空白がある入力で本体が集まらず「空」と誤判定され、次点へ誤ってフォールバックするため
 fn collect_content_text(
     doc: &Document,
     start: NodeId,
@@ -907,8 +790,7 @@ fn collect_content_text(
     scan
 }
 
-/// [`collect_content_text`] のテキスト折り畳み本体（`AISNAP-1`・PR #567
-/// レビュー指摘の P1 修正）。テキストノードの内容・`img` の `alt` 属性値の
+/// [`collect_content_text`] のテキスト折り畳み本体（`AISNAP-1`）。テキストノードの内容・`img` の `alt` 属性値の
 /// 両方から同じ規則（HTML ASCII 空白の連続を 1 個へ畳む）で `out` へ
 /// 追記できるよう共有する。`normalized_chars`・`pending_space` は呼び出し元
 /// が同じバッファに対して連続する複数ノード分を通して保持する状態であり、
@@ -947,28 +829,13 @@ fn fold_chars_into(
     false
 }
 
-/// `doc` 全体で 1 回だけ構築する、accessible name 算出用の索引
-/// （`AISNAP-1`・PR #567 レビュー指摘の P1 修正）。
-///
-/// `label_name` が対象要素ごとに文書全体を再走査すると、TASK-11.7（#76）
-/// でツリー構築時に要素ごと [`compute_name_with_index`] を呼んだ場合に
-/// 計算量が文書サイズの二乗になる。本構造体は `id` 索引と
-/// `label`→対象コントロールの関連付けを文書につき 1 回の走査で構築し、
-/// 以降の `label_name` 呼び出しをハッシュマップの参照だけに抑える。
-///
-/// 構築は [`build`](Self::build) で行う。`labels_by_target` フィールドは
-/// 非公開（本ファイル内の実装詳細）。`id` 索引（属性値 → 文書順で最初に
-/// 一致した要素）は `label`→対象コントロールの関連付けの解決に使い、
-/// 構築後も `aria-labelledby` の IDREF 解決のために `ids` として保持する
-/// （TASK-11.4.1。参照ごとに文書を再走査しない）。
-///
-/// `doc` フィールドは構築元の文書への参照を保持する。[`NodeId`] は文書内の
-/// 番号（arena インデックス）に過ぎず文書をまたいだ一意性を持たないため、
-/// 構築元と異なる文書の `NodeId` を渡すと `labels_by_target` が無関係の
-/// 要素に一致し、誤ったラベルを適用しかねない（PR #567 レビュー指摘の P2
-/// 修正）。ライフタイム `'doc` で `NameIndex` に構築元の文書を型として
-/// 結び付け、[`compute_name_with_index`] 側で `doc` 引数との同一性
-/// （`std::ptr::eq`）を検証することで、この誤用を実行時に検出する。
+/// `doc` 全体で 1 回だけ構築する、accessible name 算出用の索引（`AISNAP-1`。ツリー構築 TASK-11.7 が使い回す）。
+/// - 目的: `label_name` が対象要素ごとに文書全体を再走査すると計算量が文書サイズの二乗になる。`id` 索引と
+///   `label`→対象コントロールの関連付けを 1 回の走査で構築し、以降の `label_name` をハッシュマップ参照に抑える。
+///   `id` 索引（属性値 → 文書順で最初に一致した要素）は `aria-labelledby` の IDREF 解決（TASK-11.4.1）にも使う
+/// - `doc` フィールド: 構築元の文書への参照。[`NodeId`] は文書内の番号（arena インデックス）に過ぎず、別の文書の
+///   `NodeId` を渡すと `labels_by_target` が無関係の要素に一致し、誤ったラベルを適用しかねない。
+///   [`compute_name_with_index`] が `doc` 引数との同一性（`std::ptr::eq`）を検証し、この誤用を実行時に検出する
 pub struct NameIndex<'doc> {
     /// 構築元の文書（[`compute_name_with_index`] が渡された `doc` と
     /// 同一かどうかの検証に使う）。
@@ -1082,28 +949,15 @@ impl<'doc> NameIndex<'doc> {
         let mut wrap_targets: HashMap<NodeId, NodeId> = HashMap::new();
         let mut ids_by_value: HashMap<&'doc str, NodeId> = HashMap::new();
 
-        // 単一走査で「id 索引」「label の一覧・`for` 値」「包含による
-        // label→対象の解決」を同時に行う（`AISNAP-1`・PR #567 レビュー
-        // 指摘の P1 修正）。
+        // 単一走査で「id 索引」「label の一覧・`for` 値」「包含による label→対象の解決」を同時に行う（`AISNAP-1`）。
         //
-        // 包含の解決は、祖先方向に開いたまま（まだ最初のラベル付け可能な
-        // 子孫が見つかっていない）`<label>` をスタック（`open_wrapping`）
-        // で追跡し、ラベル付け可能な要素へ入った時点でスタック中の未解決
-        // label を**まとめて**解決する（1 つの要素が複数の入れ子 label に
-        // とって同時に「最初のラベル付け可能な子孫」になり得るため）。
-        // 各 label は解決された時点でスタックから外れ、二度と更新されない
-        // ため、この解決処理の総コストは label 数に比例する（1 label
-        // あたり高々 1 回の解決）。旧実装は label ごとに
-        // `doc.descendants(label)` で子孫を再走査しており、入れ子の
-        // `<label>` が多い文書で文書サイズに対し二乗の計算量になっていた
-        // （PR #567 レビュー指摘の P1 修正）。
+        // 包含の解決は、まだ最初のラベル付け可能な子孫が見つかっていない `<label>` をスタック（`open_wrapping`）で
+        // 追跡し、ラベル付け可能な要素へ入った時点で未解決の label を**まとめて**解決する（1 つの要素が複数の入れ子
+        // label にとって同時に「最初のラベル付け可能な子孫」になり得る）。各 label は解決後スタックから外れるため、
+        // 総コストは label 数に比例する。
         //
-        // 走査自体は列挙型 `Visit::{Enter, Exit}` を明示スタックに積む
-        // 反復的な行きがけ／帰りがけ走査で行う（`Exit` により「この
-        // ノードの子孫を辿り終えた」タイミングを検出できる。`open_wrapping`
-        // の末尾がその `Exit` のノードと一致すれば、対象が見つからないまま
-        // 子孫を辿り終えた label としてスタックから外し、関連付けなし
-        // （`None`）のまま捨てる）。
+        // 走査は `Visit::{Enter, Exit}` を明示スタックに積む反復で行う。`Exit` で `open_wrapping` の末尾が一致すれば、
+        // 対象が見つからないまま子孫を辿り終えた label として外し、関連付けなし（`None`）のまま捨てる。
         enum Visit {
             Enter(NodeId),
             Exit(NodeId),
@@ -1146,8 +1000,7 @@ impl<'doc> NameIndex<'doc> {
                     }
 
                     // 文書タイトルは `head` 直下の `title` に限る（body 内の `title` や
-                    // 他要素配下の `title` は文書タイトルにしない。HTML Standard の
-                    // `document.title`。PR #574 レビュー指摘）。
+                    // 他要素配下の `title` は文書タイトルにしない。HTML Standard の `document.title`）。
                     if first_title.is_none()
                         && is_html_element_named(doc, node, "title")
                         && doc
@@ -1222,34 +1075,20 @@ impl<'doc> NameIndex<'doc> {
     }
 }
 
-/// `target` に関連付く `<label>` 要素から accessible name を算出する
-/// （HTML Standard の labeled control 規則。`AISNAP-1`）。
+/// `target` に関連付く `<label>` 要素から accessible name を算出する（HTML Standard の labeled control 規則。`AISNAP-1`）。
 ///
-/// `index`（[`NameIndex`]）を使い、`target` に関連付く label の一覧を
-/// ハッシュマップ参照 1 回で取得する（文書の再走査はしない。PR #567
-/// レビュー指摘の P1 修正）。関連付けの判定規則自体は [`NameIndex::build`]
-/// を参照。
+/// `index`（[`NameIndex`]）から `target` に関連付く label の一覧をハッシュマップ参照 1 回で取得する
+/// （文書の再走査はしない）。関連付けの判定規則は [`NameIndex::build`] を参照。
 ///
-/// 関連付いた label のうち、テキストが空・空白だけでなく実際に名前へ
-/// 寄与するものだけを文書順に、区切りを挟んでつなげる。関連付ける label
-/// の数は [`MAX_LABELS`] を上限とし、超えた分は切り捨てて `truncated` に
-/// 反映する（**上限は寄与する label だけを数える**: 空・空白だけの label
-/// が上限枠を占めて、後続の名前入り label を誤って切り捨てないようにする
-/// ため。PR #567 レビュー指摘の P1 修正）。`target` がラベル付け不可なら
-/// `None`。
+/// 関連付いた label のうち、テキストが空・空白だけでなく名前へ寄与するものだけを文書順に区切りを挟んでつなげる。
+/// 数は [`MAX_LABELS`] が上限で、超えた分は切り捨てて `truncated` に反映する（上限は寄与する label だけを数え、
+/// 空の label が枠を占めて後続の名前入り label を切り捨てないようにする）。`target` がラベル付け不可なら `None`。
 ///
-/// 寄与する label が 1 つも見つからなかった場合の戻り値は 2 通りに分かれる
-/// （PR #567 レビュー指摘の P1 再修正）。
-/// - 関連付く label を [`MAX_LABELS_SCANNED`] に達する前にすべて走査し
-///   終え、それでも寄与するものが無かった場合: `None`（「本当に名前が
-///   無い」。呼び出し元は `title`/`placeholder` 等の次点へフォール
-///   バックしてよい）
-/// - [`MAX_LABELS_SCANNED`] に達して打ち切られ、寄与する label を 1 つも
-///   見つけられないまま終わった場合: `Some` の空の `AccessibleName`
-///   （`source: NameSource::None`・`truncated: true`）。走査しきれて
-///   いない以上「本当に名前が無い」とは確定できないため、`None` とは
-///   区別し、呼び出し元が次点へフォールバックしないようにする
-///   （[`MAX_LABELS_SCANNED`] のドキュメンテーションコメント参照）。
+/// 寄与する label が 1 つも見つからなかった場合の戻り値:
+/// - [`MAX_LABELS_SCANNED`] に達する前にすべて走査し終えた場合: `None`（本当に名前が無い。呼び出し元は
+///   `title`/`placeholder` 等の次点へフォールバックしてよい）
+/// - [`MAX_LABELS_SCANNED`] に達して打ち切られた場合: `Some` の空の `AccessibleName`（`source: NameSource::None`・
+///   `truncated: true`）。「名前が無い」と確定できないため `None` と区別し、次点へフォールバックさせない
 fn label_name(doc: &Document, index: &NameIndex, target: NodeId) -> Option<AccessibleName> {
     if !is_labelable(doc, target) {
         return None;
@@ -1260,11 +1099,8 @@ fn label_name(doc: &Document, index: &NameIndex, target: NodeId) -> Option<Acces
     let mut buf = NameBuffer::new();
     let mut matched_labels = 0usize;
     let mut labels_truncated = false;
-    // `labels_scanned >= MAX_LABELS_SCANNED` により、寄与する label を
-    // 1 つも見つけないまま走査を打ち切ったかどうか。`matched_labels == 0`
-    // と併せて「本当に名前が無い」のか「走査しきれておらず未確定」なのか
-    // を区別するために使う（[`MAX_LABELS_SCANNED`] のドキュメンテーション
-    // コメント参照。PR #567 レビュー指摘の P1 再修正）。
+    // 寄与する label を 1 つも見つけないまま走査を打ち切ったか。`matched_labels == 0` と併せて
+    // 「本当に名前が無い」のか「走査しきれず未確定」なのかを区別する（[`MAX_LABELS_SCANNED`] 参照）。
     let mut scan_cut_before_match = false;
 
     for (labels_scanned, &label) in labels.iter().enumerate() {
@@ -1294,10 +1130,8 @@ fn label_name(doc: &Document, index: &NameIndex, target: NodeId) -> Option<Acces
         labels_truncated |= scan.cut;
         if !has_non_whitespace(&label_text) {
             if scan.cut {
-                // 走査が打ち切られて文字を得られなかった label は、打ち切り
-                // 位置より後ろに本文があるかもしれず「名前なし」と確定できない
-                // （PR #574 レビュー指摘）。寄与する label が最後まで 0 件なら
-                // 次点へフォールバックさせない。
+                // 走査が打ち切られて文字を得られなかった label は、打ち切り位置より後ろに本文があるかも
+                // しれず「名前なし」と確定できない。寄与する label が最後まで 0 件なら次点へフォールバックさせない。
                 scan_cut_before_match = true;
             }
             // 名前に寄与しない label は MAX_LABELS の対象に数えない。
@@ -1650,7 +1484,7 @@ fn referent_text(
 /// `select` に限り消費し、1 回あたりの走査は [`MAX_CONTENT_STEPS`] で上限する。
 fn scan_referent_own_text(doc: &Document, referent: NodeId, out: &mut String) -> Option<bool> {
     // 参照先自身が埋め込みコントロール（accname 2E）なら、値を `aria-label` より
-    // 優先する（子孫走査側の 2E と結果を一致させる。PR #574 レビュー指摘）。
+    // 優先する（子孫走査側の 2E と結果を一致させる）。
     // 値が空で打ち切りも無い場合だけ `aria-label` / `alt` へ譲る。
     // 参照先の label・title は未実装（担当 Issue 未確定）。
     let embedded = embedded_control_text(doc, referent, referent, MAX_CONTENT_STEPS);
@@ -1745,7 +1579,7 @@ fn aria_labelledby_name(
             if cut {
                 // 参照先の走査が打ち切られて文字を得られなかった場合は名前が
                 // 未確定のため、寄与が 0 件のまま終われば次の命名規則へ
-                // フォールバックさせない（PR #574 レビュー指摘）。
+                // フォールバックさせない。
                 scan_cut_before_match = true;
             }
             continue;
@@ -1882,33 +1716,14 @@ fn native_name(doc: &Document, index: &NameIndex, id: NodeId) -> AccessibleName 
     title_name(doc, id).unwrap_or_default()
 }
 
-/// `doc` の要素 `id` から accessible name を算出する（`AISNAP-1`・
-/// `TASK-11.4`）。
-///
-/// # スタブについて
-///
-/// 実装しているのは ARIA 属性（`aria-labelledby`・`aria-label`。
-/// TASK-11.4.1）・HTML ネイティブのラベル付け（TASK-11.4.2）・子孫テキスト
-/// と文書ルートの `<title>`（TASK-11.4.3）である。本ファイル冒頭の
-/// ドキュメンテーションコメントに、未実装の項目を列挙してある
-/// （実装済みを装わない。REPAIR-3）。
-///
-/// 要素以外（テキストノード等）・範囲外の `id` では `AccessibleName::default()`
-/// を返す（`Result` にはしない。`core::dom` のアクセサ群・
-/// [`super::state::compute_state`] と同じ「範囲外・対象外は `None`/既定値」の
-/// 契約に合わせる）。
-///
-/// # 計算量についての注意（PR #567 レビュー指摘の P1 修正）
-///
-/// 本関数は呼び出しのたびに [`NameIndex::build`] で索引を新規構築する
-/// **単発呼び出し向けの簡易版**である。1 つの文書の複数要素へ連続して
-/// 名前を算出する呼び出し元（TASK-11.7 のツリー構築等）がこれを要素ごとに
-/// 呼ぶと、索引構築が要素数だけ繰り返され計算量が文書サイズの二乗になる。
-/// そのような呼び出し元は、文書ごとに [`NameIndex::build`] を 1 回だけ
-/// 呼び、要素ごとには [`compute_name_with_index`] を使うこと。
-///
-/// 呼び出し文脈: 単体算出用。ツリー構築（TASK-11.7・Issue #76）は本関数ではなく
-/// [`compute_name_with_index`] を使い、`text` を [`super::Node::name`] へ格納する。
+/// `doc` の要素 `id` から accessible name を算出する（`AISNAP-1`・`TASK-11.4`）。
+/// - スタブ（REPAIR-3）: 実装は ARIA 属性（`aria-labelledby`・`aria-label`。TASK-11.4.1）・HTML ネイティブの
+///   ラベル付け（TASK-11.4.2）・子孫テキストと文書ルートの `<title>`（TASK-11.4.3）。未実装の項目は本ファイル冒頭の doc を参照
+/// - 戻り値: 要素以外（テキストノード等）・範囲外の `id` では `AccessibleName::default()`（`Result` にはしない。
+///   `core::dom` のアクセサ群・[`super::state::compute_state`] と同じ「範囲外・対象外は `None`/既定値」の契約）
+/// - 計算量: 呼び出しのたびに [`NameIndex::build`] で索引を新規構築する**単発呼び出し向けの簡易版**。複数要素へ連続して
+///   呼ぶと文書サイズの二乗になるため、ツリー構築（TASK-11.7）は文書ごとに [`NameIndex::build`] を 1 回だけ呼び、
+///   要素ごとに [`compute_name_with_index`] を使って `text` を [`super::Node::name`] へ格納する
 pub fn compute_name(doc: &Document, id: NodeId) -> AccessibleName {
     let index = NameIndex::build(doc);
     compute_name_with_index(doc, &index, id)
@@ -1948,19 +1763,11 @@ fn finish_title_name(text: &str, scan_cut: bool) -> AccessibleName {
     result
 }
 
-/// [`compute_name`] の索引再利用版（`AISNAP-1`・PR #567 レビュー指摘の
-/// P1 修正）。
-///
-/// `index` は呼び出し元が `doc` について [`NameIndex::build`] で 1 回だけ
-/// 構築し、同じ文書の要素ごとに使い回すことを想定する（文書ごとに
-/// 索引を再構築すると [`compute_name`] と同じ計算量に戻ってしまうため、
-/// ループの外側で 1 回だけ構築すること）。`doc` と `index` は同じ文書から
-/// 構築したものでなければならない。[`NodeId`] は文書内の番号に過ぎず
-/// 別文書の `NodeId` と衝突しうるため、異なる文書の組み合わせを渡すと
-/// `labels_by_target` が無関係の要素に一致し**誤ったラベルを適用しうる**
-/// （PR #567 レビュー指摘の P2 修正・修正前の状態）。本関数はその誤用を
-/// 実行時に検出し、`doc` と `index` の構築元が同一でなければ（`ptr::eq`
-/// による同一性検証）名前なし（[`AccessibleName::default`]）を返す。
+/// [`compute_name`] の索引再利用版（`AISNAP-1`）。
+/// - 前提: `index` は呼び出し元が `doc` について [`NameIndex::build`] で 1 回だけ構築し、同じ文書の要素ごとに使い回す
+///   （文書ごとに再構築すると [`compute_name`] と同じ計算量に戻る）。`doc` と `index` は同じ文書から構築したものであること
+/// - 誤用の検出: [`NodeId`] は文書内の番号に過ぎず、別文書の組み合わせだと `labels_by_target` が無関係の要素に一致し
+///   誤ったラベルを適用しうる。`ptr::eq` で同一性を検証し、構築元が異なれば名前なし（[`AccessibleName::default`]）を返す
 pub fn compute_name_with_index(doc: &Document, index: &NameIndex, id: NodeId) -> AccessibleName {
     if !std::ptr::eq(doc, index.doc) {
         return AccessibleName::default();
@@ -2396,7 +2203,7 @@ mod tests {
         );
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545・PR #567 レビュー指摘の P1 修正）:
+    /// AISNAP-1（TASK-11.4.2）:
     /// `label` 内が `img` だけの場合（`for` 関連付け）、`img` の `alt` が
     /// 名前として使われる（画像ラベルの入力名が失われない）。
     #[test]
@@ -2415,7 +2222,7 @@ mod tests {
         );
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545・PR #567 レビュー指摘の P1 修正）:
+    /// AISNAP-1（TASK-11.4.2）:
     /// `label` 内が `img` だけの場合（包含）でも `alt` が名前として使われる。
     #[test]
     fn aisnap_1_label_wrapping_img_alt_is_collected() {
@@ -2433,7 +2240,7 @@ mod tests {
         );
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545・PR #567 レビュー指摘の P1 修正）:
+    /// AISNAP-1（TASK-11.4.2）:
     /// `label` 内のテキストと `img` の `alt` が両方ある場合、文書順に
     /// テキストノードと同列に連結される（区切りの空白は挿入しない。
     /// 隣接するテキストノード同士を連結する扱いと同じ規則）。
@@ -2518,7 +2325,7 @@ mod tests {
         assert!(result.text.starts_with("word word"));
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545・PR #567 レビュー指摘の P1 修正）:
+    /// AISNAP-1（TASK-11.4.2）:
     /// `label` 内にテキストと `alt=""` の `img` が両方ある場合、`img` は
     /// 何も追加しない（末尾に余分な空白が残らない）。
     #[test]
@@ -2664,8 +2471,8 @@ mod tests {
         assert_eq!(result, AccessibleName::default());
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545）: `type` の大文字小文字は区別せず
-    /// 正規化する（前後空白は除去しない。PR #567 レビュー指摘の P1 修正）。
+    /// AISNAP-1（TASK-11.4.2）: `type` の大文字小文字は区別せず
+    /// 正規化する（前後空白は除去しない）。
     #[test]
     fn aisnap_1_input_type_case_is_normalized() {
         let result = name(
@@ -2676,7 +2483,7 @@ mod tests {
         assert_eq!(result.source, NameSource::Label);
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545・PR #567 レビュー指摘の P1 修正）:
+    /// AISNAP-1（TASK-11.4.2）:
     /// `type` 前後に空白がある値（`type=" hidden "`）は HTML Standard の
     /// キーワード照合に一致しない無効値として text 状態にフォールバック
     /// する。前後空白を除去して `hidden` と誤判定すると label があっても
@@ -2691,7 +2498,7 @@ mod tests {
         assert_eq!(result.source, NameSource::Label);
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545・PR #567 レビュー指摘の P1 修正）:
+    /// AISNAP-1（TASK-11.4.2）:
     /// `type=" submit "` も前後空白を含むため無効値 → text 状態として
     /// 扱い、label が無ければ `submit` の既定ラベル "Submit" ではなく
     /// `placeholder` から名前を取る（text 系専用の折り込み先）。
@@ -2946,9 +2753,8 @@ mod tests {
     /// AISNAP-1（TASK-11.4.2・#545）: `MAX_LABELS` を超える数の label が
     /// 関連付いていても、そのうち空・空白だけの label は上限枠を占めない。
     /// 空の label が `MAX_LABELS` 個続いた後に名前入りの label が続く場合、
-    /// その名前を切り捨てず取得できる（PR #567 レビュー指摘の P1 回帰
-    /// テスト: 従来は空の label が上限を使い切り、後続の実名が失われた
-    /// うえ `title` 等へ誤ってフォールバックしていた）。
+    /// その名前を切り捨てず取得できる（空の label が上限を使い切って後続の実名が
+    /// 失われたり、`title` 等へ誤ってフォールバックしたりしない）。
     #[test]
     fn aisnap_1_empty_labels_do_not_consume_max_labels_budget() {
         let mut html = String::new();
@@ -2985,8 +2791,8 @@ mod tests {
 
     /// AISNAP-1（TASK-11.4.2・#545）: `NameIndex::build` を 1 回だけ構築し
     /// `compute_name_with_index` を複数要素へ使い回しても、各要素は
-    /// `compute_name`（単発版）と同じ結果になる（PR #567 レビュー指摘の
-    /// P1 修正: 索引を使った経路が単発経路と食い違わないことの確認）。
+    /// `compute_name`（単発版）と同じ結果になる（索引を使った経路が単発経路と
+    /// 食い違わないことの確認）。
     #[test]
     fn aisnap_1_compute_name_with_index_matches_single_shot_for_each_element() {
         use super::{NameIndex, compute_name_with_index};
@@ -3074,12 +2880,10 @@ mod tests {
         assert!(!later.truncated);
     }
 
-    /// AISNAP-1（TASK-11.4.2・#545・PR #567 レビュー指摘の P2 修正）:
+    /// AISNAP-1（TASK-11.4.2）:
     /// 構築元と異なる文書の `NodeId` を `compute_name_with_index` へ渡すと、
     /// `NodeId` が文書内の番号に過ぎず両文書で衝突しても、無関係な文書の
-    /// ラベルが誤って適用されず名前なしになる（修正前は `labels_by_target`
-    /// が一致し、`doc_b` の label テキストが `doc_a` の要素に誤って
-    /// 適用されていた）。
+    /// ラベルが誤って適用されず名前なしになる。
     #[test]
     fn aisnap_1_compute_name_with_index_rejects_mismatched_document() {
         use super::{NameIndex, compute_name_with_index};
@@ -3140,18 +2944,15 @@ mod tests {
         assert_eq!(result.source, NameSource::Label);
     }
 
-    // --- PR #567 レビュー指摘の P1 修正（回帰テスト） ---
+    // --- 回帰テスト ---
 
-    /// PR #567 レビュー指摘の P1 修正: label 本体の前に、折り畳み前の生
-    /// バイト数で 480 バイトを超える HTML 空白があっても、本体
-    /// （非空白テキスト）が失われず名前として使われる。旧実装は生バイト数
-    /// で上限判定していたため、本体に到達する前に打ち切られ、`label` から
-    /// 空の名前が確定して `title` へ誤ってフォールバックしていた。
+    /// label 本体の前に、折り畳み前の生バイト数で 480 バイトを超える HTML 空白が
+    /// あっても、本体（非空白テキスト）が失われず名前として使われる（生バイト数で
+    /// 上限判定すると本体に到達する前に打ち切られ、`title` へ誤ってフォールバックする）。
     #[test]
     fn aisnap_1_label_long_leading_whitespace_does_not_lose_trailing_name() {
         let mut html = String::from(r#"<label for="x">"#);
-        // タブ 1000 個（1 バイト/文字）。旧実装の折り畳み前バイト上限
-        // （`MAX_NAME_CHARS * 4 = 480`）を大きく超える。
+        // タブ 1000 個（1 バイト/文字）。折り畳み前バイト数で `MAX_NAME_CHARS * 4 = 480` を大きく超える。
         html.push_str(&"\t".repeat(1000));
         html.push_str("実際の名前");
         html.push_str(r#"</label><input id="x" title="使われないはず">"#);
@@ -3161,8 +2962,7 @@ mod tests {
         assert_eq!(result.source, NameSource::Label);
     }
 
-    /// PR #567 レビュー指摘の P1 修正: `MAX_LABELS`（名前に寄与した label
-    /// の数）には大量の空・空白だけの label を並べても達しないが、
+    /// `MAX_LABELS`（名前に寄与した label の数）には大量の空・空白だけの label を並べても達しないが、
     /// [`MAX_LABELS_SCANNED`] により走査自体（`collect_content_text` の呼び
     /// 出し回数）は定数で打ち切られる。走査上限より後ろに置いた名前入り
     /// label には到達できず、`truncated` が立つ（外部入力の label 数に
@@ -3173,7 +2973,7 @@ mod tests {
     /// 確認する。寄与する label が 1 つも無いまま走査が打ち切られた場合
     /// （`truncated` が失われずに伝わることの確認）は、後続の
     /// [`aisnap_1_max_labels_scanned_before_any_match_does_not_fall_back`]
-    /// を参照（PR #567 レビュー指摘の P1 再修正）。
+    /// を参照。
     #[test]
     fn aisnap_1_max_labels_scanned_bounds_empty_label_scan() {
         let mut html = String::from(r#"<label for="x">先頭</label>"#);
@@ -3188,13 +2988,10 @@ mod tests {
         assert!(result.truncated);
     }
 
-    /// PR #567 レビュー指摘の P1 再修正（回帰テスト）: 寄与する label が
-    /// 1 つも無いまま [`MAX_LABELS_SCANNED`] 件で走査が打ち切られた場合、
-    /// それより後ろにある唯一の名前入り label へ到達できなくても
-    /// `title` 属性へ誤ってフォールバックしない。旧実装は
-    /// `matched_labels == 0` を「本当に名前が無い」と同一視して `None` を
-    /// 返し、`input_name` の `.or_else(|| title_name(..))` が `title` の
-    /// 値を確定してしまっていた。
+    /// 寄与する label が 1 つも無いまま [`MAX_LABELS_SCANNED`] 件で走査が打ち切られた場合、
+    /// それより後ろにある唯一の名前入り label へ到達できなくても `title` 属性へ誤って
+    /// フォールバックしない（`matched_labels == 0` を「本当に名前が無い」と同一視して
+    /// `None` を返すと、`input_name` の `.or_else(|| title_name(..))` が `title` を確定してしまう）。
     #[test]
     fn aisnap_1_max_labels_scanned_before_any_match_does_not_fall_back() {
         let mut html = String::new();
@@ -3215,7 +3012,7 @@ mod tests {
         assert!(result.truncated);
     }
 
-    /// PR #567 レビュー指摘の P1 再修正（回帰テスト・負例）: 走査上限
+    /// 負例: 走査上限
     /// （[`MAX_LABELS_SCANNED`]）未満の個数の空・空白だけの label しか
     /// 無く、名前入りの label も存在しない場合は、従来どおり `title` へ
     /// 正しくフォールバックする（打ち切り時の特別扱いが、通常の
@@ -3234,11 +3031,9 @@ mod tests {
         assert!(!result.truncated);
     }
 
-    /// PR #567 レビュー指摘の P1 修正: `for` 属性を持たない包含
-    /// （wrapping）label が深く入れ子になっていても、`NameIndex::build`
-    /// は文書サイズに対して線形時間で完了する（旧実装は label ごとに
-    /// `doc.descendants` で子孫を再走査しており、入れ子数に対して二乗
-    /// 時間になっていた）。
+    /// `for` 属性を持たない包含（wrapping）label が深く入れ子になっていても、
+    /// `NameIndex::build` は文書サイズに対して線形時間で完了する（label ごとに
+    /// 子孫を再走査すると入れ子数に対して二乗時間になる）。
     #[test]
     fn aisnap_1_nested_wrapping_labels_build_is_linear_not_quadratic() {
         use std::time::Instant;
@@ -4030,7 +3825,7 @@ mod tests {
         assert_eq!(r, named("先", NameSource::Content, true));
     }
 
-    /// AISNAP-1（TASK-11.4.3・#546・PR #574 レビュー指摘）: 未選択の `select` で
+    /// AISNAP-1（TASK-11.4.3）: 未選択の `select` で
     /// 後続の `option` が大量にあっても、最初の `option` のテキストは予算を
     /// 残して収集され、名前が空にならない（truncated は立つ）。
     #[test]
@@ -4110,7 +3905,7 @@ mod tests {
         );
     }
 
-    /// AISNAP-1（TASK-11.4.3・#546・PR #574 レビュー指摘）: 共有索引での
+    /// AISNAP-1（TASK-11.4.3）: 共有索引での
     /// 名前は算出順に依存せず、単発の `compute_name` と一致する。
     #[test]
     fn aisnap_1_content_result_is_independent_of_call_order() {

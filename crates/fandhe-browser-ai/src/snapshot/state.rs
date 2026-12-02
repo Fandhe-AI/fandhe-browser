@@ -1,28 +1,18 @@
-//! `snapshot::Node::state` フィールドの算出ロジック（`AISNAP-1`・`TASK-11.5`・
-//! `MS-2`・Issue #74）。
+//! `snapshot::Node::state` フィールドの算出ロジック（`AISNAP-1`・`TASK-11.5`・`MS-2`）。
 //!
-//! 呼び出し文脈: `snapshot::build::build_snapshot`（TASK-11.7・Issue #76）が、
-//! ツリー構築時に要素ごとへ [`compute_state`] を呼ぶ。
+//! 呼び出し元: `snapshot::build::build_snapshot`（TASK-11.7）がツリー構築時に要素ごとへ
+//! [`compute_state`] を呼ぶ。
 //!
 //! # スコープ
 //!
-//! 本実装が算出するのは次の 2 つのみである。
+//! - `disabled`: HTML の無効化可能な要素（`button`・`input`・`select`・`textarea`・`optgroup`・
+//!   `option`・`fieldset`）が `disabled` content attribute を持つか
+//! - `checked`: `input[type=checkbox]`・`input[type=radio]` の `checked` content attribute の有無
 //!
-//! - `disabled`: HTML の無効化可能な要素（`button`・`input`・`select`・
-//!   `textarea`・`optgroup`・`option`・`fieldset`）が `disabled` content
-//!   attribute を持つかどうか
-//! - `checked`: `input[type=checkbox]`・`input[type=radio]` の `checked`
-//!   content attribute の有無
-//!
-//! 以下は本 Issue のスコープ外とし、将来のタスクへ引き継ぐ（実装済みを
-//! 装わない。REPAIR-3）。
-//!
-//! - `aria-disabled`・`aria-checked`（`mixed` を含む）の反映
-//! - 祖先の `<fieldset disabled>` からの無効化の継承（最初の `<legend>` は
-//!   例外）・`<optgroup disabled>` 配下の `<option>` の無効化
-//! - `selected`・`expanded`・`pressed`・`required`・`readonly` 等の他の状態
-//! - JS による動的な状態（IDL の `checked`/`indeterminate`）。本実装は
-//!   静的 DOM の content attribute だけを見る
+//! 未対応（REPAIR-3）: `aria-disabled`・`aria-checked`（`mixed` を含む）、祖先の `<fieldset disabled>`
+//! からの継承（最初の `<legend>` は例外）・`<optgroup disabled>` 配下の `<option>`、`selected`・
+//! `expanded`・`pressed`・`required`・`readonly` 等の他の状態、JS による動的な状態（IDL の
+//! `checked`/`indeterminate`。静的 DOM の content attribute だけを見る）。
 
 use fandhe_browser_core::dom::{Document, NodeId};
 
