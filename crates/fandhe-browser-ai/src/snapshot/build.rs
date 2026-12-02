@@ -1,106 +1,23 @@
-//! `core::dom::Document` を走査して方式 B の `Snapshot`/`Node` ツリーを構築する
-//! （`AISNAP-1`・`AISNAP-10`・TASK-11.7・Issue #76・`MS-2`）。
+//! `core::dom::Document` を走査して方式 B の `Snapshot`/`Node` ツリーを構築し、role・name・state・ref・
+//! データ葉の算出部品を 1 回の走査へ統合する（`AISNAP-1`・`AISNAP-10`・TASK-11.7・`MS-2`）。
 //!
-//! 役割: 算出部品（[`super::role::compute_role`]・
-//! [`super::name::compute_name_with_index`]・[`super::state::compute_state`]・
-//! [`super::element_ref::RefAllocator`]・[`crate::data_leaf::classify_data_leaf`]）を
-//! 1 回の DOM 走査へ統合する。
-//!
-//! 呼び出し文脈: 将来 `cli` 層の配線を経由して `cdp` の `/ai/snapshot`
-//! （TASK-19・`AISNAP-6`/`AISNAP-7`）から呼ばれる。`ai` は `cdp` に依存しない。
-//!
-//! # 暫定仕様（実装済みを装わない。REPAIR-3）
-//!
-//! - 要素のみを `Node` にする。テキスト・コメント等は `Node` にせず、テキストは
-//!   name 算出側が取り込む。
-//! - 次の要素はサブツリーごと省略し、子孫の繰り上げもしない（描画されない領域のため）: `head`・`script`・`style`・`noscript`・`template`・
-//!   `hidden` 属性または `aria-hidden="true"` の要素・`input[type=hidden]`。
-//! - データ葉（表セル・価格クラス要素・引用要素・地の文クラス要素。`AISNAP-3`・TASK-13.3・Issue #88、
-//!   拡充は TASK-15.1・15.2）は `Node::data_leaf`（圧縮表では `HeaderCell::data_leaf`）へ印を付けるだけで、
-//!   role・ref・剪定・打ち切りには使わない。展開されたデータ葉は ref を持つ（下記 TASK-23.4）。
-//!   表・一覧の子孫にある場合は圧縮・畳みを行わず展開を維持する（圧縮行は ref・全文・分類を
-//!   保持できないため。`AISNAP-11`・TASK-15.3・Issue #101）。展開によるトークン増の最適化は未実装。
-//! - 価格クラス・地の文クラス・引用のデータ葉は accname が空なら、子孫テキスト（name from content と
-//!   同じ規則・上限 `MAX_DATA_LEAF_VALUE_CHARS`）を出力 `Node::name` に補う（TASK-17・Issue #833）。
-//!   ref シグネチャへは従来の accname（空）を渡すので ref は不変（`AISNAP-10`）。`aria-label`/`title` を
-//!   持つ場合はそれを優先し値で上書きしない。引用内のリンクのテキストは引用 name とリンク name の
-//!   両方に出る（既知の制約。REPAIR-3）。
-//! - ラベルのない `checkbox`・`radio` は accname が空のとき、直後の兄弟テキストを出力 `Node::name` に
-//!   補う（TASK-17・Issue #834・`AISNAP-12`）。ref シグネチャは accname（空）のままなので ref は不変
-//!   （`AISNAP-10`）。前置テキスト・インライン要素で包んだテキストは補わない（既知の制約。REPAIR-3）。
-//! - 規則的な `table`・`ul`・`ol`（[`crate::compress_table::detect_regular_structure`]
-//!   が `Regular`。`AISNAP-2`・TASK-12.5・Issue #83）は子孫を展開せず、ヘッダ
-//!   （個別 ref）・圧縮行・超過行数を持つ 1 ノード（[`Node::table`]）へ置き換える。
-//!   圧縮では `Snapshot::truncated` を立てない（行の省略は `truncated_rows`、セルの
-//!   切り詰めは `TableRow::truncated` で通知）。ヘッダ name の打ち切りのみ立てる。
-//!   本文行（`tr`/`li`）内の `a[href]`・`button` は圧縮を拒否せず、圧縮行ごとに
-//!   `TableRow::controls` へ ref・state 付きで保持する（セル内に複数あっても行あたり
-//!   [`MAX_ROW_CONTROLS`]・表全体 [`MAX_TABLE_CONTROLS`] を上限に全件を文書順で保持し、
-//!   超過は `TableRow::controls_truncated` で通知する。行は末尾まで走査し、優先保持
-//!   （ページネーション・送信ボタン。`AISNAP-12`）は表全体で先に枠を確保する
-//!   （優先要素だけで行・表の上限を超える表、および保持上限で省略される行に操作要素が
-//!   ある表は圧縮せず展開する）。`AISNAP-2`・`AISNAP-13`・Issue #632）。
-//!   ただし `tfoot` 行がある構造、またはそれ以外の操作要素（入力欄・`select`・`textarea`・
-//!   `role`/`tabindex`/`onclick` 付き、ヘッダ行内のリンク等）を含む構造は圧縮せず
-//!   通常どおり展開する（ref・state・フッターの可視情報を失わないため）。`img` の `alt`・`aria-label` 等テキスト以外に由来する
-//!   accessible name を持つ子孫、または `caption` を含む構造も同様に展開する。`title` は
-//!   展開時に name の出所になる要素（`generic`・`listitem` 等）の場合だけ展開を維持する。
-//!   圧縮できない規則的構造で表示対象行が `MAX_TABLE_ROWS` 超のときは、優先保持
-//!   （`AISNAP-12`・TASK-16.4。ページネーション・送信ボタン）で選ばれた行と ref・state 等を
-//!   持つ行を展開のまま残し、それ以外の通常行は `Node::folded_rows` へ文字列で畳む（内容は省略しない）。
-//!   列数が `MAX_COLUMNS` を超えるだけの幅広表（`detect_wide_table`。`AISNAP-2`・`AISNAP-12`・
-//!   TASK-23.7・Issue #829）は、ヘッダを展開（個別 ref）したまま、子が葉セル（子要素なし）だけで
-//!   操作要素等を持たない行を `Node::folded_rows` へ畳む。畳んだ行のセルは ref を持たない
-//!   （TASK-23.4 の「展開したデータ葉は ref を持つ」方針の例外で、圧縮表の「データ行は ref を
-//!   持たない」と同じ契約）。表示対象行が `MAX_TABLE_ROWS` 超なら優先保持で残す行を選び、
-//!   選ばれなかった葉セル行は省略して `Node::folded_rows_omitted`（「他 N 行」）で数える。
-//!   操作要素・`<b>` 等の子要素を含むセルの行は展開のまま残す。`MAX_WIDE_COLUMNS` 超の表と
-//!   列数が不一致の表は従来どおり全展開する。既知の制約: セルは 40 文字で切り詰める
-//!   （`FoldedRow::truncated` で通知）。
-//!   検出は table/list ごとに子孫を走査するが、走査量はコンテナごと
-//!   （`MAX_COMPRESS_SCAN_NODES`）と 1 回の構築全体（`MAX_TOTAL_COMPRESS_SCAN_NODES`）
-//!   で有界とし、超過したコンテナは圧縮せず展開する。
-//!   既知の制約（REPAIR-3）: ヘッダ行（`th`）に操作要素がある表（ソートリンク付き等）は
-//!   圧縮せず展開する。表全体の上限は文書順に消費し、行をまたぐ優先保持はしない
-//!   （暫定。#84・#108 で見直す）。リンクのテキストはセル文字列と control の name の双方に現れる。
-//! - 名前のない generic 系ノードの折り畳みと空ノードの剪定（`AISNAP-1`・`AISNAP-10`・
-//!   TASK-23.3・Issue #826）: role が `generic`/`none`/`presentation`・name 空・state 既定・
-//!   データ葉/表/畳み行なし・操作要素でないノードは出力せず、子を親の位置へ繰り上げる
-//!   （子がなければ消える）。折り畳むノードにも内部で `ElementRef` を発行し続け、子の
-//!   scope と出現番号を変えないので、残るノードの ref は折り畳み前と同一（`AISNAP-10`）。
-//!   深さ判定は DOM 上の深さのままで、折り畳みで深さ制限をすり抜けさせない。
-//!   `option` は選択肢として操作対象のため畳まない。
-//!   既知の制約（REPAIR-3）: `role` 属性つき要素は `is_interactive_element` が真のため畳まない。
-//!   `img alt=""` の `none` 化（role 算出側）は未実装。
-//! - ref の付与は操作・参照の対象ノードに限る（`AISNAP-1`・`AISNAP-10`・`AISNAP-13`・TASK-23.4・
-//!   Issue #827）。出力され、かつ [`REF_ROLES`]・データ葉・`is_interactive_element` のいずれかに
-//!   該当するノードだけが ref を持つ（それ以外は `Node::ref == None`）。内部では全要素に
-//!   `ElementRef` を発行し子の scope に使うので、残るノードの ref 文字列は変わらない。
-//!   圧縮表のヘッダ・行内操作要素の ref も不変。圧縮したコンテナ（`Node::table` あり）自身も、
-//!   配下の ref の scope 元として再特定が照合に使うため ref を残す。
-//!   既知の制約（REPAIR-3）: `role` 属性つき要素は `is_interactive_element` が真のため、
-//!   非操作 role（例: `ul role=list`）でも ref を持つ。
-//! - row・cell・gridcell の name from content の重複除去と無名 listitem の折り畳み
-//!   （`AISNAP-1`・`AISNAP-10`・`AISNAP-12`・TASK-23.6・Issue #828）: 部分木のテキストが自身か
-//!   子孫の出力ノードの name で全部表示される要素（出所が `Content`・`AriaLabel`・`Alt` で
-//!   打ち切りなし。圧縮したコンテナと畳み行も含む）を被覆集合へ入れ、子を持つ row・cell の
-//!   出力 name を pop 時にその部分木を飛ばした残余テキストへ縮める（テキストは落とさない）。
-//!   ref のシグネチャは visit 時のフル name のままなので ref は不変。残余の走査は専用予算
-//!   （`NameIndex` の `dedup_steps_left`）で有界にし、打ち切られたらフル name を表示する。
-//!   `Snapshot::truncated` は残余を算出できた対象では表示 name の打ち切りで判定する。
-//!   出力 name が空で子を持つ `listitem` は、畳み行（`folded_rows`）を持たない `list` の直下に
-//!   限り出力せず子を繰り上げる（畳み行の `FoldedRow::index` が展開側の listitem を数えて
-//!   文書順を復元する前提のため。`AISNAP-12`）。
-//!   既知の制約（REPAIR-3）: `select` の選択中 option テキストは親の残余と option ノードの両方に
-//!   出ることがある。圧縮表の省略行（`truncated_rows`）は残余に含めない。区切り記号だけの残余
-//!   （`| |` 等）は除去しない。`heading`・`columnheader` と子リンクの重複は未対応。
-//! - 同じ `(role, name)` の ref 保持要素は、木の確定後に文書順の 2 件目以降の name へ
-//!   ` #2`・` #3`… を付ける（`disambiguate` モジュール。`AISNAP-10`・TASK-17・Issue #1221）。
-//!   ref と accname は不変。ページ由来 name との衝突は次の番号へ進めて解消し、試行上限
-//!   （`MAX_SUFFIX_ATTEMPTS`）を超えた要素は区別子なしで残す（fail-closed。Issue #1222）。
-//! - 深さが [`MAX_TREE_DEPTH`] を超えるサブツリーは省略し `Snapshot::truncated` を立てる。
-//! - いずれかの name が打ち切られた場合（文字数上限・子孫走査の上限・構築全体で共有する
-//!   走査予算）も `Snapshot::truncated` を立てる。
+//! # 呼び出し元と暫定仕様（REPAIR-3。既知の制約を含む）
+//! - 将来 `cli` 層の配線を経由して `cdp` の `/ai/snapshot`（TASK-19・`AISNAP-6`/`AISNAP-7`）から呼ばれる
+//! - 要素のみ `Node` にする。`head`・`script`・`style`・`noscript`・`template`・`hidden`/`aria-hidden="true"`・
+//!   `input[type=hidden]` はサブツリーごと省略する。深さ [`MAX_TREE_DEPTH`] 超の省略と name の打ち切りは `Snapshot::truncated`
+//! - データ葉（`AISNAP-3`・TASK-13.3・TASK-15.1・TASK-15.2）は印を付けるだけで role・ref・剪定に使わない。
+//!   表・一覧の子孫にあれば圧縮・畳みせず展開する（`AISNAP-11`・TASK-15.3）
+//! - name 補完（TASK-17・`AISNAP-12`）: 価格・地の文・引用のデータ葉とラベルのない `checkbox`/`radio` は、
+//!   accname が空のとき子孫・直後の兄弟テキストを出力 `Node::name` に補う。ref は元の accname で決まり不変
+//! - 表・一覧の圧縮（`AISNAP-2`・TASK-12.5・`AISNAP-13`）: 規則的な構造は 1 ノード（[`Node::table`]）へ置き換え、行内の
+//!   `a[href]`・`button` は [`MAX_ROW_CONTROLS`]・[`MAX_TABLE_CONTROLS`] 上限で `TableRow::controls` へ保持する。圧縮できない
+//!   構造（`can_compress`）は展開し、`MAX_TABLE_ROWS` 超なら優先保持（`AISNAP-12`・TASK-16.4）以外の通常行を `Node::folded_rows`
+//!   へ畳む。幅広表（`detect_wide_table`・TASK-23.7）は葉セル行だけ畳み、その行は ref を持たない
+//! - 名前・状態・データ葉・操作性のない `generic`/`none`/`presentation` は出力せず子を繰り上げる（TASK-23.3。`role` 属性つきは
+//!   畳まない）。内部では `ElementRef` を発行し続けるので ref は不変。ref を持つのは [`REF_ROLES`]・データ葉・
+//!   `is_interactive_element` のノードと圧縮コンテナだけ（TASK-23.4）
+//! - row・cell の name は子孫の name で表示済みのテキストを除いて縮め（TASK-23.6）、同じ `(role, name)` の 2 件目以降には
+//!   ` #2`・` #3` を付ける（`disambiguate`。TASK-17）。どちらも ref と accname は不変
 
 use std::collections::HashSet;
 use std::fmt;
@@ -219,26 +136,19 @@ fn subtree_fits_depth(doc: &Document, container: NodeId, max_rel: usize) -> bool
 
 /// 規則的構造を圧縮してよいかを返す（`AISNAP-2`・TASK-12.5）。
 ///
-/// 圧縮は子孫の展開（ref・state・accessible name の付与）を省略するため、
-/// 次の場合は情報が失われる。このときは圧縮せず通常の展開を維持する
-/// （ref・state を持つ行は展開を維持する。表示対象行が多い場合は優先保持
-/// （AISNAP-12・TASK-16.4）の対象外で失われる内容のない通常行だけを 1 行文字列へ畳み、
-/// 内容は省略しない）。
-/// - `tfoot` 行がある（圧縮表現は本文行のみで、合計額などフッターの可視情報が消える）。
-/// - 表・一覧の本文行の外（ヘッダ行等）に操作要素がある、または本文行の中に `a[href]`・
-///   `button` 以外の操作要素（入力欄・`select`・`tabindex`/`onclick`/`role` 付き等）がある
-///   （ref と state が消える）。本文行内の `a[href]`・`button` は拒否せず、
-///   [`collect_row_controls`] が `TableRow::controls` へ保持する（Issue #632）。
-/// - 表に `caption` がある（圧縮表現は caption を保持せず、表題が Snapshot から消える）。
-/// - 見出し・入れ子の表 / 一覧・ランドマーク等の意味的な子孫がある（heading 等のノードと ref が消える）。
-/// - 圧縮行はテキストノードのみを取り込むため、テキスト以外に由来する accessible name
-///   （`img` の `alt`・`aria-label` 等）を持つ子孫がある。`title` は、展開時にその要素の
-///   name の出所になる場合（`generic`・`listitem` 等、または子孫テキストが空の `td` 等）だけが
-///   対象で、子孫テキストが name になる要素の `title` は拒否の理由にしない
-///   （[`title_becomes_name`]。`AISNAP-2`・TASK-12・Issue #631）。
-///   既知の制約: `span[title]` のような `generic` の `title` は展開で name に現れるため
-///   展開を維持する。圧縮行へ `title` を表現する対応は後続候補（未実装）。
-/// - 表セル以外のデータ葉（価格クラス要素等。`AISNAP-3`）の子孫がある（分類が消える）。
+/// 圧縮は子孫の展開（ref・state・accessible name の付与）を省くため、次の場合は情報が失われるので
+/// 圧縮せず通常の展開を維持する（表示対象行が多い場合は優先保持（`AISNAP-12`・TASK-16.4）の対象外の
+/// 通常行だけを 1 行文字列へ畳み、内容は省略しない）。
+/// - `tfoot` 行がある（フッターの可視情報が消える）。`caption` がある（表題が消える）
+/// - 本文行の外（ヘッダ行等）に操作要素がある、または本文行内に `a[href]`・`button` 以外の操作要素
+///   （入力欄・`select`・`tabindex`/`onclick`/`role` 付き等）がある（ref と state が消える）。本文行内の
+///   `a[href]`・`button` は拒否せず [`collect_row_controls`] が `TableRow::controls` へ保持する
+/// - 見出し・入れ子の表 / 一覧・ランドマーク等の意味的な子孫がある（ノードと ref が消える）
+/// - テキスト以外に由来する accessible name（`img` の `alt`・`aria-label` 等）を持つ子孫がある。
+///   `title` は展開時にその要素の name の出所になる場合（`generic`・`listitem` 等、子孫テキストが
+///   空の `td` 等）だけが対象（[`title_becomes_name`]。`AISNAP-2`・TASK-12）。圧縮行へ `title` を
+///   表現する対応は未実装（既知の制約）
+/// - 表セル以外のデータ葉（価格クラス要素等。`AISNAP-3`）の子孫がある（分類が消える）
 fn can_compress(
     doc: &Document,
     container: NodeId,

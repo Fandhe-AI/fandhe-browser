@@ -1,61 +1,23 @@
 //! `core::dom::Document` から、方式 B（役割ベースアクセシビリティツリー）の
 //! 簡約表現 `Snapshot`/`Node` を構築するモジュール（`AISNAP-1`・`TASK-11`・`MS-2`）。
 //!
-//! 呼び出し文脈: 将来 `fandhe-browser-cli` 層の配線を経由して、
-//! `fandhe-browser-cdp` の `/ai/snapshot` ルータから利用される想定
-//! （`TASK-19`・`AISNAP-6`/`AISNAP-7`）。本 crate（`ai`）は `cdp` に
-//! 直接依存しない（crate 間の許可依存。lib.rs のドキュメンテーションコメント
-//! を参照）。
+//! 呼び出し元: 将来 `fandhe-browser-cli` 層の配線を経由して、`fandhe-browser-cdp` の
+//! `/ai/snapshot` ルータから利用される想定（`TASK-19`・`AISNAP-6`/`AISNAP-7`）。
+//! 本 crate（`ai`）は `cdp` に直接依存しない（許可依存は lib.rs の doc を参照）。
 //!
-//! # スタブについて
+//! # 構成
 //!
-//! TASK-11.2（`AISNAP-1`・Issue #71）で公開型 `Snapshot`/`Node` を定義した。
-//! state の算出ロジックは実装済み（[`state`] モジュール）。accessible
-//! name はネイティブのラベル付け分のみ実装済み（[`name`] モジュール・
-//! [`name::compute_name`]。TASK-11.4.2・Issue #545）。DOM からのツリー
-//! 構築は TASK-11.7（Issue #76）で実装済み（[`build`] モジュール・
-//! [`build_snapshot`]）。段階的に以下の Issue で実装した：
-//!
-//! - role（役割）算出: TASK-11.3（`AISNAP-1`・Issue #72）。骨格と button・
-//!   link・heading・table・list 等の代表要素は TASK-11.3.1（Issue #541）で
-//!   実装済み（[`role`] モジュール・[`role::compute_role`]）。`input[type]`
-//!   の対応表は TASK-11.3.2（Issue #542）で実装済み（`list` による
-//!   `combobox` 化は未対応）。`select`・`header`/`footer`
-//!   は TASK-11.3.3（Issue #543）で実装済み。`aside`（complementary）と
-//!   `th` の表文脈による降格は担当未割り当て。
-//!   form・section・img の名前依存の昇格は担当未割り当て（role.rs の doc 参照）
-//! - accessible name（アクセシブルネーム）算出: TASK-11.4（Issue #73）を
-//!   3 分割。ARIA 属性（`aria-labelledby`/`aria-label`）: TASK-11.4.1
-//!   （Issue #544）で実装済み。HTML ネイティブのラベル付け（`alt`・`title`・
-//!   `value`・`placeholder`・submit/reset/image の既定ラベル・
-//!   `label[for]`・label による包含）: TASK-11.4.2（Issue #545）で実装済み。
-//!   子孫テキスト（name from content）・優先順位統合・文書ルートの
-//!   `<title>`: TASK-11.4.3（Issue #546）で実装済み
-//! - state（状態）算出: TASK-11.5（Issue #74）で実装済み（[`state`] モジュール・
-//!   [`state::compute_state`]）。[`build_snapshot`] から呼び出される（TASK-11.7・Issue #76）
-//! - ref（role + name シグネチャによる再特定要求。`AISNAP-10`）: TASK-11.6（Issue #75）で
-//!   生成器を実装済み（[`element_ref`]・[`RefAllocator`]）。木への組み込みは [`build_snapshot`]（TASK-11.7・Issue #76）で実装済み
-//! - DOM から `Snapshot` へのツリー構築統合（[`role::compute_role`]・
-//!   [`state::compute_state`] の呼び出し組み込みを含む）: TASK-11.7（Issue #76）で
-//!   実装済み（[`build_snapshot`]）
-//! - 名前のない generic 系ノードの折り畳みと空ノードの剪定: TASK-23.3（`AISNAP-1`・
-//!   `AISNAP-10`・Issue #826）で実装済み（子は親の位置へ繰り上がり、残るノードの ref は
-//!   折り畳み前と同一）。`role` 属性つき要素は畳まない既知の制約あり（`build.rs` のモジュール doc）
-//! - ref の付与を操作・参照の対象ノードに限る: TASK-23.4（`AISNAP-1`・`AISNAP-10`・
-//!   `AISNAP-13`・Issue #827）で実装済み（[`REF_ROLES`]・データ葉・操作要素のみ。内部の発行と
-//!   scope 連鎖は全要素で続けるので、残るノードの ref は不変）
-//! - データ葉（`isDataLeaf`）の判定結果の反映: TASK-13.3（`AISNAP-3`・Issue #88）で
-//!   実装済み（[`Node::data_leaf`]。算出は [`crate::data_leaf::classify_data_leaf`]。
-//!   印を付けるだけで、簡約・剪定への利用は後続タスク）。引用要素・地の文クラスへの拡充結果の
-//!   統合は TASK-15.3（`AISNAP-11`・Issue #101）で実装済み（展開された対象は ref を持つ）
-//! - 表・一覧の圧縮戦略の統合: TASK-12.5（`AISNAP-2`・Issue #83）で実装済み
-//!   （[`Node::table`]・[`TableSummary`]。規則的な `table`・`ul`・`ol` は
-//!   [`build_snapshot`] が子孫を展開せず、ヘッダ・圧縮行・超過行数を持つ 1 ノードへ
-//!   置き換える。圧縮した行・項目の中の操作要素（リンク等）の格納先として
-//!   [`TableRow::controls`]（[`RowControl`]）へ、圧縮行内の `a[href]`・`button` を ref 付きで保持する
-//!   （`AISNAP-13`・Issue #630 で型、#632 で保持。`AISNAP-10`・`AISNAP-13`）
-//! - ユニットテスト一式: TASK-11.8（Issue #77）で実装済み（代表フィクスチャ 3 種の
-//!   結合テスト `tests/snapshot.rs`）
+//! - ツリー構築: [`build_snapshot`]（TASK-11.7）。型は TASK-11.2、結合テストは TASK-11.8
+//! - role: [`role::compute_role`]（TASK-11.3.1・TASK-11.3.2・TASK-11.3.3）。`list` による `combobox` 化・`aside` と `th` の
+//!   表文脈による降格・form/section/img の名前依存の昇格は未対応（role.rs の doc 参照）
+//! - accessible name: [`name::compute_name`]（TASK-11.4。TASK-11.4.1 ARIA 属性・TASK-11.4.2 ネイティブの
+//!   ラベル付け・TASK-11.4.3 子孫テキスト・文書ルートの `<title>`）。state: [`state::compute_state`]（TASK-11.5）
+//! - ref: 生成器は TASK-11.6（`AISNAP-10`・[`element_ref`]・[`RefAllocator`]）。generic の折り畳みと空ノードの
+//!   剪定は TASK-23.3、付与を操作・参照の対象に限るのは TASK-23.4（`AISNAP-13`・[`REF_ROLES`]）。いずれも
+//!   残るノードの ref は不変
+//! - データ葉: TASK-13.3（`AISNAP-3`・[`Node::data_leaf`]）。引用要素・地の文クラスへの拡充は TASK-15.3
+//!   （`AISNAP-11`）。表・一覧の圧縮: TASK-12.5（`AISNAP-2`・[`Node::table`]・[`TableSummary`]）で、圧縮行内の
+//!   操作要素は [`TableRow::controls`]（[`RowControl`]）が保持する
 
 pub mod build;
 mod disambiguate;
@@ -76,54 +38,23 @@ pub use state::{CheckedState, State, compute_state};
 
 /// 方式 B 簡約ツリーの 1 ノード（`AISNAP-1`・`TASK-11`・`MS-2`）。
 ///
-/// DOM の要素 1 つに対応する、AI エージェント向けの簡約表現。各フィールドの
-/// 算出は後続タスクが担う（本 Issue TASK-11.2 では型の形だけを定義する）。
-///
-/// - `role`: ARIA role のトークン（例: `"document"`・`"heading"`・`"button"`）。
-///   役割の種類は多く将来も増えるため `String` とし、enum 化しない。
-///   算出ロジックは [`role::compute_role`]。骨格と代表要素は TASK-11.3.1
-///   （Issue #541）で実装済みだが、[`build_snapshot`] が本フィールドへ反映する
-///   （TASK-11.7・Issue #76）
-/// - `name`: accessible name。空文字列は「名前なし」を表す。
-///   算出は TASK-11.4（Issue #73）が担う。ネイティブのラベル付け分は
-///   [`name::compute_name`]（TASK-11.4.2・Issue #545）、ARIA 属性分は
-///   同関数の優先順位（`aria-labelledby` → `aria-label` → ネイティブ）で
-///   実装済み（TASK-11.4.1・Issue #544）。子孫テキストによる命名・
-///   文書ルートの `<title>` は TASK-11.4.3（Issue #546）で実装済み
-/// - `r#ref`: role + name シグネチャによる再特定要求（`AISNAP-10`）。
-///   `None` は ref を振らないノードを表す: document ルートと、操作・参照の対象でないノード
-///   （list・listitem・row・ランドマーク・paragraph・img・データ葉でない cell 等。
-///   `AISNAP-1`・`AISNAP-13`・TASK-23.4・Issue #827）。これらにも内部では `ElementRef` を
-///   発行して子孫の ref の scope に使うため、子孫の ref は変わらない（`AISNAP-10`）。
-///   `None` のノードは ref で指定できず、エージェントは ref を持つ子孫で操作・参照する。
-///   ref を持つのは [`REF_ROLES`]・データ葉・操作要素（`role` 属性付き等を含む）・`option`・
-///   圧縮したコンテナ（[`Node::table`] あり。配下のヘッダ・行内操作要素の ref の scope 元）のノード。
-///   値の形式は `e<8..16hex>[v<n>][-n]`（[`RefAllocator`] が発行。TASK-11.6・Issue #75・
-///   `AISNAP-10`）。木への割り当ては [`build_snapshot`]（TASK-11.7）が担う
-/// - `children`: DOM の親子関係に対応する子ノード（名前のない generic を折り畳んだ場合、
-///   その子は親へ繰り上がる。TASK-23.3）。構築は [`build_snapshot`]（TASK-11.7・Issue #76）
-/// - `state`: 要素の状態（`disabled`・`checked`）。算出は
-///   [`state::compute_state`]（TASK-11.5・Issue #74）が担う。`Node::new` の
-///   既定値は `State::default()`（`disabled: false`・`checked: None`）
-/// - `data_leaf`: 非インタラクティブなデータ値（表セル・価格クラス要素・引用要素 `blockquote`/`q`・地の文クラス要素）と判定した
-///   根拠。`None` はデータ葉でない。判定は [`crate::data_leaf::classify_data_leaf`]
-///   （`AISNAP-3`・TASK-13.3・Issue #88）。role や ref には影響させない
-///   （ref の安定性。`AISNAP-10`）
-///
-/// `#[non_exhaustive]` により、今後のフィールド追加は破壊的変更にならない。
-///
-/// - `table`: 規則的な表・一覧を圧縮した内容（`AISNAP-2`・TASK-12.5・Issue #83）。
-///   `Some` のノードは子孫を展開せず（`children` は空）、ヘッダ・圧縮行・超過行数を
-///   [`TableSummary`] に持つ。`None` は圧縮していないノード
-///
-/// 呼び出し文脈: [`build_snapshot`]（TASK-11.7・Issue #76）が `core` の DOM から構築し、
-/// [`crate::api`] の `/ai/snapshot` が JSON 化して返す
-/// （TASK-19.1・`AISNAP-6`。JSON への写像は `api` モジュールが手組みし、本型に serde は持たせない）。
-///
-/// 不安全な設計への対処: `children` は再帰構造で、derive した
-/// `Drop`/`PartialEq`/`Debug`/`Clone` も再帰する。[`build_snapshot`] は反復で構築し、
-/// 深さを [`MAX_TREE_DEPTH`] に制限してスタックオーバーフローを防ぐ。手動で
-/// 深い木を組み立てる場合は呼び出し側で深さに注意すること。
+/// DOM の要素 1 つに対応する AI エージェント向けの簡約表現（型は TASK-11.2）。
+/// - `role`・`name`・`state`: ARIA role（種類が多く増えるため `String`）・accessible name（空文字列は
+///   「名前なし」）・`disabled`/`checked`。算出は TASK-11.3・TASK-11.4・TASK-11.5
+/// - `r#ref`: role + name による再特定要求（`AISNAP-10`・TASK-11.6）。`None` は ref を振らないノード
+///   （document ルートと、操作・参照の対象でない list・row・ランドマーク・paragraph・img・データ葉でない
+///   cell 等。`AISNAP-1`・`AISNAP-13`・TASK-23.4）。内部では `ElementRef` を発行して子孫の scope に使う
+///   ため子孫の ref は変わらない。ref を持つのは [`REF_ROLES`]・データ葉・操作要素・`option`・圧縮コンテナ
+/// - `children`: 子ノード。名前のない generic は折り畳まれ、その子は親へ繰り上がる（TASK-23.3）
+/// - `data_leaf`: 非インタラクティブなデータ値（表セル・価格クラス要素・`blockquote`/`q`・地の文クラス要素）
+///   と判定した根拠。`None` はデータ葉でない（`AISNAP-3`・TASK-13.3）。role・ref には影響させない
+/// - `table`: 規則的な表・一覧を圧縮した内容（`AISNAP-2`・TASK-12.5）。`Some` は子孫を展開せず
+///   （`children` は空）、ヘッダ・圧縮行・超過行数を [`TableSummary`] に持つ
+/// - 呼び出し元: [`build_snapshot`]（TASK-11.7）が構築し、[`crate::api`] の `/ai/snapshot` が JSON 化
+///   する（TASK-19.1・`AISNAP-6`。写像は `api` が手組みし、本型に serde は持たせない）
+/// - 不安全な設計への対処: `children` は再帰構造で、derive した `Drop`/`PartialEq`/`Debug`/`Clone` も
+///   再帰する。[`build_snapshot`] は反復で構築し、深さを [`MAX_TREE_DEPTH`] に制限する。手動で
+///   深い木を組み立てる場合は呼び出し側で深さに注意すること
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Node {

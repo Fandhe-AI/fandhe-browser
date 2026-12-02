@@ -1,81 +1,23 @@
 //! `snapshot::Node::role` フィールドの算出ロジックの骨格と代表要素
-//! （`AISNAP-1`・`TASK-11.3.1`・`MS-2`・Issue #541。親は TASK-11.3・Issue #72）。
+//! （`AISNAP-1`・`TASK-11.3.1`・`MS-2`。親は TASK-11.3）。
 //!
-//! 呼び出し文脈: `snapshot::build::build_snapshot`（TASK-11.7・Issue #76）が、
-//! ツリー構築時に要素ごとへ [`compute_role`] を呼ぶ。
+//! 呼び出し元: `snapshot::build::build_snapshot`（TASK-11.7）がツリー構築時に要素ごとへ [`compute_role`] を呼ぶ。
 //!
-//! # 設計上の制約（文書を走査しない）
-//!
-//! 本モジュールが暗黙 role を割り当てるのは、「要素自身の local name と
-//! 自身の属性だけ」で決まる要素が中心である。唯一の例外は `header`/`footer`
-//! （TASK-11.3.3・Issue #543）で、祖先だけを最大
-//! [`MAX_SECTIONING_ANCESTOR_STEPS`] 段まで辿る（上限に届いた場合は
-//! `generic`（Fallback））。祖先・子孫・ID 参照（`aria-labelledby`
-//! 等）・テキスト内容は一切参照しない。1 要素あたりの計算量は O(自身の属性数)
-//! で、外部 HTML 由来の巨大 DOM でも文書全体の走査（O(N²) 化）を起こさない
-//! （coding-rust.md「長さ・件数の上限」・security.md「不安全な設計」）。
-//!
-//! # 算出する role
-//!
-//! 1. 明示 role: `role` 属性のトークンのうち、WAI-ARIA 1.2 の具象 role
-//!    （abstract role を除く）の許可リストに一致する最初の 1 つ。ただし
-//!    `none`/`presentation` は ARIA 1.2 の競合解決に従い、フォーカス可能な
-//!    要素・グローバル ARIA 属性を持つ要素では無視する
-//! 2. 暗黙 role（HTML-AAM の一部）:
-//!    - `button` → `button`
-//!    - `input`: `type` ごとの対応表（`TASK-11.3.2`・Issue #542。下記
-//!      「HTML-AAM からの逸脱方針」参照）
-//!    - `a`・`area`: `href` があれば `link`、無ければ `generic`
-//!    - `h1`〜`h6` → `heading`
-//!    - `table`・`thead`/`tbody`/`tfoot`・`tr`・`td` →
-//!      `table`・`rowgroup`・`row`・`cell`
-//!    - `th`: `scope="row"`（大文字小文字を区別しない）なら `rowheader`、
-//!      それ以外は `columnheader`
-//!    - `select`: `multiple` または `size` > 1 なら `listbox`、それ以外は
-//!      `combobox`（TASK-11.3.3・Issue #543）
-//!    - `header`/`footer`: sectioning 祖先が無ければ `banner`/`contentinfo`、
-//!      あれば `generic`（TASK-11.3.3・Issue #543）
-//!    - `ul`/`ol` → `list`、`li` → `listitem`
-//!    - ドキュメントルート → `document`
-//! 3. 上記以外は `generic`（Fallback）
-//!
-//! # HTML-AAM からの逸脱方針（`input[type]`・`TASK-11.3.2`・Issue #542）
-//!
-//! `input[type]` は HTML-AAM を基準とし、逸脱は次の 1 件だけである。
-//!
-//! - `type=password` は HTML-AAM では「対応 role なし」だが、`textbox`
-//!   （Implicit）を返す。主要ブラウザと Playwright が textbox を返し、AI
-//!   エージェントが入力欄を特定するには widget role が要るため。role の
-//!   算出は `value` 属性を一切読まず、値の開示とは無関係である
-//!
-//! HTML-AAM で「対応 role なし」の `color`・`date`・`datetime-local`・
-//! `month`・`time`・`week`・`file` と、非公開の `hidden` は `generic`
-//! （Fallback）とする。`hidden` を要素として `Some` で返す契約を保つためで、
-//! スナップショットからの除外はツリー構築側（`build_snapshot`・TASK-11.7・Issue #76。実装済み）の責務。
-//! 欠落・空・未知の `type` は HTML Standard どおり Text 状態（`textbox`）で、
-//! `type` の照合は ASCII 大文字小文字を区別せず前後の空白を除去しない
-//! （空白を含む値はどのキーワードにも一致しない）。
-//!
-//! # スコープ外（後続タスクへ引き継ぐ。実装済みを装わない。REPAIR-3）
-//!
-//! - `list` 属性（suggestions source element）による `combobox` 化
-//!   （text・email・tel・url・search が対象）: `datalist` への ID 参照の
-//!   解決が要り「自身の属性だけを見る」制約に反するため未実装で、
-//!   `textbox`・`searchbox` のまま返す。担当 sub-issue は未割り当て
-//! - `th` の表文脈による `cell` への降格、`aside` の `complementary`:
-//!   担当 sub-issue は未割り当て
-//! - `form`・`section` の名前依存の昇格（`form`/`region`）と、`img` の
-//!   `alt=""` による `none`: accessible name の算出（TASK-11.4・Issue #73）
-//!   に依存するため未実装で、現状は `generic`（`img` も `generic`）。
-//!   これらの担当 sub-issue は未割り当て
-//! - role の必須コンテキスト（required context role）の検証
-//! - DPub/Graphics ARIA モジュールの role
-//! - JS による動的な role の変更（本実装は content attribute のみを見る）
-//!
-//! `none`/`presentation` の競合解決は次の 2 点を意図的に保守的に簡略化する
-//! （どちらも操作対象を意味上消さない方向）。`disabled` によるフォーカス
-//! 不可は考慮しない。`tabindex` は値の妥当性を問わず、属性があればフォーカス
-//! 可能として扱う。
+//! - 文書を走査しない: 暗黙 role は要素自身の local name と属性だけで決める（1 要素 O(属性数)）。例外は
+//!   `header`/`footer`（TASK-11.3.3）で、祖先を最大 [`MAX_SECTIONING_ANCESTOR_STEPS`] 段辿る（上限到達時は `generic`）
+//! - 算出順: 明示 role（WAI-ARIA 1.2 の具象 role の許可リスト）→ 暗黙 role（HTML-AAM の一部）→ `generic`
+//!   （Fallback）。`none`/`presentation` はフォーカス可能な要素・グローバル ARIA 属性を持つ要素では無視する
+//!   （`disabled` によるフォーカス不可は考慮せず、`tabindex` は属性があればフォーカス可能とみなす）。
+//!   `select` は `multiple` か `size` > 1 で `listbox`、他は `combobox`。`header`/`footer` は sectioning
+//!   祖先なしで `banner`/`contentinfo`、ありで `generic`（TASK-11.3.3）
+//! - `input[type]`（TASK-11.3.2）は HTML-AAM 基準で、逸脱は `type=password` が `textbox` を返す点のみ（AI が
+//!   入力欄を特定するのに widget role が要るため。`value` は読まない）。role なしの `color`・`date`・`file`
+//!   等と非公開の `hidden` は `generic`（`hidden` を `Some` で返す契約のため。除外は `build_snapshot` の責務）。
+//!   欠落・空・未知の `type` は `textbox`。`type` の照合は ASCII 大文字小文字を区別せず前後の空白を除去しない
+//! - スコープ外（REPAIR-3）: `list` 属性による `combobox` 化（`datalist` の ID 参照の解決が要り「自身の属性だけ
+//!   を見る」制約に反する。`textbox`・`searchbox` のまま）・`th` の表文脈による降格・`aside` の
+//!   `complementary`・`form`/`section` の名前依存の昇格と `img alt=""` の `none`（TASK-11.4 の accessible name に
+//!   依存。現状 `generic`）・required context role の検証・DPub/Graphics ARIA・JS による動的な role
 
 use fandhe_browser_core::dom::{Document, NodeData, NodeId};
 
