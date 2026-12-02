@@ -1,207 +1,23 @@
-//! JS 評価用の子プロセスへの親側プロキシ（`JS-1`・`TASK-29`・Issue #503
-//! 「JS プロセス分離」設計書 §3.2・§3.3・§3.4・§7 W4）。
+//! JS 評価用の子プロセスへの親側プロキシ [`V8ProcessEngine`]（`JS-1`・`TASK-29`。設計書 §3.1〜§3.4・§7 W4）。
 //!
-//! 呼び出し元: [`super::engine_trait::create_engine`] が V8 の
-//! `Box<dyn JsEngine>` として生成する（`TASK-29.6.2`・Issue #548。
-//! `impl JsEngine for V8ProcessEngine`）。生成時点では子を起動しない
-//! （遅延起動）。子が起動するのは `evaluate_script`・`inject_global_function`・
-//! `bind_dom_like_object` のうち最初に呼ばれたもので、起動・ハンドシェイクの
-//! 失敗はその呼び出しが `JsEngineError::EngineUnavailable` として返す
-//! （`create_engine` は `CreateEngineError` を返さない。`PERF-6`・`PERF-7`・
-//! `CORE-3`）。
+//! [`super::engine_trait::create_engine`] が `Box<dyn JsEngine>` として生成する（`TASK-29.6.2`）。子は同じ実行ファイルを
+//! `FANDHE_BROWSER_JS_WORKER` 付きで自己再実行したもの（`super::worker`）で、`new()` では起動せず（`PERF-6`・`PERF-7`・`CORE-3`）、
+//! 最初の `evaluate_script`・`inject_global_function`・`bind_dom_like_object` が遅延起動する（`TASK-29.4`）。失敗は呼び出しが `EngineUnavailable` で返す。
 //!
-//! [`V8ProcessEngine`] は 1 つの子プロセス（`super::worker` を
-//! `FANDHE_BROWSER_JS_WORKER` 環境変数で起動したもの）を遅延生成し、
-//! 寿命のあいだ持ち続ける。子は同じ実行ファイルを自己再実行する
-//! （専用のワーカーバイナリを持たない。設計書 §3.1）。
+//! - スレッド: writer（stdin 書き込み専任。呼び出し側は完了を期限付きで待つため、パイプ満杯でも期限と `kill` が効く）・
+//!   reader（stdout のフレーム）・stderr drain（末尾 `STDERR_TAIL_CAPACITY_BYTES` を保持。読まないと子が詰まる）・
+//!   `MemoryMonitor`（子の寿命のあいだ RSS を見続け、超過なら自ら `kill`）。
+//! - エラー変換: 子の `ERROR` は [`error_frame_to_js_engine_error`]、親が子を破棄する経路は [`discard_context_error`] が理由を決める。
+//!   Context を失うときはメッセージに "context was discarded" を含める（security.md「偽装・回避機能の禁止」）。
+//! - 再起動: 破棄後は次の呼び出しで新しい子を起動し、注入関数・DOM 風オブジェクトの登録簿（`TASK-29.4`・`TASK-29.5b`）だけを登録し直す。
+//! - ES module（プロトコル v7。`JS-4`・`JS-6`）は `worker_protocol::module_frames` へ対応づけ、id は `ModuleIdRegistry` で照合する（`docs/design/es-module-design.md`）。
 //!
-//! 遅延起動のタイミングは「`new()` の後の**初回の注入または評価**」
-//! である（`TASK-29.4`・Issue #155。[`V8ProcessEngine::inject_global_function`]
-//! は登録を即時に子へ届けて成否を返すため、子が無ければ注入時に起動する）。
-//! `new()` の時点では起動しない（PERF-6・PERF-7・CORE-3）。
-//!
-//! # スレッド構成
-//!
-//! - **writer スレッド**: 子の stdin への書き込みを専任で担当する。
-//!   `Evaluate` フレームの送信は呼び出しスレッドから
-//!   `mpsc::Sender<Vec<u8>>` 経由でこのスレッドへ委譲し、呼び出し
-//!   スレッドは書き込み完了（または失敗）の通知を期限付きで待つ
-//!   （codex・Cursor Bugbot レビュー指摘 #503 P1「`write_frame`・`flush`
-//!   が呼び出しスレッドで同期的に実行され、パイプが満杯だと期限も
-//!   `kill` も効かない」対応）。パイプが満杯で書き込みがブロックしても、
-//!   ブロックするのは writer スレッドだけであり、呼び出しスレッドは
-//!   期限どおりに `kill` を実行できる（`kill` により子の stdin 読み取り
-//!   端が消え、ブロックしていた書き込みは broken pipe で解放される）
-//! - **reader スレッド**: 子の stdout からフレームを読み、`mpsc` 経由で
-//!   評価呼び出し側へ届ける
-//! - **stderr drain スレッド**: 子の stderr を読み続け、末尾
-//!   `STDERR_TAIL_CAPACITY_BYTES` バイトをリングバッファへ保持する。
-//!   読み続けないとパイプが詰まって子が止まるため必須（設計書 §3.3）
-//! - **メモリ監視スレッド**（`MemoryMonitor`）: 子の寿命のあいだ
-//!   （評価中か待機中かに関わらず）`super::resource_limits::RSS_POLL_INTERVAL`
-//!   ごとに子の RSS を確認し続け、しきい値を超えたらこのスレッドが
-//!   自ら `kill` する（codex・Cursor Bugbot レビュー指摘 #503 P0「RSS の
-//!   確認が `recv_timeout` の時間切れ分岐でしか行われておらず、短い
-//!   評価を繰り返す・評価をしていない待機中はすり抜ける」対応）。
-//!
-//! # エラー変換（設計書 §3.3 の対応表。`TASK-29`・Issue #503 W5）
-//!
-//! | 状況 | 変換先 | Context |
-//! |---|---|---|
-//! | 子の watchdog による打ち切り（`Error{kind=Timeout}`） | [`JsEngineError::Timeout`] | 残る |
-//! | 応答待ち・書き込み待ちの期限切れで親が `kill` した | [`JsEngineError::Timeout`] | 破棄（メッセージに明示） |
-//! | 子の評価中ヒープ上限による打ち切り（`Error{kind=ResourceLimit}`。V8 は near-heap-limit で実行を止め、boa は上限超過。JS-6・Issue #1193） | [`JsEngineError::ResourceLimitExceeded`] | 残る |
-//! | 応答前に EOF になり、stderr に `Fatal ... out of memory` がある（引き上げ幅を超える単発の巨大確保などの fallback） | [`JsEngineError::ResourceLimitExceeded`] | 破棄（ヒューリスティック） |
-//! | メモリ監視スレッドが RSS 超過を検出して子を `kill` した（評価中・書き込み中・待機中いずれも） | [`JsEngineError::ResourceLimitExceeded`] | 破棄（メッセージに実測 RSS を明示。書き込み中に `kill` された場合の broken pipe も正しくここへ分類する。`discard_context_error`。codex・Bugbot レビュー指摘 #503 P0/P1 対応） |
-//! | 応答（Result/Error）受信直後の同期確認で RSS 超過が判明した | [`JsEngineError::ResourceLimitExceeded`] | 破棄（せっかく得られた応答を握りつぶす。同上） |
-//! | 子から不正な `NativeCall` フレームを受け取った（デコード失敗・未登録 id） | [`JsEngineError::EngineUnavailable`] | 破棄（`dispatch_native_call`・`TASK-29`・Issue #526） |
-//! | `NativeFn` の実行終了後、評価開始時の期限を過ぎていた | [`JsEngineError::Timeout`] | 破棄（`NativeReturn` を送らずに `kill` する。`TASK-29`・Issue #526） |
-//! | 子が ES module 用フレームに `Error{kind=NotYetImplemented}` / `Error{kind=ModuleResolution}` を返した（プロトコル v6。`JS-4`・Issue #1110） | [`JsEngineError::NotYetImplemented`] / [`JsEngineError::ModuleResolutionFailed`] | 残る |
-//! | 子から不正な ES module 応答を受け取った（id の重複・未知の referrer・上限超過・不正な ack 等） | [`JsEngineError::EngineUnavailable`] | 破棄（`module_protocol_violation`） |
-//! | それ以外の異常終了・プロトコル違反・起動失敗 | [`JsEngineError::EngineUnavailable`] | 破棄 |
-//!
-//! Context が破棄される場合、メッセージに "context was discarded" を
-//! 含める（security.md「偽装・回避機能の禁止」──状態が失われたことを
-//! 隠さない）。
-//!
-//! # 親側 `NativeCall` dispatch（`TASK-29`・Issue #526）
-//!
-//! 子から `NATIVE_CALL`（[`worker_protocol::tag::NATIVE_CALL`]）フレームが
-//! 届くと、[`V8ProcessEngine::native_fns`] に登録済みの [`NativeFn`] を
-//! 実行し、結果を `NATIVE_RETURN` フレームとして送り返す（[`dispatch_native_call`]
-//! ・[`V8ProcessEngine::send_evaluate_and_await`]）。登録は本番の注入 API
-//! [`V8ProcessEngine::inject_global_function`]（親→子の登録フレーム
-//! `REGISTER_GLOBAL_FUNCTION`。`TASK-29.4`・Issue #155）が担う。子の再起動
-//! 時の再登録は次節のとおり Issue #527 で扱う。
-//!
-//! # 子の再起動と登録し直し（`TASK-29`・Issue #527）
-//!
-//! 子が OOM・クラッシュ・`kill`・プロトコル違反で破棄されると、次の
-//! [`V8ProcessEngine::evaluate_script`] が新しい子を起動する。このとき:
-//!
-//! - **登録し直すもの**: ホストが登録した注入関数の「グローバル名と id」
-//!   （`V8ProcessEngine::host_bindings`。エンジンの寿命のあいだ親が保持
-//!   する）。子の起動（初回・再起動とも）のたびに、`spawn_worker` が Hello
-//!   検証の直後に登録簿を 1 件ずつ登録フレームで新しい子へ送って応答を
-//!   待つ（`TASK-29.4`・Issue #155）。親側の `native_fns`（id から
-//!   [`NativeFn`] への対応）はもともとエンジンに残る
-//! - **登録し直さないもの**: スクリプトが作ったグローバル変数・関数・状態
-//!   のすべて。失われたことは、破棄時のエラーメッセージ（"context was
-//!   discarded" と "the next evaluation runs in a fresh context"）で
-//!   明示する（security.md「偽装・回避機能の禁止」）
-//!
-//! 稼働中の子への登録も同じ登録フレームで即時に行う
-//! （[`V8ProcessEngine::inject_global_function`]）。DOM 風オブジェクト
-//! （[`V8ProcessEngine::bind_dom_like_object`]）も同じ登録簿に種別を足して
-//! 保持し、子の再起動時に登録順どおり再登録する（`TASK-29.5b`・Issue #525）。
-//!
-//! `NativeFn` の実行時間は、評価開始時に 1 度だけ計算する期限
-//! （`options.timeout()` + [`EVALUATE_GRACE`]）に含まれる。この期限は
-//! [`super::engine_trait::NativeCallContext`] 経由で `NativeFn` 自身にも
-//! 渡す（協調的に打ち切れるようにするため）。加えて親は `NativeFn` を
-//! 専用スレッドで実行し、期限まで待ってから戻らなければ待機を打ち切り、
-//! 子を `kill` して `JsEngineError::Timeout` を返す（`NativeFn` が期限を
-//! 無視しても `evaluate_script` は期限内に戻る。codex レビュー指摘対応）。
-//! そのため親側の関数型は `Send` を要求する [`ParentNativeFn`] とする。
-//! 戻った時点で既に期限を過ぎていれば `NATIVE_RETURN` を送らずに `kill`
-//! する（`NativeFn` の実行が
-//! `options.timeout()` 以上 `options.timeout()` + [`EVALUATE_GRACE`] 未満
-//! であれば、返信を受けた子の watchdog が
-//! 先に発火し `Error{kind=Timeout}` を返す）。
-//!
-//! # ES module 用フレーム（プロトコル v7。`JS-4`・`JS-6`・Issue #1110・#1117）
-//!
-//! `JsEngine` のモジュール評価 API 5 メソッド（`compile_module`・`link_module`・
-//! `evaluate_module`・`take_dynamic_import_requests`・`finish_dynamic_import`）は
-//! 新フレーム（`worker_protocol::module_frames`）の送受信に対応づけ、応答待ちは
-//! `evaluate_script` と共通の `await_response` で行う。期限は次のとおり。
-//!
-//! | 操作 | 期限（書き込み＋応答待ちの合計） | `NATIVE_CALL` |
-//! |---|---|---|
-//! | `compile_module` | 既定タイムアウト（2 秒。ワイヤにも載せる）+ `EVALUATE_GRACE` | 違反 |
-//! | `link_module`・`take_dynamic_import_requests` | `MODULE_CONTROL_TIMEOUT`（5 秒） | 違反 |
-//! | `evaluate_module` | `options.timeout()` + `EVALUATE_GRACE` | 許可 |
-//! | `finish_dynamic_import` | `options.timeout()` + `EVALUATE_GRACE`（`EVALUATE` と同じヘッダ） | 許可 |
-//!
-//! 子が通知する module id・動的 import id は untrusted で、`WorkerHandle` が持つ
-//! `ModuleIdRegistry` で照合する（子の破棄で台帳も消える）。呼び出し側が渡す
-//! id は親では照合せず、未知の id は子が `ModuleResolution` で返す契約。
-//!
-//! # 既知の制限（実装済みを装わない。REPAIR-3）
-//!
-//! - 子は ES module 用フレームを検証したうえでエンジンへ dispatch する。boa は
-//!   静的 import のグラフを評価する（動的 `import()`・top-level await を含む
-//!   モジュールは compile が `NotYetImplemented`。Issue #1114）。V8 も静的 import の
-//!   compile・link・評価に加え、`import.meta.url`・top-level await・Promise の
-//!   `Fulfilled` / `Pending` / `Rejected`・評価後の microtask checkpoint を実装済み
-//!   （Issue #1111・#1112）。V8 は動的 `import()` の保留キューと完了も実装済み
-//!   （Issue #1113）。boa の動的 import は後続 issue で、`NotYetImplemented`
-//!   （設計 `es-module-design.md` §9 の 4〜5）。
-//! - 子 → 親へ `ObjectHandle` を渡す経路（オブジェクト参照の往復・親の handle
-//!   照合）は未実装で、現状は fail-closed で拒否する（`TASK-29.5b` の
-//!   後続作業。REPAIR-3）。setter（書き込み可能プロパティ）も未対応。
-//! - トレイト [`JsEngine`] 経由で登録した [`NativeFn`]（`Send` 境界付き。
-//!   `TASK-29.6.2`・Issue #548）は、`ParentNativeFn` へ包んで inherent API と
-//!   同じ `Threaded` 経路（専用スレッド＋期限付き待機）で実行する。このため
-//!   期限は強制できるが、[`NativeCallContext`]（期限・取り消しフラグ）は
-//!   `NativeFn` のシグネチャに無いため関数へは渡らない（協調的な中断は
-//!   できない）。期限内に戻らない関数のスレッドは下記のとおり残る
-//! - 期限を過ぎて放棄された `NativeFn` のスレッドが `Mutex` を握ったままの
-//!   登録は、子を再起動しても `try_lock` に失敗し続けて JS 側へエラーを
-//!   返す（再起動しても直らない。Issue #527）
-//! - 期限を超えて戻らない `NativeFn` のスレッドは強制終了できず、戻るか
-//!   プロセスが終了するまで残る。ただしホスト全体の生存数は
-//!   `MAX_LIVE_NATIVE_THREADS`（64）で強制的に頭打ちにし、超過した呼び出し
-//!   はスレッドを起動せず JS 向けのエラーにする。期限切れ時は
-//!   [`super::engine_trait::NativeCallContext::is_cancelled`] を立てて
-//!   放棄を通知する（協調的な契約。無視する `ParentNativeFn` は止められず、
-//!   その副作用の重複実行の防止は登録側の責務。強制停止にはプロセス分離が
-//!   必要で別途判断を要する）
-//! - release ビルドは `panic = "abort"` のため、`NativeFn` が panic すると
-//!   ホストプロセスごと終了する（unwind するビルドではスレッド内に閉じる
-//!   が、release では防げない。プロセス分離が必要で別途判断を要する）。
-//!   panic させないのは `NativeFn` を実装する呼び出し元の責務である
-//! - [`NativeFn`] へ渡す引数は子から届く値（JS 由来）であり、untrusted な
-//!   入力として検証するのは `NativeFn` を実装する側の責務である
-//!   （`engine_trait.rs` の [`NativeFn`] ドキュメントコメント参照）
-//! - ヒープ外メモリ（`ArrayBuffer` の backing store 等）には
-//!   `super::resource_limits` が子側の OS 別強制（Linux の
-//!   `RLIMIT_DATA`・Windows の Job Object working set 上限）と親側の
-//!   RSS 監視（`MemoryMonitor`。子の寿命のあいだ継続的に動作する）に
-//!   よる多層防御を設けている（codex・Bugbot レビュー指摘 #503 P0
-//!   対応）。ただし実測の結果、子側の OS 別強制はいずれも厳密な上限には
-//!   ならず（Linux は V8 の `CodeRange` 仮想アドレス予約のため小さい値に
-//!   設定できない・Windows は working set の trim にしかならない）、
-//!   **Linux・macOS では親側の監視が主たる防衛線、Windows では子側の
-//!   OS 強制（`ProcessMemoryLimit`）が主導する**。詳細・実測値は
-//!   `super::resource_limits` のドキュメントコメント「OS ごとの強制の
-//!   強さ」節を参照
-//! - macOS には子のメモリ使用量を OS 側で強制する手段が無く
-//!   （`super::resource_limits` の実機検証結果を参照）、親側の RSS 監視
-//!   だけに頼る
-//! - 応答直後の同期的な RSS 確認（`apply_post_response_rss_check`）は
-//!   呼び出しスレッド上で `read_child_rss_bytes` を 1 回だけ呼ぶ。Windows
-//!   は `GetProcessMemoryInfo`（psapi.dll の直接呼び出し）を使うため、
-//!   PowerShell 起動のようなプロセス生成コストは無い。Linux は `/proc` 読み取り。
-//!   **macOS だけは評価ごとに `/bin/ps` を同期起動する**ため、1 往復の
-//!   遅延に数十 ms 乗る疑いがある（`JS-6`・`PERF-7`・TASK-113・Issue #905。
-//!   帰属は `tests/v8_worker.rs` の `[js-roundtrip-diag]` 行で計測する）。
-//!   `proc_pidinfo` による FFI 読み取りへ置き換える案は、`libc` の直接依存と
-//!   `unsafe` の新規追加が要るためオーナー承認待ちで未実装
-//! - 子はセキュリティ上のサンドボックスではない。同じユーザー権限で動作し、
-//!   seccomp 等も使わない。得られるのはクラッシュ・メモリの資源分離
-//!   だけである
-//! - stderr の文言（`Fatal JavaScript out of memory`/`Fatal process out
-//!   of memory`）による `ResourceLimitExceeded` の判定はヒューリスティック
-//!   であり、V8 のバージョン更新でメッセージが変われば壊れうる
-//! - `super::v8_engine` の `SCRIPT_EXECUTION_TIMEOUT` のドキュメント
-//!   コメントが記す既知の制限（「`v8::Script::compile` 自体は
-//!   `terminate_execution` では打ち切られない場合がある」）は、本モジュール
-//!   の 親側期限（`options.timeout()` + `EVALUATE_GRACE`）による強制 `kill`（`WorkerHandle::drop`
-//!   と同じ「stdin を閉じる→待つ→kill→wait」の手順は踏まず、応答待ちの
-//!   `recv_timeout` が切れた時点で直ちに `kill` する）で解消される。
-//!   コンパイルがどれだけ長くかかっても、子プロセスごと強制終了できる
-//!   ため、呼び出しスレッドが戻ってこないことはない
+//! # 既知の制限（実装済みを装わない。`REPAIR-3`）
+//! - 未実装: 子 → 親の `ObjectHandle`・setter（fail-closed で拒否。`TASK-29.5b`）、boa の動的 `import()`・top-level await（`NotYetImplemented`）。
+//!   `NativeFn`（`TASK-29`・`TASK-29.4`・`TASK-29.6.2`）の期限・スレッド数・panic の扱いは [`dispatch_native_call`] を参照。
+//! - 子はサンドボックスではない（同じユーザー権限。得られるのはクラッシュ・メモリの資源分離だけ）。ヒープ外メモリは Linux・macOS では親側の RSS 監視が主、
+//!   Windows では子側の OS 強制が主（`super::resource_limits`）。stderr の文言による OOM 判定はヒューリスティック。
+//! - macOS だけ応答直後の RSS 確認が `/bin/ps` の同期起動で往復遅延の疑いがある（`JS-6`・`PERF-7`・`TASK-113`）。`proc_pidinfo` への置き換えは `unsafe` の追加が要りオーナー承認待ち。
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -218,13 +34,11 @@ use super::engine_trait::{
 use super::worker_protocol::module_frames::{self, ModuleIdRegistry};
 use super::worker_protocol::{self, ErrorKind, NativeReturn, ProtocolError, tag};
 
-/// 親側の `NativeCall` dispatch が実行するネイティブ関数の型
-/// （`TASK-29`・Issue #526）。
+/// 親側の `NativeCall` dispatch が実行するネイティブ関数の型（`TASK-29`）。
 ///
 /// [`NativeFn`] と同じ呼び出し規約だが、`Send` 境界を付ける。親プロセスの
 /// dispatch は `NativeFn` を専用スレッドで実行し、期限内に戻らなくても
-/// 呼び出し側が制御を回復できるようにするため（codex レビュー指摘
-/// 「`NativeFn` が戻らない場合に評価期限を強制できない」対応）。V8 の
+/// 呼び出し側が制御を回復できるようにするため。V8 の
 /// `Isolate` は子プロセス側にしか存在しないため、親側の関数に `Send` を
 /// 要求しても V8 実装の制約とは衝突しない。公開トレイト
 /// （`engine_trait.rs` の [`NativeFn`]）は変更しない。
@@ -232,7 +46,7 @@ use super::worker_protocol::{self, ErrorKind, NativeReturn, ProtocolError, tag};
 pub type ParentNativeFn =
     Box<dyn FnMut(&[JsValue], &NativeCallContext) -> Result<JsValue, JsEngineError> + Send>;
 
-/// [`V8ProcessEngine::native_fns`] の 1 要素（`TASK-29.6.2`・Issue #548）。
+/// [`V8ProcessEngine::native_fns`] の 1 要素（`TASK-29.6.2`）。
 ///
 /// 親プロセスで実行するネイティブ関数は、inherent API（[`ParentNativeFn`]）・
 /// トレイト経由（`Send` 付きの [`NativeFn`] を `ParentNativeFn` へ包む）とも
@@ -249,20 +63,20 @@ enum NativeEntry {
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 登録フレーム 1 回分（書き込み＋応答待ちの合計。`spawn_worker` の
-/// 再登録は全件で 1 回だけ計算する）の上限時間（`TASK-29.4`・Issue #155）。
+/// 再登録は全件で 1 回だけ計算する）の上限時間（`TASK-29.4`）。
 /// ハンドシェイクと同じ値を使う。
 const REGISTER_ACK_TIMEOUT: Duration = HANDSHAKE_TIMEOUT;
 
 /// ES module の link・動的 import の取り出しのように JS が走らない操作が、
-/// ack を待つ固定の期限（書き込み＋応答待ちの合計。`JS-4`・`JS-6`・
-/// Issue #1110）。登録系と同じ値を使う。compile・evaluate・finish は
+/// ack を待つ固定の期限（書き込み＋応答待ちの合計。`JS-4`・`JS-6`）。
+/// 登録系と同じ値を使う。compile・evaluate・finish は
 /// [`EVALUATE_GRACE`] を足した期限（[`module_default_options`] と各メソッドの
 /// ドキュメント参照）。
 const MODULE_CONTROL_TIMEOUT: Duration = REGISTER_ACK_TIMEOUT;
 
 /// `JsEngine::compile_module` が使うタイムアウトの
 /// 元になる options（トレイトのシグネチャに [`EvaluateOptions`] が無いため
-/// 既定値の 2 秒を使う。`JS-4`・`JS-6`・Issue #1110）。compile のワイヤには
+/// 既定値の 2 秒を使う。`JS-4`・`JS-6`）。compile のワイヤには
 /// この値を載せ（子の watchdog 用。実際に使うのは後続の V8 issue）、親の期限は
 /// これに [`EVALUATE_GRACE`] を足す。
 fn module_default_options() -> EvaluateOptions {
@@ -272,18 +86,16 @@ fn module_default_options() -> EvaluateOptions {
 /// 1 回の評価（書き込み＋応答待ちの合計）の親側の期限は、
 /// 呼び出し側の `options.timeout()`（ワイヤ上の丸め済み値。
 /// [`worker_protocol::wire_timeout`]）にこの猶予を足した値とする（設計書
-/// §3.3。`TASK-109`・Issue #776）。子の実行時間監視（V8 の watchdog）に、
+/// §3.3。`TASK-109`）。子の実行時間監視（V8 の watchdog）に、
 /// IPC 往復・OS スケジューリングの猶予として 1 秒を足す。既定 options
-/// （[`super::v8_engine::SCRIPT_EXECUTION_TIMEOUT`] = 2 秒）では従来どおり
-/// 3 秒になる。
+/// （[`super::v8_engine::SCRIPT_EXECUTION_TIMEOUT`] = 2 秒）では 3 秒になる。
 ///
-/// **書き込みも含めた合計の期限である**（codex レビュー指摘 #503 P1
-/// 対応）: `Evaluate` フレームの書き込み完了を待つ時間と、応答を待つ
+/// **書き込みも含めた合計の期限である**: `Evaluate` フレームの書き込み完了を待つ時間と、応答を待つ
 /// 時間の両方をこの 1 つの期限で管理する（`send_evaluate_and_await` が
 /// 評価開始時に 1 度だけ期限を計算し、書き込み待ち・応答待ちの両方で
 /// 「残り時間」を使い回す）。
 ///
-/// `NativeCall` の往復（`TASK-29`・Issue #526）もこの期限に含まれる:
+/// `NativeCall` の往復（`TASK-29`）もこの期限に含まれる:
 /// `NativeFn` の実行時間・`NATIVE_RETURN` の書き込み待ちのいずれも、この
 /// 1 つの期限を使い回す（`dispatch_native_call`・[`write_frame_with_deadline`]
 /// のドキュメントコメント参照。期限を延長する経路は無い）。
@@ -294,9 +106,8 @@ const EVALUATE_GRACE: Duration = Duration::from_secs(1);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// [`WorkerHandle::reap_and_collect_stderr`] が、期限なしで `wait` する
-/// のではなく `try_wait` を期限付きでポーリングする際の上限時間（codex
-/// レビュー指摘 #503 P1「EOF の後の `reap_and_collect_stderr` が期限
-/// なしの `child.wait()` を呼んでいる」対応）。呼び出し元は既に子が
+/// のではなく `try_wait` を期限付きでポーリングする際の上限時間。
+/// 呼び出し元は既に子が
 /// ストリームを閉じている（EOF）と判断した状態で呼ぶため、通常は
 /// すぐに終了するはずだが、万一終了が遅れても永久に待たないよう
 /// [`GRACEFUL_SHUTDOWN_TIMEOUT`] と同じ 1 秒の上限を共有する。
@@ -306,18 +117,17 @@ const REAP_WAIT_TIMEOUT: Duration = GRACEFUL_SHUTDOWN_TIMEOUT;
 const STDERR_TAIL_CAPACITY_BYTES: usize = 16 * 1024;
 
 /// [`V8ProcessEngine::native_fns`] に登録できる [`NativeFn`] の最大件数
-/// （`TASK-29`・Issue #526）。
+/// （`TASK-29`）。
 ///
 /// 登録 id は `Vec` の添字（`u32`）であり、登録 API
-/// （[`V8ProcessEngine::inject_global_function`]。`TASK-29.4`・Issue #155）が
+/// （[`V8ProcessEngine::inject_global_function`]。`TASK-29.4`）が
 /// 無制限確保の経路にならないよう上限を設ける（coding-rust.md「長さ・件数を
 /// 上限検証してからアロケーションに使う」）。子が独立に検査する上限
 /// （[`worker_protocol::MAX_REGISTERED_GLOBAL_FUNCTIONS`]）と同じ値を共有する。
 const MAX_NATIVE_FUNCTIONS: usize = worker_protocol::MAX_REGISTERED_GLOBAL_FUNCTIONS;
 
 /// ホストプロセス内で同時に生存できる `NativeFn` 実行スレッドの上限
-/// （`TASK-29`・Issue #526・codex レビュー指摘「期限切れの処理を
-/// ホスト内に残し続けない」対応）。
+/// （`TASK-29`）。
 ///
 /// 期限を超えて戻らない `NativeFn` のスレッドは強制終了できないため、
 /// 評価を繰り返されると関数ごと・エンジンごとにスレッドが残りうる。
@@ -365,8 +175,7 @@ enum ReaderEvent {
 /// に渡す [`super::resource_limits::ChildMemoryProbe`] を得る。
 ///
 /// Windows では `std::process::Child` のハンドルを
-/// `std::os::windows::io::AsRawHandle` で取得して使う（ユーザー承認
-/// 2026-09-28「ハンドルは std の Child から AsRawHandle で得る」）。
+/// `std::os::windows::io::AsRawHandle` で取得して使う。
 /// `Mutex` のロックは値を読み取るあいだだけ保持し、その後すぐ解放する
 /// （ハンドルの値そのものは `Child` が生存し続ける限り有効であり、
 /// `Child` は呼び出し元の `WorkerHandle` が解放されるまで生存すること
@@ -399,30 +208,27 @@ fn child_memory_probe(
 ///
 /// `Arc` にしている理由: 継続監視の [`MemoryMonitor`] と、応答直後の同期確認
 /// （[`apply_post_response_rss_check`]）が**同じ実体**を共有するため
-/// （`JS-6`・`PERF-7`・Issue #905。診断用の差し替えが両経路に一貫して効く）。
+/// （`JS-6`・`PERF-7`。診断用の差し替えが両経路に一貫して効く）。
 type MemoryProbeFn = Arc<dyn Fn(&Arc<Mutex<Child>>, u32) -> Option<u64> + Send + Sync>;
 
 /// [`MemoryMonitor`] が実際に使う、本番のメモリ使用量取得（[`child_memory_probe`]
 /// ＋ [`super::resource_limits::read_child_rss_bytes`] の組み合わせ）。
 /// 単体テストは、この関数の代わりに常に `None` を返す・N 回目まで
 /// `None` を返す等のフェイク実装を注入できる
-/// （[`MemoryMonitor::spawn_with_threshold_and_probe`] 参照。codex レビュー
-/// 指摘 #503 P0「取得失敗を注入する経路を `#[cfg(test)]` で用意する」
-/// 対応。テスト専用の分岐を関数内に増やすのではなく、関数そのものを
+/// （[`MemoryMonitor::spawn_with_threshold_and_probe`] 参照。テスト専用の
+/// 分岐を関数内に増やすのではなく、関数そのものを
 /// 差し替え可能にすることで、本番経路のコードを変えずに検証できる）。
 fn default_memory_probe(child: &Arc<Mutex<Child>>, pid: u32) -> Option<u64> {
     let probe = child_memory_probe(child, pid)?;
     super::resource_limits::read_child_rss_bytes(probe)
 }
 
-/// 監視スレッドが子を `kill` した理由（codex レビュー指摘 #503 P0
-/// 「メモリ使用量の取得ができなくなったときは fail-closed にする」対応
-/// で、既存の「RSS 超過」に加えて「監視自体が壊れて確認できなくなった」
-/// という別の理由を区別できるようにする）。
+/// 監視スレッドが子を `kill` した理由。「RSS 超過」と「監視自体が壊れて
+/// 確認できなくなった」を区別する。
 #[derive(Debug, Clone, Copy)]
 enum MonitorKillReason {
-    /// メモリ使用量がしきい値を超えたことを実際に確認できた（従来どおり。
-    /// 値は観測したバイト数）。
+    /// メモリ使用量がしきい値を超えたことを実際に確認できた
+    /// （値は観測したバイト数）。
     ResourceLimitExceeded(u64),
     /// メモリ使用量の取得（Linux の `/proc` 読み取り・macOS の `ps`・
     /// Windows の `GetProcessMemoryInfo`）が
@@ -433,9 +239,8 @@ enum MonitorKillReason {
 }
 
 /// メモリ使用量の取得が連続して何回失敗したら fail-closed（子を kill し、
-/// 以後の評価をエラーにする）にするか（codex レビュー指摘 #503 P0
-/// 「macOS で `ps` を起動できない場合、監視が `None` を返し続けるだけで
-/// 上限が事実上なくなる」対応）。
+/// 以後の評価をエラーにする）にするか（macOS で `ps` を起動できない等、
+/// 監視が `None` を返し続けると上限が事実上なくなるため）。
 ///
 /// 1 回だけの失敗で fail-closed にすると、`ps`・`GetProcessMemoryInfo`
 /// の一時的な失敗（システム負荷等）で正常な評価まで巻き込んでしまう
@@ -448,8 +253,7 @@ enum MonitorKillReason {
 const MAX_CONSECUTIVE_PROBE_FAILURES: u32 = 3;
 
 /// 子の寿命のあいだ、評価中か待機中かに関わらずメモリ使用量を継続的に
-/// 監視する専任スレッド（codex・Cursor Bugbot レビュー指摘 #503 P0
-/// 対応）。
+/// 監視する専任スレッド。
 ///
 /// 呼び出し元（`WorkerHandle`）が [`MemoryMonitor::spawn_with_threshold`] で生成し、
 /// [`WorkerHandle::drop`] で必ず [`MemoryMonitor::stop_and_join`] を
@@ -476,11 +280,7 @@ impl MemoryMonitor {
     /// しきい値を固定引数にしていない理由: 本番の
     /// `spawn_worker`（[`super::resource_limits::MAX_CHILD_RSS_BYTES`]。
     /// 320 MiB を渡す）と、`WorkerSpawnConfigForTest::rss_threshold_bytes_override`
-    /// 経由のテスト（それより小さい値を渡す。codex レビュー指摘 #503 P0
-    /// 「macOS の JS ワーカーに強制的なメモリ上限がない」対応で
-    /// `ArrayBuffer` 確保に上限を設けたことに伴い、既存の結合テストが
-    /// RSS 監視自体の検証という本来の意図を保てなくなった問題への
-    /// 対応）と、単体テスト（`tests` モジュール。しきい値超過を人為的に
+    /// 経由のテスト（それより小さい値を渡す）と、単体テスト（`tests` モジュール。しきい値超過を人為的に
     /// 再現するため極端に小さい値を渡す）の 3 者が、いずれもこの単一の
     /// 関数を経由して呼び出し元から具体的なしきい値を指定できる必要が
     /// あるため。
@@ -495,9 +295,7 @@ impl MemoryMonitor {
     }
 
     /// [`MemoryMonitor::spawn_with_threshold`] の本体。`probe` を呼び出し元
-    /// から差し替えられる（codex レビュー指摘
-    /// #503 P0「取得失敗を注入する経路を `#[cfg(test)]` で用意する」
-    /// 対応。単体テストは常に `None` を返す・N 回目まで `None` を返す等の
+    /// から差し替えられる（単体テストは常に `None` を返す・N 回目まで `None` を返す等の
     /// フェイクを渡すことで、実際の `ps`／`/proc`／`GetProcessMemoryInfo`
     /// を壊さずに fail-closed の挙動を決定的に検証できる）。`child` は
     /// `kill` するために共有し、`pid` は `probe` に渡す
@@ -535,31 +333,13 @@ impl MemoryMonitor {
                 }
 
                 let Some(usage_bytes) = probe(&child, pid) else {
-                    // メモリ使用量の取得に失敗した。プローブ失敗の原因は
-                    // 大きく 2 つに分かれる:
-                    //
-                    // 1. 監視そのものが機能していない（`ps` が PATH に
-                    //    無い等）。子は生きたままなので、連続失敗を
-                    //    数えて fail-closed にする意味がある。
-                    // 2. 子が V8 の fatal OOM 等で**既に終了している**。
-                    //    この場合 `/proc`・`ps`・`GetProcessMemoryInfo`
-                    //    は「プロセスが存在しない」ことを理由に `None` を
-                    //    返すのが正常な挙動であり、監視が壊れたわけでは
-                    //    ない（Cursor Bugbot レビュー指摘 #503「fail-closed
-                    //    の経路が、子がすでに終了している場合のプローブ
-                    //    失敗も『監視できない』と数えている」対応）。
-                    //    ここで `ProbeUnavailable` を記録すると、
-                    //    `discard_context_error` がこれを「なぜ落ちたか」の
-                    //    理由として扱ってしまい、本来の OOM による
-                    //    `ResourceLimitExceeded` が `EngineUnavailable` に
-                    //    誤分類される（本レビュー指摘の症状そのもの）。
-                    //
-                    // そのため、プローブ失敗のたびにまず子が既に終了して
-                    // いないかを確認する。終了していれば、この監視スレッド
-                    // の役目は既に終わっている（子の終了理由の判定は
-                    // `send_evaluate_and_await` 側の stderr ヒューリスティック
-                    // に譲る）ため、`kill_reason` を記録せず静かに終了する
-                    // （連続失敗としても数えない）。
+                    // メモリ使用量の取得に失敗した。子が V8 の fatal OOM 等で既に終了している場合、`/proc`・`ps`・
+                    // `GetProcessMemoryInfo` は「プロセスが存在しない」ことを理由に `None` を返すのが正常で、監視が壊れたわけではない。
+                    // ここで `ProbeUnavailable` を記録すると `discard_context_error` がそれを落ちた理由として扱い、
+                    // 本来の OOM による `ResourceLimitExceeded` が `EngineUnavailable` に誤分類される。
+                    // そのため失敗のたびにまず子が既に終了していないかを確認し、終了していれば `kill_reason` を記録せず
+                    // （連続失敗にも数えず）静かに終了する。終了理由の判定は `send_evaluate_and_await` 側の
+                    // stderr ヒューリスティックに譲る。
                     let already_exited = child
                         .lock()
                         .ok()
@@ -573,9 +353,8 @@ impl MemoryMonitor {
                     // 単発の失敗は fail-open（次のポーリングで再試行）に
                     // するが、連続で [`MAX_CONSECUTIVE_PROBE_FAILURES`] 回
                     // 失敗したら、監視そのものが機能していないとみなして
-                    // fail-closed にする（codex レビュー指摘 #503 P0
-                    // 対応。`MAX_CONSECUTIVE_PROBE_FAILURES` のドキュメント
-                    // コメント参照）。
+                    // fail-closed にする（`MAX_CONSECUTIVE_PROBE_FAILURES` の
+                    // ドキュメントコメント参照）。
                     consecutive_probe_failures += 1;
                     if consecutive_probe_failures < MAX_CONSECUTIVE_PROBE_FAILURES {
                         continue;
@@ -595,7 +374,7 @@ impl MemoryMonitor {
                     continue;
                 }
 
-                // 状態の記録を kill より先に行う（advisor 指摘。`kill`
+                // 状態の記録を kill より先に行う（`kill`
                 // すると reader スレッドがほぼ即座に `Eof` を検出しうる
                 // ため、先に kill してしまうと `send_evaluate_and_await`
                 // 側が `take_kill_reason` を確認する前に `Eof` へ到達し、
@@ -636,8 +415,7 @@ impl MemoryMonitor {
     ///
     /// `std::thread::JoinHandle` には期限付き `join` が無いため、実際の
     /// `join` は使い捨てのヘルパースレッドへ委ね、その完了通知だけを
-    /// 期限付きで待つ（codex/Bugbot レビュー指摘 #503 P1「stop_and_join
-    /// が無期限に止まりうる」対応。監視スレッドが `read_child_rss_bytes`
+    /// 期限付きで待つ（監視スレッドが `read_child_rss_bytes`
     /// の中でブロックしている最悪ケース（macOS の `ps` 呼び出し等）でも、
     /// この呼び出し自体は [`STOP_JOIN_TIMEOUT`] 以内に必ず戻る）。期限内に
     /// 完了通知が来なければ、ヘルパースレッドを待たずに戻る（監視スレッド
@@ -666,17 +444,15 @@ impl MemoryMonitor {
 /// 1 つの子プロセスと、そのやり取りに必要な状態一式。
 struct WorkerHandle {
     /// `Mutex` で包む理由: [`MemoryMonitor`] がこの子を独立したスレッド
-    /// から `kill` できる必要があるため（codex・Bugbot レビュー指摘
-    /// #503 P0 対応。評価呼び出しの有無に関わらず監視・強制終了できる
-    /// ようにする）。
+    /// から `kill` できる必要があるため（評価呼び出しの有無に関わらず
+    /// 監視・強制終了できるようにする）。
     child: Arc<Mutex<Child>>,
     /// `Child::id()` は生成時から不変のため、`Mutex` 越しに毎回取得し
     /// 直さずに済むようここへコピーしておく。
     pid: u32,
     /// `Evaluate` フレームの書き込みを担当する writer スレッドへの
     /// チャネル。`None` にする（`Drop` の段階 1）ことで writer スレッド
-    /// へ「もう書き込みは無い」ことを伝える（codex レビュー指摘 #503 P1
-    /// 対応）。
+    /// へ「もう書き込みは無い」ことを伝える。
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
     /// writer スレッドからの書き込み完了通知（`Ok(())`）・失敗
     /// （`Err(理由)`）を受け取る。
@@ -697,10 +473,10 @@ struct WorkerHandle {
     /// [`memory_monitor`](Self::memory_monitor) と共有するメモリ使用量の
     /// 取得関数。[`apply_post_response_rss_check`] の同期確認もこれを呼ぶ。
     /// 本番は [`default_memory_probe`]。`V8ProcessEngine::set_memory_probe_for_test`
-    /// （feature `test-support`）だけが差し替えられる（`JS-6`・`PERF-7`・
-    /// Issue #905。macOS の往復遅延の帰属計測用）。
+    /// （feature `test-support`）だけが差し替えられる（`JS-6`・`PERF-7`。
+    /// macOS の往復遅延の帰属計測用）。
     memory_probe: MemoryProbeFn,
-    /// 子から通知された module id・動的 import id の台帳（`JS-4`・Issue #1110）。
+    /// 子から通知された module id・動的 import id の台帳（`JS-4`）。
     /// 子と同じ寿命で、子の破棄・再起動で消える（古い id を新しい子に対して
     /// 「既知」として通さない。設計 §3）。
     modules: ModuleIdRegistry,
@@ -743,7 +519,7 @@ impl WorkerHandle {
 
     /// [`WorkerHandle::from_child_with_rss_threshold`] の本体。メモリ使用量の
     /// 取得関数も差し替えられる（`spawn_worker` が
-    /// `V8ProcessEngine::memory_probe_override` を渡す。`JS-6`・Issue #905）。
+    /// `V8ProcessEngine::memory_probe_override` を渡す。`JS-6`）。
     fn from_child_with_rss_threshold_and_probe(
         mut child: Child,
         rss_threshold_bytes: u64,
@@ -768,7 +544,7 @@ impl WorkerHandle {
         let pid = child.id();
         let child = Arc::new(Mutex::new(child));
 
-        // writer スレッド（codex レビュー指摘 #503 P1 対応）: 書き込み・
+        // writer スレッド: 書き込み・
         // flush をこのスレッドへ委譲し、呼び出しスレッドは
         // `write_ack_rx` を期限付きで待つだけにする。
         let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
@@ -883,8 +659,7 @@ impl WorkerHandle {
     }
 
     /// 子の終了を確定させ（期限付きの `try_wait` ポーリング。期限内に
-    /// 終了しなければ `kill` してから `wait` する。codex レビュー指摘
-    /// #503 P1 対応）、stderr drain スレッドが EOF まで読み切るのを
+    /// 終了しなければ `kill` してから `wait` する）、stderr drain スレッドが EOF まで読み切るのを
     /// 待って（`join`）から、stderr の末尾をスナップショットする。
     ///
     /// **`wait` → `join` → スナップショットの順序が必須**: `wait` が
@@ -934,34 +709,24 @@ impl WorkerHandle {
             || tail.contains("Fatal process out of memory")
             // boa（Rust の割り当て失敗）: OS のメモリ上限に達すると
             // 標準の alloc error handler がこのメッセージを出して abort する
-            // （`TASK-32.2`・Issue #166）。
+            // （`TASK-32.2`）。
             || (tail.contains("memory allocation of ") && tail.contains(" bytes failed"))
     }
 }
 
 impl Drop for WorkerHandle {
-    /// 手順:
-    /// 0. メモリ監視スレッドを止める（codex・Bugbot レビュー指摘 #503 P0
-    ///    対応。子の寿命を超えて監視スレッドが残らないようにする）。
-    /// 1. stdin への送信チャネルを drop する（writer スレッドへ「もう
-    ///    書き込みは無い」ことを伝える。codex レビュー指摘 #503 P1
-    ///    対応で書き込みを専任スレッドへ移したことに伴う変更）。
+    /// 手順（段階 2〜4 を writer スレッドの `join` より先に行う）:
+    /// 0. メモリ監視スレッドを止める（子の寿命を超えて監視スレッドが残らないようにする）。
+    /// 1. stdin への送信チャネルを drop する（writer スレッドへ「もう書き込みは無い」ことを伝える）。
     /// 2. 1 秒だけ `try_wait` で待つ。
     /// 3. 終わらなければ `kill` する。
-    /// 4. 必ず `wait` する（scratch コンテナで本体が PID 1 になる場合に
-    ///    ゾンビを残さない）。
+    /// 4. 必ず `wait` する（scratch コンテナで本体が PID 1 になる場合にゾンビを残さない）。
     /// 5. writer・reader・stderr スレッドの終了を待つ。
     ///
-    /// **段階 2〜4（`kill` を含む）を、writer スレッドの `join`
-    /// （旧実装）より先に行う**（advisor レビュー指摘 C 対応）:
-    /// writer スレッドが `write_all` でブロックしている場合、段階 1 で
-    /// 送信チャネルを drop するだけでは書き込みは解放されない
-    /// （`ChildStdin` の実体は writer スレッドのクロージャの中にあり、
-    /// 送信側チャネルの drop だけではまだ writer スレッドはループを
-    /// 抜けられていない）。子を `kill` して初めて、ブロックしていた
-    /// 書き込みが broken pipe で解放され、writer スレッドがループを
-    /// 抜けられる。先に `join` してしまうと、writer スレッドがブロック
-    /// したままの場合に `Drop` 自体が無期限に止まりうる。
+    /// writer スレッドが `write_all` でブロックしている場合、段階 1 のチャネル drop だけでは解放されない
+    /// （`ChildStdin` の実体は writer スレッドのクロージャの中にある）。子を `kill` して初めて、ブロックしていた
+    /// 書き込みが broken pipe で解放され、writer スレッドがループを抜けられる。先に `join` すると、
+    /// writer スレッドがブロックしたままの場合に `Drop` 自体が無期限に止まりうる。
     fn drop(&mut self) {
         self.memory_monitor.stop_and_join();
 
@@ -1003,11 +768,10 @@ impl Drop for WorkerHandle {
 }
 
 /// テスト専用: [`V8ProcessEngine::send_raw_frame_for_test`] が受け付ける
-/// 生バイト列の上限（バイト。codex レビュー指摘 #503 P0「`bytes` を長さ
-/// 検証なしで `to_vec()` しており、無制限の確保経路になる」対応）。
+/// 生バイト列の上限（バイト。`to_vec()` の無制限の確保経路にしないため）。
 ///
 /// `send_raw_frame_for_test` と同じく feature `test-support` でのみ
-/// 存在する（Issue #528）。gate しないと `js-v8` のみ（`test-support`
+/// 存在する。gate しないと `js-v8` のみ（`test-support`
 /// 無効）のビルドで未使用（`dead_code`）になり、`-D warnings` で失敗する。
 ///
 /// この定数は「親から子への 1 フレーム」を模して生バイト列をそのまま
@@ -1024,13 +788,13 @@ const MAX_RAW_FRAME_BYTES_FOR_TEST: usize = worker_protocol::MAX_FRAME_PAYLOAD_P
 // `WorkerSpawnConfigForTest` は `V8ProcessEngine` の非公開フィールド
 // （`spawn_config`）の型であり、本番の `spawn_worker` も参照するため
 // `#[cfg(feature = "test-support")]` だけでは消せない（フィールドが本番
-// ビルドにも残る。Issue #528 の方式 (a)）。非公開サブモジュールへ実体を
+// ビルドにも残る）。非公開サブモジュールへ実体を
 // 置き、crate 内での見せ方（再エクスポートの可視性）だけを feature で
 // 切り替える: `test-support` 有効時は `pub use`（`tests/v8_worker.rs` が
 // 結合テストとして参照できるようにする）、無効時は非公開 `use`（crate 外
 // から名前を一切付けられなくする）にする。
 mod spawn_config {
-    /// テスト専用: 子プロセスの起動条件を上書きする（Issue #503 設計書
+    /// テスト専用: 子プロセスの起動条件を上書きする（設計書
     /// §7 W6「テスト用に小さいヒープ上限を渡す経路（テスト専用。本番では
     /// 無効）」・「ハンドシェイク失敗」の検証に使う）。
     ///
@@ -1042,14 +806,14 @@ mod spawn_config {
     ///
     /// feature `test-support` が有効なときだけ crate 外から参照できる
     /// （`super`（`process_engine` モジュール）の `pub use` /
-    /// 非公開 `use` で可視性を切り替える。Issue #528・TASK-29・`JS-1`）。
+    /// 非公開 `use` で可視性を切り替える。TASK-29・`JS-1`）。
     #[derive(Debug, Clone, Default)]
     pub struct WorkerSpawnConfigForTest {
         /// 子へ `super::super::worker::TEST_HEAP_LIMIT_ENV_VAR` として
         /// 渡すヒープ上限（バイト）。`None` の場合は渡さない（本番と同じ
         /// 既定値になる）。
         ///
-        /// **下げることしかできない**（codex レビュー指摘 #503 P0 対応）:
+        /// **下げることしかできない**:
         /// 本番の既定値
         /// （[`super::super::v8_engine::MAX_ISOLATE_HEAP_BYTES`]。128 MiB）
         /// を上回る値を指定しても、
@@ -1074,48 +838,36 @@ mod spawn_config {
         pub protocol_version_override: Option<u16>,
         /// `true` にすると、子へ
         /// [`super::super::worker::TEST_HELLO_ENGINE_OVERRIDE_ENV_VAR`]
-        /// を渡し、子が `Hello` で `EngineKind::Boa` を名乗るようにする（codex
-        /// レビュー指摘 #503 P1「Hello のエンジン種別を無視している」の回帰
+        /// を渡し、子が `Hello` で `EngineKind::Boa` を名乗るようにする（
         /// テスト専用。実際の子プロセスに別のエンジン種別を名乗らせて、親
         /// （`spawn_worker`）が拒否することを確認する）。
         pub hello_wrong_engine_for_test: bool,
         /// `true` にすると、子へ
         /// [`super::super::worker::TEST_HELLO_EXTRA_BYTE_ENV_VAR`]
         /// を渡し、子が送る `Hello` の末尾に余分な 1 バイトを付け足させる
-        /// （codex レビュー指摘 #503 P1「decode_hello が末尾の余分なバイトを
-        /// 拒否していない」の回帰テスト専用）。
+        /// （`decode_hello` が末尾の余分なバイトを拒否することの確認用。
+        /// テスト専用）。
         pub hello_extra_byte_for_test: bool,
-        /// 親側の RSS 監視（継続監視・応答直後の同期確認の両方）が使う
-        /// しきい値の上書き値（バイト）。`None` の場合は
-        /// [`super::super::resource_limits::MAX_CHILD_RSS_BYTES`]（320 MiB）を使う
-        /// （codex レビュー指摘 #503 P0「macOS の JS ワーカーに強制的な
-        /// メモリ上限がない」対応で `ArrayBuffer` 確保に独自の上限
-        /// （[`super::super::resource_limits::MAX_ARRAY_BUFFER_ALLOCATION_BYTES`]。
-        /// 128 MiB）を設けたことに伴う回帰テスト専用の経路。この上限の
-        /// 導入前は、`ArrayBuffer` を際限なく確保するスクリプトで実プロセスの
-        /// RSS を本番のしきい値（320 MiB）まで実際に押し上げて RSS 監視を
-        /// 検証していたが、`ArrayBuffer` の確保自体が 128 MiB で
-        /// `RangeError` になるようになったため、その手段が使えなくなった。
-        /// RSS 監視という仕組みそのものの検証を保つため、`ArrayBuffer` の
-        /// 上限をテストのために引き上げるのではなく（引き上げは、検証したい
-        /// 安全機構自体を回避する経路になり得るため避ける）、RSS 監視の
-        /// しきい値を**本番の値より小さくする**ことだけを許す（下げることしか
-        /// できない。`heap_limit_bytes` と同じ「テスト専用の上書きは安全側
-        /// にしか動かせない」原則）。
+        /// 親側の RSS 監視（継続監視・応答直後の同期確認の両方）が使うしきい値の上書き値（バイト）。
+        /// `None` の場合は [`super::super::resource_limits::MAX_CHILD_RSS_BYTES`]（320 MiB）を使う。
+        ///
+        /// `ArrayBuffer` の確保には独自の上限
+        /// （[`super::super::resource_limits::MAX_ARRAY_BUFFER_ALLOCATION_BYTES`]。128 MiB）があり、確保を膨らませて
+        /// 本番のしきい値まで RSS を押し上げる検証はできない。上限の引き上げは検証したい安全機構自体を回避する経路に
+        /// なり得るため設けず、しきい値を本番の値より小さくすることだけを許す（`heap_limit_bytes` と同じ
+        /// 「テスト専用の上書きは安全側にしか動かせない」原則）。
         ///
         /// **下げることしかできない**: 本番の既定値
-        /// （[`super::super::resource_limits::MAX_CHILD_RSS_BYTES`]）を上回る値を
-        /// 指定しても、`spawn_worker` が `MemoryMonitor` を起動する直前に
-        /// `min(要求値, MAX_CHILD_RSS_BYTES)` へクランプする。
+        /// （[`super::super::resource_limits::MAX_CHILD_RSS_BYTES`]）を上回る値を指定しても、`spawn_worker` が
+        /// `MemoryMonitor` を起動する直前に `min(要求値, MAX_CHILD_RSS_BYTES)` へクランプする。
         pub rss_threshold_bytes_override: Option<u64>,
         /// 子の起動直後（Hello を送る前）に事前登録させる逆方向 RPC
-        /// プロキシの一覧（`name`・`id` の組。`TASK-29`・Issue #526）。
+        /// プロキシの一覧（`name`・`id` の組。`TASK-29`）。
         /// 空なら何もしない（本番の `new()` は常に空のため、本番の子には
         /// 影響しない）。
         ///
-        /// 受け入れ条件 2（親側の `NativeCall` dispatch が子の watchdog に
-        /// 含まれること）は、プロキシを登録した**実際の子プロセス**で
-        /// しか検証できない。親側に `NativeFn` の無い未登録 id のプロキシを
+        /// 親側の `NativeCall` dispatch が子の watchdog に含まれることは、
+        /// プロキシを登録した**実際の子プロセス**でしか検証できない。親側に `NativeFn` の無い未登録 id のプロキシを
         /// 作るテスト専用の経路として、`spawn_worker` がこの一覧を
         /// `super::worker::TEST_NATIVE_PROXIES_ENV_VAR` へ組み立てて渡す
         /// （空なら環境変数自体を渡さない。空かどうかの確認自体は feature
@@ -1124,7 +876,7 @@ mod spawn_config {
         /// `heap_limit_bytes` 等、他のフィールドと同じ作法）。
         pub native_proxies_for_test: Vec<(String, u32)>,
         /// Windows の子プロセスの Job Object `ProcessMemoryLimit`（バイト）の
-        /// 上書き値（`JS-1`・`TASK-29`・Issue #531）。親側の RSS 監視
+        /// 上書き値（`JS-1`・`TASK-29`）。親側の RSS 監視
         /// （`rss_threshold_bytes_override` を `None` にした本番しきい値）が
         /// 先に発動しない構成で、OS が確保を拒否する経路を検証するための
         /// テスト専用経路。`None` なら本番値（384 MiB）。
@@ -1144,12 +896,12 @@ mod spawn_config {
 #[doc(hidden)]
 pub use spawn_config::WorkerSpawnConfigForTest;
 // feature `test-support` 無効時: crate 内でだけ使えるようにし、crate 外
-// から名前を一切付けられなくする（受入基準 1。Issue #528）。
+// から名前を一切付けられなくする。
 #[cfg(not(feature = "test-support"))]
 use spawn_config::WorkerSpawnConfigForTest;
 
 /// ホストが登録したグローバル名（関数・DOM 風オブジェクト）の登録簿の 1 件
-/// （`TASK-29`・Issue #527、`TASK-29.5b`・Issue #525）。
+/// （`TASK-29`、`TASK-29.5b`）。
 ///
 /// [`V8ProcessEngine`] がエンジンの寿命のあいだ保持し、`spawn_worker` が
 /// 子を起動するたびに、登録した順に種別ごとのフレーム
@@ -1175,7 +927,7 @@ impl HostBinding {
 }
 
 /// [`V8ProcessEngine::bind_dom_like_object`] に渡す DOM 風オブジェクトの
-/// メンバー実装（`JS-1`・`TASK-29.5b`・Issue #525）。
+/// メンバー実装（`JS-1`・`TASK-29.5b`）。
 ///
 /// `#[doc(hidden)] pub` である理由: 結合テスト（別 crate）が使えるよう
 /// にするため（[`V8ProcessEngine`] と同じ）。ワイヤ用の
@@ -1192,10 +944,10 @@ pub enum DomLikeMemberFn {
     Getter(ParentNativeFn),
 }
 
-/// JS 評価を子プロセスへ分離して提供するエンジン（`JS-1`・Issue #503）。
+/// JS 評価を子プロセスへ分離して提供するエンジン（`JS-1`）。
 ///
 /// 親側に登録するネイティブ関数は [`ParentNativeFn`]（`Send`）で、
-/// 期限強制のため専用スレッドで実行する（`TASK-29`・Issue #526。
+/// 期限強制のため専用スレッドで実行する（`TASK-29`。
 /// [`dispatch_native_call`] 参照）。
 ///
 /// `#[doc(hidden)] pub` である理由: `tests/v8_worker.rs`（結合テスト。
@@ -1204,7 +956,7 @@ pub enum DomLikeMemberFn {
 /// 型自体も `pub` である必要がある（`pub(crate)` は別クレートから見えない）。
 /// テスト専用メソッド自体は `#[cfg(feature = "test-support")]` で個別に
 /// gate する（[`WorkerSpawnConfigForTest`] のドキュメントコメント参照）。
-/// `TASK-29.6.2`（Issue #548）で `create_engine` から配線し、
+/// `TASK-29.6.2` で `create_engine` から配線し、
 /// `impl JsEngine for V8ProcessEngine` を追加した。トレイト経由の
 /// [`NativeFn`] は専用スレッドで実行し期限まで待つ（モジュール doc「既知の制限」）。
 #[doc(hidden)]
@@ -1213,23 +965,23 @@ pub struct V8ProcessEngine {
     spawn_config: WorkerSpawnConfigForTest,
     /// メモリ使用量取得関数の差し替え（`None` なら本番の
     /// [`default_memory_probe`]）。`set_memory_probe_for_test`（feature
-    /// `test-support`）だけが `Some` にできる（`JS-6`・`PERF-7`・Issue #905）。
+    /// `test-support`）だけが `Some` にできる（`JS-6`・`PERF-7`）。
     memory_probe_override: Option<MemoryProbeFn>,
     /// 親側の `NativeCall` dispatch が実行する [`NativeFn`] の登録一覧
-    /// （`TASK-29`・Issue #526）。登録 id は本 `Vec` の添字（`u32` へ変換
+    /// （`TASK-29`）。登録 id は本 `Vec` の添字（`u32` へ変換
     /// して使う）であり、子から届く `NativeCall` フレームの `id` と対応
     /// づける（[`dispatch_native_call`] 参照）。[`MAX_NATIVE_FUNCTIONS`]
     /// を超えて登録することはできない
     /// （[`inject_global_function`](Self::inject_global_function) が検証する）。
     ///
     /// 登録経路は [`inject_global_function`](Self::inject_global_function)
-    /// （`TASK-29.4`・Issue #155）だけで、`new()` の直後は空である。
+    /// （`TASK-29.4`）だけで、`new()` の直後は空である。
     native_fns: Vec<NativeEntry>,
-    /// ホストが登録した注入関数の名前と id の登録簿（`TASK-29`・Issue #527）。
+    /// ホストが登録した注入関数の名前と id の登録簿（`TASK-29`）。
     /// `worker` を破棄しても残り、次に起動する子へ `spawn_worker` が
     /// 登録し直す（`native_fns` と同じ寿命）。
     host_bindings: Vec<HostBinding>,
-    /// 子プロセスが評価に使うエンジン種別（`TASK-32.2`・Issue #166）。
+    /// 子プロセスが評価に使うエンジン種別（`TASK-32.2`）。
     /// 子へ環境変数で伝え（[`super::worker::ENGINE_ENV_VAR`]）、`Hello` の
     /// 種別がこの値と一致しなければハンドシェイクを失敗させる。
     /// 型名は V8 子プロセス専用だった経緯で `V8ProcessEngine` のまま
@@ -1248,7 +1000,7 @@ impl V8ProcessEngine {
     }
 
     /// [`V8ProcessEngine::new`] と同じだが、子プロセスの評価エンジン種別を
-    /// 指定する（`TASK-32.2`・Issue #166。boa も V8 と同じ子プロセス分離・
+    /// 指定する（`TASK-32.2`。boa も V8 と同じ子プロセス分離・
     /// 親による期限 kill・OS メモリ上限・RSS 監視の上で動かす）。
     /// 同梱判定は呼び出し元（[`super::engine_trait::create_engine`]）が行う。
     #[doc(hidden)]
@@ -1265,7 +1017,7 @@ impl V8ProcessEngine {
 
     /// [`V8ProcessEngine::new`] と同じだが、[`WorkerSpawnConfigForTest`]
     /// で子プロセスの起動条件を上書きできる（テスト専用。W6）。feature
-    /// `test-support` 有効時のみ存在する（Issue #528）。
+    /// `test-support` 有効時のみ存在する。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn new_for_test(spawn_config: WorkerSpawnConfigForTest) -> Self {
@@ -1279,34 +1031,26 @@ impl V8ProcessEngine {
         }
     }
 
-    /// グローバル関数 `name` として [`ParentNativeFn`] を注入する
-    /// （`JS-1`「グローバル関数注入」・`TASK-29.4`・Issue #155）。
+    /// グローバル関数 `name` として [`ParentNativeFn`] を注入する（`JS-1`「グローバル関数注入」・`TASK-29.4`）。
     ///
-    /// 子プロセスの永続 Context のグローバルスコープへ、逆方向 RPC の
-    /// プロキシ関数を登録フレーム（`REGISTER_GLOBAL_FUNCTION`）で即時に
-    /// 登録し、応答を待って成否を返す。成功した関数は JS から通常の関数
-    /// として呼べ、呼び出しは `NATIVE_CALL` で親へ届いて `func` が実行され、
-    /// 戻り値が JS へ返る（[`dispatch_native_call`]）。登録した名前と id は
-    /// エンジンの寿命のあいだ保持され、子が破棄された後の再起動でも
-    /// 登録し直される（Issue #527。スクリプトが作った状態は戻らない）。
+    /// 子プロセスの永続 Context のグローバルスコープへ、逆方向 RPC のプロキシ関数を登録フレーム
+    /// （`REGISTER_GLOBAL_FUNCTION`）で即時に登録し、応答を待って成否を返す。成功した関数は JS から通常の関数として
+    /// 呼べ、呼び出しは `NATIVE_CALL` で親へ届いて `func` が実行され、戻り値が JS へ返る（[`dispatch_native_call`]）。
+    /// 登録した名前と id はエンジンの寿命のあいだ保持され、子が破棄された後の再起動でも登録し直される
+    /// （スクリプトが作った状態は戻らない）。
     ///
-    /// 子が無ければこの呼び出しで起動する（`globalThis` 上で non-configurable
-    /// な名前の注入失敗を、原因から離れた後続の起動で初めて表面化させない
-    /// ため）。`new()` の時点では起動しない点は変わらない（PERF-6・PERF-7）。
+    /// 子が無ければこの呼び出しで起動する（`globalThis` 上で non-configurable な名前の注入失敗を、原因から離れた
+    /// 後続の起動で初めて表面化させないため）。`new()` の時点では起動しない点は変わらない（PERF-6・PERF-7）。
     ///
-    /// 次のいずれかなら [`JsEngineError::BindingFailed`] を返し、登録簿を
-    /// 変更しない（fail-closed）。`Binding` 失敗では子と Context は残る:
+    /// 次のいずれかなら [`JsEngineError::BindingFailed`] を返し、登録簿を変更しない（fail-closed）。`Binding` 失敗では
+    /// 子と Context は残る:
     ///
-    /// - `name` が空・長すぎる・既存の登録と重複する、件数が
-    ///   [`MAX_NATIVE_FUNCTIONS`] に達している
+    /// - `name` が空・長すぎる・既存の登録と重複する、件数が [`MAX_NATIVE_FUNCTIONS`] に達している
     /// - 子が登録を拒否した（`undefined` 等 non-configurable な名前）
     ///
-    /// 子の応答が想定外・期限切れ・子の異常終了なら、子を破棄して
-    /// `EngineUnavailable` 等を返す（メッセージに "context was discarded"）。
-    ///
-    /// トレイト [`JsEngine`] 側の `inject_global_function`（`Send` 付きの
-    /// [`NativeFn`]）も `ParentNativeFn` へ包んで同じ専用スレッド経路で実行する
-    /// （モジュール doc「既知の制限」）。
+    /// 子の応答が想定外・期限切れ・子の異常終了なら、子を破棄して `EngineUnavailable` 等を返す
+    /// （メッセージに "context was discarded"）。トレイト [`JsEngine`] 側の `inject_global_function`
+    /// （`Send` 付きの [`NativeFn`]）も `ParentNativeFn` へ包んで同じ専用スレッド経路で実行する（モジュール doc「既知の制限」）。
     #[doc(hidden)]
     pub fn inject_global_function(
         &mut self,
@@ -1316,7 +1060,7 @@ impl V8ProcessEngine {
         self.register_global_function_entry(name, NativeEntry::Threaded(Arc::new(Mutex::new(func))))
     }
 
-    /// [`Self::inject_global_function`] とトレイト実装が共有する登録本体（`TASK-29.6.2`・Issue #548）。
+    /// [`Self::inject_global_function`] とトレイト実装が共有する登録本体（`TASK-29.6.2`）。
     fn register_global_function_entry(
         &mut self,
         name: &str,
@@ -1364,36 +1108,25 @@ impl V8ProcessEngine {
         }
     }
 
-    /// DOM 風オブジェクトをグローバル `name` として bind する
-    /// （`JS-1`「DOM 風オブジェクトへのバインディング」・`TASK-29.5b`・
-    /// Issue #525）。
+    /// DOM 風オブジェクトをグローバル `name` として bind する（`JS-1`「DOM 風オブジェクトへのバインディング」・`TASK-29.5b`）。
     ///
-    /// 子の永続 Context へ、メンバーごとの逆方向 RPC プロキシを持つオブジェクト
-    /// を `BIND_DOM_LIKE_OBJECT` フレームで登録し、応答を待って
-    /// [`ObjectHandle`] を返す。JS からの `dom.method(args)` /
-    /// `dom.prop`（getter）は `NativeCall` で親へ届き、`members` の対応する
-    /// [`ParentNativeFn`] が [`dispatch_native_call`] 経由で実行される
-    /// （getter は引数 `[]`）。bind 内容はエンジンの寿命のあいだ保持され、
-    /// 子の再起動でも登録順に登録し直される（スクリプトの状態は戻らない）。
+    /// 子の永続 Context へ、メンバーごとの逆方向 RPC プロキシを持つオブジェクトを `BIND_DOM_LIKE_OBJECT` フレームで
+    /// 登録し、応答を待って [`ObjectHandle`] を返す。JS からの `dom.method(args)` / `dom.prop`（getter）は `NativeCall` で
+    /// 親へ届き、`members` の対応する [`ParentNativeFn`] が [`dispatch_native_call`] 経由で実行される（getter は引数 `[]`）。
+    /// bind 内容はエンジンの寿命のあいだ保持され、子の再起動でも登録順に登録し直される（スクリプトの状態は戻らない）。
     ///
-    /// 次のいずれかなら [`JsEngineError::BindingFailed`] を返し、登録簿を
-    /// 変更しない（fail-closed。子と Context は残る）:
+    /// 次のいずれかなら [`JsEngineError::BindingFailed`] を返し、登録簿を変更しない（fail-closed。子と Context は残る）:
     ///
-    /// - `name`・メンバー名が空・長すぎる・メンバー名が重複・メンバー数が
-    ///   上限（256）超過
-    /// - `name` が既存のグローバル関数・DOM 風オブジェクトと重複、グローバル名の
-    ///   件数上限（[`MAX_NATIVE_FUNCTIONS`]）超過、`native_fns` の総数が
-    ///   [`MAX_NATIVE_FUNCTIONS`] を超える
+    /// - `name`・メンバー名が空・長すぎる・メンバー名が重複・メンバー数が上限（256）超過
+    /// - `name` が既存のグローバル関数・DOM 風オブジェクトと重複、グローバル名の件数上限（[`MAX_NATIVE_FUNCTIONS`]）超過、
+    ///   `native_fns` の総数が [`MAX_NATIVE_FUNCTIONS`] を超える
     /// - 子が拒否した（`undefined` 等 non-configurable な名前）
     ///
-    /// 応答が想定外・期限切れ・子の異常終了なら子を破棄して
-    /// `EngineUnavailable` 等を返す（"context was discarded"）。
+    /// 応答が想定外・期限切れ・子の異常終了なら子を破棄して `EngineUnavailable` 等を返す（"context was discarded"）。
     ///
-    /// トレイト [`JsEngine`] 側の `bind_dom_like_object`（メソッドのみ・
-    /// `Send` 付きの `NativeFn`）も同じ専用スレッド経路で実行する（モジュール doc
-    /// 「既知の制限」）。未実装（REPAIR-3）: setter と、bind したオブジェクト自体を
-    /// JS 値として往復させる変換（`JsValue::ObjectHandle` の照合）も未対応で、
-    /// 子発の handle は引き続き fail-closed で拒否する。
+    /// トレイト [`JsEngine`] 側の `bind_dom_like_object`（メソッドのみ・`Send` 付きの `NativeFn`）も同じ専用スレッド経路で
+    /// 実行する（モジュール doc「既知の制限」）。未実装（REPAIR-3）: setter と、bind したオブジェクト自体を JS 値として
+    /// 往復させる変換（`JsValue::ObjectHandle` の照合）も未対応で、子発の handle は引き続き fail-closed で拒否する。
     #[doc(hidden)]
     pub fn bind_dom_like_object(
         &mut self,
@@ -1417,7 +1150,7 @@ impl V8ProcessEngine {
         self.bind_dom_like_entries(name, members)
     }
 
-    /// [`Self::bind_dom_like_object`] とトレイト実装が共有する bind 本体（`TASK-29.6.2`・Issue #548）。
+    /// [`Self::bind_dom_like_object`] とトレイト実装が共有する bind 本体（`TASK-29.6.2`）。
     fn bind_dom_like_entries(
         &mut self,
         name: &str,
@@ -1492,9 +1225,8 @@ impl V8ProcessEngine {
 
     /// 生きている子を取り出す（無ければ起動する）。待機中に監視スレッドが
     /// RSS 超過で `kill` していた子は使わずエラーにする
-    /// （[`Self::evaluate_script`]・[`Self::inject_global_function`] 共通。
-    /// codex・Bugbot レビュー指摘 #503 P0「評価と評価の間も監視されて
-    /// いない」対応）。呼び出し元は使い終えたら `self.worker` へ戻す。
+    /// （[`Self::evaluate_script`]・[`Self::inject_global_function`] 共通）。
+    /// 呼び出し元は使い終えたら `self.worker` へ戻す。
     fn take_live_worker(&mut self) -> Result<WorkerHandle, JsEngineError> {
         let mut worker = match self.worker.take() {
             Some(worker) => worker,
@@ -1516,28 +1248,20 @@ impl V8ProcessEngine {
 
     /// スクリプトを評価する（`JS-1`「スクリプト評価」）。
     ///
-    /// 子プロセスが無ければこの呼び出しで起動する（遅延起動）。評価が
-    /// タイムアウト・クラッシュ・OOM 等で失敗した場合、子プロセスを
-    /// 破棄することがある（メッセージに「context was discarded」を
-    /// 含めて明示する。security.md「偽装・回避機能の禁止」）。破棄した
-    /// 場合、次回の呼び出しで新しい子プロセスを自動的に起動し直す
-    /// （本メソッドが `self.worker` を都度 `take`/設定し直す構造その
-    /// ものが、この「次回に新しい子を起動し直す」動作を実現する）。
+    /// 子プロセスが無ければこの呼び出しで起動する（遅延起動）。評価がタイムアウト・クラッシュ・OOM 等で失敗した場合、
+    /// 子プロセスを破棄することがある（メッセージに「context was discarded」を含めて明示する。
+    /// security.md「偽装・回避機能の禁止」）。破棄した場合、次回の呼び出しで新しい子プロセスを自動的に起動し直す
+    /// （本メソッドが `self.worker` を都度 `take`/設定し直す構造がこの動作を実現する）。
     ///
-    /// 子を再利用する前に、メモリ監視スレッド（[`MemoryMonitor`]）が
-    /// 待機中（前回の評価の後、今回の呼び出しまでのあいだ）に RSS 超過を
-    /// 検出して既に `kill` していないかを確認する（codex・Cursor Bugbot
-    /// レビュー指摘 #503 P0「評価と評価の間も監視されていない」対応）。
-    /// 検出していれば、その子は使わず [`JsEngineError::ResourceLimitExceeded`]
-    /// を返し、次回の呼び出しで新しい子を起動し直す。
+    /// 子を再利用する前に、メモリ監視スレッド（[`MemoryMonitor`]）が待機中（前回の評価の後、今回の呼び出しまでのあいだ）に
+    /// RSS 超過を検出して既に `kill` していないかを確認する。検出していれば、その子は使わず
+    /// [`JsEngineError::ResourceLimitExceeded`] を返し、次回の呼び出しで新しい子を起動し直す。
     ///
-    /// `options`（`JS-6`・`TASK-109`・Issue #776）は `Evaluate` フレームの
-    /// ヘッダとして子へ送る（タイムアウトは ms へ切り上げ、最大値でクランプ）。
-    /// 親の期限は `options.timeout()` に猶予 1 秒（`EVALUATE_GRACE`）を足した値。
-    /// V8 の子は watchdog が先に発火して Context を保持したまま `Timeout` を
-    /// 返す。boa の子には中断手段が無いため、期限を過ぎると親が子を `kill` し、
-    /// Context を破棄した `Timeout`（メッセージに「context was discarded」）を
-    /// 返す。結果文字列の UTF-8 バイト数上限は子（エンジン）と親の両方で検査する。
+    /// `options`（`JS-6`・`TASK-109`）は `Evaluate` フレームのヘッダとして子へ送る（タイムアウトは ms へ切り上げ、最大値でクランプ）。
+    /// 親の期限は `options.timeout()` に猶予 1 秒（`EVALUATE_GRACE`）を足した値。V8 の子は watchdog が先に発火して
+    /// Context を保持したまま `Timeout` を返す。boa の子には中断手段が無いため、期限を過ぎると親が子を `kill` し、
+    /// Context を破棄した `Timeout`（メッセージに「context was discarded」）を返す。
+    /// 結果文字列の UTF-8 バイト数上限は子（エンジン）と親の両方で検査する。
     #[doc(hidden)]
     pub fn evaluate_script(
         &mut self,
@@ -1545,10 +1269,10 @@ impl V8ProcessEngine {
         options: &EvaluateOptions,
     ) -> Result<JsValue, JsEngineError> {
         // 外部入力（スクリプト文字列）の経路。子を起動する前に検査する
-        // （coding-rust.md「外部入力」節）。codex レビュー指摘 #503 P1
-        // 「親は MAX_FRAME_PAYLOAD_PARENT_TO_CHILD（1 MiB+64 KiB）まで
-        // 受け付けるが、子は MAX_SCRIPT_SOURCE_BYTES（1 MiB）までしか
-        // 受け付けない」対応: 親の事前検証を子の実効的な上限
+        // （coding-rust.md「外部入力」節）。親は
+        // MAX_FRAME_PAYLOAD_PARENT_TO_CHILD（1 MiB+64 KiB）まで受け付けられるが、
+        // 子は MAX_SCRIPT_SOURCE_BYTES（1 MiB）までしか受け付けないため、
+        // 親の事前検証を子の実効的な上限
         // （`super::shared::MAX_SCRIPT_SOURCE_BYTES`）に揃える。
         // `MAX_FRAME_PAYLOAD_PARENT_TO_CHILD` はフレームのタグ・長さ
         // プレフィックス分の余白を含むプロトコル上の上限であり、
@@ -1588,12 +1312,10 @@ impl V8ProcessEngine {
     /// `#[cfg(test)]` を付けられない理由: `tests/v8_worker.rs` は別クレート
     /// としてコンパイルされる結合テストであり、`#[cfg(test)]` の項目を
     /// 参照できない（[`WorkerSpawnConfigForTest`] のドキュメントコメント
-    /// と同じ事情）。その代わり feature `test-support` で gate し（Issue
-    /// #528）、本番ビルド（`test-support` 無効）からは呼べないようにする。
-    /// 多層防御として、外部入力と同様に `bytes` の長さも検証する（codex
-    /// レビュー指摘 #503 P0「`bytes` を
-    /// 長さ検証なしで `to_vec()` しており、無制限の確保経路になる」
-    /// 対応）。
+    /// と同じ事情）。その代わり feature `test-support` で gate し、
+    /// 本番ビルド（`test-support` 無効）からは呼べないようにする。
+    /// 多層防御として、外部入力と同様に `bytes` の長さも検証する
+    /// （無制限の確保経路にしない）。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn send_raw_frame_for_test(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -1644,11 +1366,10 @@ impl V8ProcessEngine {
     }
 
     /// テスト専用: 現在保持している子プロセスの PID を返す（子が未起動
-    /// なら `None`）。codex レビュー指摘 #503 P0「ヒープ外メモリが無制限」
-    /// 対応の回帰テストが、Linux で `/proc/<pid>/limits` から実際に
+    /// なら `None`）。ヒープ外メモリ上限の回帰テストが、Linux で `/proc/<pid>/limits` から実際に
     /// `RLIMIT_DATA` が設定されていることを確認するために使う
     /// （`super::resource_limits` のドキュメントコメント参照）。feature
-    /// `test-support` 有効時のみ存在する（Issue #528）。
+    /// `test-support` 有効時のみ存在する。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn worker_pid_for_test(&self) -> Option<u32> {
@@ -1658,8 +1379,8 @@ impl V8ProcessEngine {
     /// テスト専用: 子のメモリ使用量取得関数を差し替える（以後に起動する子から
     /// 有効。継続監視と応答直後の同期確認の両方へ同じ関数が渡る）。macOS の
     /// 往復遅延が `ps` の同期起動に起因するかを切り分ける診断
-    /// （`JS-6`・`PERF-7`・TASK-113・Issue #905）専用で、しきい値判定自体は
-    /// 変えない。feature `test-support` 有効時のみ存在する（Issue #528）。
+    /// （`JS-6`・`PERF-7`・TASK-113）専用で、しきい値判定自体は
+    /// 変えない。feature `test-support` 有効時のみ存在する。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_memory_probe_for_test(
@@ -1671,7 +1392,7 @@ impl V8ProcessEngine {
 
     /// テスト専用: 現在の子に対し**本番の**取得関数（[`default_memory_probe`]）を
     /// 1 回実行して結果を返す（子が未起動なら `None`）。1 回あたりの所要時間を
-    /// 呼び出し側が計測する（`JS-6`・`PERF-7`・Issue #905）。
+    /// 呼び出し側が計測する（`JS-6`・`PERF-7`）。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn probe_worker_rss_for_test(&self) -> Option<u64> {
@@ -1680,9 +1401,9 @@ impl V8ProcessEngine {
     }
 
     /// テスト専用: 子プロセスの「起動＋ハンドシェイク」だけを行い、
-    /// スクリプト評価は行わない（`TASK-29`・Issue #555・`CORE-3`・
+    /// スクリプト評価は行わない（`TASK-29`・`CORE-3`・
     /// `PERF-6`・`PERF-7`）。`crates/fandhe-browser-js/benches/
-    /// worker_spawn_latency.rs`（Issue #555）が、この呼び出し全体の
+    /// worker_spawn_latency.rs`が、この呼び出し全体の
     /// 所要時間を計測してレイテンシの実測に使う。
     ///
     /// 計測区間は `spawn_worker` 呼び出し（`Command::spawn` による
@@ -1693,8 +1414,7 @@ impl V8ProcessEngine {
     ///
     /// 既に子プロセスを保持している場合は二重起動せず何もしない
     /// （[`Self::evaluate_script`] と同じ「子が無ければ起動する」遅延
-    /// 起動の作法に合わせる）。feature `test-support` 有効時のみ存在する
-    /// （Issue #528 と同じ隔離方針）。
+    /// 起動の作法に合わせる）。feature `test-support` 有効時のみ存在する。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn spawn_worker_for_test(&mut self) -> Result<(), JsEngineError> {
@@ -1705,12 +1425,12 @@ impl V8ProcessEngine {
     }
 
     /// テスト専用: [`evaluate_script`](Self::evaluate_script) が事前検証
-    /// に使うスクリプト長上限（バイト）を返す。codex レビュー指摘 #503
-    /// P1「親は子より大きい入力を受け付ける」の回帰テストが、`tests/`
+    /// に使うスクリプト長上限（バイト）を返す。「親は子より大きい入力を受け付けない」
+    /// ことの回帰テストが、`tests/`
     /// 配下の結合テスト（別クレート）から `super::shared::MAX_SCRIPT_SOURCE_BYTES`
     /// （`pub(crate)`）へ直接アクセスできないため、定数の値だけを最小限
     /// 公開する（`v8` crate の型は一切介さない）。feature `test-support`
-    /// 有効時のみ存在する（Issue #528）。
+    /// 有効時のみ存在する。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn max_script_source_bytes_for_test() -> usize {
@@ -1718,14 +1438,12 @@ impl V8ProcessEngine {
     }
 
     /// テスト専用: [`send_raw_frame_for_test`](Self::send_raw_frame_for_test)
-    /// が受け付ける生バイト列の上限（バイト）を返す。codex レビュー指摘
-    /// #503 P0「`send_raw_frame_for_test` が `bytes` を長さ検証なしで
-    /// `to_vec()` しており、無制限の確保経路になる」の回帰テストが、
+    /// が受け付ける生バイト列の上限（バイト）を返す。長さ検証の回帰テストが、
     /// [`max_script_source_bytes_for_test`](Self::max_script_source_bytes_for_test)
     /// と同じ理由（`tests/` 配下の結合テストは別クレートであり、
     /// `MAX_RAW_FRAME_BYTES_FOR_TEST`（非 `pub`）へ直接アクセスできない）
     /// で、定数の値だけを最小限公開する。feature `test-support` 有効時
-    /// のみ存在する（Issue #528）。
+    /// のみ存在する。
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn max_raw_frame_bytes_for_test() -> usize {
@@ -1735,7 +1453,7 @@ impl V8ProcessEngine {
     /// テスト専用: 保持している子プロセスを終了させて stderr の末尾を回収
     /// して返す（子が未起動なら `None`）。
     ///
-    /// `JS-1`・`TASK-29`・Issue #520: 子の V8 Platform が Protected で初期化
+    /// `JS-1`・`TASK-29`: 子の V8 Platform が Protected で初期化
     /// されたことを、`worker_main` が常に出す
     /// `"v8 platform initialized as {:?}"` 診断行から検証するために使う
     /// （`tests/v8_worker.rs`）。[`WorkerHandle::reap_and_collect_stderr`] を
@@ -1750,8 +1468,8 @@ impl V8ProcessEngine {
     }
 
     /// 子プロセスを起動し、ハンドシェイクの後、ホスト登録簿の注入関数を
-    /// 登録フレームで登録し直す（初回・再起動とも。`TASK-29.4`・Issue #155、
-    /// #527）。登録に失敗した子は破棄して `EngineUnavailable` を返す。
+    /// 登録フレームで登録し直す（初回・再起動とも。`TASK-29.4`）。
+    /// 登録に失敗した子は破棄して `EngineUnavailable` を返す。
     fn spawn_worker(&self) -> Result<WorkerHandle, JsEngineError> {
         let mut worker = self.spawn_and_handshake()?;
         // 期限は Hello 受信後に 1 回だけ計算する。
@@ -1833,14 +1551,13 @@ impl V8ProcessEngine {
         // V8 ヒープ上限のテスト用上書きは V8 の子プロセスにだけ意味を持つ。
         #[cfg(feature = "js-v8")]
         if let Some(heap_limit_bytes) = self.spawn_config.heap_limit_bytes {
-            // テスト専用（Issue #503 設計書 §7 W6）。本番の `new()` は
+            // テスト専用（設計書 §7 W6）。本番の `new()` は
             // `spawn_config.heap_limit_bytes` が常に `None` のため、この
             // 環境変数は本番の子プロセスには渡らない。
             //
             // 本番の既定値を超える値を子へ渡せないよう、環境変数を
             // 組み立てる直前にクランプする（`WorkerSpawnConfigForTest::
-            // heap_limit_bytes` のドキュメントコメント参照。codex レビュー
-            // 指摘 #503 P0 対応）。
+            // heap_limit_bytes` のドキュメントコメント参照）。
             let clamped_heap_limit_bytes =
                 super::v8_engine::clamp_test_heap_limit_bytes(heap_limit_bytes);
             command.env(
@@ -1849,13 +1566,13 @@ impl V8ProcessEngine {
             );
         }
         if self.spawn_config.hello_wrong_engine_for_test {
-            // テスト専用（codex レビュー指摘 #503 P1）。本番の `new()` は
+            // テスト専用。本番の `new()` は
             // 常に `false` のため、この環境変数は本番の子プロセスには
             // 渡らない。
             command.env(super::worker::TEST_HELLO_ENGINE_OVERRIDE_ENV_VAR, "boa");
         }
         if self.spawn_config.hello_extra_byte_for_test {
-            // テスト専用（codex レビュー指摘 #503 P1）。値の内容は
+            // テスト専用。値の内容は
             // `super::worker` 側では読まず、変数の有無だけを見る。
             command.env(super::worker::TEST_HELLO_EXTRA_BYTE_ENV_VAR, "1");
         }
@@ -1885,7 +1602,7 @@ impl V8ProcessEngine {
                 .spawn_config
                 .windows_process_memory_limit_bytes_override
             {
-                // テスト専用（Issue #531）。本番の `new()` は常に `None`。
+                // テスト専用。本番の `new()` は常に `None`。
                 // 本番値を超えられないよう、環境変数を組み立てる直前にクランプする。
                 command.env(
                     super::worker::TEST_WINDOWS_PROCESS_MEMORY_LIMIT_ENV_VAR,
@@ -1922,10 +1639,8 @@ impl V8ProcessEngine {
             ))
         })?;
 
-        // codex レビュー指摘 #503 P0「macOS の JS ワーカーに強制的なメモリ
-        // 上限がない」対応で `ArrayBuffer` 確保に独自の上限を設けたことに
-        // 伴い、既存の RSS 監視の回帰テストが本来の意図（RSS 監視自体の
-        // 検証）を保てるよう、テストだけがしきい値を下げられるようにする
+        // RSS 監視の回帰テストが `ArrayBuffer` の確保上限に阻まれず本来の意図
+        // （RSS 監視自体の検証）を保てるよう、テストだけがしきい値を下げられるようにする
         // （`WorkerSpawnConfigForTest::rss_threshold_bytes_override` の
         // ドキュメントコメント参照。本番の `new()` は常に `None` のため、
         // 本番の子には影響しない）。**下げることしかできない**: 要求値を
@@ -1955,8 +1670,7 @@ impl V8ProcessEngine {
                         Ok(worker)
                     }
                     Ok((version, engine)) if version == worker_protocol::PROTOCOL_VERSION => {
-                        // codex レビュー指摘 #503 P1「Hello のエンジン種別を
-                        // 無視している」対応: 要求したエンジン種別
+                        // 要求したエンジン種別
                         // （`self.engine_kind`）と異なる種別を名乗る `Hello`
                         // は、起動した実行ファイル・プロトコルの取り違えを
                         // 疑うべき異常事態である。
@@ -1996,7 +1710,7 @@ impl V8ProcessEngine {
                 // `NATIVE_CALL`（tag 5）はハンドシェイク前には来ないはず
                 // （送信は子側の永続 Context が評価中に限られる。§3.1）。
                 // 親側の `NATIVE_CALL` dispatch（`dispatch_native_call`。
-                // `TASK-29`・Issue #526）は評価中に届いた場合の経路であり、
+                // `TASK-29`）は評価中に届いた場合の経路であり、
                 // ハンドシェイク段階で受け取った場合はプロトコル違反として
                 // fail-closed に kill する。
                 worker.terminate_now();
@@ -2087,17 +1801,16 @@ impl V8ProcessEngine {
     /// 次回は新しい子を起動し直す）。
     ///
     /// 書き込み・応答待ち・`NativeCall` の往復すべてを、評価開始時に
-    /// 1 度だけ計算する期限（`options.timeout()` + [`EVALUATE_GRACE`]）で管理する（codex
-    /// レビュー指摘 #503 P1「書き込みが呼び出しスレッドで同期的に実行され、
-    /// パイプが満杯だと期限も kill も効かない」対応。書き込み自体は writer
-    /// スレッドへ委譲し、このスレッドは `write_ack_rx` を期限付きで
-    /// 待つだけにする。書き込み処理は [`write_frame_with_deadline`] へ
-    /// 抽出し、`Evaluate` の送信・`NativeReturn` の返信の両方で使う）。
+    /// 1 度だけ計算する期限（`options.timeout()` + [`EVALUATE_GRACE`]）で管理する
+    /// （書き込み自体は writer スレッドへ委譲し、このスレッドは `write_ack_rx` を
+    /// 期限付きで待つだけにするため、パイプが満杯でも期限と kill が効く。
+    /// 書き込み処理は [`write_frame_with_deadline`] で、`Evaluate` の送信・
+    /// `NativeReturn` の返信の両方で使う）。
     ///
     /// `native_fns` は [`V8ProcessEngine::native_fns`] の可変借用
-    /// （`TASK-29`・Issue #526）。子から `NATIVE_CALL` フレームが届くたびに
+    /// （`TASK-29`）。子から `NATIVE_CALL` フレームが届くたびに
     /// [`dispatch_native_call`] でここから `NativeFn` を実行し、
-    /// `NATIVE_RETURN` を返信してから次のフレームを待つ（受け入れ条件 1）。
+    /// `NATIVE_RETURN` を返信してから次のフレームを待つ。
     fn send_evaluate_and_await(
         worker: &mut WorkerHandle,
         script: &str,
@@ -2133,15 +1846,14 @@ impl V8ProcessEngine {
             "script evaluation",
             |worker, payload| {
                 match worker_protocol::decode_js_value(&payload) {
-                    // codex レビュー指摘 #503 P1「decode_js_value が返す
-                    // 消費バイト数を捨てている」対応: `Result` フレームの
+                    // `Result` フレームの
                     // ペイロードは常にちょうど 1 つの `JsValue` でなければ
                     // ならない契約であり（`decode_js_value` 自体は複数値の
                     // 連結読み取りにも使える汎用関数のため、単体では
                     // 「1 つだけ」を強制しない）、消費バイト数が
                     // ペイロード全体の長さと一致しなければ、末尾に余分な
                     // バイトが付いたプロトコル違反として扱う。
-                    // codex レビュー指摘 #593 P1: 子が送る `ObjectHandle` は
+                    // 子が送る `ObjectHandle` は
                     // untrusted で、親の登録簿と照合する契約
                     // （`ObjectHandle` のドキュメント）。登録簿の照合（handle の往復）は
                     // `TASK-29.5b` の後続作業で導入するため、それまでは子 → 親の
@@ -2208,7 +1920,7 @@ impl V8ProcessEngine {
 }
 
 /// 子の応答を期限まで待つ共通ループ（`evaluate_script` と ES module 用の
-/// 5 操作が共有する。`JS-4`・`JS-6`・Issue #1110）。
+/// 5 操作が共有する。`JS-4`・`JS-6`）。
 ///
 /// 戻り値の 2 つ目は「この `worker` を保持し続けてよいか」。`ok_tag` の
 /// フレームは `on_ok` が解釈する（`on_ok` が子を破棄する場合は `false` を
@@ -2229,7 +1941,7 @@ fn await_response<T>(
 ) -> (Result<T, JsEngineError>, bool) {
     loop {
         let recv_wait = deadline.saturating_duration_since(Instant::now());
-        // codex レビュー指摘（P1）対応: `recv_timeout(Duration::ZERO)` は
+        // `recv_timeout(Duration::ZERO)` は
         // キューに残っているフレームを返せるため、期限後に届いていた
         // `RESULT` を成功として返したり `NATIVE_CALL` の `NativeFn` を
         // 新たに実行したりしてしまう。受信結果の種類を問わず、フレームを
@@ -2271,7 +1983,7 @@ fn await_response<T>(
             Ok(ReaderEvent::Frame(frame_tag, payload))
                 if frame_tag == tag::NATIVE_CALL && allow_native_calls =>
             {
-                // `JS-1`・`TASK-29`・Issue #526: 子側のプロキシ関数
+                // `JS-1`・`TASK-29`: 子側のプロキシ関数
                 // （`v8_engine::native_proxy_callback`）が呼ばれた。
                 // `NativeFn` を実行し、結果を `NATIVE_RETURN` として
                 // 返信してから次のフレームを待つ（一問一答。
@@ -2307,7 +2019,7 @@ fn await_response<T>(
                             return (Err(err), false);
                         }
                     };
-                // 受け入れ条件 2: `NativeFn` の実行時間もこの評価全体の
+                // `NativeFn` の実行時間もこの評価全体の
                 // 期限に含める。`NativeFn` から戻った直後、期限を
                 // 過ぎていれば `NATIVE_RETURN` を送らずに kill する
                 // （実行に 2 秒以上 3 秒未満かかった場合は、返信を
@@ -2357,7 +2069,7 @@ fn await_response<T>(
                 // `discard_context_error` が「監視スレッドの RSS 超過
                 // kill」「stderr の V8 fatal OOM メッセージ」の両方を
                 // `fallback` より先に判定する（同関数のドキュメントコメント
-                // 参照。codex・Bugbot レビュー指摘 #503 対応）ため、この
+                // 参照）ため、この
                 // `fallback` は「どちらの証拠も無かった場合」にだけ使われる。
                 let tail = worker.reap_and_collect_stderr();
                 let err = discard_context_error(worker, &tail, || {
@@ -2408,7 +2120,7 @@ fn await_response<T>(
 /// [`V8ProcessEngine::send_evaluate_and_await`] から、`Evaluate` の送信と
 /// `NativeReturn` の返信の両方で使う書き込み処理（`stdin_tx` の有無・
 /// `send` の失敗・ack の `Ok(Err)`・`Timeout`・`Disconnected` の 4 分岐）を
-/// 抽出したもの（`TASK-29`・Issue #526）。
+/// 抽出したもの（`TASK-29`）。
 ///
 /// `frame_tag`・`payload` を [`worker_protocol::write_frame`] でフレーミング
 /// してから writer スレッドへ渡し、`deadline` までに書き込み完了の通知
@@ -2438,12 +2150,10 @@ fn write_frame_with_deadline(
     // `discard_context_error` を通す（Err を返したら呼び出し元は常に
     // `(Err(e), false)` にする関数の契約に合わせる）。子は何も悪いことを
     // していないため本来は `keep_worker=true` にしたい経路だが、
-    // `send_evaluate_and_await` が個別に持っていた書き込み処理を
-    // `write_frame_with_deadline` へ統合した際（TASK-29・Issue #526）に
-    // 生じた副作用であり、意図した設計判断ではない。エンコード対象は
+    // `write_frame_with_deadline` へ書き込み処理を統合した副作用であり、
+    // 意図した設計判断ではない（TASK-29）。エンコード対象は
     // 呼び出し前に検証済みの script 文字列・`NativeReturn` であり実質
-    // 到達不能のため、区別のための複雑化は見送っている（コードレビュー
-    // 指摘）。
+    // 到達不能のため、区別のための複雑化は見送っている。
     if let Err(err) = worker_protocol::write_frame(&mut frame_bytes, frame_tag, payload) {
         worker.terminate_now();
         let tail = worker.reap_and_collect_stderr();
@@ -2467,8 +2177,8 @@ fn write_frame_with_deadline(
         // writer スレッドが既に終了している（stdin が既に閉じている
         // 等）。子は既に死んでいる可能性が高い。監視スレッドが RSS
         // 超過で kill した直後（stdin 側が先に閉じる）である可能性も
-        // あるため、そちらを優先して判定する（advisor 指摘 B 対応。
-        // `discard_context_error` が優先順位を持つ）。
+        // あるため、そちらを優先して判定する
+        // （`discard_context_error` が優先順位を持つ）。
         worker.terminate_now();
         let tail = worker.reap_and_collect_stderr();
         return Err(discard_context_error(worker, &tail, || {
@@ -2498,8 +2208,7 @@ fn write_frame_with_deadline(
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // 書き込みが期限内に終わらなかった（パイプが満杯で writer
-            // スレッドがブロックしている等。codex レビュー指摘 #503 P1
-            // 対応）。kill すれば子の stdin 読み取り端が消え、ブロック
+            // スレッドがブロックしている等）。kill すれば子の stdin 読み取り端が消え、ブロック
             // していた書き込みは broken pipe で解放される（writer
             // スレッドは `WorkerHandle::drop` で後始末される）。
             worker.terminate_now();
@@ -2526,13 +2235,13 @@ fn write_frame_with_deadline(
 }
 
 /// [`NativeFn`] を、期限を強制できる親側関数型 [`ParentNativeFn`] へ包む
-/// （`TASK-29.6.2`・Issue #548）。[`NativeCallContext`] は `NativeFn` に
+/// （`TASK-29.6.2`）。[`NativeCallContext`] は `NativeFn` に
 /// 渡せないため捨てる。
 fn wrap_native_fn(mut func: NativeFn) -> ParentNativeFn {
     Box::new(move |args: &[JsValue], _ctx: &NativeCallContext| func(args))
 }
 
-/// トレイト [`JsEngine`] 経由の入口（`TASK-29.6.2`・Issue #548。`JS-1`）。
+/// トレイト [`JsEngine`] 経由の入口（`TASK-29.6.2`。`JS-1`）。
 ///
 /// [`super::engine_trait::create_engine`] が `Box<dyn JsEngine>` として返す。
 /// 登録した [`NativeFn`]（`Send`）は [`wrap_native_fn`] で [`ParentNativeFn`] へ
@@ -2575,7 +2284,7 @@ impl JsEngine for V8ProcessEngine {
         self.bind_dom_like_entries(name, members).map(|_| ())
     }
 
-    /// ES module の compile（`JS-4`・Issue #1110）。入力は子を起動する前に検査し、
+    /// ES module の compile（`JS-4`）。入力は子を起動する前に検査し、
     /// 応答の id・specifier は子が untrusted なため台帳で照合する。未対応の構文は
     /// 子が `NotYetImplemented` で返す（モジュール doc「既知の制限」）。
     fn compile_module(&mut self, url: &str, source: &str) -> Result<ModuleRecord, JsEngineError> {
@@ -2610,7 +2319,7 @@ impl JsEngine for V8ProcessEngine {
         )
     }
 
-    /// 依存の対応表による link（`JS-4`・Issue #1110）。件数・長さ・重複は
+    /// 依存の対応表による link（`JS-4`）。件数・長さ・重複は
     /// 送信前に検査し、未知の id は子が `ModuleResolutionFailed` で返す契約。
     fn link_module(
         &mut self,
@@ -2634,7 +2343,7 @@ impl JsEngine for V8ProcessEngine {
         )
     }
 
-    /// link 済みモジュールの評価（`JS-4`・Issue #1110）。期限は
+    /// link 済みモジュールの評価（`JS-4`）。期限は
     /// `options.timeout()` + [`EVALUATE_GRACE`]（`EVALUATE` と同じ）。JS が走る
     /// ため `NATIVE_CALL` の往復を許す。
     fn evaluate_module(
@@ -2676,7 +2385,7 @@ impl JsEngine for V8ProcessEngine {
         )
     }
 
-    /// 保留中の動的 `import()` の取り出し（`JS-4`・Issue #1110）。子から届いた
+    /// 保留中の動的 `import()` の取り出し（`JS-4`）。子から届いた
     /// id・referrer は台帳で照合する。
     fn take_dynamic_import_requests(&mut self) -> Result<Vec<DynamicImportRequest>, JsEngineError> {
         let payload = module_frames::encode_take_dynamic_imports();
@@ -2701,7 +2410,7 @@ impl JsEngine for V8ProcessEngine {
         )
     }
 
-    /// 動的 `import()` の完了通知（`JS-4`・`JS-6`・Issue #1110・#1117）。失敗メッセージは
+    /// 動的 `import()` の完了通知（`JS-4`・`JS-6`）。失敗メッセージは
     /// [`worker_protocol::truncate_for_wire`] で切り詰めてから送る。期限は
     /// `options.timeout()` + [`EVALUATE_GRACE`]（`EVALUATE` と同じ。評価と利用者の
     /// microtask が走るため）。応答は `import()` の Promise の確定結果（`MODULE_RESULT`）。
@@ -2753,7 +2462,7 @@ impl JsEngine for V8ProcessEngine {
         );
         // 子は実行前に完了待ちから id を外すため、Timeout 応答でも結果サイズ超過などの
         // EvaluationFailed（ERROR 応答）でも、評価中のヒープ上限による打ち切り
-        // （ResourceLimitExceeded・Context は残る。JS-6・#1193）でも子の保留は残らない。親の台帳も外し、後続の take で
+        // （ResourceLimitExceeded・Context は残る。JS-6）でも子の保留は残らない。親の台帳も外し、後続の take で
         // 上限超過（プロトコル違反）にならないようにする。id 未知・未 link の
         // ModuleResolutionFailed は子が消費しないので外さない（Err での再試行を許す）。
         if matches!(
@@ -2784,7 +2493,7 @@ struct ModuleRoundtrip {
 }
 
 impl V8ProcessEngine {
-    /// ES module 用フレームを 1 つ送って応答を待つ共通処理（`JS-4`・Issue #1110）。
+    /// ES module 用フレームを 1 つ送って応答を待つ共通処理（`JS-4`）。
     /// 生きた子の取得・送信・[`await_response`]・子の返却の順で、`evaluate_script`
     /// と同じ規約（`keep = false` なら子を破棄して次回に起動し直す）に従う。
     fn module_roundtrip<T>(
@@ -2902,7 +2611,7 @@ fn interpret_unit_ack_response(
 }
 
 /// [`dispatch_native_call`] が検出した、子から届いた `NATIVE_CALL`
-/// フレームのプロトコル違反（`TASK-29`・Issue #526）。
+/// フレームのプロトコル違反（`TASK-29`）。
 ///
 /// coding-rust.md「戻り値は将来拡張できる構造を持つ型にする」に従い、
 /// 違反の種類を判別できる enum にする（真偽値・フラットな文字列にしない）。
@@ -2944,50 +2653,26 @@ impl std::fmt::Display for NativeDispatchViolation {
     }
 }
 
-/// 子から届いた 1 件の `NATIVE_CALL` フレームを処理する純粋関数
-/// （`TASK-29`・Issue #526）。戻り値は成功時に送信する `NATIVE_RETURN`
-/// フレームのペイロード。
+/// 子から届いた 1 件の `NATIVE_CALL` フレームを処理する純粋関数（`TASK-29`）。戻り値は成功時に送信する
+/// `NATIVE_RETURN` フレームのペイロード。呼び出し元: [`V8ProcessEngine::send_evaluate_and_await`]。
 ///
-/// 呼び出し元: [`V8ProcessEngine::send_evaluate_and_await`]。
-///
-/// 1. [`worker_protocol::decode_native_call`] でペイロードをデコードする。
-///    失敗したら [`NativeDispatchViolation::DecodeFailed`] を返す
-/// 2. `id` に対応する `native_fns` の要素を [`<[_]>::get_mut`] で取る
-///    （添字アクセスは使わない。coding-rust.md「外部入力」節）。無ければ
-///    [`NativeDispatchViolation::UnknownId`] を返す
-/// 3. `NativeFn` を実行する。呼び出し元（`send_evaluate_and_await`）が
-///    評価開始時に計算した `deadline` を [`NativeCallContext`] に載せて
-///    渡す（`TASK-29`・Issue #526・codex レビュー指摘「`NativeFn` が戻ら
-///    ない場合に評価期限が機能しない」対応。`NativeFn` が協調的に期限を
-///    確認できるようにするための引数であり、下記「既知の制限」が示す
-///    とおり強制する手段ではない）。`Ok(v)` なら [`NativeReturn::Ok`]、
-///    `Err(e)` なら [`NativeReturn::Err`]（`e` は [`JsEngineError`]。
-///    メッセージを [`worker_protocol::truncate_for_wire`] で
-///    [`worker_protocol::MAX_ERROR_MESSAGE_BYTES`] 以内へ切り詰めてから
-///    送る。子側の `decode_native_return` は上限超過の `Err` を fatal として
-///    拒否するため、送信前に切り詰める必要がある）
-/// 4. [`encode_bounded_native_return`] で、上限内に収まることを保証した
-///    バイト列へ符号化する
+/// 1. [`worker_protocol::decode_native_call`] でデコードする。失敗は [`NativeDispatchViolation::DecodeFailed`]
+/// 2. `id` に対応する `native_fns` の要素を `get` で取る（添字アクセスは使わない。coding-rust.md「外部入力」節）。
+///    無ければ [`NativeDispatchViolation::UnknownId`]
+/// 3. `NativeFn` を実行する（`TASK-29`）。評価開始時に計算した `deadline` を [`NativeCallContext`] に載せて渡す（協調的に期限を
+///    確認するための引数で、強制する手段ではない）。`Ok(v)` は [`NativeReturn::Ok`]、`Err(e)` は [`NativeReturn::Err`]
+///    （メッセージは [`worker_protocol::truncate_for_wire`] で [`worker_protocol::MAX_ERROR_MESSAGE_BYTES`] 以内へ切り詰める。
+///    子側の `decode_native_return` は上限超過の `Err` を fatal として拒否する）
+/// 4. [`encode_bounded_native_return`] で、上限内に収まることを保証したバイト列へ符号化する
 ///
 /// # 実行境界と既知の制限（実装済みを装わない。REPAIR-3）
 ///
-/// - `NativeFn` は呼び出しごとの専用スレッドで実行し、呼び出しスレッドは
-///   `deadline` まで待つだけにする。期限内に戻らなければ待機を打ち切り
-///   [`NativeDispatchViolation::DeadlineExceeded`] を返す（呼び出し元が子を
-///   kill して `Timeout` にする）。ブロックしたスレッドは強制終了できず
-///   放置されるが、同じ関数の次回呼び出しは `try_lock` 失敗で即エラーに
-///   なり、ホスト全体でも生存スレッド数を [`MAX_LIVE_NATIVE_THREADS`]
-///   （64）で頭打ちにする（超過分は起動せず `NativeReturn::Err`）
-/// - 期限切れ済み（呼び出し時点、およびスレッド内の関数呼び出し直前）の
-///   場合は `NativeFn` を起動しない
-/// - panic は unwind するビルド（dev・test）では専用スレッド内に閉じ、JS への
-///   `NativeReturn::Err` になる。release は `panic = "abort"` のため
-///   `NativeFn` が panic するとホストプロセスごと終了する（スレッド分離では
-///   防げない。防ぐにはプロセス分離が必要で、別途判断を要する）。
-///   panic させないのは `NativeFn` を実装する呼び出し元の責務である
-/// - `args` は子から届く値（JS 由来）であり、untrusted な入力として
-///   検証するのは `NativeFn` を実装する側の責務である
-///   （`engine_trait.rs` の [`NativeFn`] ドキュメントコメント参照）
+/// - `NativeFn` は呼び出しごとの専用スレッドで実行し、`deadline` までしか待たない。戻らなければ待機を打ち切って
+///   [`NativeDispatchViolation::DeadlineExceeded`] を返す（呼び出し元が子を kill して `Timeout`）。ブロックしたスレッドは強制終了できず残るが、
+///   同じ関数の次回呼び出しは `try_lock` 失敗で即エラー、生存数は [`MAX_LIVE_NATIVE_THREADS`]（64）で頭打ち。期限切れ済みなら起動しない
+/// - panic は unwind するビルド（dev・test）では専用スレッド内に閉じて `NativeReturn::Err` になる。release は `panic = "abort"`
+///   のためホストごと終了する（防ぐにはプロセス分離が必要で、別途判断を要する）
+/// - `args` は子から届く untrusted な値で、検証は `NativeFn` の実装側の責務（`engine_trait.rs` の [`NativeFn`] 参照）
 fn dispatch_native_call(
     native_fns: &[NativeEntry],
     payload: &[u8],
@@ -3013,7 +2698,7 @@ fn dispatch_native_call(
     };
     // 期限切れ後は `NativeFn` を起動しない。呼び出し元は既に `Timeout` として
     // 評価を破棄する側にいるため、ここから副作用を起こしてはならない
-    // （`NativeCallContext` の契約。Issue #526・codex レビュー指摘）。
+    // （`NativeCallContext` の契約）。
     if Instant::now() >= deadline {
         return Err(NativeDispatchViolation::DeadlineExceeded);
     }
@@ -3024,7 +2709,7 @@ fn dispatch_native_call(
 }
 
 /// [`NativeEntry::Threaded`] を専用スレッドで実行し、期限まで待つ
-/// （`TASK-29`・Issue #526。[`dispatch_native_call`] の実行境界を参照）。
+/// （`TASK-29`。[`dispatch_native_call`] の実行境界を参照）。
 fn dispatch_threaded(
     entry: Arc<Mutex<ParentNativeFn>>,
     args: Vec<JsValue>,
@@ -3097,7 +2782,7 @@ fn dispatch_threaded(
 }
 
 /// [`dispatch_native_call`] が組み立てた [`NativeReturn`] を、送信可能な
-/// バイト列へ符号化する（`TASK-29`・Issue #526）。
+/// バイト列へ符号化する（`TASK-29`）。
 ///
 /// [`worker_protocol::encoded_native_return_len`] で、実際に符号化する
 /// **前**に符号化後の長さを計算し、
@@ -3105,8 +2790,7 @@ fn dispatch_threaded(
 /// 確認してから [`worker_protocol::encode_native_return`] を呼ぶ（coding-rust.md
 /// 「長さ・件数を上限検証してからアロケーションに使う」。大きな
 /// `JsValue::String` を返す `NativeFn` であっても、上限超過が判明した
-/// 時点では実際の値の確保・複製を伴う符号化をまだ行っていない。codex
-/// レビュー指摘「`NativeReturn` のサイズを確保前に検証する」対応）。
+/// 時点では実際の値の確保・複製を伴う符号化をまだ行っていない）。
 /// 長さ計算に失敗した場合（`String` 長が `u32` に収まらない等）、または
 /// 上限を超える場合は、黙って切り詰めず、必ず上限内に収まる固定文言の
 /// [`NativeReturn::Err`] へ差し替えてから符号化する（上限超過を明示する
@@ -3127,30 +2811,20 @@ fn encode_bounded_native_return(value: &NativeReturn) -> Vec<u8> {
     worker_protocol::encode_native_return(&fallback).unwrap_or_default()
 }
 
-/// [`MonitorKillReason`] を、破棄時のエラーへ変換する（`context_suffix`
-/// は呼び出し元の文脈を表す短い句。例: "during the handshake"・"and was
-/// killed"。`threshold_bytes` はメッセージに含める、実際に使われた RSS
-/// 監視のしきい値。本番は常に
-/// [`super::resource_limits::MAX_CHILD_RSS_BYTES`] だが、
-/// `WorkerSpawnConfigForTest::rss_threshold_bytes_override` を使う
-/// テストではそれより小さい値になりうるため、呼び出し元
-/// （`worker.rss_threshold_bytes`）から渡してもらう）。
+/// [`MonitorKillReason`] を、破棄時のエラーへ変換する（`context_suffix` は呼び出し元の文脈を表す短い句。
+/// 例: "during the handshake"・"and was killed"。`threshold_bytes` はメッセージに含める、実際に使われた RSS
+/// 監視のしきい値。本番は常に [`super::resource_limits::MAX_CHILD_RSS_BYTES`] だが、
+/// `WorkerSpawnConfigForTest::rss_threshold_bytes_override` を使うテストではそれより小さい値になりうるため、
+/// 呼び出し元（`worker.rss_threshold_bytes`）から渡してもらう）。
 ///
-/// **`ResourceLimitExceeded`・`EngineUnavailable` のどちらを使うかは
-/// 理由ごとに固定している**（codex レビュー指摘 #503 P0「エラーの種別は
-/// 理由が分かる文言を付けた EngineUnavailable、または
-/// ResourceLimitExceeded のどちらか」対応。選んだ理由をここに書く）:
+/// **`ResourceLimitExceeded`・`EngineUnavailable` のどちらを使うかは理由ごとに固定している**:
 ///
-/// - [`MonitorKillReason::ResourceLimitExceeded`][]: メモリ使用量の超過を
-///   実際に観測できたため、そのまま `ResourceLimitExceeded` にする
-///   （偽装ではない。実測値が根拠にある）。
-/// - [`MonitorKillReason::ProbeUnavailable`][]: メモリ使用量の取得自体が
-///   連続で失敗しており、**実際に超過したかどうかは分からない**。
-///   ここで `ResourceLimitExceeded` を名乗ると、超過を検出したかのように
-///   偽装することになり security.md「偽装・回避機能の禁止」に反する。
-///   「監視という前提が壊れたため安全側に倒して終了させた」という
-///   `EngineUnavailable`（＝エンジンを一時的に使えないものとして扱う）が
-///   実態に即した分類である。
+/// - [`MonitorKillReason::ResourceLimitExceeded`][]: メモリ使用量の超過を実際に観測できたため、そのまま
+///   `ResourceLimitExceeded` にする（偽装ではない。実測値が根拠にある）。
+/// - [`MonitorKillReason::ProbeUnavailable`][]: メモリ使用量の取得自体が連続で失敗しており、**実際に超過したか
+///   どうかは分からない**。ここで `ResourceLimitExceeded` を名乗ると、超過を検出したかのように偽装することになり
+///   security.md「偽装・回避機能の禁止」に反する。「監視という前提が壊れたため安全側に倒して終了させた」という
+///   `EngineUnavailable`（＝エンジンを一時的に使えないものとして扱う）が実態に即した分類である。
 fn monitor_kill_reason_to_error(
     reason: MonitorKillReason,
     tail: &str,
@@ -3174,9 +2848,8 @@ fn monitor_kill_reason_to_error(
     }
 }
 
-/// `spawn_worker` のハンドシェイク段階で子を破棄する経路が使う（Cursor
-/// Bugbot レビュー指摘 #503「Monitor kills misclassified」対応。「子を
-/// 破棄するすべての経路で take_kill_reason を先に確認する」契約を
+/// `spawn_worker` のハンドシェイク段階で子を破棄する経路が使う
+/// （「子を破棄するすべての経路で take_kill_reason を先に確認する」契約を
 /// ハンドシェイク段階にも適用する）。
 ///
 /// [`discard_context_error`] と異なり "context was discarded" は
@@ -3201,7 +2874,7 @@ fn handshake_discard_error(
 
 /// 子プロセスからの `ERROR` フレーム（デコード済みの種別・メッセージ）を、
 /// 親側で呼び出し元へ返す [`JsEngineError`] へ変換する（`JS-1`・
-/// `TASK-29.6.1`・Issue #547）。
+/// `TASK-29.6.1`）。
 ///
 /// 呼び出し元: 応答待ちループ（`evaluate_script` 等の `ERROR` フレーム受信
 /// 分岐）。`decode_error` の失敗（不正フレーム）は本関数の対象外で、
@@ -3223,9 +2896,7 @@ pub(crate) fn error_frame_to_js_engine_error(kind: ErrorKind, message: String) -
 }
 
 /// 子を破棄する（`keep_worker = false` にする）**すべての**経路の末尾で
-/// 呼び、エラーメッセージを次の 2 点で仕上げる（Cursor Bugbot レビュー
-/// 指摘 #503「Monitor kills misclassified」「Discarded-context errors
-/// omit required phrase」対応。1 箇所へ集約する）。
+/// 呼び、エラーメッセージを次の 2 点で仕上げる（1 箇所へ集約する）。
 ///
 /// 1. メモリ監視スレッドが既に `kill` していた場合、渡された `fallback`
 ///    を使わず [`monitor_kill_reason_to_error`] へ差し替える（読み取り・
@@ -3248,24 +2919,17 @@ fn discard_context_error(
     let kill_reason = worker.memory_monitor.take_kill_reason();
     const KILL_CONTEXT_SUFFIX: &str = "and was killed; the next evaluation runs in a fresh context";
 
-    // 判定順（Cursor Bugbot レビュー指摘 #503「fail-closed の経路が、
-    // 子がすでに終了している場合のプローブ失敗も『監視できない』と
-    // 数えている」対応。監視スレッド側で「子が既に終了していれば
-    // `ProbeUnavailable` を記録しない」対策を入れたが（`spawn_with_threshold_and_probe`
-    // 参照）、監視スレッドと `send_evaluate_and_await` は別スレッドで
-    // 進むため、完全な排他は無い。ここでも多層防御として優先順位を
-    // 設ける）:
+    // 判定順（監視スレッド側でも「子が既に終了していれば `ProbeUnavailable` を記録しない」対策を入れている
+    // （`spawn_with_threshold_and_probe` 参照）が、監視スレッドと `send_evaluate_and_await` は別スレッドで進むため
+    // 完全な排他は無い。ここでも多層防御として優先順位を設ける）:
     //
     // 1. 監視スレッドが実測 RSS 超過を記録していた（`ResourceLimitExceeded`）
     //    ── 最も直接的な証拠であり、最優先で使う。
     // 2. stderr に V8 自身の fatal OOM メッセージが残っている
-    //    （[`WorkerHandle::stderr_indicates_oom`]）── 1 が無くても、子
-    //    自身が「ヒープ上限に達した」と報告している場合はそれを信じる。
-    //    これを `ProbeUnavailable` より先に見る理由: 実際には OOM で
-    //    落ちたのに、監視スレッドが（子の終了検出との競合で）
-    //    `ProbeUnavailable` を記録してしまうケースが万一残っていても、
-    //    stderr の一次情報のほうが「監視ができなかった」という二次的な
-    //    事実より優先されるべきだから。
+    //    （[`WorkerHandle::stderr_indicates_oom`]）── 1 が無くても、子自身が「ヒープ上限に達した」と報告している
+    //    場合はそれを信じる。これを `ProbeUnavailable` より先に見る理由: 実際には OOM で落ちたのに、監視スレッドが
+    //    （子の終了検出との競合で）`ProbeUnavailable` を記録してしまっても、stderr の一次情報のほうが
+    //    「監視ができなかった」という二次的な事実より優先されるべきだから。
     // 3. 上記のいずれでもなければ、監視スレッドが記録した理由
     //    （この時点では `ProbeUnavailable` のみ）を使う。
     // 4. それも無ければ呼び出し元の `fallback` を使う。
@@ -3298,8 +2962,7 @@ fn discard_context_error(
 
 /// 注入するグローバル関数名として使えるかを検査する（空・長すぎるを拒否。
 /// 名前は登録フレームで子へ渡り、`create_data_property` のキーになるだけで
-/// スクリプトとして評価されないため、文字種は制限しない。`TASK-29.4`・
-/// Issue #155）。
+/// スクリプトとして評価されないため、文字種は制限しない。`TASK-29.4`）。
 fn validate_binding_name(name: &str) -> Result<(), JsEngineError> {
     if name.is_empty() {
         return Err(JsEngineError::BindingFailed(
@@ -3326,7 +2989,7 @@ fn join_proxies<'a>(entries: impl Iterator<Item = (&'a str, u32)>) -> String {
 
 /// 新しいホスト登録（`name`）を追加してよいかを、確保・送信の前に検証する
 /// （[`V8ProcessEngine::inject_global_function`] から呼ばれる純粋関数。
-/// 子プロセスを使わずに単体テストできる。`TASK-29.4`・Issue #155）。
+/// 子プロセスを使わずに単体テストできる。`TASK-29.4`）。
 ///
 /// `existing` は登録済みの登録簿、`extra` は
 /// `WorkerSpawnConfigForTest::native_proxies_for_test`（テスト専用の
@@ -3356,7 +3019,7 @@ fn validate_new_host_binding(
 }
 
 /// `native_fns` へ `additional` 件足しても [`MAX_NATIVE_FUNCTIONS`] を超えない
-/// ことを、確保・送信の前に検証する純粋関数（`TASK-29.5b`・Issue #525）。
+/// ことを、確保・送信の前に検証する純粋関数（`TASK-29.5b`）。
 ///
 /// DOM 風オブジェクトは 1 個で複数の `native_fns` を使うため、グローバル名の
 /// 件数（[`validate_new_host_binding`]）とは別に総数を検査する。
@@ -3411,7 +3074,7 @@ fn child_native_proxies_env_value(
     Ok(Some(value))
 }
 
-/// 登録フレームへの子の応答の解釈結果（`TASK-29.4`・Issue #155）。
+/// 登録フレームへの子の応答の解釈結果（`TASK-29.4`）。
 #[derive(Debug, PartialEq, Eq)]
 enum RegisterAck {
     /// 登録に成功した（`RESULT(Undefined)`）。
@@ -3486,8 +3149,8 @@ fn interpret_register_ack(
 }
 
 /// 登録系フレーム（`REGISTER_GLOBAL_FUNCTION` / `BIND_DOM_LIKE_OBJECT`）を
-/// 1 件送り、応答を期限付きで待つ（`TASK-29.4`・Issue #155、`TASK-29.5b`・
-/// Issue #525。[`V8ProcessEngine::inject_global_function`]・
+/// 1 件送り、応答を期限付きで待つ（`TASK-29.4`・`TASK-29.5b`。
+/// [`V8ProcessEngine::inject_global_function`]・
 /// [`V8ProcessEngine::bind_dom_like_object`]・`spawn_worker` の共通部）。
 /// どちらの応答も `RESULT(Undefined)` / `ERROR{Binding}` で、
 /// [`interpret_register_ack`] が解釈する。`what` はエラーメッセージ用の名詞句。
@@ -3556,13 +3219,11 @@ fn register_one(
     }))
 }
 /// エラーメッセージに "context was discarded" が含まれていなければ
-/// 追記する（[`discard_context_error`] が呼ぶ内部ヘルパー。Cursor Bugbot
-/// レビュー指摘 #503「Discarded-context errors omit required phrase」
-/// 対応）。
+/// 追記する（[`discard_context_error`] が呼ぶ内部ヘルパー）。
 fn ensure_discarded_phrase(err: JsEngineError) -> JsEngineError {
     const PHRASE: &str = "context was discarded";
     const FRESH: &str = "the next evaluation runs in a fresh context";
-    // 失われた状態と次回の挙動の両方を必ず明示する（Issue #527）。
+    // 失われた状態と次回の挙動の両方を必ず明示する。
     let complete = |mut msg: String| {
         if !msg.contains(PHRASE) {
             msg = format!("{msg}; {PHRASE}");
@@ -3583,9 +3244,8 @@ fn ensure_discarded_phrase(err: JsEngineError) -> JsEngineError {
 }
 
 /// 応答（`Result`/`Error`）を受け取った直後、子を保持し続ける予定
-/// （`keep_worker == true`）の場合にだけ、同期的に RSS を確認する
-/// （codex・Cursor Bugbot レビュー指摘 #503 P0「応答直後にも確認する」
-/// 対応）。上限を超えていれば、せっかく得られた応答を握りつぶして
+/// （`keep_worker == true`）の場合にだけ、同期的に RSS を確認する。
+/// 上限を超えていれば、せっかく得られた応答を握りつぶして
 /// `ResourceLimitExceeded` へ差し替え、子を `kill` して次回は新しい子を
 /// 使わせる。
 ///
@@ -3602,9 +3262,7 @@ fn apply_post_response_rss_check<T>(
     }
 
     // 監視スレッドが、応答フレームの到達とほぼ同時に上限超過を検出して
-    // 子を `kill` している場合を最優先で確認する（codex レビュー指摘
-    // #503 P1「メモリ上限超過で子が終了しても評価結果を成功として
-    // 返し得る」対応）。この確認を後回しにして、この関数自身の同期的な
+    // 子を `kill` している場合を最優先で確認する。この確認を後回しにして、この関数自身の同期的な
     // プローブ（`child_memory_probe`／`read_child_rss_bytes`）だけに
     // 頼ると、監視スレッドの `kill` によって子が既に終了しているため
     // プローブが `None` を返し、「異常なし」と誤認して `outcome`
@@ -3627,7 +3285,7 @@ fn apply_post_response_rss_check<T>(
     }
 
     // 監視スレッドと同じ取得関数を使う（macOS では評価ごとに `ps` を起動する
-    // ため、この呼び出しが往復遅延の主因の疑い。`JS-6`・`PERF-7`・Issue #905）。
+    // ため、この呼び出しが往復遅延の主因の疑い。`JS-6`・`PERF-7`）。
     let Some(rss_bytes) = (worker.memory_probe)(&worker.child, worker.pid) else {
         return (outcome, keep_worker);
     };
@@ -3664,7 +3322,7 @@ mod tests {
         NativeEntry::Threaded(Arc::new(Mutex::new(func)))
     }
 
-    /// `JS-4`・Issue #1110（codex P1）: モジュール操作の期限は、遅延起動を含む
+    /// `JS-4`: モジュール操作の期限は、遅延起動を含む
     /// `take_live_worker()` の完了後に計算すること。起動（最大 5 秒のハンドシェイク・
     /// 関数再登録）が書き込み・応答待ちの予算を食うと、正常な子を Timeout で
     /// 破棄してしまう。起動遅延を注入する経路が無いため、実装上の並びを固定する。
@@ -3687,14 +3345,13 @@ mod tests {
         );
     }
 
-    /// `TASK-29`・Issue #526: 登録件数の上限が具体値どおりであること
-    /// （回帰確認）。
+    /// `TASK-29`: 登録件数の上限が具体値どおりであること。
     #[test]
     fn js_1_max_native_functions_is_1024() {
         assert_eq!(MAX_NATIVE_FUNCTIONS, 1024);
     }
 
-    /// `TASK-29`・Issue #526: 成功経路。登録済みの `NativeFn` が呼ばれ、
+    /// `TASK-29`: 成功経路。登録済みの `NativeFn` が呼ばれ、
     /// 受け取った引数がそのまま反映された [`NativeReturn::Ok`] を返すこと。
     #[test]
     fn js_1_dispatch_native_call_invokes_the_registered_native_fn() {
@@ -3729,11 +3386,10 @@ mod tests {
         );
     }
 
-    /// `TASK-29`・Issue #526・codex レビュー指摘「`NativeFn` が戻らない
-    /// 場合に評価期限が機能しない」対応: `dispatch_native_call` に渡した
+    /// `TASK-29`: `dispatch_native_call` に渡した
     /// `deadline` が、そのまま [`NativeCallContext::deadline`] として
     /// `NativeFn` へ届くこと（`NativeFn` が協調的に期限を確認するための
-    /// 契約が実際に機能していることの回帰確認）。
+    /// 契約が実際に機能していること）。
     #[test]
     fn js_1_dispatch_native_call_passes_the_deadline_via_native_call_context() {
         let seen_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -3756,7 +3412,7 @@ mod tests {
         );
     }
 
-    /// `TASK-29`・Issue #526: `NativeFn` が `Err` を返した場合、
+    /// `TASK-29`: `NativeFn` が `Err` を返した場合、
     /// [`NativeReturn::Err`] になり、長いメッセージは
     /// [`worker_protocol::MAX_ERROR_MESSAGE_BYTES`] 以内（文字境界を壊さない）
     /// に切り詰められること。
@@ -3786,7 +3442,7 @@ mod tests {
         }
     }
 
-    /// `TASK-29`・Issue #526・codex レビュー指摘: 期限を無視して戻らない
+    /// `TASK-29`: 期限を無視して戻らない
     /// `NativeFn` でも、`dispatch_native_call` は期限付近で
     /// [`NativeDispatchViolation::DeadlineExceeded`] を返すこと。
     #[test]
@@ -3828,7 +3484,7 @@ mod tests {
         }
     }
 
-    /// `TASK-29`・Issue #526・codex レビュー指摘: 生存スレッド枠が満杯なら
+    /// `TASK-29`: 生存スレッド枠が満杯なら
     /// 枠を確保できず、戻すと再び確保できること。
     #[test]
     fn js_1_native_thread_slot_is_capped_and_released_on_drop() {
@@ -3842,7 +3498,7 @@ mod tests {
         assert!(NativeThreadSlot::try_acquire(&counter, 2).is_some());
     }
 
-    /// `TASK-29`・Issue #526・codex レビュー指摘: panic した `NativeFn` は
+    /// `TASK-29`: panic した `NativeFn` は
     /// （unwind するテストビルドでは）ホストを落とさず `NativeReturn::Err`
     /// になること。release の `panic = "abort"` では防げない（既知の制限）。
     #[test]
@@ -3868,7 +3524,7 @@ mod tests {
         }
     }
 
-    /// `TASK-29`・Issue #526・codex レビュー指摘: 期限切れ後は `NativeFn` を
+    /// `TASK-29`: 期限切れ後は `NativeFn` を
     /// 起動せず `DeadlineExceeded` を返すこと（副作用を起こさない）。
     #[test]
     fn js_1_dispatch_native_call_does_not_invoke_native_fn_after_deadline() {
@@ -3890,7 +3546,7 @@ mod tests {
         assert!(!called.load(std::sync::atomic::Ordering::Acquire));
     }
 
-    /// `TASK-29`・Issue #526・codex レビュー指摘: 期限切れで待機を打ち切った際、
+    /// `TASK-29`: 期限切れで待機を打ち切った際、
     /// 実行中の `ParentNativeFn` へ取り消しが通知されること。
     #[test]
     fn js_1_dispatch_native_call_signals_cancellation_after_deadline() {
@@ -3926,7 +3582,7 @@ mod tests {
         assert!(observed.load(std::sync::atomic::Ordering::Acquire));
     }
 
-    /// `TASK-29`・Issue #526: 未登録の `id` は
+    /// `TASK-29`: 未登録の `id` は
     /// [`NativeDispatchViolation::UnknownId`] になること。
     #[test]
     fn js_1_dispatch_native_call_rejects_unknown_id() {
@@ -3942,7 +3598,7 @@ mod tests {
         ));
     }
 
-    /// Issue #593 P1: 子発の `ObjectHandle` 引数は登録簿が無い間拒否される。
+    /// 子発の `ObjectHandle` 引数は登録簿が無い間拒否される。
     #[test]
     fn js_1_dispatch_native_call_rejects_unregistered_object_handle() {
         let native_fns: Vec<NativeEntry> =
@@ -3966,7 +3622,7 @@ mod tests {
         ));
     }
 
-    /// `TASK-29`・Issue #526: 壊れたペイロード（途中で切れたもの）は
+    /// `TASK-29`: 壊れたペイロード（途中で切れたもの）は
     /// [`NativeDispatchViolation::DecodeFailed`] になること（添字アクセスで
     /// panic しないことの確認）。
     #[test]
@@ -3985,7 +3641,7 @@ mod tests {
         ));
     }
 
-    /// `TASK-29`・Issue #526: 余分な末尾バイトが付いたペイロードも
+    /// `TASK-29`: 余分な末尾バイトが付いたペイロードも
     /// `DecodeFailed` になること（`decode_native_call` の
     /// `TrailingBytes` 検証を通じて拒否される）。
     #[test]
@@ -4005,7 +3661,7 @@ mod tests {
         ));
     }
 
-    /// `TASK-29`・Issue #526: 結果の符号化後サイズが
+    /// `TASK-29`: 結果の符号化後サイズが
     /// [`worker_protocol::MAX_FRAME_PAYLOAD_PARENT_TO_CHILD`] を超える場合、
     /// 送信ペイロードが上限以内の `NativeReturn::Err` に差し替わること
     /// （黙って切り詰めず、明示的なエラーにする）。
@@ -4024,8 +3680,7 @@ mod tests {
         }
     }
 
-    /// `TASK-29`・Issue #526: 上限以内の結果はそのまま符号化されること
-    /// （回帰確認）。
+    /// `TASK-29`: 上限以内の結果はそのまま符号化されること。
     #[test]
     fn js_1_encode_bounded_native_return_keeps_small_results_untouched() {
         let value = NativeReturn::Ok(JsValue::Number(1.0));
@@ -4036,29 +3691,18 @@ mod tests {
         );
     }
 
-    /// テスト専用: `sleep`（Unix）／`ping`（Windows）を、V8 プロトコルに
-    /// 依存しない代役の「子プロセス」として起動する。書き込みタイムアウト
-    /// ・reap タイムアウト・メモリ監視のように、V8 の Hello/Evaluate
-    /// フレームに依存しない挙動だけを検証したいテストで使う。
+    /// テスト専用: `sleep`（Unix）／`ping`（Windows）を、V8 プロトコルに依存しない代役の「子プロセス」として起動する。
+    /// 書き込みタイムアウト・reap タイムアウト・メモリ監視のように、V8 の Hello/Evaluate フレームに依存しない
+    /// 挙動だけを検証したいテストで使う。
     ///
-    /// **`ping.exe` を `cmd /C` 越しに起動しない**（Windows 版 3 OS CI の
-    /// 実失敗から判明。run 36341069374）: `cmd /C ping -n 31 127.0.0.1`
-    /// は `cmd.exe` が `ping.exe` を子プロセスとして起動する。
-    /// `Child::kill` は直接の子（`cmd.exe`）だけを `TerminateProcess`
-    /// し、孫の `ping.exe` は終了させない。Windows では既定で子プロセスは
-    /// 親の終了と連動して終了しない（Job Object 等で明示しない限り）ため、
-    /// 取り残された `ping.exe` が stdout/stderr の書き込み端を
-    /// （`cmd.exe` から継承したハンドルとして）保持し続け、reader/stderr
-    /// スレッドが EOF を検出できなくなる。実際にこのテストは Windows CI
-    /// で `ping -n 31`（約 31 秒）がすべて完了するまで固まった
-    /// （`REAP_WAIT_TIMEOUT` の 1 秒ではなく、観測値は約 30 秒）。
-    /// `ping.exe` を `cmd` を介さず直接 `spawn` すれば、`kill` は
-    /// `ping.exe` 自身を直接終了させるため、この問題は起こらない
-    /// （PowerShell の `Start-Sleep` も候補だったが、標準入力を pipe で
-    /// 渡した場合に入力形式の自動判定で stdin を読みにいく可能性があり、
-    /// `js_1_write_to_a_stalled_child_is_bounded_by_a_deadline_and_kills_the_child`
-    /// が前提とする「子は stdin を一切読まない」という性質を壊しうる
-    /// ため避ける）。
+    /// **`ping.exe` を `cmd /C` 越しに起動しない**: `cmd /C ping -n 31 127.0.0.1` は `cmd.exe` が `ping.exe` を
+    /// 子プロセスとして起動する。`Child::kill` は直接の子（`cmd.exe`）だけを `TerminateProcess` し、孫の `ping.exe` は
+    /// 終了させない（Windows では既定で子プロセスは親の終了と連動しない）。取り残された `ping.exe` が
+    /// （`cmd.exe` から継承したハンドルとして）stdout/stderr の書き込み端を保持し続け、reader/stderr スレッドが
+    /// EOF を検出できずに約 30 秒固まる。`cmd` を介さず直接 `spawn` すれば、`kill` が `ping.exe` 自身を終了させる
+    /// （PowerShell の `Start-Sleep` は、標準入力を pipe で渡すと stdin を読みにいく可能性があり、
+    /// `js_1_write_to_a_stalled_child_is_bounded_by_a_deadline_and_kills_the_child` が前提とする
+    /// 「子は stdin を一切読まない」を壊しうるため避ける）。
     fn spawn_long_lived_child_for_test() -> Child {
         #[cfg(unix)]
         {
@@ -4083,9 +3727,8 @@ mod tests {
     }
 
     /// [`spawn_long_lived_child_for_test`] と対になる、すぐに終了する
-    /// 代役の「子プロセス」（Cursor Bugbot レビュー指摘 #503「fail-closed
-    /// の経路が、子がすでに終了している場合のプローブ失敗も『監視できない』
-    /// と数えている」の回帰テスト専用。V8 の fatal OOM で子が終了した
+    /// 代役の「子プロセス」（子が既に終了している場合のプローブ失敗を
+    /// 『監視できない』と数えないことの確認専用。V8 の fatal OOM で子が終了した
     /// 状況を、実際に OOM を起こさずに「子が既に終了している」という
     /// 性質だけ再現するために使う）。
     fn spawn_short_lived_child_for_test() -> Child {
@@ -4111,9 +3754,7 @@ mod tests {
         }
     }
 
-    /// codex・Cursor Bugbot レビュー指摘 #503 P0「RSS の確認が
-    /// `recv_timeout` の時間切れ分岐でしか行われておらず、評価をして
-    /// いない待機中はすり抜ける」の単体テスト: `MemoryMonitor` は
+    /// 待機中も RSS が監視されることの単体テスト: `MemoryMonitor` は
     /// 評価呼び出しが一切無くても（`sleep` を代役の「子」に見立て、
     /// `evaluate_script` を一度も呼ばない）、生成直後から継続的に RSS を
     /// 確認し続け、しきい値を超えたら子を `kill` してその事実を記録
@@ -4169,8 +3810,7 @@ mod tests {
         monitor.stop_and_join();
     }
 
-    /// codex レビュー指摘 #503 P0「macOS で `ps` を起動できない場合、
-    /// 監視が `None` を返し続けるだけで上限が事実上なくなる」の単体
+    /// 取得失敗が続くと fail-closed になることの単体
     /// テスト: 実際の `ps`／`/proc`／`GetProcessMemoryInfo` を壊さず、
     /// 常に `None` を返すフェイクの取得経路を注入して、
     /// [`MAX_CONSECUTIVE_PROBE_FAILURES`] 回連続で失敗した時点で
@@ -4239,8 +3879,7 @@ mod tests {
         monitor.stop_and_join();
     }
 
-    /// Cursor Bugbot レビュー指摘 #503「fail-closed の経路が、子がすでに
-    /// 終了している場合のプローブ失敗も『監視できない』と数えている」の
+    /// 子が既に終了している場合にプローブ失敗を連続失敗として数えないことの
     /// 単体テスト: 子が（V8 の fatal OOM 等で）**既に終了している**状態で
     /// プローブが `None` を返し続けても、`MonitorKillReason::ProbeUnavailable`
     /// を記録しないこと（＝連続失敗として数えず、静かに監視を終える）。
@@ -4299,7 +3938,7 @@ mod tests {
         monitor.stop_and_join();
     }
 
-    /// codex レビュー指摘 #503 P0（上記テストと対）: `ProbeUnavailable`
+    /// 上記テストと対: `ProbeUnavailable`
     /// による kill は `discard_context_error` を通すと
     /// `JsEngineError::EngineUnavailable`（`ResourceLimitExceeded` では
     /// ない）へ変換されること。メモリ超過を確認できていない以上、
@@ -4340,9 +3979,8 @@ mod tests {
         }
     }
 
-    /// codex レビュー指摘 #503 P1「`write_frame`・`flush` が呼び出し
-    /// スレッドで同期的に実行され、パイプが満杯だと期限も `kill` も
-    /// 効かない」の単体テスト: stdin を一切読まない子（`sleep`）へ、
+    /// パイプが満杯でも書き込みが期限で打ち切られることの単体テスト:
+    /// stdin を一切読まない子（`sleep`）へ、
     /// OS のパイプバッファを確実に超える量のデータを書き込もうとすると、
     /// 短い期限内に `kill` されて `write_ack_rx` がタイムアウトし、子が
     /// 実際に終了すること。
@@ -4400,8 +4038,7 @@ mod tests {
         );
     }
 
-    /// codex レビュー指摘 #503 P1「EOF の後の `reap_and_collect_stderr`
-    /// が期限なしの `child.wait()` を呼んでいる」の単体テスト:
+    /// `reap_and_collect_stderr` が期限付きであることの単体テスト:
     /// `reap_and_collect_stderr` を、まだ生きている子に対して呼んでも
     /// （＝子が「すぐに終了するはず」という前提が崩れていても）、
     /// [`REAP_WAIT_TIMEOUT`] を大きく超えて無期限に待ち続けず、期限を
@@ -4437,7 +4074,6 @@ mod tests {
         );
     }
 
-    /// Cursor Bugbot レビュー指摘 #503「Monitor kills misclassified」の
     /// 単体テスト: 監視スレッドが RSS 超過を検出して既に記録していた
     /// 場合、`discard_context_error` は渡された `fallback` を無視し、
     /// 実測 RSS を含む `ResourceLimitExceeded` を返すこと（具体値
@@ -4479,7 +4115,6 @@ mod tests {
         worker.terminate_now();
     }
 
-    /// Cursor Bugbot レビュー指摘 #503「Monitor kills misclassified」の
     /// 単体テスト: 監視スレッドが何も記録していない場合、
     /// `discard_context_error` は `fallback` の結果をそのまま使う
     /// （ただし次のテストが検証する "context was discarded" の補完は
@@ -4505,8 +4140,6 @@ mod tests {
         worker.terminate_now();
     }
 
-    /// Cursor Bugbot レビュー指摘 #503「fail-closed の経路が、子がすでに
-    /// 終了している場合のプローブ失敗も『監視できない』と数えている」の
     /// 単体テスト（防御その 2）: 監視スレッドが競合により
     /// `ProbeUnavailable` を記録してしまっていても、stderr に V8 の
     /// fatal OOM メッセージが残っていれば、`discard_context_error` は
@@ -4553,8 +4186,7 @@ mod tests {
         }
     }
 
-    /// codex レビュー指摘 #503 P1「メモリ上限超過で子が終了しても評価
-    /// 結果を成功として返し得る」の単体テスト: 監視スレッドが応答フレーム
+    /// 評価結果を成功として返さないことの単体テスト: 監視スレッドが応答フレーム
     /// の到達とほぼ同時に上限超過を検出して既に `kill` していた場合、
     /// `apply_post_response_rss_check` は（この関数自身の同期プローブが
     /// 「子が既に居ない」ことにより `None` を返すため見た目上は無害に
@@ -4603,9 +4235,9 @@ mod tests {
         }
     }
 
-    /// Cursor Bugbot 指摘（#588）: 応答直後の同期 RSS 確認でしきい値超過を
+    /// 応答直後の同期 RSS 確認でしきい値超過を
     /// 検出した経路のメッセージにも、「失われた状態」と「次回の挙動」の
-    /// 両フレーズが含まれること（Issue #527）。しきい値を 0 にして実 RSS
+    /// 両フレーズが含まれること。しきい値を 0 にして実 RSS
     /// で必ず超過させる。
     #[test]
     fn js_1_apply_post_response_rss_check_over_threshold_message_has_both_phrases() {
@@ -4632,7 +4264,7 @@ mod tests {
         }
     }
 
-    /// 上記テストと対（codex レビュー指摘 #503 P1 の同じ観点）: `outcome`
+    /// 上記テストと対: `outcome`
     /// が（子を生かしたまま扱うつもりだった）`EvaluationFailed` のような
     /// エラーであっても、監視スレッドが既に `kill` していれば、それを
     /// `ResourceLimitExceeded` へ差し替えること。
@@ -4674,8 +4306,7 @@ mod tests {
         }
     }
 
-    /// Cursor Bugbot レビュー指摘 #503「Discarded-context errors omit
-    /// required phrase」の単体テスト: `ensure_discarded_phrase` が
+    /// 単体テスト: `ensure_discarded_phrase` が
     /// `EngineUnavailable`・`Timeout`・`ResourceLimitExceeded` のすべてに
     /// 文言を補完し、既に含まれている場合は重複させない（具体値で
     /// assert する）。
@@ -4901,7 +4532,7 @@ mod tests {
         );
     }
 
-    // ---- JS-4・JS-6・Issue #1110: ES module 用フレームの親側処理 ----
+    // ---- JS-4・JS-6: ES module 用フレームの親側処理 ----
 
     /// JS-4: モジュール系の `ERROR` kind は対応する `JsEngineError` に戻る。
     #[test]
