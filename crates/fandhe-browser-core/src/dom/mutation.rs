@@ -1,39 +1,21 @@
-//! dom::mutation: [`Document`] の変更 API とノード数・サイズ上限（TASK-107・Issue #772・
-//! ビヘイビア `JS-5` / `JS-6`・MS-6）。
+//! dom::mutation: [`Document`] の変更 API とノード数・サイズ上限（TASK-107・ビヘイビア `JS-5` / `JS-6`・MS-6）。
 //!
-//! ページ内 JS の DOM 操作（`JS-5`）を受けるため、`parse` が組み立てた arena を
-//! 変更する。呼び出し元は後続の `__dom.op` ブリッジ（TASK-108）を想定し、そこで
-//! 外部入力（JS 由来の引数）が [`NodeId`] や文字列としてここへ渡る。
-//! ノードの作りすぎを防ぐため、ノード数・属性値サイズ・名前長の上限
-//! （[`DomLimits`]。`JS-6`）を持ち、超過は panic ではなく `Err` で返す。
+//! ページ内 JS の DOM 操作（`JS-5`）を受けるため、`parse` が組み立てた arena を変更する。呼び出し元は後続の `__dom.op` ブリッジ（TASK-108）を想定し、
+//! そこで外部入力（JS 由来の引数）が [`NodeId`] や文字列として渡る。ノード数・属性値サイズ・名前長の上限（[`DomLimits`]。`JS-6`）を持ち、超過は panic ではなく `Err` で返す。
 //!
 //! # 設計上の要点
 //!
-//! - どのメソッドも「検証フェーズ」で前提をすべて確かめてから「変更フェーズ」に
-//!   入る。`Err` を返す経路では arena に触れない（木は変更されない）。
-//! - arena の参照は `get` / `get_mut` / `position` のみで行い、添字アクセスや
-//!   `unwrap` / `expect` を使わない（coding-rust.md）。
-//! - 戻り値は真偽値にせず `Result` と将来拡張しやすい値（ノード ID・置換前の値）で
-//!   返す（REPAIR-4）。
-//! - 文書全体の保持バイト数（テキスト・名前・属性値の合計）も
-//!   [`DomLimits::max_total_bytes`] で制限する。arena から外したノードの内容も
-//!   保持分に数え、コピー前に `checked_add` で増分を検証する。
-//! - arena は縮まない。[`Document::remove_child`] で外したノードも
-//!   [`DomLimits::max_nodes`] に数えるため、作成と削除の繰り返しで上限をすり抜け
-//!   られない。
-//! - 要素名・属性名の検証は WHATWG DOM より意図的に厳しい ASCII 限定の規則
-//!   （`serialize` での HTML 出力時のマークアップ注入を防ぐ）。緩めるかは TASK-108
-//!   の実測後に判断する。
+//! - どのメソッドも「検証フェーズ」で前提をすべて確かめてから「変更フェーズ」に入る。`Err` を返す経路では arena に触れない（木は変更されない）。
+//! - arena の参照は `get` / `get_mut` / `position` のみで行い、添字アクセスや `unwrap` / `expect` を使わない（coding-rust.md）。
+//! - 戻り値は真偽値にせず `Result` と将来拡張しやすい値（ノード ID・置換前の値）で返す（REPAIR-4）。
+//! - 文書全体の保持バイト数（テキスト・名前・属性値の合計）も [`DomLimits::max_total_bytes`] で制限し、コピー前に `checked_add` で増分を検証する。
+//! - arena は縮まない。[`Document::remove_child`] で外したノードも保持分と [`DomLimits::max_nodes`] に数えるため、作成と削除の繰り返しで上限をすり抜けられない。
+//! - 要素名・属性名の検証は WHATWG DOM より意図的に厳しい ASCII 限定の規則（`serialize` での HTML 出力時のマークアップ注入を防ぐ）。緩めるかは TASK-108 の実測後に判断する。
 //!
 //! # 未実装（実装済みを装わない。REPAIR-3）
 //!
-//! - `innerHTML` 設定は `fragment` サブモジュール（[`Document::set_inner_html`]。
-//!   TASK-108・Issue #778）に実装済み。HTML シリアライズは `serialize`（Issue #773）。
-//! - 名前空間付きの要素作成は [`Document::create_element_ns`]（HTML・SVG のみ。#1192）に実装済み。
-//!   MathML・null 名前空間・任意の名前空間・接頭辞付きの名前は未実装。
-//! - Document 直下に置ける要素を 1 個に限る制約、DocumentFragment の展開挿入、
-//!   `create_element("template")` 時の template contents
-//!   生成（`template_contents` は `None`）。
+//! - 実装済みの周辺: `innerHTML` 設定は `fragment`（[`Document::set_inner_html`]。TASK-108）、HTML シリアライズは `serialize`、HTML・SVG の名前空間付き要素作成は [`Document::create_element_ns`]。
+//! - 未実装: MathML・null 名前空間・任意の名前空間・接頭辞付きの名前、Document 直下の要素を 1 個に限る制約、DocumentFragment の展開挿入、`create_element("template")` 時の template contents 生成（`template_contents` は `None`）。
 
 use html5ever::{LocalName, Namespace};
 

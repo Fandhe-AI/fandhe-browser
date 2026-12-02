@@ -1,33 +1,18 @@
-//! CDP と AI API が共有する最小の共通状態 [`AppState`]（TASK-41（41.1）・MS-3・
-//! ビヘイビア `CDP-1`・`AISNAP-6`）。
+//! CDP と AI API が共有する最小の共通状態 [`AppState`]（TASK-41（41.1）・MS-3・ビヘイビア `CDP-1`・`AISNAP-6`）。
 //!
-//! `fandhe-browser-cli`（TASK-41.5・#616 で追加済み。`server` モジュールが生成する。ai ルータへも同じ `Arc` を共有済み。TASK-19.3）が `Profile::open` の結果と描画ハンドルから
-//! [`AppState`] を 1 つ生成し、`Arc<AppState>` として `fandhe-browser-cdp`
-//! （TASK-41.2・#170 の状態型が内包）と `fandhe-browser-ai` のルータへ同じ
-//! インスタンスを渡す。共有型を下位の core に置くことで、ai と cdp の間に依存を作らずに
-//! 同一ブラウザインスタンスの状態を参照できる（`self-repair-design.md`
-//! 「crate 間の依存方向と `AppState` の配置」決定 1・4）。
+//! `fandhe-browser-cli`（TASK-41.5。`server` モジュールが生成し、ai ルータへも同じ `Arc` を共有する。TASK-19.3）が `Profile::open` の結果と描画ハンドルから [`AppState`] を 1 つ生成し、
+//! `Arc<AppState>` として `fandhe-browser-cdp`（TASK-41.2。状態型が内包）と `fandhe-browser-ai` のルータへ同じインスタンスを渡す。共有型を下位の core に置くことで、ai と cdp の間に依存を作らずに
+//! 同一ブラウザインスタンスの状態を参照できる（`self-repair-design.md`「crate 間の依存方向と `AppState` の配置」決定 1・4）。関連ビヘイビア: `RENDER-1`（描画ハンドルの保持と既定の [`DisabledRenderer`]）・`PROF-1`（[`Profile`] の共有）。
 //!
 //! ## 含めないもの
 //!
-//! - HTTP フレームワーク・WebSocket・非同期ランタイムの型（承認 issue #171・#419 の範囲）
-//! - CDP セッション表・ターゲット表（cdp 側の状態型。#170）
-//! - プラグインレジストリ（ai 側。`PLUG-2`）
-//! - 文字コード判定（`CORE-5`）と HTML の上限サイズ検証。これらは取得層と、`Page.navigate`
-//!   等の呼び出し側の責務であり、本モジュールは渡された文字列を解釈せずそのまま保持する
+//! - HTTP フレームワーク・WebSocket・非同期ランタイムの型、CDP セッション表・ターゲット表（cdp 側の状態型）、プラグインレジストリ（ai 側。`PLUG-2`）
+//! - 文字コード判定（`CORE-5`）と HTML の上限サイズ検証。これらは取得層と `Page.navigate` 等の呼び出し側の責務で、本モジュールは渡された文字列を解釈せずそのまま保持する
 //!
 //! ## スレッド安全性と poison 方針
 //!
-//! 同期には `std::sync::Mutex` と `AtomicU64` だけを使い、全メソッドは同期でロックを
-//! メソッド内で解放する（ガードを返さない）。このため await をまたいだロック保持は
-//! 起こらない。ロックの書き込みは常に `Option<Arc<NavigationResult>>` 全体の置き換えで
-//! あり、途中まで書かれた状態が存在しないため、poison されても内部値をそのまま回復して
-//! 使う（ライブラリコードで panic しない。coding-rust.md）。
-//!
-//! ## 関連ビヘイビア
-//!
-//! `RENDER-1`（描画ハンドルの保持と既定の [`DisabledRenderer`]）・`PROF-1`
-//! （[`Profile`] の共有）。
+//! 同期には `std::sync::Mutex` と `AtomicU64` だけを使い、全メソッドは同期でロックをメソッド内で解放する（ガードを返さない）。このため await をまたいだロック保持は起こらない。
+//! ロックの書き込みは常に `Option<Arc<NavigationResult>>` 全体の置き換えで途中まで書かれた状態が存在しないため、poison されても内部値をそのまま回復して使う（ライブラリコードで panic しない。coding-rust.md）。
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -507,7 +492,7 @@ impl NavigationState {
 
     /// 操作モードの確定結果を、同期の失敗で無効にする（`AISNAP-20`・`AISNAP-21`・TASK-125）。
     ///
-    /// 2026-11-19 のオーナー判断。無効にした後は新しい navigate まで、[`Self::latest`] が `None` を返し
+    /// 無効にした後は新しい navigate まで、[`Self::latest`] が `None` を返し
     /// （CDP は文書なし）、[`Self::interactive_lost`] が `true` を返す（ai の `/ai/snapshot` は `session_lost`）。
     /// 世代が最新で現在の結果が操作モードのときだけ無効にする（新しい navigate を壊さない）。呼び出し元は
     /// ai の同期（同期の途中で新しい navigate が始まった場合は呼ばない）。
@@ -539,7 +524,7 @@ impl NavigationState {
     }
 
     /// `generation` の間、操作モードの同期の結果はすべての入力欄の値を消したものだけを保存する、と印を付ける
-    /// （`AISNAP-17`・TASK-128。2026-11-19 のオーナー判断）。呼び出し元は `/ai/act` で、`sensitive` の操作か、
+    /// （`AISNAP-17`・TASK-128）。呼び出し元は `/ai/act` で、`sensitive` の操作か、
     /// 伏せる対象だった要素への操作を、ホストへ送る前に付ける。新しい navigate で外れる（世代が進むため）。
     /// 世代が最新でなければ [`StateError::Superseded`]。
     ///
@@ -619,7 +604,7 @@ impl NavigationState {
             return Err(StateError::NotStarted);
         }
         // `only_if_empty`: その世代の結果が既にあれば（同じ世代に先に保存された）、または無効にした世代なら
-        // （`invalidate_interactive` でホストも止めた。`AISNAP-20`・#1641 の Codex の指摘 tQfb）置き換えない。
+        // （`invalidate_interactive` でホストも止めた。`AISNAP-20`）置き換えない。
         let refused = only_if_empty
             && (guard.is_some() || self.lost_generation.load(Ordering::SeqCst) == generation.get());
         if generation != current || refused {
@@ -932,8 +917,8 @@ impl RenderGate {
     /// 予約より先なら `send` は送らないと決められ、後なら停止は要求が終わってからゲートの持ち主が行う。
     ///
     /// 予約の中で、いまのホストに効く保留中の停止（ゲートの使用中に登録されたもの）があれば予約を取り消し、ゲートの
-    /// 中で止めてから予約し直す（止めると決まったホストへ送らない・新しい世代がそのホストを引き継いで停止を捨てない。
-    /// #1641 の Codex の指摘 s5h8）。止めるたびに保留は空になるため、繰り返すのは登録が続く間だけ。
+    /// 中で止めてから予約し直す（止めると決まったホストへ送らない・新しい世代がそのホストを引き継いで停止を捨てない）。
+    /// 止めるたびに保留は空になるため、繰り返すのは登録が続く間だけ。
     fn send_reserved<U, T>(
         &self,
         nav: &NavigationState,
@@ -1058,8 +1043,8 @@ impl RenderGate {
         // 操作モードを抜けた後の古いホストを使い回さない（保留があれば止めてから読み込む。#1638）。
         self.take_release_locked();
         // 追い越された世代か、同じ世代に静的な結果が先に保存されていたら、または無効にした世代なら、ホストへ要求を
-        // 送らない（どれも後の確定は断られる〔`commit_interactive`〕ため、読み込む意味が無い。#1638・`AISNAP-20`・
-        // #1641 の Codex の指摘 uDL3）。無効にした印は予約と同じロックの中で書かれる。
+        // 送らない（どれも後の確定は断られる〔`commit_interactive`〕ため、読み込む意味が無い。`AISNAP-20`）。
+        // 無効にした印は予約と同じロックの中で書かれる。
         let awaiting = move |current: NavigationGeneration,
                              latest: Option<&Arc<NavigationResult>>| {
             current == generation
@@ -1082,7 +1067,7 @@ impl RenderGate {
                 return Err(InteractiveLoadError::Superseded);
             }
             // 静的なページの読み込みの記録は、ホストの静的なページを差し替えるこの時点で捨てる（追い越された要求が、
-            // 後から確定した静的なページの記録を消さない。#1641 の Codex の指摘 trQA）。
+            // 後から確定した静的なページの記録を消さない）。
             *loaded = None;
             // 読み込みを始めた時点で、ホストはこの世代のもの（途中で失敗しても、後の停止の知らせで止める対象になる）。
             self.interactive_generation
@@ -2723,7 +2708,7 @@ mod tests {
             });
             entered_rx.recv_timeout(limit).expect("reservation entered");
             // 停止を登録する 2 スレッドが、予約の持つロックとの競合を観測したことを同期点で受けてから、待つことを確かめる
-            // （実行の遅れで、下の待ちが登録の前に終わらないように。#1641 の Codex の指摘 xCXr・#1650）。
+            // （実行の遅れで、下の待ちが登録の前に終わらないように）。
             let (locking_tx, locking_rx) = std::sync::mpsc::channel();
             app.navigation()
                 .stop_lock_probe
@@ -2956,7 +2941,7 @@ mod tests {
             nav.replace_interactive(g, sync("s", 2, "<p></p>")),
             Err(StateError::NotInteractive)
         );
-        // 無効にした世代へ確定し直さない（ホストは止まっている。#1641 の Codex の指摘 tQfb）。
+        // 無効にした世代へ確定し直さない（ホストは止まっている）。
         assert!(matches!(
             nav.commit_interactive(g, sync("s", 1, "<p></p>")),
             Err(StateError::Superseded { .. })

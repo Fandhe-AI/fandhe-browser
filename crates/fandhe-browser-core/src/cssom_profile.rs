@@ -1,26 +1,18 @@
 //! ブラウザプロファイル（Chrome / Safari）の CSS 対応可否データの埋め込み読み込み。
 //!
-//! TASK-100.2（Issue #266）・`PLUG-8`・MS-8。`profiles/chrome.json`・`profiles/safari.json`
-//! （TASK-100.1・#265）をバイナリへ埋め込み、CSS プロパティ単位の対応可否を照会する。
-//! TASK-100.3（Issue #267）で公開入口 [`profile_gate`]・[`profile_gate_from_name`] と
-//! ハンドル [`ProfileGate`] を追加した。TASK-100.4（Issue #268）で gating 本体
-//! [`ProfileGate::filter_declarations`]・[`ProfileGate::apply`] を追加し、computed style の
-//! 宣言列（`cssom::ComputedStyle`）から非対応プロパティの宣言を除去する
-//! （カスケード後に絞る方式。プロパティ単位のため事前に絞る方式と結果は等価）。
+//! TASK-100.2・`PLUG-8`・MS-8。`profiles/chrome.json`・`profiles/safari.json`（TASK-100.1）をバイナリへ埋め込み、
+//! CSS プロパティ単位の対応可否を照会する。公開入口は [`profile_gate`]・[`profile_gate_from_name`] とハンドル [`ProfileGate`]（TASK-100.3）。
+//! gating 本体 [`ProfileGate::filter_declarations`]・[`ProfileGate::apply`]（TASK-100.4）は computed style の宣言列（`cssom::ComputedStyle`）から
+//! 非対応プロパティの宣言を除去する（カスケード後に絞る方式。プロパティ単位のため事前に絞る方式と結果は等価）。
 //!
 //! # 線引き・注意
 //!
-//! - 本モジュールは CSS 機能の有無を返すだけで、`navigator.userAgent` 等の識別面を
-//!   読みも書きもしない（`SEC-1`・`SEC-2`）。
-//! - `fandhe-browser-profile` crate のユーザープロファイル（Cookie・ストレージ）とは
-//!   無関係で、その保管場所へアクセスしない。
-//! - 埋め込みデータの読み込みに失敗しても panic せず [`ProfileLoadError`] を返す
-//!   （fail-closed。全プロパティ素通しへ黙って落とさない）。
-//! - 未実装（REPAIR-3）: `fandhe-browser-cli` の `--profile` 実配線は cli 側タスクの担当で
-//!   未実装（本モジュールはライブラリ関数として gating を提供するのみ）。
+//! - 本モジュールは CSS 機能の有無を返すだけで、`navigator.userAgent` 等の識別面を読みも書きもしない（`SEC-1`・`SEC-2`）。
+//! - `fandhe-browser-profile` crate のユーザープロファイル（Cookie・ストレージ）とは無関係で、その保管場所へアクセスしない。
+//! - 埋め込みデータの読み込みに失敗しても panic せず [`ProfileLoadError`] を返す（fail-closed。全プロパティ素通しへ黙って落とさない）。
+//! - 未実装（REPAIR-3）: `fandhe-browser-cli` の `--profile` 実配線は cli 側タスクの担当で未実装（本モジュールはライブラリ関数として gating を提供するのみ）。
 //!
-//! JSON の解析は依存を増やさないため非公開の最小パーサーで行う（core は `serde_json`
-//! を依存に持たない。dependency-policy）。
+//! JSON の解析は依存を増やさないため非公開の最小パーサーで行う（core は `serde_json` を依存に持たない。dependency-policy）。
 
 use std::collections::BTreeMap;
 use std::fmt;

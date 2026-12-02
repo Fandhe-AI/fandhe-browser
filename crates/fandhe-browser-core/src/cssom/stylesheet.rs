@@ -1,54 +1,23 @@
-//! CSS テキストのルールブロック分割（TASK-105.4.1・#551）と、DOM からのスタイル源収集・
-//! [`Stylesheet`] 構築（TASK-105.4.2・#552）。MS-8・ビヘイビア `CORE-5`（`PLUG-8` の前提条件）。
+//! CSS テキストのルールブロック分割（TASK-105.4.1）と、DOM からのスタイル源収集・[`Stylesheet`] 構築（TASK-105.4.2）。MS-8・ビヘイビア `CORE-5`（`PLUG-8` の前提条件）。
 //!
-//! 入口は 3 つ。外部スタイルシート文字列・`<style>` の中身を [`parse_stylesheet`] へ、
-//! 文書全体を [`collect_document_styles`] へ、単一要素の `style` 属性を
-//! [`parse_style_attribute`] へ渡す。入力はいずれも外部入力（ネットワーク取得した
-//! HTML / CSS）。結果は後続の #259（マッチング）・#260（カスケード・computed style）が
-//! 入力にする。inline の `style` 属性は `Stylesheet` ではなく要素ごとの宣言列
-//! （[`InlineStyle`]）で表す（`StyleRule` はセレクタ必須で単一ノードを指せず、#260 は
-//! inline をマッチ結果とは別のカスケード入力として扱うため）。
-//!
-//! 分割結果の [`RuleBlock::prelude`] は [`crate::selector::parse_selector_list`] へ、
-//! [`RuleBlock::body`] は [`super::parse_declarations`] へ渡す。新規依存は使わない（#263 の決定）。
-//!
-//! 外部スタイルシート（`<link rel="stylesheet">`・`@import`）の取得は本モジュールの責務外で、
-//! ネットワークには触れない。呼び出し側が fetch 済み（scheme・アドレス検証済み）の文字列を
-//! [`parse_stylesheet`] へ渡す。
+//! 入口は [`parse_stylesheet`]（外部シート文字列・`<style>` の中身）・[`collect_document_styles`]（文書全体）・[`parse_style_attribute`]（単一要素の `style` 属性）。
+//! 入力はいずれも外部入力（ネットワーク取得した HTML / CSS）。inline の `style` は `Stylesheet` ではなく要素ごとの宣言列（[`InlineStyle`]）で表す
+//! （`StyleRule` はセレクタ必須で単一ノードを指せず、カスケードは inline をマッチ結果とは別の入力として扱うため）。
+//! [`RuleBlock::prelude`] は [`crate::selector::parse_selector_list`] へ、[`RuleBlock::body`] は [`super::parse_declarations`] へ渡す。新規依存は使わない。
+//! 外部シート（`<link rel="stylesheet">`・`@import`）の取得は責務外でネットワークに触れない。呼び出し側が fetch 済み（scheme・アドレス検証済み）の文字列を渡す。
 //!
 //! # エラー方針
-//!
-//! - コメント `/* */` はどこでも読み飛ばす。文字列・エスケープ・括弧の内側の `{` `}` は
-//!   区切りとして扱わない
-//! - at-rule（`@import ...;` / `@media ... { ... }` 等）は丸ごと読み飛ばし、件数だけ数える
-//! - 構造的に壊れたルール（セレクタ部が空・ブロック無し・余分な `}`）はそのルールだけを
-//!   捨てて [`RuleBlockError`] に記録し、残りの処理を続ける
-//! - コメント・文字列・ブロックが EOF まで閉じない場合は、EOF で暗黙に閉じたものとする
-//! - セレクタ・宣言の解析に失敗したルール（[`RuleBlockErrorKind::UnsupportedSelector`] /
-//!   `InvalidSelector` / `InvalidDeclarations`）もそのルールだけを捨てて記録し、残りを
-//!   続ける。記録は offset 昇順で、種別とバイト位置のみ（入力テキストは含めない）
-//! - 宣言 0 件のルール（`a{}`）は捨てずに残す
-//! - 文書単位の [`collect_document_styles`] は、上限違反の 1 スタイル源（`<style>` /
-//!   `style` 属性）だけを捨てて [`DocumentStyles::skipped_sources`] に記録し、残りを収集する
-//!   （1 つの悪性源で文書全体が失敗しないため。TASK-105.7・#261）。文書全体の累積バイト数・
-//!   累積ルール数・処理した源の件数（[`MAX_DOCUMENT_STYLE_SOURCES`]）・処理量
-//!   （[`MAX_DOCUMENT_STYLE_ATTEMPT_BYTES`]）を超える源も同様にその源だけを捨てる
-//! - 入力長・ルール数が上限を超えたら [`Error::InvalidInput`]（確保前・`push` 前に判定。
-//!   メッセージに入力は含めない）。エラー記録は上限までで、超過分は件数だけ数える
+//! - コメントは読み飛ばし、文字列・エスケープ・括弧の内側の `{` `}` は区切りにしない。EOF まで閉じないものは EOF で暗黙に閉じる。at-rule は丸ごと読み飛ばし件数だけ数える。
+//! - 壊れたルール（セレクタ部が空・ブロック無し・余分な `}`）と、解析に失敗したルール（[`RuleBlockErrorKind::UnsupportedSelector`] / `InvalidSelector` / `InvalidDeclarations`）は
+//!   そのルールだけを捨てて [`RuleBlockError`] に記録し、残りを続ける。記録は offset 昇順で種別とバイト位置のみ（入力テキストを含めない）。宣言 0 件のルール（`a{}`）は残す。
+//! - [`collect_document_styles`] は上限違反の 1 スタイル源だけを捨てて [`DocumentStyles::skipped_sources`] に記録し、残りを収集する（悪性源 1 つで文書全体が失敗しないため。TASK-105.7）。
+//!   累積バイト数・累積ルール数・源の件数（[`MAX_DOCUMENT_STYLE_SOURCES`]）・処理量（[`MAX_DOCUMENT_STYLE_ATTEMPT_BYTES`]）を超える源も同様。
+//! - 入力長・ルール数が上限を超えたら [`Error::InvalidInput`]（確保前・`push` 前に判定。メッセージに入力は含めない）。
 //!
 //! # 未実装（REPAIR-3: 実装済みを装わない）
-//!
-//! - `<link rel="stylesheet">` の解決・取得と `@import` の取得（取得は呼び出し側の責務）
-//! - `<style>` の `media` 属性（無視する）、SVG の `<style>`（対象外）、Shadow DOM、
-//!   `disabled` 等の状態、JS による動的変更の反映、起源（UA / user / author）の区別
-//! - CSSOM 用の可観測性計装（`OperationKind` に対応 variant が無い）
-//! - 条件付きグループ（`@media` / `@supports` / `@layer`）内のルールの取り込みと
-//!   `@import` の取得（いずれも読み飛ばすだけ）
-//! - CSS ネスト（body 内の入れ子ルール）の展開。body に入れ子のまま残す
-//! - CDO / CDC（`<!--` / `-->`）の読み飛ばし。セレクタ部に残り、#552 のセレクタ解析で
-//!   失敗として記録される
-//! - 文字列中の改行で文字列を打ち切る CSS Syntax のエラー回復（現状は EOF まで文字列扱い）
-//! - 括弧の種類を区別した対応づけ（単一カウンタのため `(` を `}` で閉じても深さが戻る）
+//! - `<link rel="stylesheet">` の解決・`@import` の取得・条件付きグループ（`@media` / `@supports` / `@layer`）内のルール（読み飛ばすだけ）・CSS ネストの展開（body に入れ子のまま残す）。
+//! - `<style>` の `media` 属性・SVG の `<style>`・Shadow DOM・`disabled` 等の状態・JS による動的変更・起源（UA / user / author）の区別・CSSOM の可観測性計装（`OperationKind` に variant が無い）。
+//! - CDO / CDC（`<!--` / `-->`。セレクタ部に残り解析失敗として記録される）・文字列中の改行での打ち切り（現状は EOF まで文字列）・括弧の種類を区別した対応づけ（単一カウンタ）。
 
 use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;

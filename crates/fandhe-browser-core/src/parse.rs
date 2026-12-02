@@ -1,42 +1,21 @@
-//! parse: `fetch`（TASK-24.2・#36）が取得した HTML 文字列を構文解析し、
-//! `dom`（TASK-24.5・#39）の arena（[`crate::dom::Document`]）を構築するモジュール
-//! （TASK-24.4・#38・ビヘイビア `CORE-1`）。
+//! parse: `fetch`（TASK-24.2）が取得した HTML 文字列を構文解析し、`dom`（TASK-24.5）の arena（[`crate::dom::Document`]）を構築するモジュール
+//! （TASK-24.4・ビヘイビア `CORE-1`）。
 //!
-//! # 依存の経緯
+//! # 依存
 //!
-//! Issue #35（2026-09-25 承認済み）の決定により、`scraper`（推移的に
-//! `selectors`/`cssparser` の MPL-2.0 を core の既定ビルドへ持ち込む）は
-//! 不採用とし、`html5ever = "=0.40.1"` を単体で使い `TreeSink`（DOM 構築）と
-//! セレクタ照合（#41・#418）を自作する方針とした。`markup5ever`・`tendril` 等の
-//! 推移的依存は直接依存に追加せず、`html5ever::*` の再エクスポート経由でのみ
-//! 使う（`Cargo.toml` の `[dependencies]` を参照）。
+//! `scraper`（推移的に `selectors`/`cssparser` の MPL-2.0 を core の既定ビルドへ持ち込む）は採らず、`html5ever = "=0.40.1"` を単体で使い `TreeSink`（DOM 構築）と
+//! セレクタ照合（`selector`・`query`）を自作する。`markup5ever`・`tendril` 等の推移的依存は直接依存に追加せず、`html5ever::*` の再エクスポート経由でのみ使う。
 //!
-//! # エラーポリシー（受入基準: 不正な入力に対して panic せず `Result::Err` を
-//! 返す経路を持つこと）
+//! # エラーポリシー（不正な入力に対して panic せず `Result::Err` を返す経路を持つこと）
 //!
-//! WHATWG HTML のパースはエラー回復が前提で、html5ever はどんな入力でも
-//! 木を返す設計のため、次の 3 系統に分けて扱う。
+//! WHATWG HTML のパースはエラー回復が前提で html5ever はどんな入力でも木を返す設計のため、次の 3 系統に分ける。
 //!
-//! 1. **必ず `Err` を返す入力**: 不正な UTF-8（[`parse_document_bytes`]）・
-//!    サイズ上限超過（[`ParseOptions::max_input_bytes`]）・ノード数上限超過
-//!    （[`ParseOptions::max_nodes`]）・`TreeSink` の内部不変条件違反。
-//! 2. **回復可能なパースエラー**: 既定の [`ParseErrorPolicy::Recover`] では
-//!    `Ok` を返し、[`ParseDiagnostics`] に件数・メッセージを記録する。
-//! 3. **[`ParseErrorPolicy::Strict`]**: パースエラーが 1 件以上あれば `Err` を
-//!    返す（オプトイン）。
+//! 1. **必ず `Err` を返す入力**: 不正な UTF-8（[`parse_document_bytes`]）・サイズ上限超過（[`ParseOptions::max_input_bytes`]）・ノード数上限超過（[`ParseOptions::max_nodes`]）・`TreeSink` の内部不変条件違反。
+//! 2. **回復可能なパースエラー**: 既定の [`ParseErrorPolicy::Recover`] では `Ok` を返し、[`ParseDiagnostics`] に件数・メッセージを記録する。
+//! 3. **[`ParseErrorPolicy::Strict`]**: パースエラーが 1 件以上あれば `Err` を返す（オプトイン）。
 //!
-//! # 呼び出し文脈
-//!
-//! `fetch`（#36）が取得した HTML 文字列・バイト列を受け取り、`dom`（TASK-24.5・
-//! #39）が提供する走査 API・要素名アクセサ（[`crate::dom::Document::local_name`]
-//! 等）・`query`（#41）が使う arena を構築する前段を担う。
-//!
-//! ## 本モジュールの範囲外（将来仕様。REPAIR-3: 実装済みを装わない）
-//!
-//! - 文字コード検出（ビヘイビア `CORE-5` (7)・`TASK-25`・`MS-3`）
-//! - Shadow DOM（ビヘイビア `CORE-5` (5)・`TASK-25`・`MS-3`。
-//!   `allow_declarative_shadow_roots` を常に `false` として無効化）
-//! - `<option>` の選択値解決（ビヘイビア `CORE-5` (4)・`TASK-25`・`MS-3`）
+//! 呼び出し文脈: `dom`（TASK-24.5）の走査 API・要素名アクセサ（[`crate::dom::Document::local_name`] 等）と `query` が使う arena を構築する前段を担う。
+//! 範囲外（将来仕様。REPAIR-3: 実装済みを装わない）: 文字コード検出（`CORE-5` (7)）・Shadow DOM（`CORE-5` (5)。`allow_declarative_shadow_roots` は常に `false`）・`<option>` の選択値解決（`CORE-5` (4)）。いずれも `TASK-25`・`MS-3`。
 
 use crate::dom::{Attribute, Document, Node, NodeData, NodeId, QuirksMode};
 use crate::error::{Error, ParseError, Result};
@@ -154,7 +133,7 @@ impl ParseOptions {
     /// 非 `Result` 契約のため）。`0` を指定した状態で
     /// [`parse_document`]・[`parse_document_bytes`] を呼ぶと
     /// `Err(ParseError::InvalidMaxNodes)` になる（arena は `Document`
-    /// ルート用に最低 1 ノードを要するため。REPAIR-6 P1 レビュー指摘）。
+    /// ルート用に最低 1 ノードを要するため。REPAIR-6）。
     pub fn with_max_nodes(mut self, max_nodes: usize) -> Self {
         self.max_nodes = max_nodes;
         self
@@ -332,7 +311,7 @@ fn parse_document_bytes_inner(input: &[u8], options: &ParseOptions) -> Result<Pa
     // 「同じ `options` で `parse_document` を呼ぶと `InvalidMaxNodes` に
     // なるのに、このエントリポイントでは別のエラーが先に返る」という
     // 呼び出し元にとって非直感的な分岐が生まれるため、ここでも明示的に
-    // チェックする（REPAIR-6 P1 レビュー指摘）。
+    // チェックする（REPAIR-6）。
     if options.max_nodes == 0 {
         return Err(Error::Parse(ParseError::InvalidMaxNodes { requested: 0 }));
     }
@@ -436,9 +415,7 @@ struct ArenaSink {
     /// foster parenting（`<table>` 直前へテキストを繰り返し挿入する経路。
     /// [`Self::insert_before`]・`append_before_sibling` の `find_prev`）は
     /// 呼び出しのたびに同じ `<table>` ノードを `sibling` として位置探索するため、
-    /// 外部 HTML の兄弟数に応じて呼び出し回数分の線形探索が重なり二乗時間になる
-    /// （P1 レビュー指摘。PR #431
-    /// <https://github.com/Fandhe-AI/fandhe-browser/pull/431#discussion_r4110398582>）。
+    /// 外部 HTML の兄弟数に応じて呼び出し回数分の線形探索が重なり二乗時間になる。
     /// 直近 1 件をここに残すことで、同じ `sibling` への 2 回目以降の探索を
     /// O(1) に落とす。`ArenaSink` はパース専用の内部型で、完成後に外へ返す
     /// `Document`（`dom.rs` の Send + Sync 契約）には含まれないため、
@@ -474,9 +451,9 @@ impl ArenaSink {
             last_sibling_pos: Cell::new(None),
             // `options.max_nodes == 0` は `parse_document`/`parse_document_bytes`
             // が `Err(ParseError::InvalidMaxNodes)` として呼び出し前に拒否する
-            // ため、ここに到達する値は常に 1 以上（REPAIR-6 P1 レビュー指摘：
-            // 以前はここで黙って `RESERVED_NODE_COUNT` へ引き上げており、
-            // 公開 API が受け取った上限と実際の適用上限が乖離していた）。
+            // ため、ここに到達する値は常に 1 以上（REPAIR-6。黙って
+            // `RESERVED_NODE_COUNT` へ引き上げると、
+            // 公開 API が受け取った上限と実際の適用上限が乖離するため）。
             // `.max(RESERVED_NODE_COUNT)` は不変条件が壊れた場合の多重防御
             // として残す（`ArenaSink::new` を将来 `parse_document` 以外から
             // 直接呼ぶ経路が増えても Document すら確保できない状態にはしない）。
@@ -548,8 +525,7 @@ impl ArenaSink {
     /// `parent.children[pos] == sibling` を満たせばそれを O(1) で使い、
     /// 未設定・他ノードの挿入や削除でずれて不一致になっていればその場で
     /// 線形探索してキャッシュを更新する（フィールドのドキュメントコメント
-    /// 参照。P1 レビュー指摘。PR #431
-    /// <https://github.com/Fandhe-AI/fandhe-browser/pull/431#discussion_r4110398582>）。
+    /// 参照）。
     /// キャッシュが古い場合でも線形探索へフォールバックするだけで、返す位置の
     /// 正しさ自体は損なわれない。
     fn sibling_position(&self, parent: &Node, sibling: NodeId) -> Option<usize> {
@@ -641,7 +617,7 @@ impl ArenaSink {
     /// （[`TreeSink::reparent_children`] 実装から呼ばれる）。`append_child`
     /// を子ごとに繰り返すと、各回の [`Self::detach`] が元の親（`node`）の
     /// `children` 全体を `retain` で線形走査するため、子数 N に対し
-    /// O(N^2) になる（REPAIR-6 P1 レビュー指摘）。本関数は `node.children`
+    /// O(N^2) になる（REPAIR-6）。本関数は `node.children`
     /// を丸ごと取り出して親ポインタだけを一括更新するため、子数に比例する
     /// （O(N)）処理になる。
     fn move_all_children(nodes: &mut [Node], node: NodeId, new_parent: NodeId) {
@@ -990,7 +966,7 @@ impl TreeSink for ArenaSink {
                 // 属性名の集合を作ってから照合する。候補ごとに `existing` を
                 // `iter().any` で線形探索すると、重複した `<html>` タグ等で
                 // 大量の属性候補が渡された場合に属性数 N に対し O(N^2) になる
-                // （REPAIR-6 P1 レビュー指摘）。`HashSet` により属性数に
+                // （REPAIR-6）。`HashSet` により属性数に
                 // ほぼ比例する処理にする。
                 let mut existing_names: std::collections::HashSet<QualName> =
                     existing.iter().map(|e| e.name.clone()).collect();
@@ -1195,7 +1171,7 @@ mod tests {
 
     /// CORE-1: `with_max_nodes(0)` は黙って `1` へ引き上げず
     /// `Err(InvalidMaxNodes)` になる（公開 API が受け取った上限と実際の
-    /// 適用上限の乖離を防ぐ。REPAIR-6 P1 レビュー指摘）。
+    /// 適用上限の乖離を防ぐ。REPAIR-6）。
     #[test]
     fn core_1_rejects_zero_max_nodes() {
         let options = ParseOptions::default().with_max_nodes(0);
@@ -1390,8 +1366,7 @@ mod tests {
     /// CORE-1: `<table>` の直前に多数の兄弟要素が存在する状態で `<table>` 直下へ
     /// テキストが foster parenting されても、探索位置キャッシュ
     /// （`ArenaSink::last_sibling_pos`）を挟まない場合と同じ木構造になる
-    /// （P1 レビュー指摘の回帰防止。PR #431
-    /// <https://github.com/Fandhe-AI/fandhe-browser/pull/431#discussion_r4110398582>）。
+    /// （回帰防止）。
     /// `<table>` を `sibling` とする `insert_before`／位置探索は、`<table>` の
     /// 手前に多数の兄弟（`<p>` 64 個）がある場合ほど線形探索のコストが高く、
     /// キャッシュが正しく機能しないと結果が壊れる経路を通る。

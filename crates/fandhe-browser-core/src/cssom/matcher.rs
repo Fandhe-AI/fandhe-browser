@@ -1,30 +1,22 @@
-//! セレクタマッチング: 1 要素に当たる [`StyleRule`] を詳細度・ソース順つきで列挙する
-//! （TASK-105.5・#259・MS-8・ビヘイビア `CORE-5`）。
+//! セレクタマッチング: 1 要素に当たる [`StyleRule`] を詳細度・ソース順つきで列挙する（TASK-105.5・MS-8・ビヘイビア `CORE-5`）。
 //!
-//! 呼び出し元: TASK-105.6（#260）のカスケード解決・computed style API が、本モジュールの
-//! 結果を入力にする。呼び出し先: 照合は [`crate::query`] の crate 内ヘルパー
-//! （`matching_selector_indices`）に任せ、第 2 の照合器は持たない。詳細度は
-//! [`super::specificity`] で計算する。
+//! 呼び出し元: TASK-105.6 のカスケード解決・computed style API が本モジュールの結果を入力にする。呼び出し先: 照合は [`crate::query`] の
+//! crate 内ヘルパー（`matching_selector_indices`）に任せ、第 2 の照合器は持たない。詳細度は [`super::specificity`] で計算する。
 //!
 //! # 契約
 //!
-//! - 順序: 戻り値は「シートの渡された順 → シート内のルール順」のソース順。詳細度では
-//!   並べ替えない（並べ替え・競合解決は #260 の責務）。
-//! - 詳細度: セレクタリスト内の複数の複雑セレクタが一致した場合は、一致したものの最大値
-//!   （Selectors の規定）。ルールは 1 回だけ返す。
+//! - 順序: 戻り値は「シートの渡された順 → シート内のルール順」のソース順。詳細度では並べ替えない（並べ替え・競合解決はカスケード側の責務）。
+//! - 詳細度: セレクタリスト内の複数の複雑セレクタが一致した場合は、一致したものの最大値（Selectors の規定）。ルールは 1 回だけ返す。
 //! - 要素でない・範囲外の `NodeId` は `Ok` の空 `Vec`（`element_matches` の契約に揃える）。
 //! - エラー: [`crate::error::Error::MatchCacheLimitExceeded`] を「不一致」に丸めず伝播する。
 //!
 //! # 対象外（REPAIR-3: 実装済みを装わない）
 //!
-//! - inline `style` 属性（#260 が `InlineStyle` を別入力として扱う）
-//! - カスケード・`!important`・起源の区別（#260 以降）
-//! - 全要素分を回したときの総量の上限。1 回の呼び出しの走査ルール総数は
-//!   [`MAX_SCANNED_RULES`]、文書全体のルール数は `MAX_DOCUMENT_STYLE_RULES`（#261）で制限するが、
-//!   全要素ループの総量は呼び出し側（TASK-100）の責務
+//! - inline `style` 属性（カスケード側が `InlineStyle` を別入力として扱う）・`!important`・起源の区別
+//! - 全要素分を回したときの総量の上限。1 回の呼び出しの走査ルール総数は [`MAX_SCANNED_RULES`]、文書全体のルール数は `MAX_DOCUMENT_STYLE_RULES` で
+//!   制限するが、全要素ループの総量は呼び出し側（TASK-100）の責務
 //! - CSSOM の可観測性計装（`OperationKind` に対応 variant がない）
-//! - `:not()` 以外の疑似クラス等の未対応セレクタ（`crate::selector` が `Unsupported` にし、AST に現れない。
-//!   `:not()` は AST に現れ、照合は `query` が行う）
+//! - `:not()` 以外の疑似クラス等の未対応セレクタ（`crate::selector` が `Unsupported` にし、AST に現れない。`:not()` は AST に現れ、照合は `query` が行う）
 
 use crate::dom::{Document, NodeId};
 use crate::error::{Error, Result};

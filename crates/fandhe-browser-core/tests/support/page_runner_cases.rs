@@ -513,7 +513,7 @@ fn timer_cases(engine: &str) {
     assert!(origin.is_none_or(|s| s.len() <= 1024), "{origin:?}");
     // Debug には本文を出さない。
     assert!(!format!("{:?}", pending[0]).contains("setTimeout"));
-    // V8 形式では shim 自身のフレームを除き、先頭がページ側の呼び出し位置になる（Codex 指摘）。
+    // V8 形式では shim 自身のフレームを除き、先頭がページ側の呼び出し位置になる。
     let out = run_page(
         engine,
         &page("function pageCaller(){setTimeout(function(){},60000);}pageCaller();"),

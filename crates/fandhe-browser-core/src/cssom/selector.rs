@@ -1,13 +1,8 @@
-//! セレクタの詳細度（specificity）計算（TASK-105.3・#257・MS-8・ビヘイビア `CORE-5`。
-//! `PLUG-8` の前提条件）。
+//! セレクタの詳細度（specificity）計算（TASK-105.3・MS-8・ビヘイビア `CORE-5`。`PLUG-8` の前提条件）。
 //!
-//! 役割: [`crate::selector`] が解析した AST（[`SelectorList`] / [`ComplexSelector`]）を
-//! 走査し、[`Specificity`] を返すだけのモジュール。解析そのものは [`crate::selector`] の
-//! 責務で、本モジュールは第 2 のパーサーを持たない（#263 の決定: `cssparser` /
-//! `selectors` は MPL-2.0 のため core では使わず、`crate::selector` を共有する）。
-//!
-//! 呼び出し文脈: #551 が解析した `SelectorList` を持つ `StyleRule` に対し、マッチング（#259）と
-//! カスケード解決（#260）が比較用の詳細度を取得するために呼ぶ。
+//! 役割: [`crate::selector`] が解析した AST（[`SelectorList`] / [`ComplexSelector`]）を走査し、[`Specificity`] を返すだけのモジュール。
+//! 解析は [`crate::selector`] の責務で、第 2 のパーサーは持たない（`cssparser` / `selectors` は MPL-2.0 のため core では使わず、`crate::selector` を共有する）。
+//! 呼び出し文脈: 解析済みの `SelectorList` を持つ `StyleRule` に対し、マッチングとカスケード解決が比較用の詳細度を取得するために呼ぶ。
 //!
 //! 数え方（CSS Selectors の詳細度）:
 //!
@@ -17,13 +12,11 @@
 //! | `.class`・`[attr]`・`[attr=v]` | b（[`Specificity::classes`]） |
 //! | `:not(list)` | 引数の各複合セレクタのうち辞書順で最大の (a, b, c)（`:not` 自体は数えない） |
 //! | 型セレクタ | c（[`Specificity::types`]） |
-//! | 全称セレクタ `*` | 数えない（0,0,0。Issue #1237） |
+//! | 全称セレクタ `*` | 数えない（0,0,0） |
 //! | 結合子（空白・`>`） | 数えない |
 //!
-//! 未実装（REPAIR-3: 実装済みを装わない）: `:not()` 以外の疑似クラス・疑似要素・
-//! `:is()` / `:where()` は [`crate::selector`] が `Error::Unsupported` にするため、AST に現れず
-//! ここへ到達しない。構文対応を足す際は本モジュールの数え方も同時に拡張する（`match` は
-//! 網羅で書いてあり、`SimpleSelector` への variant 追加はコンパイルエラーで気づける）。
+//! 未実装（REPAIR-3: 実装済みを装わない）: `:not()` 以外の疑似クラス・疑似要素・`:is()` / `:where()` は [`crate::selector`] が `Error::Unsupported` にするため
+//! AST に現れずここへ到達しない。構文対応を足す際は本モジュールの数え方も同時に拡張する（`match` は網羅で書いてあり、variant 追加はコンパイルエラーで気づける）。
 
 use super::Specificity;
 use crate::selector::{

@@ -1,30 +1,17 @@
-//! `fandhe-browser-core` の各モジュール（`fetch`/`parse`/`dom`/`query`/
-//! `js_stub`）が将来の計測で使う、可観測性データの共通レコード型。
+//! `fandhe-browser-core` の各モジュール（`fetch`/`parse`/`dom`/`query`/`js_stub`）が計測で使う、可観測性データの共通レコード型。
 //!
-//! `REPAIR-9`（Must・検討中）は各モジュールの操作結果を、操作種別・成功/失敗・
-//! レイテンシ・タイムスタンプを含む構造化ログまたはメトリクス形式で出力する
-//! ことを求めている（`TASK-10（10.1）`・`MS-4`）。本モジュールはその最初の
-//! 一歩として、全モジュール共通のレコード型（[`OperationRecord`]）とその
-//! 構成要素（[`OperationKind`]・[`OperationOutcome`]・[`FailureKind`]）だけを
-//! 定義する。
+//! `REPAIR-9`（Must・検討中）は各モジュールの操作結果を、操作種別・成功/失敗・レイテンシ・タイムスタンプを含む構造化ログまたはメトリクス形式で出力することを求める
+//! （`TASK-10（10.1）`・`MS-4`）。全モジュール共通のレコード型（[`OperationRecord`]）とその構成要素（[`OperationKind`]・[`OperationOutcome`]・[`FailureKind`]）を定義する。
 //!
-//! `TASK-10.2.1`（Issue #549）で、レコードの受け口（[`OperationRecorder`]・
-//! [`RecorderHandle`]）とテスト・簡易集計用の有界メモリ内集計器
-//! （[`InMemoryRecorder`]）を追加し、`fetch`・`parse`・`dom` へ計装を組み込んだ。
-//! `query`・`js_stub` へは Issue #550（`TASK-10.2.2`）で組み込み済み。
+//! `TASK-10.2.1`・`TASK-10.2.2` で、レコードの受け口（[`OperationRecorder`]・[`RecorderHandle`]）とテスト・簡易集計用の有界メモリ内集計器（[`InMemoryRecorder`]）を追加し、
+//! `fetch`・`parse`・`dom`・`query`・`js_stub` へ計装を組み込んだ。
 //!
-//! 出力形式・保持期間・収集基盤は Issue #218（`TASK-10（10.h1）`）で決定済みで、
-//! 詳細は `docs/design/observability.md` に記録している（JSON Lines のみ・既定無効・
-//! 有効時の出力先は stderr・外部収集基盤は MVP で採用しない）。Issue #221
-//! （`TASK-10.3`）で、その決定に沿った出力先 [`JsonLinesRecorder`]（stderr 向けの
-//! 別名 [`StderrRecorder`]）を追加した。config の `[observability]` セクション・CLI
-//! フラグ・ファイル出力（ローテーション）・起動時イベントは未配線で、後続の担当
-//! （`REPAIR-9` の残り）である。recorder は呼び出し側が options 経由で明示注入する
-//! 方式で、未設定（既定）なら一切記録しない（process-global は並列テストで記録が
-//! 混ざるため採らない）。
+//! 出力形式・保持期間・収集基盤は `TASK-10（10.h1）` で決定済みで、詳細は `docs/design/observability.md`（JSON Lines のみ・既定無効・有効時の出力先は stderr・外部収集基盤は MVP で採用しない）。
+//! `TASK-10.3` で出力先 [`JsonLinesRecorder`]（stderr 向けの別名 [`StderrRecorder`]）を追加した。config の `[observability]` セクション・CLI フラグ・ファイル出力（ローテーション）・
+//! 起動時イベントは未配線で、後続の担当（`REPAIR-9` の残り）である。recorder は呼び出し側が options 経由で明示注入する方式で、未設定（既定）なら一切記録しない
+//! （process-global は並列テストで記録が混ざるため採らない）。
 //!
-//! [`OperationRecord::to_json_line`] は `serde` を使わない自前のエンコーダで、#218 の
-//! 決定により JSON Lines の 1 行表現としてそのまま採用する（依存追加なし）。
+//! [`OperationRecord::to_json_line`] は `serde` を使わない自前のエンコーダで、JSON Lines の 1 行表現としてそのまま採用する（依存追加なし）。
 
 use std::fmt;
 use std::io::{self, Write};

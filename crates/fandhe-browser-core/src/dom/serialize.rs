@@ -1,34 +1,22 @@
-//! dom::serialize: [`Document`] の HTML シリアライズ（上限つき。TASK-107・Issue #773・
-//! ビヘイビア `JS-4` / `JS-6`・MS-6）。
+//! dom::serialize: [`Document`] の HTML シリアライズ（上限つき。TASK-107・ビヘイビア `JS-4` / `JS-6`・MS-6）。
 //!
-//! ページ内 JS の実行後の DOM（`JS-4`）を、既存の `NavigationResult`（URL と HTML 文字列）
-//! 経由の取得・snapshot 経路へ流せるよう、arena を HTML 文字列へ戻す。呼び出し元は
-//! 後続の NavigationResult 更新（TASK-112）と `innerHTML` / `outerHTML` getter
-//! （TASK-108 の `__dom.op` ブリッジ）を想定する。
+//! ページ内 JS の実行後の DOM（`JS-4`）を、既存の `NavigationResult`（URL と HTML 文字列）経由の取得・snapshot 経路へ流せるよう、arena を HTML 文字列へ戻す。
+//! 呼び出し元は後続の NavigationResult 更新（TASK-112）と `innerHTML` / `outerHTML` getter（TASK-108 の `__dom.op` ブリッジ）を想定する。
 //!
 //! # 設計上の要点
 //!
-//! - WHATWG「HTML fragment serialization algorithm」に従う（void 要素は終了タグなし・
-//!   `script` / `style` 等の raw text 要素の子テキストは無加工・テキストでは
-//!   `& < > U+00A0`、属性値では `& " < > U+00A0` をエスケープ・`<template>` は
-//!   template contents を出力・`pre` / `textarea` / `listing` は先頭 LF を補う）。
-//!   属性値の `<` / `>` エスケープは 2025 年改訂（mXSS 低減）の挙動を採用する。再パース結果は
-//!   旧挙動と変わらない。
-//! - 明示スタックの反復実装で再帰しない。深さに上限は設けず、10,000 段の入れ子でも
-//!   スタックオーバーフローしない（release は `panic = "abort"`）。走査回数は
-//!   [`Document::node_count`] から導く上限で打ち切り、壊れた arena（循環）でも停止する。
-//! - 出力は push の都度 `DomLimits::max_serialized_bytes`（既定 8 MiB。`JS-6`）に対して
-//!   `checked_add` で検証し、超える時点で [`DomError::SerializedOutputTooLarge`] を返す。
-//!   途中までの出力を成功扱いで返さない（fail-closed）。
-//! - 要素名・属性名は変更 API 側で ASCII 限定の検証済み（`mutation`）。パース由来の名前は
-//!   パーサーが受理した文字列で、再パースで同一になる。
+//! - WHATWG「HTML fragment serialization algorithm」に従う（void 要素は終了タグなし・raw text 要素（`script` / `style` 等）の子テキストは無加工・
+//!   テキストでは `& < > U+00A0`、属性値では `& " < > U+00A0` をエスケープ・`<template>` は template contents を出力・`pre` / `textarea` / `listing` は先頭 LF を補う）。
+//!   属性値の `<` / `>` エスケープは 2025 年改訂（mXSS 低減）の挙動を採用する（再パース結果は旧挙動と変わらない）。
+//! - 明示スタックの反復実装で再帰しない。深さに上限は設けず、10,000 段の入れ子でもスタックオーバーフローしない（release は `panic = "abort"`）。
+//!   走査回数は [`Document::node_count`] から導く上限で打ち切り、壊れた arena（循環）でも停止する。
+//! - 出力は push の都度 `DomLimits::max_serialized_bytes`（既定 8 MiB。`JS-6`）に対して `checked_add` で検証し、超える時点で [`DomError::SerializedOutputTooLarge`] を返す。途中までの出力を成功扱いで返さない（fail-closed）。
+//! - 要素名・属性名は変更 API 側（`mutation`）で ASCII 限定の検証済み。パース由来の名前はパーサーが受理した文字列で、再パースで同一になる。
 //!
 //! # 既知の非往復ケース（REPAIR-3）
 //!
-//! WHATWG どおり無加工で出す箇所は、JS が変更 API で作った内容により再パースで構造が
-//! 変わりうる: raw text 要素のテキストが終了タグ列（`</script` 等）を含む場合、コメント本文が
-//! `-->` を含む場合。ブラウザの `innerHTML` と同じ挙動で、内容は同一ページ由来のため
-//! 信頼境界は越えない。
+//! WHATWG どおり無加工で出す箇所は、JS が変更 API で作った内容により再パースで構造が変わりうる: raw text 要素のテキストが終了タグ列（`</script` 等）を含む場合、コメント本文が `-->` を含む場合。
+//! ブラウザの `innerHTML` と同じ挙動で、内容は同一ページ由来のため信頼境界は越えない。
 
 use std::time::Instant;
 
