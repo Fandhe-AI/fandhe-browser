@@ -1,8 +1,8 @@
-//! `Runtime.evaluate`・`releaseObject`・`callFunctionOn` と RemoteObject の最小表現（`CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・`JS-6`・`PERF-7`・MS-4）。
+//! `Runtime.evaluate`・`releaseObject`（TASK-44.7）・`callFunctionOn`（TASK-44.8）と RemoteObject の最小表現
+//! （`CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・`JS-6`・`PERF-7`・MS-4）。
 //!
 //! 親 [`super`] の表（[`super::ExecutionContextTable`]）で解決した評価コンテキスト（core の `ScriptContextHandle`）上で
-//! 式を評価し RemoteObject に整える。呼び出し元は `protocol::builtin_handlers_with`。
-//! `DOM.describeNode`・`DOM.resolveNode` は子モジュール `dom_node` が同じ経路で実装する。
+//! 式を評価し RemoteObject に整える（呼び出し元は `protocol::builtin_handlers_with`）。`DOM.describeNode`・`resolveNode` は子モジュール `dom_node` が同じ経路で実装する。
 //! - ハンドル表は JS 内: `helper.js` をコンテキストごとに 1 回注入し（`__fandheCdpHelper`。freeze 済み）、式の評価・
 //!   整形・`objectId`（`<contextId>.<n>`）の払い出しと解放をそこで行う。core は完了値が文字列のときだけ成功なので、
 //!   ヘルパーは常に JSON 文字列（封筒）を返す。epoch は注入ごとの番号で、不一致・ヘルパー消失なら contextId を失効させる。

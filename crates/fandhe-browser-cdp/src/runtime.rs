@@ -1,9 +1,9 @@
 //! 実行コンテキストの表と `Runtime.executionContextCreated`・`Page.createIsolatedWorld`
-//! （ビヘイビア `CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・MS-4）。
+//! （TASK-44.6、ビヘイビア `CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・MS-4）。
 //!
 //! Playwright は `Runtime.enable` 後の `Runtime.executionContextCreated` で main world と utility world を把握する。
 //! 本モジュールは contextId の表（[`ExecutionContextTable`]）・イベントの組み立て（[`context_created_event`]・
-//! [`contexts_cleared_event`]）・`Page.createIsolatedWorld` を持つ。評価系は子モジュール `evaluate` が持ち、本表は
+//! [`contexts_cleared_event`]）・`Page.createIsolatedWorld` を持つ。評価系（`Runtime.evaluate`・`releaseObject`〔TASK-44.7〕・`callFunctionOn`〔TASK-44.8〕）は子モジュール `evaluate` が持ち、本表は
 //! contextId の照合（[`ExecutionContextTable::resolve`]）・ヘルパー注入の記録（epoch）・失効を提供する。
 //!
 //! - 構成: 表は [`crate::target::TargetRegistry`] の内部状態（`Tables`、単一 Mutex）に 1 つ埋め込み、エントリは

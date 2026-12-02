@@ -1,4 +1,4 @@
-//! 外部スクリプト（Node 製クライアント等）を実サーバーへ接続させて結果を構造化回収する共有基盤（`CDP-2`・`CDP-3`・MS-4）。
+//! 外部スクリプト（Node 製クライアント等）を実サーバーへ接続させて結果を構造化回収する共有基盤（TASK-45.1、`CDP-2`・`CDP-3`・MS-4）。
 //!
 //! `puppeteer_connect.rs`・`puppeteer_contract.rs`・`playwright_flow.rs`・`playwright_contract.rs` が
 //! `mod script_harness;` で取り込む。クライアント固有の事柄は呼び出し側へ寄せ、ここは「サーバー起動・子プロセス実行・
@@ -9,10 +9,10 @@
 //!   `connectOverCDP` は HTTP エンドポイント（[`http_endpoint`]。`http://127.0.0.1:<port>`）を受け取る。
 //! - スクリプトは stdout に [`RESULT_PREFIX`] で始まる 1 行の JSON
 //!   `{"ok": bool, "step": string, "error": {"name": string, "message": string} | null}` を出す。
-//! - 任意フィールド `stages`: 段階ごとの到達結果の配列
+//! - 任意フィールド `stages`（TASK-45.2）: 段階ごとの到達結果の配列
 //!   `[{"name": string, "status": "ok" | "failed" | "not_reached", "error": {...} | null}]`。無ければ空。件数は [`MAX_STAGES`]、名前長は [`MAX_STAGE_NAME_BYTES`] が上限で、整合性（`failed` は error 必須・`ok` 後続の
 //!   矛盾・トップレベル `ok` との不一致・`step` が最初の失敗段階名と異なる矛盾）を検証し、違反は `Malformed`。
-//! - fixture ページの URL は [`FIXTURE_URL_ENV`]（[`start_fixture_server`]）、playwright-core の導入先は
+//! - Playwright（TASK-44.1）: fixture ページの URL は [`FIXTURE_URL_ENV`]（[`start_fixture_server`]）、playwright-core の導入先は
 //!   [`PLAYWRIGHT_MODULE_DIR_ENV`]（[`preflight_playwright`] が検査）。
 //!
 //! # 安全性

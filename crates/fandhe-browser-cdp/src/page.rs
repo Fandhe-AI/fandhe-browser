@@ -1,14 +1,14 @@
-//! CDP `Page` ドメインのハンドラ（`Page.navigate`。ビヘイビア `CDP-1`・`SEC-2`・MS-4）。
+//! CDP `Page` ドメインのハンドラ（TASK-42（42.2）、`Page.navigate`。ビヘイビア `CDP-1`・`SEC-2`・MS-4）。
 //!
 //! 取得（core の [`Fetcher`]。SSRF 防御・サイズ／時間上限）・ページ JS の処理・[`NavigationState`] の直近結果の
 //! 世代付き更新は core の [`navigate_static`] が行い、[`PageNavigate`] がその結果を CDP の応答・イベントへ写す。
 //!
 //! # スタブ・範囲外（`REPAIR-3`）
 //!
-//! - イベントは確定した遷移だけに送る（順序・条件・残るスタブは [`navigation_events`]）。メインフレームの
-//!   frame ID は、`sessionId` 付きなら targetId と同じ値（Playwright の `CRPage._sessionForFrame` の前提。
-//!   `CDP-2`）で、ブラウザレベルは [`MAIN_FRAME_ID`]。子フレームは持たず、他パラメータ（`transitionType` 等）は無視する
-//! - ページ JS（`JS-4`・`JS-6`）: `[js] execute_page_scripts` が有効なとき [`navigate_gated`] が確定前に core の
+//! - イベントは確定した遷移だけに送る（TASK-42.3・TASK-44.6。順序・条件・残るスタブは [`navigation_events`]）。
+//!   メインフレームの frame ID は `sessionId` 付きなら targetId と同じ値（Playwright の `CRPage._sessionForFrame` の前提。
+//!   TASK-43.3o・`CDP-2`）、ブラウザレベルは [`MAIN_FRAME_ID`]。子フレーム・`Page.frameStoppedLoading`（`CDP-2`・TASK-43）は未対応
+//! - ページ JS（TASK-112・`JS-4`・`JS-6`）: `[js] execute_page_scripts` が有効なとき [`navigate_gated`] が確定前に core の
 //!   スクリプト実行アクターを呼び、実行後の HTML を確定する（ES module は `[js] execute_modules` も真のとき）。
 //!   上限超過・失敗・`Busy`・`Cancelled` でも遷移は成功とし、実行前（打ち切り時はその時点）の HTML で確定する。
 //!   診断は [`ScriptStage`] と stderr の固定 1 行のみ。イベントと応答はスクリプト完了後になる（実 Chromium との差異）
@@ -254,8 +254,9 @@ struct NavigationEventOptions<'a> {
     network: Option<&'a DocumentResponse>,
 }
 
-/// 確定した遷移（結果が公開されたもの）の CDP イベント列を作る（`CDP-1`）。`session_id` は `Dispatcher::dispatch` が
-/// 補完するため `None` で返す。応答とイベントの順は `DispatchOutcome` の「応答 → イベント列」。順序の正本はここ（括弧付きは条件付き）。
+/// 確定した遷移（結果が公開されたもの）の CDP イベント列を作る（TASK-42.3・`CDP-1`）。`session_id` は
+/// `Dispatcher::dispatch` が補完するため `None` で返す。応答とイベントの順は `DispatchOutcome` の「応答 → イベント列」
+/// （`frameNavigated` を応答より前へ出す並べ替えの要否は TASK-43・`CDP-2` で判断する）。順序の正本はここ（括弧付きは条件付き）。
 /// `[Network.requestWillBeSent]` → `[Network.responseReceived]` → `[lifecycle{init}]` →
 /// `[Runtime.executionContextsCleared]` → `Page.frameNavigated` → `[Runtime.executionContextCreated…]` →
 /// `[Network.loadingFinished]` → `[Page.domContentEventFired]` → `[lifecycle{DOMContentLoaded}]` →
@@ -266,13 +267,13 @@ struct NavigationEventOptions<'a> {
 ///   （`about:blank`・取得失敗では送らない）。`page.goto()` の `Response` の元になり、`requestWillBeSent` は
 ///   `frameNavigated` より前（Playwright が保留文書へ結び付けるため）。値は取得結果の実測のみ（`SEC-2`）。
 ///   差異（`REPAIR-3`）: リダイレクトの途中ホップ・`Network.loadingFailed` は無く、`response.headers` は `Content-Type` のみ
-/// - `lifecycle{*}`: `Page.enable` 済みかつ lifecycle 有効のセッションだけ。Runtime 列: 評価器が有効で `Runtime.enable` 済みのとき
+/// - `lifecycle{*}`: `Page.enable` 済みかつ lifecycle 有効のセッションだけ。Runtime 列: 評価器が有効で、要求セッションが `Runtime.enable` 済みのとき（TASK-44.6）
 /// - `Page.domContentEventFired`・`lifecycle{DOMContentLoaded}`: `DOMContentLoaded` が `Fired` の場合のみ（打ち切りで
 ///   発火しなかった文書には送らない。`SEC-2`）。前者はさらに `Page.enable` 済みに限る（Chromium の規則。`CDP-4`）。
 ///   JS を実行しない構成や `Skipped`・`Failed` では `Fired` とみなす。load が打ち切られても `loadEventFired` は送る
-/// - `frame.mimeType` は固定値 `text/html`（`NavigationResult` が Content-Type を保持しないため。`CORE-5`）。
+/// - `frame.mimeType` は固定値 `text/html`（`NavigationResult` が Content-Type を保持しないため。`CORE-5`・TASK-25 以降で実値化）。
 ///   `Page.frameNavigated`・`Page.loadEventFired` は `Page.enable` で購読ゲートしない（Chromium との差異。
-///   `Page.enable` を送らない既存の利用を壊さないため）。`frameStartedLoading`・`frameStoppedLoading` は未実装
+///   `Page.enable` を送らない既存の利用を壊さないため）。`frameStartedLoading`・`frameStoppedLoading` は未実装（TASK-43・`CDP-2`）
 fn navigation_events(
     frame_id: &str,
     loader_id: &str,
@@ -2722,7 +2723,7 @@ mod tests {
         }
 
         /// 保留中の確定は、解放時にターゲットが閉じられていれば、または同一ターゲットの後続遷移で
-        /// 無効化されていれば共有状態へ反映しない（`CDP-1`）。
+        /// 無効化されていれば共有状態へ反映しない（TASK-42.3・`CDP-1`）。
         #[tokio::test]
         async fn cdp1_page_navigate_pending_mirror_skipped_when_target_closed_or_superseded() {
             use crate::target::TargetKind;
@@ -2795,7 +2796,7 @@ mod tests {
 
         /// ブラウザレベル遷移の確定後〜イベント送出前にターゲット遷移が確定しても、共有状態への
         /// ミラーは進行中記録で見送られ、ブラウザレベル遷移のイベントは落ちない
-        /// （`CDP-1`）。
+        /// （TASK-42.3・`CDP-1`）。
         #[tokio::test]
         async fn cdp1_page_navigate_browser_events_survive_target_mirror_before_emit() {
             use crate::target::TargetKind;

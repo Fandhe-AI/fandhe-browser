@@ -1,4 +1,4 @@
-//! `/json/*` ディスカバリ応答の本体生成と Host ヘッダ検証（`CDP-1`・MS-3）。
+//! `/json/*` ディスカバリ応答の本体生成と Host ヘッダ検証（TASK-41（41.3）、`CDP-1`・MS-3）。
 //!
 //! `crate::server::router` のハンドラから呼ばれる純関数群で、`CdpState` にも HTTP の型にも
 //! 依存しない（3 OS で単体テストできる）。JSON は `serde_json` で組み立て、文字列連結はしない。
@@ -9,15 +9,15 @@
 //! cli が port 0 で bind してもルータ構築後に決まるアドレスへ追従できる）。ホストは `localhost`
 //! か IP リテラルに限り、それ以外（= DNS rebinding で到達した任意ホスト名）は拒否する。
 //! 生のヘッダ文字列は応答へ出さず、parse した値から authority を組み立て直す。
-//! プロセス全体のアクセス制御（loopback 限定バインド）は `SEC-4` の責務で、cli の `ensure_loopback` が担う。
+//! プロセス全体のアクセス制御（loopback 限定バインド）は TASK-41.5・`SEC-4` の責務で、cli の `ensure_loopback` が担う。
 //!
 //! # スタブについて（`REPAIR-3`）
 //!
-//! `/json/list` の各要素は `webSocketDebuggerUrl`・`devtoolsFrontendUrl` を持たない
-//! （`/devtools/page/{id}` 受け口が未実装で、存在しない URL を出さない。`CDP-1`）。`title` は
-//! `TargetInfo` にタイトルが無いため URL で代用する（Chromium もタイトル無しのページは URL を表示する）。
-//! `/json/version` は実エンジンの値だけを返し、`V8-Version`・`WebKit-Version` は偽値を返さないため出さない
-//! （`security.md` の偽装禁止）。
+//! `/json/version` の `webSocketDebuggerUrl` は `/devtools/browser/{id}` 受け口（TASK-41.4。[`crate::ws`]）と対で、
+//! 実エンジンの値だけを返す。`V8-Version`・`WebKit-Version` は偽値を返さないため出さない（`security.md` の偽装禁止）。
+//! `/json/list` の各要素は `webSocketDebuggerUrl`・`devtoolsFrontendUrl` を持たない（`/devtools/page/{id}` 受け口が
+//! 未実装で、存在しない URL を出さない。実装は TASK-42 以降・`CDP-1`）。`title` は `TargetInfo` にタイトルが無いため
+//! URL で代用する（Chromium もタイトル無しのページは URL を表示する）。
 
 use serde_json::{Value, json};
 

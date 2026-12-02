@@ -1,8 +1,8 @@
 //! WebSocket 接続スコープの CDP 状態（`Target.setAutoAttach` の自動 attach セッション所有、
-//! `Browser.setDownloadBehavior` の設定、`disposeOnDetach` の browser context。ビヘイビア `CDP-2`・`CDP-7`・MS-4）。
+//! `Browser.setDownloadBehavior` の設定〔TASK-43.3c〕、`disposeOnDetach` の browser context。ビヘイビア `CDP-2`・`CDP-7`・MS-4）。
 //!
-//! `CdpState` が内包し、`playwright_compat` が読み書きする。接続の開始・終了は `crate::ws` が
-//! `open_connection` / `release_connection` で通知し、生存中の接続のみ記録を受け付ける（切断との競合対策）。
+//! `CdpState` が内包し、`playwright_compat` が読み書きする（`Target.createBrowserContext` は TASK-43.3d）。
+//! 接続の開始・終了は `crate::ws` が `open_connection` / `release_connection` で通知し、生存中の接続のみ記録を受け付ける（切断との競合対策）。
 //!
 //! # 資源の所有と解放（`CDP-7`）
 //!

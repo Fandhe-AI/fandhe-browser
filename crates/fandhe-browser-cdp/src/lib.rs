@@ -7,14 +7,16 @@
 //!
 //! # スタブについて
 //!
-//! 状態型（`CDP-1`）・`/json/*` ルータ・`/devtools/browser/{id}` の WS 受け口は [`server::endpoints`] が
-//! 一体で公開し、cli での組み立て・起動（`MS-3`）も実装済み。
+//! 状態型（`CDP-1`、TASK-41.2）・`/json/*` ルータ（TASK-41.3）・`/devtools/browser/{id}` の WS 受け口
+//! （TASK-41.4。ハンドラは TASK-42.1 でディスパッチャへ委譲）は [`server::endpoints`] が一体で公開し、
+//! cli での組み立て・起動（TASK-41.5、`MS-3`）も実装済み。
 //! 実装済みを装う公開 API・ダミー実装は置かない（`code-comment-style.md`・REPAIR-3）。
 //!
-//! - JSON-RPC ディスパッチャ（`protocol.rs`）の組込みメソッドは `Dispatcher::builtin` が正本
-//!   （`Page.navigate`・`DOM.*`・`Browser.*`・`Target.*`・`Runtime.*` の一部。`CDP-1`/`CDP-2`/`CDP-3`）。
+//! - JSON-RPC ディスパッチャ（`protocol.rs`。TASK-42.1）の組込みメソッドは `Dispatcher::builtin` が正本
+//!   （`Page.navigate`〔TASK-42.2〕・`DOM.*`〔TASK-42.4・TASK-42.5〕・`Browser.*`・`Target.*`〔TASK-43.3〕・
+//!   `Runtime.*` の一部〔TASK-44.6・TASK-44.7・TASK-44.8〕。`CDP-1`/`CDP-2`/`CDP-3`/`CDP-5`/`CDP-7`、MS-4）。
 //!   ダウンロードの実行系と `Target.disposeBrowserContext` は未実装。
-//! - 未実装メソッドは `-32601` を返し成功を捏造しない。受信ログは [`CdpState::received_methods`]
+//! - 未実装メソッドは `-32601` を返し成功を捏造しない（TASK-42.6）。受信ログは [`CdpState::received_methods`]
 //!   （`CDP-6`・`SEC-2`。詳細は `protocol.rs` のモジュールドキュメント）。
 
 mod conn_state;

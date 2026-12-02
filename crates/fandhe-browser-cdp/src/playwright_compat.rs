@@ -1,6 +1,6 @@
-//! Playwright / Puppeteer 接続互換のための最小ハンドラ群（`CDP-2`・`CDP-3`・`CDP-8`・`RENDER-8`・`RENDER-9`）。
+//! Playwright / Puppeteer 接続互換のための最小ハンドラ群（TASK-43.3〔43.3a〜43.3m〕・`CDP-2`・`CDP-3`・`CDP-8`・`RENDER-8`・`RENDER-9`）。
 //!
-//! `protocol::builtin_handlers` から登録される。値は fandhe-browser 自身の実値に限り、Chrome / Chromium を装わない
+//! `protocol::builtin_handlers` から登録される（Puppeteer〔TASK-45〕との共用を含む）。値は fandhe-browser 自身の実値に限り、Chrome / Chromium を装わない
 //! （`SEC-2`）。方針は `docs/design/{playwright,puppeteer}-compat.md`、接続スコープの状態は [`crate::conn_state`]。
 //!
 //! - `Browser.getVersion`・`Target.getTargetInfo`・`Target.setAutoAttach`（共用）。`Browser.setDownloadBehavior` は検証と
@@ -13,10 +13,10 @@
 //!   `Page.lifecycleEvent` の送出ゲートと `Network.*` の文書 3 イベントのみ）。`Page.getFrameTree` はメインフレームのみ。
 //!   `Page.addScriptToEvaluateOnNewDocument` は空 `source` と `//# sourceURL=<URL>` の 1 行だけを受理し、他は拒否
 //! - `Emulation`: `setFocusEmulationEnabled`・`setEmulatedMedia` は Playwright 既定値だけを受理して保持し、どこからも読まない
-//!   （`REPAIR-3`）。`setUserAgentOverride` 等は `-32601`（`SEC-2`・`CDP-6`）。`setDeviceMetricsOverride`（既定の 2 組だけ）・
+//!   （`REPAIR-3`）。`setUserAgentOverride` 等は `-32601`（`SEC-2`・`CDP-6`）。`setDeviceMetricsOverride`（既定の 2 組だけ。TASK-133・`RENDER-8`）・
 //!   `clearDeviceMetricsOverride`・`setTouchEmulationEnabled`（`enabled:false` だけ）は描画層（Servo ホスト）へ渡し、
 //!   ホストが無ければ `-32601`（決定記録 `docs/decisions/2026-11-25-device-metrics-exception.md`）
-//! - `Page.captureScreenshot`（表示範囲と `fullPage`。PNG のみ）・`Page.getLayoutMetrics`（位置 0・倍率 1 の定数）:
+//! - `Page.captureScreenshot`（表示範囲と `fullPage`。PNG のみ。TASK-135・`CDP-8`・`RENDER-9`・MS-12）・`Page.getLayoutMetrics`（位置 0・倍率 1 の定数）:
 //!   受ける引数は実測の形だけで、画像を変える値は黙って無視せず断る
 
 use std::sync::Arc;
@@ -97,17 +97,17 @@ impl CommandHandler for TargetGetTargetInfo {
     }
 }
 
-/// `Target.setAutoAttach`（`CDP-2`・`CDP-7`）。
+/// `Target.setAutoAttach`（`CDP-2`・`CDP-7`・TASK-43.3c）。
 ///
 /// - `autoAttach:true`: この接続が未 attach の既存ターゲットすべてへ [`crate::target::TargetRegistry::attach`] し、
-///   `Target.attachedToTarget`（flatten）を応答の後に送出する。重複 attach せず、途中の失敗は巻き戻す
+///   `Target.attachedToTarget`（flatten。`targetInfo` に所属 context の `browserContextId`〔TASK-43.3d〕）を応答の後に送出する。重複 attach せず、途中の失敗は巻き戻す
 /// - `autoAttach:false`: この接続が attach したセッションを外して `Target.detachedFromTarget` を送出する。
 ///   所有は接続スコープで切断で解放し、接続なしの直接 dispatch は `NO_CONNECTION`
-/// - `sessionId` 付き（子ターゲットの自動 attach）: `autoAttach` と `waitForDebuggerOnStart` をセッションの状態として
+/// - `sessionId` 付き（子ターゲットの自動 attach。TASK-43.3l）: `autoAttach` と `waitForDebuggerOnStart` をセッションの状態として
 ///   保持して `{}` を返す。子ターゲット（iframe・worker・OOPIF）のモデルが無く attach は常に 0 件で、事実と一致する
-///   応答（`REPAIR-3`・`CDP-6`）。未知・閉じたセッションは `INVALID_PARAMS`。状態はセッション・ターゲット・context の
+///   応答（`REPAIR-3`・`CDP-6`。子のモデルを作ったら状態を読んで attach する: TASK-43・`CDP-2`）。未知・閉じたセッションは `INVALID_PARAMS`。状態はセッション・ターゲット・context の
 ///   消滅で消える。`conn_scoped` に触れないので直接 dispatch でも成功する
-/// - `waitForDebuggerOnStart:true`: 保持する。止める対象は以後に attach される新しいターゲットで、既存ターゲットは
+/// - `waitForDebuggerOnStart:true`（TASK-43.3g）: 保持する。止める対象は以後に attach される新しいターゲットで、既存ターゲットは
 ///   `waitingForDebugger:false`（Chromium と同じ）。停止は [`TargetCreateTarget`]、再開は `Runtime.runIfWaitingForDebugger`
 /// - 拒否（`-32602`）: `autoAttach:true` で `flatten` が `true` 以外、受理表（[`parse_target_filter`]）にない `filter`
 ///   （黙って無視すると除外すべきターゲットまで attach する。`CDP-6`）
@@ -428,7 +428,7 @@ pub(crate) fn tab_created_event(info: &TargetInfo, attached: bool) -> CdpEvent {
     }
 }
 
-/// `Target.setDiscoverTargets`（`CDP-3`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`）。
+/// `Target.setDiscoverTargets`（`CDP-3`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・TASK-45・TASK-46）。
 ///
 /// Puppeteer の `connect()` が `Target.getBrowserContexts` の次に root へ送る（`{discover:true, filter:[{}]}`）。
 /// 接続スコープで discover を有効にし、既存ターゲットの `Target.targetCreated` を応答の後に送る。以後の出現・消滅は
@@ -670,7 +670,7 @@ impl CommandHandler for TargetCloseTarget {
     }
 }
 
-/// `Target.createTarget`（`CDP-2`・`CDP-5`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`）。
+/// `Target.createTarget`（`CDP-2`・`CDP-5`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・TASK-43.3e）。
 ///
 /// Playwright の `newPage()`（`url:"about:blank"`・`browserContextId`）が送る。ページターゲットを作り
 /// `{"targetId"}` を返す。呼び出し接続の自動 attach が有効なら同じロックで attach し、`Target.attachedToTarget` を
@@ -915,11 +915,11 @@ fn is_source_url_comment_only(source: &str) -> bool {
     }
 }
 
-/// `Page.addScriptToEvaluateOnNewDocument`（空 `source` と sourceURL コメントだけの `source`。`CDP-2`・`CDP-3`）。
+/// `Page.addScriptToEvaluateOnNewDocument`（`CDP-2`・`CDP-3`・TASK-43.3l・TASK-45・TASK-46）。
 ///
 /// Playwright の `newPage()` が `source:""`、Puppeteer の `newPage()` が `//# sourceURL=pptr:internal` で送る。
 /// どちらも実行すべきスクリプトが無いので no-op が正しい応答になり、受理するのはこの 2 形だけ
-/// （[`is_source_url_comment_only`]）。実行可能な内容を含む `source` は実行経路（`JS-4`）が無く、効いていないのに
+/// （[`is_source_url_comment_only`]）。実行可能な内容を含む `source` は実行経路（`JS-4`・TASK-112）が無く、効いていないのに
 /// 成功を返すと stealth 用のスクリプト注入として働くため `UNSUPPORTED_PARAMS` で拒否する（`SEC-2`・`CDP-6`）。
 ///
 /// 検証順（失敗時は状態を変えない）:
@@ -932,9 +932,9 @@ fn is_source_url_comment_only(source: &str) -> bool {
 /// 応答は `{"identifier": "<10 進連番>"}` だけでイベントは送らない（identifier は registry 全体の連番。セッション ID と
 /// 同じ性質で新しい情報漏えいは無い）。止めたターゲットでも受理する。非空の `worldName` はセッションごとに重複なしで
 /// 8 件まで保持し、`Page.navigate` の確定と `Runtime.runIfWaitingForDebugger` の再開時にその名前の isolated world を
-/// `Runtime.executionContextCreated` で告知する（超過は `-32000`。空文字・省略は main world の意味で保持しない）。
+/// `Runtime.executionContextCreated` で告知する（TASK-44.6。超過は `-32000`。空文字・省略は main world の意味で保持しない）。
 /// 差異（`REPAIR-3`）: 保持するのは件数と `worldName` だけで、`Page.removeScriptToEvaluateOnNewDocument` は未実装。
-/// 目指す挙動は新文書でのページ JS 実行との連携（`JS-4`）。UA・ヘッダ・`navigator` には触れない。
+/// 目指す挙動は新文書でのページ JS 実行との連携（`JS-4`・TASK-112）。UA・ヘッダ・`navigator` には触れない。
 pub(crate) struct PageAddScriptToEvaluateOnNewDocument;
 
 impl CommandHandler for PageAddScriptToEvaluateOnNewDocument {
@@ -1539,19 +1539,19 @@ fn conn_error(e: ConnStateError) -> CdpError {
     }
 }
 
-/// `Browser.setDownloadBehavior`（`CDP-2`・`CDP-6`・`REPAIR-3`）。
+/// `Browser.setDownloadBehavior`（`CDP-2`・`CDP-6`・`REPAIR-3`・TASK-43.3c）。
 ///
 /// ダウンロード実行系（保存・`Browser.downloadWillBegin`・`downloadProgress` の送出）は未実装で、現状ダウンロードを
 /// 行わない。実際に保証できる `deny`（`eventsEnabled` は省略・`true`・`false`）と `default`（`eventsEnabled` 省略または
 /// `false`）だけを受理して保持する。`allow`・`allowAndName` と `default` + `eventsEnabled:true` は成功を装わず
 /// `-32602`（`UNSUPPORTED_PARAMS`）で拒否する（Playwright の既定の `acceptDownloads` が送る `allowAndName` も拒否のまま）。
 ///
-/// `deny` + `eventsEnabled:true` は Playwright の `newContext({acceptDownloads:false})` が送る組で、`deny` ではダウンロードが
+/// `deny` + `eventsEnabled:true`（TASK-43.3g）は Playwright の `newContext({acceptDownloads:false})` が送る組で、`deny` ではダウンロードが
 /// 起きないためイベントは送出しない。`eventsEnabled` は型検証して保持するだけ。
 ///
 /// - 検証: `downloadPath` を与えるなら絶対パス・`..` なし・NUL なし・長さ上限内。サーバーはそのパスに一切の
 ///   ファイル操作をしない（プロファイル境界・パストラバーサルを持ち込まない）
-/// - スコープ: 接続スコープで、切断で破棄する（プロファイルへ永続化しない）。`browserContextId` を与えると
+/// - スコープ: 接続スコープで、切断で破棄する（プロファイルへ永続化しない）。`browserContextId`（TASK-43.3d）を与えると
 ///   その context 単位で registry に保持し（context の破棄で消える）、文字列でない・書式不正・未知の ID は
 ///   `-32602`（`INVALID_PARAMS`）
 /// - エラー: `sessionId` 付き（ブラウザドメインのコマンド）は拒否。接続なしは `NO_CONNECTION`

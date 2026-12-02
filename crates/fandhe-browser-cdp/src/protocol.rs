@@ -1,20 +1,23 @@
-//! CDP の JSON-RPC メッセージ型とメソッドディスパッチャ（`CDP-1`・`CDP-5`・`CDP-6`・`SEC-2`・MS-4）。
+//! CDP の JSON-RPC メッセージ型とメソッドディスパッチャ（TASK-42（42.1）、`CDP-1`・`CDP-5`・`CDP-6`・`SEC-2`・MS-4）。
 //!
 //! `crate::ws::BrowserSessionHandler` が受けた WS テキストフレームを [`Dispatcher::dispatch`] へ渡し、
 //! 返った [`DispatchOutcome`]（レスポンス 1 件とイベント列）を JSON 文字列にして送り返す。
 //! トランスポートの型は参照しない（フレームとの変換は ws.rs）。メソッドは [`builtin_handlers`] に登録する。
+//! 由来: `Page.navigate`（TASK-42.2）・`DOM.getDocument`（TASK-42.4）・`DOM.querySelector`（TASK-42.5）・`Browser.*`・`Target.*`（TASK-43.3）・
+//! `Emulation.setDeviceMetricsOverride` 等（TASK-133）・`Page.createIsolatedWorld`（TASK-44.6）・`Runtime.evaluate`・`releaseObject`（TASK-44.7）。
 //!
 //! - 入力: 受信メッセージは untrusted。`serde` の derive は使わず `Value` を `get()` / `as_*()` で明示検査し
 //!   （添字・`unwrap` 不使用）、応答へ反映するのは検証済みの `id` と [`SessionId::parse`] 済みの `sessionId` のみ。
 //!   エラー文言は固定（[`CdpError`]）で method 名などをエコーしない（Chromium は名前を返すが意図的に変える）。
 //!   サイズ上限は core の WS 既定値に任せる。
-//! - 未実装メソッド（`CDP-6`・`SEC-2`・`REPAIR-3`）: 未登録は `-32601`（method not implemented）を返す。
+//! - 未実装メソッド（TASK-42.6・`CDP-6`・`SEC-2`・`REPAIR-3`）: 未登録は `-32601`（method not implemented）を返す。
 //!   汎用の空 success フォールバックは採らない。何にでも `{}` を返すと `Emulation.setUserAgentOverride` 等の
 //!   stealth 系呼び出しが効いていないのに成功に見え、検出回避・偽装と同じ形になるため。
-//!   no-op の成功が要るメソッドは個別登録して `SEC-2` の観点でレビューする（前方一致の一括成功は不可）。
+//!   no-op の成功が要るメソッドは個別登録して `SEC-2` の観点でレビューする（前方一致の一括成功は不可。
+//!   Playwright 互換〔`CDP-2`〕のための no-op の要否は TASK-43 で判断する）。
 //! - 受信ログ（`CDP-6`）: 検証を通ったリクエストのメソッド名と件数を [`CdpState::received_methods`] へ記録する
 //!   （`id`・`sessionId`・`params` は記録しない。未実装名の保持数に上限あり。`crate::method_log`）。
-//!   未実装名は初出時に 1 回だけ stderr へ 1 行出す（上限到達後も一定件数まで）。
+//!   未実装名は初出時に 1 回だけ stderr へ 1 行出す（上限到達後も一定件数まで。本番の出力先は TASK-10.3 で決める）。
 
 use std::collections::HashMap;
 use std::fmt;

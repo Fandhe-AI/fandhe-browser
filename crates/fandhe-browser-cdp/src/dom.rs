@@ -1,23 +1,23 @@
-//! CDP `DOM` ドメイン（`getDocument`・`querySelector`・`requestChildNodes`・`describeNode`・`resolveNode`。
-//! ビヘイビア `CDP-1`・`CDP-5`・`SEC-2`・MS-4）。
+//! CDP `DOM` ドメイン（TASK-42（42.4）、ビヘイビア `CDP-1`・`CDP-5`・`SEC-2`・MS-4）。
 //!
+//! `getDocument`・`querySelector`〔TASK-42.5〕・`requestChildNodes`〔TASK-42〕・`describeNode`・`resolveNode` を持つ。
 //! `AppState::navigation()` の最終 URL と HTML を `parse_document` で DOM 化し `DOM.Node` 形式へ変換する（読み取り専用）。
 //!
-//! - nodeId: [`number_nodes`] が root を `base + 1` として文書順に採番する（`backendNodeId` は同値で、JS の安全整数
-//!   [`MAX_BACKEND_NODE_ID`] 超は checked 演算で拒否する）。`base` は [`IssuedDocuments`] が単調増加で割り当て、
-//!   文書をまたいで再利用しない。払い出し済みでない・遷移後の古い nodeId は `NODE_NOT_FOUND`（`CDP-1`）。
-//!   `describeNode`・`resolveNode` は `Runtime` の `objectId` と DOM の ID を行き来させる（`CDP-2`・`CDP-3`）
+//! - nodeId（`DOM.querySelector` が依存する契約。TASK-42.5）: [`number_nodes`] が root を `base + 1` として
+//!   文書順に採番する（`backendNodeId` は同値で、JS の安全整数 [`MAX_BACKEND_NODE_ID`] 超は checked 演算で拒否）。
+//!   `base` は [`IssuedDocuments`] が単調増加で割り当てて再利用せず、払い出し済みでない・遷移後の古い nodeId は
+//!   `NODE_NOT_FOUND`（`CDP-1`）。`describeNode`・`resolveNode` は `Runtime` の `objectId` と DOM の ID を行き来させる（`CDP-2`・`CDP-3`）
 //! - 文書の取得元: `sessionId` 付きはそのターゲットが最後に確定した文書（無ければ `TARGET_DOCUMENT_UNAVAILABLE`）、
 //!   なしは共有の直近 navigate 結果（無ければエラー）。空文書を捏造しない
 //!
 //! # スタブ・差異（`REPAIR-3`）
 //!
-//! - 未対応: `pierce: true`（`UNSUPPORTED_PARAMS`）・iframe の `contentDocument`・shadow DOM・`<template>` の
-//!   `templateContent`・`<base href>` の解決（`href` 付き `base` を持つ文書は `baseURL` を省略）
+//! - 未対応: `pierce: true`（`UNSUPPORTED_PARAMS`）・iframe の `contentDocument`・shadow DOM・`<template>` の `templateContent`・`<base href>`（`baseURL` を省略）
 //! - 上限超過（[`MAX_NUMBERED_NODES`]・[`MAX_TREE_DEPTH`]・[`MAX_NODES_PER_RESPONSE`]）は切り詰めず `DOCUMENT_TOO_LARGE`。
 //!   払い出し記録は [`MAX_ISSUED_DOCUMENTS`] 件までで、超過は `ISSUED_LIMIT_EXCEEDED`
 //! - `querySelector` の非コンテナ起点は `{"nodeId": 0}`（Chrome はエラー）。`requestChildNodes` は応答を先に送り
-//!   （`CDP-2`）、子を持たないノードでも `nodes: []` を必ず送る
+//!   （並べ替えは `CDP-2`・TASK-43）、子を持たないノードでも `nodes: []` を必ず送る。
+//!   応答に `frameId` は出さない（`CDP-2`・TASK-43.3o）
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};

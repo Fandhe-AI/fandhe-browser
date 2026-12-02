@@ -36,7 +36,7 @@ const TRACE: &str = include_str!("../../../harness/playwright-trace/results/newp
 const MAX_TRACE_LINES: usize = 1024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
-/// 現状のトレースが示す到達点（`docs/design/playwright-compat.md`）。`connectOverCDP(noDefaults:true)` は
+/// 現状のトレースが示す到達点（TASK-43.3o・43.3m 後。`docs/design/playwright-compat.md`）。`connectOverCDP(noDefaults:true)` は
 /// `Target.setAutoAttach`（`waitForDebuggerOnStart:true`）・`Target.getTargetInfo` を経て成功し、
 /// `newContext({acceptDownloads:false})` は `Target.createBrowserContext` と
 /// `browserContextId` 付き `Browser.setDownloadBehavior` を経て成功する。`newPage()` は
@@ -49,7 +49,7 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 /// `Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia` は Playwright 既定値だけを受理して保持し
 /// `{}` を返す（保持値は読まれない。`REPAIR-3`）。収集は `newContext({viewport:null})` で行うため `Browser.getWindowForTarget`・
 /// `Emulation.setDeviceMetricsOverride` は送られない。`getFrameTree` の `frame.id` は targetId に一致し、
-/// `newPage()` は成功する。直後に送られる `Page.createIsolatedWorld` は実装済み（評価器が無効な構成ではエラー）だが、`newPage()` は応答を待たず、
+/// `newPage()` は成功する。直後に送られる `Page.createIsolatedWorld` は実装済み（TASK-44.6。評価器が無効な構成ではエラー）だが、`newPage()` は応答を待たず、
 /// トレースには応答が記録されない（`Target.closeTarget` も送られない）。
 ///
 /// 注意: `Browser.getVersion` の応答に `CARGO_PKG_VERSION` が入るため、workspace の版を上げたら
