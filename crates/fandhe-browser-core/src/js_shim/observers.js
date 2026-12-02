@@ -1,43 +1,23 @@
 // js_shim/observers.js: MutationObserver / MutationRecord の shim
-// （TASK-108・Issue #1138・ビヘイビア JS-5・JS-7・JS-6。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// （TASK-108・ビヘイビア JS-5・JS-7・JS-6。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
 //
-// 役割: ページの bundle（Saucedemo・DemoQA の module script 等）が参照する `MutationObserver` を
-// 提供し、DOM 変更の通知を microtask で配信する。変更の検出は dom.js のラッパー
-// （appendChild / insertBefore / removeChild / setAttribute / removeAttribute / innerHTML /
-// textContent）が呼ぶフックを介して行い、この shim が仲介する操作に限る。
-// 呼び出し元: core の `js_shim::install`（`JS_SHIM_SOURCES` の末尾。timers.js の後に評価）。
-// 配信 microtask は timers.js の `queueMicrotask`（install 時に捕捉）で積むため、ランナーの
-// microtask checkpoint（`__fandheRunMicrotasks`。classic / module の各 script 後・タイマー発火後）で実行される。
-//
+// 役割: `MutationObserver` を提供し、DOM 変更の通知を microtask で配信する。変更の検出は dom.js のラッパー（appendChild / insertBefore / removeChild / setAttribute
+// / removeAttribute / innerHTML / textContent）が呼ぶフックを介し、この shim が仲介する操作に限る。
+// 呼び出し元: core の `js_shim::install`（timers.js の後）。配信 microtask は install 時に捕捉した timers.js の `queueMicrotask` で積み、ランナーの microtask
+// checkpoint（`__fandheRunMicrotasks`）で実行される。
 // 設計上の要点:
-// - dom.js が install 中だけ公開する一時グローバル `__fandheDomMutationHandoff`
-//   （setSink / contains）をここで受け取って直ちに削除する。ページ JS からは見えず、
-//   ノード ID はラッパーの外へ出ない。ハンドオフが無ければ TypeError で fail-closed にする。
-// - `queueMicrotask` / `Function.prototype.call` 等は install 時に捕捉する。ページが後から
-//   差し替えても配信は影響を受けない（timers.js と同じ作法）。
-// - 配信 microtask は全 observer で 1 本（フラグで重複を避ける）。同一 microtask 内の複数変更は
-//   observer ごとに 1 回の callback 呼び出しにまとまる。callback の例外は observer ごとに捕捉し、
-//   `timerCallbackError` op（source "microtask"）で種類の名前とメッセージだけ通知して残りへ配信を続ける。
-// - 上限（JS-6）: 保留レコードの合計と登録数（observer × target）に上限を設ける。超過分は破棄し、
-//   `mutationObserverLimit` op で一度だけ通知する（ランナーが ResourceLimit で打ち切る）。
-// - `subtree` は変更先ノードの「現在の祖先関係」を `isInclusiveAncestor` op で判定する。登録先と
-//   変更先が同じなら op を呼ばない。op の消費は 1 変更あたり subtree 登録数以下（登録数上限で抑える）。
-// - 配列メソッドは使わず（Array.prototype の改変の影響を避ける）、添字演算と null プロトタイプの
-//   コンテナで状態を持つ。ES2015 の範囲に留める（V8 と boa で同一ソース。class / Proxy は使わない）。
-// - 偽装はしない（SEC-2）。`WebKitMutationObserver` 等のベンダー別名は定義しない。
-//
-// 未実装（REPAIR-3。黙って成功扱いにはせず、無視した options は `mutationOptionsIgnored` op の
-// 診断件数で明示する）:
-// - transient registered observer（削除されたノード配下の変更の追跡）。
-// - oldValue（`attributeOldValue` / `characterDataOldValue` は受理するが無視し、診断に数える。
-//   `MutationRecord.oldValue` は常に null）。
-// - `innerHTML` / `textContent` 設定時の `addedNodes` / `removedNodes`（子の列挙 op が無いため空配列）。
-// - `previousSibling`（常に null）。`nextSibling` は insertBefore の基準ノードのみで、appendChild では null。
-// - 移動元の親での削除レコード（appendChild で既存ノードを別の親へ移すときの childList）。
-// - shim を介さない変更（HTML パーサー・Rust 側の変更）の検出。
-// - NodeList 互換（addedNodes / removedNodes は素の Array）。
-// - 配信順序は「最初のレコードが積まれた順」で、DOM 仕様の observer 作成順ではない。
-// - `attributeFilter` は配列・iterable（Set 等。iterator で読む）・array-like を受理し、64 要素までで、超過分は無視して診断に数える。名前の大文字小文字の正規化はしない。
+// - dom.js が install 中だけ公開する一時グローバル `__fandheDomMutationHandoff`（setSink / contains）をここで受け取って直ちに削除する。無ければ TypeError で fail-closed にする。
+//   ノード ID はラッパーの外へ出ない。
+// - `queueMicrotask` / `Function.prototype.call` 等は install 時に捕捉し、ページが後から差し替えても影響を受けない。配列メソッドは使わず null プロトタイプのコンテナを使う。
+// - 配信 microtask は全 observer で 1 本。同一 microtask 内の複数変更は observer ごとに 1 回の callback にまとまる。callback の例外は observer ごとに捕捉し、
+//   `timerCallbackError` op（source "microtask"）で種類の名前とメッセージだけ通知して配信を続ける。
+// - 上限（JS-6）: 保留レコードの合計と登録数（observer × target）。超過分は破棄し、`mutationObserverLimit` op で一度だけ通知する（ランナーが ResourceLimit で打ち切る）。
+// - `subtree` は現在の祖先関係を `isInclusiveAncestor` op で判定する（消費は 1 変更あたり subtree 登録数以下）。偽装はしない（SEC-2）: `WebKitMutationObserver` 等のベンダー別名は定義しない。
+// 未実装（REPAIR-3。黙って成功扱いにはせず、無視した options は `mutationOptionsIgnored` op の診断件数で明示する）:
+// - transient registered observer・oldValue（常に null）・`previousSibling`（常に null）。`nextSibling` は insertBefore の基準ノードのみ。appendChild
+//   で別の親へ移すときの移動元の削除レコード。
+// - `innerHTML` / `textContent` 設定時の `addedNodes` / `removedNodes`（子の列挙 op が無く空配列）。shim を介さない変更（HTML パーサー・Rust 側）の検出。配信順序は最初のレコードが積まれた順。
+// - `attributeFilter` は配列・iterable・array-like を 64 要素まで受理し、超過分は無視して診断に数える。
 (function (global) {
     'use strict';
 

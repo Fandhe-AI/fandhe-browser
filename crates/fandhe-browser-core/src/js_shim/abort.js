@@ -1,39 +1,22 @@
 // js_shim/abort.js: DOMException / AbortSignal / AbortController の shim
-// （TASK-108・TASK-111・Issue #1150・ビヘイビア JS-5・JS-6・JS-7・JS-8・REPAIR-3・SEC-2。
-// SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// （TASK-108・TASK-111・ビヘイビア JS-5・JS-6・JS-7・JS-8・REPAIR-3・SEC-2。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
 //
-// 役割: ページの bundle が使うグローバルの `AbortController` / `AbortSignal` / `DOMException` が
-// `ReferenceError` で止まらないようにし、`fetch(url, { signal })` の中止（net.js）と
-// `AbortSignal.timeout`（timers.js の `setTimeout` 経由）を成立させる。
-// 呼び出し元: core の `js_shim::install`（`JS_SHIM_SOURCES` の timers.js の後・net.js の前に評価）。
-// install 時に op は呼ばない。timers.js の `setTimeout` / `queueMicrotask` は install 時に捕捉して使い、
-// 実行時にグローバルを引き直さない（ページによる差し替えの影響を避ける。JS-4）。
+// 役割: `AbortController` / `AbortSignal` / `DOMException` を提供し、`fetch(url, { signal })` の中止（net.js）と `AbortSignal.timeout`（timers.js の
+// `setTimeout` 経由）を成立させる。
+// 呼び出し元: core の `js_shim::install`（timers.js の後・net.js の前に評価）。install 時に op は呼ばず、`setTimeout` / `queueMicrotask` は install 時に捕捉する（JS-4）。
 //
 // 設計上の要点:
-// - 内部状態（中止済みか・reason・リスナー・onabort・内部の abort algorithm）はクロージャ内の WeakMap で持ち、
-//   ページから見えるプロパティにしない。getter とメソッドは受け手を brand check し、AbortSignal でなければ
-//   TypeError にする。
-// - リスナー保持は events.js と同じく「プロトタイプを持たないコンテナ＋件数」で、1 シグナル 1024 件まで
-//   （JS-6）。超えた登録は無視して既存の `lifecycleListenerLimit` op で通知する。
-// - リスナーの例外は後続のリスナーを止めず、`abort()` の呼び出し元にも伝えない。捕捉した例外は install 時に
-//   捕捉した `queueMicrotask` に「throw する関数」を積んで報告する（timers.js の drain が既存の
-//   `timerCallbackError`〔source microtask〕として診断に残す）。
-// - net.js の fetch が中止に追従するため、窓口関数 `__fandheAbortFollow` を non-writable / non-configurable で
-//   固定する。受け手が本物の AbortSignal のときだけ動き、できるのは「そのシグナルへの追従の登録・解除と状態の
-//   問い合わせ」で、`addEventListener` でできる範囲に収まる。再 install 時の実体の差し替えは events.js と同じく
+// - 内部状態（中止済みか・reason・リスナー・onabort）はクロージャ内の WeakMap で持ち、getter とメソッドは brand check して AbortSignal でなければ TypeError にする。
+// - リスナーはプロトタイプなしのコンテナ＋件数で 1 シグナル 1024 件まで（JS-6）。超過は無視し `lifecycleListenerLimit` op で通知する。
+// - リスナーの例外は後続を止めず `abort()` の呼び出し元にも伝えず、install 時に捕捉した `queueMicrotask` に throw する関数を積んで報告する（timers.js が `timerCallbackError` に残す）。
+// - net.js が使う窓口 `__fandheAbortFollow` は non-writable / non-configurable で、本物の AbortSignal にだけ働く。再 install 時の差し替えは
 //   `lifecycleInstallOpen` op が true のときだけ許す。
-// - 文言は固定の英文で、入力（reason・URL）を反響しない。ES2015 の範囲に留める（V8 と boa で同一ソース）。
+// - 文言は固定の英文で入力を反響しない。ES2015 の範囲に留める（V8 と boa で同一ソース）。
 //
 // 未実装（REPAIR-3。黙って成功扱いにはしない）:
-// - 汎用の `EventTarget` / `Event` は events.js（#1177）にあるが、AbortSignal はそれを継承せず、`abort` イベントだけを
-//   自前のリスナー保持で配る（`instanceof EventTarget` は false・`dispatchEvent` も無い。中途半端な継承で保持先が割れるのを
-//   避けるため。`window.dispatchEvent(new Event('abort'))` でもシグナルのリスナーは呼ばれない）。
-//   将来仕様: AbortSignal を EventTarget へ統合する（JS-5）。
-// - `onabort` はリスナー一覧の設定位置ではなく最初に呼ぶ。addEventListener の `signal` / `passive` / capture は無視する。
-// - `DOMException` は最小実装（`stack` なし、旧来の code 定数は主要なもの）。既存のブリッジエラーの DOMException
-//   への写像は未実装。
-// - `AbortSignal.timeout` は timers.js の `setTimeout` の登録に失敗した（id が 0）場合、中止されないシグナルを返す。
-//   `queueMicrotask` が使えない環境ではリスナーの例外を捨てる。
+// - AbortSignal は EventTarget を継承せず `abort` イベントだけを自前で配る（`instanceof EventTarget` は false・`dispatchEvent` なし）。将来仕様: 統合（JS-5）。
+// - `onabort` は最初に呼ぶ。addEventListener の `signal` / `passive` / capture は無視する。`DOMException` は最小実装（`stack` なし・code 定数は主要なもののみ）。
+// - `AbortSignal.timeout` は `setTimeout` の登録失敗（id が 0）なら中止されないシグナルを返す。`queueMicrotask` が無ければリスナーの例外を捨てる。
 (function (global) {
     'use strict';
 

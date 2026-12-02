@@ -1,45 +1,23 @@
 // js_shim/url.js: `URL` / `URLSearchParams` の shim
-// （TASK-108・Issue #1144・ビヘイビア JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
-//
-// 役割: ページの bundle が使うグローバルの `URL` / `URLSearchParams`（`new URL(href, base)`・
-// `url.searchParams.get(...)` 等）が `ReferenceError` で止まらないようにする。WHATWG URL の解析は
-// core の bridge op `urlParse`（`reqwest::Url` に委譲。ネットワークには出ない）に任せ、
-// `application/x-www-form-urlencoded` の解析と直列化は JS で実装する。
-// 呼び出し元: core の `js_shim::install`（`JS_SHIM_SOURCES` の末尾。style.js の後に評価）。install 時には op を呼ばない。
-//
+// （TASK-108・ビヘイビア JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// 役割: グローバルの `URL` / `URLSearchParams`（`new URL(href, base)` 等）が `ReferenceError` で止まらないようにする。WHATWG URL の解析は core の bridge op
+// `urlParse`（`reqwest::Url` に委譲。ネットワークへは出ない）に任せ、form-urlencoded の解析と直列化は JS で実装する。呼び出し元: core の `js_shim::install`（style.js の後）。
 // 設計上の要点:
-// - 内部状態（11 個の構成要素・キャッシュした URLSearchParams）はクロージャ内の WeakMap で持ち、
-//   ページから見えるプロパティにしない。組み込み関数は install 時に捕捉し、ページが後から差し替えても
-//   shim は影響を受けない。
-// - `urlParse` の戻りは構成要素 11 個を `\n` で連結した 1 文字列、失敗は null（core 側の doc 参照）。
-//   op の例外（長さ超過・op 予算超過）も含め、失敗は `TypeError('Invalid URL')` に変換する
-//   （`URL.canParse` は false）。メッセージは固定文で、入力 URL を反響しない。
-// - setter は「変更後の文字列を op で再解析する」形で済むものだけ実装する: `href`・`search`・`hash`。
-//   href を最初の `#` で fragment 部に、残りを最初の `?` で query 部に分けられるのは、WHATWG の
-//   直列化が path・userinfo・query で `#` を、path・userinfo で `?` をエンコードするため。
-//   `search` の値に含まれる `#` は `%23` に置き換えてから再解析する（WHATWG の state override と同じ結果）。
-// - `searchParams` は URL ごとに同じオブジェクトを返し、変更系メソッドの後に URL の query を再解析で
-//   更新する（直列化結果が空なら `?` ごと消す）。再解析に失敗したら一覧も URL も変えず TypeError で拒否する。逆に `href` / `search` の setter は中身を作り直す。
-// - form-urlencoded は `decodeURIComponent` / `encodeURIComponent` / `TextDecoder` を使わず、UTF-8 を
-//   手書きで符号化・復号する（不正な `%` はそのまま残し、不正な UTF-8 と孤立サロゲートは U+FFFD にする）。
-//   解析は線形走査で正規表現のバックトラッキングも eval も使わない。
-// - 上限（JS-6）: URLSearchParams は純 JS だが、構築・append・set は確保の前に件数（65536）と
-//   文字数（1 MiB）の共通予算で検査して TypeError で拒否する。pair は 3 個目で拒否する。
-//   `URL` 経由の入力は op の文字列上限（既定 64 KiB）と応答上限で止まる。
-//   search・hash setter は入力長と符号化後の長さを 64 KiB で打ち切り（符号化の前後）、超えたら状態を変えない。
-//   record 初期化は正規化後に同名のキーを後の値で上書きする。
-// - ES2015 の範囲に留める（V8 と boa で同一のソース。class / Proxy は使わない）。
-//
+// - 内部状態（11 個の構成要素・キャッシュした URLSearchParams）はクロージャ内の WeakMap で持つ。組み込み関数は install 時に捕捉し、ページが後から差し替えても影響を受けない。
+// - `urlParse` の戻りは構成要素 11 個を `\n` で連結した 1 文字列、失敗は null（core 側の doc 参照）。op の例外（長さ超過・op 予算超過）も含め失敗は `TypeError('Invalid URL')`
+//   に変換する（`URL.canParse` は false）。固定文で入力 URL を反響しない。
+// - setter は再解析で済む `href`・`search`・`hash` だけ実装する。`search` の値の `#` は `%23` に置き換えてから再解析する（WHATWG の state override と同じ結果）。
+// - `searchParams` は URL ごとに同じオブジェクトを返し、変更系メソッドの後に URL の query を再解析で更新する（空なら `?` ごと消す）。再解析に失敗したら一覧も URL も変えず TypeError で拒否する。逆に
+//   `href` / `search` の setter は中身を作り直す。
+// - form-urlencoded は `decodeURIComponent` / `encodeURIComponent` / `TextDecoder` を使わず UTF-8 を手書きで符号化・復号する（不正な `%` はそのまま残し、不正な UTF-8
+//   と孤立サロゲートは U+FFFD にする）。解析は線形走査で正規表現のバックトラッキングも eval も使わない。
+// - 上限（JS-6）: URLSearchParams の構築・append・set は確保の前に件数（65536）と文字数（1 MiB）の共通予算で検査して TypeError で拒否する。`URL` 経由の入力は op の文字列上限（既定 64 KiB）
+//   と応答上限で止まる。search・hash setter は符号化の前後で 64 KiB に打ち切り、超えたら状態を変えない。
 // 未実装（REPAIR-3。黙って成功扱いにはしない）:
-// - setter: `protocol`・`username`・`password`・`host`・`hostname`・`port`・`pathname` は getter だけの
-//   アクセサにする（スキームの special / 非 special 切替の制約・ポートの検証・path の state override は
-//   再解析では表せない）。strict モードのコードが代入すると TypeError になる。将来仕様: setter 全般の
-//   WHATWG 準拠（JS-5）。
-// - `URL.createObjectURL` / `URL.revokeObjectURL` / `URLPattern` は定義しない（Blob が無いため。
-//   `typeof` は 'undefined' のまま。機能検出で対応を装わない。SEC-2）。将来仕様: Blob 導入後の
-//   `createObjectURL`（JS-5）。
-// - `URLSearchParams` の `sort`・`size`。
-// - op の文字列上限（既定 64 KiB）を超える URL は失敗として扱う。
+// - setter: `protocol`・`username`・`password`・`host`・`hostname`・`port`・`pathname` は getter だけのアクセサ。再解析では special / 非 special
+//   の切替・ポート検証・path の state override を表せないため。将来仕様: WHATWG 準拠（JS-5）。
+// - `URL.createObjectURL` / `URL.revokeObjectURL` / `URLPattern` は定義しない（Blob が無く、機能検出で対応を装わない。SEC-2）。将来仕様: Blob 導入後の
+//   `createObjectURL`（JS-5）。`URLSearchParams` の `sort`・`size`。
 (function (global) {
     'use strict';
 

@@ -1,50 +1,23 @@
 // js_shim/style.js: 要素の `style`（最小の CSSStyleDeclaration 相当）の shim
-// （TASK-108・Issue #1141・ビヘイビア JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
-//
-// 役割: ページの bundle（React DOM 等）が行う CSS 機能検出
-// （`document.createElement('div').style` を取って `'animation' in style` のように調べる処理）が、
-// `style` が undefined のために例外で止まらないようにする。`element.style` の camelCase 読み書き・
-// `setProperty` / `getPropertyValue` / `getPropertyPriority` / `removeProperty` / `cssText` /
-// `length` / `item` と、`style` 属性への同期を提供する。
-// 呼び出し元: core の `js_shim::install`（`JS_SHIM_SOURCES` の末尾。observers.js の後に評価）。
-// 属性の書き込みは dom.js の `setAttribute`（MutationObserver へ通知するラッパー）を install 時に
-// 捕捉して使う。元の `style` 属性は dom.js の `getAttribute`（`getAttribute` op）を install 時に捕捉して
-// 最初のアクセスで 1 回だけ読む（#1146）。
-//
+// （TASK-108・ビヘイビア JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// 役割: ページの bundle（React DOM 等）の CSS 機能検出（`'animation' in document.createElement('div').style`）が、`style` が undefined のために止まらないようにする。
+// `element.style` の camelCase 読み書き・`setProperty` 系・`cssText`・`length` / `item` と、`style` 属性への同期を提供する。
+// 呼び出し元: core の `js_shim::install`（observers.js の後）。属性の書き込みは dom.js の `setAttribute`、元の `style` 属性の読み取りは `getAttribute` を install
+// 時に捕捉して使う（読むのは最初のアクセスで 1 回）。
 // 設計上の要点:
-// - 宣言は要素ごとの順序付きリスト（添字演算と null プロトタイプのコンテナ。配列メソッドは使わない）で持つ。
-//   宣言が変わるたびに `style` 属性へ `name: value;`（important は `name: value !important;`）を
-//   空白 1 つで連結して書く。1 回の変更につき bridge op は 1 回（ページの op 上限に従う）。
-// - 変更は候補モデルを作り、`style` 属性への書き込みが成功してから確定する（DOM が書き込みを
-//   拒否して例外になっても、読み取りと実属性が食い違わない）。
-// - cssText の宣言リストでは、先の `!important` を後続の通常宣言で上書きしない（`setProperty` は明示更新）。
-// - cssText の解析は引用符・括弧の内側を追跡する線形走査で、正規表現のバックトラッキングも
-//   eval も使わない。不正な断片は捨てる。単一プロパティへの代入では、トップレベルに `;` `{` `}` を
-//   含む値を無視し、別の宣言を紛れ込ませない。
-// - `setAttribute` / `removeAttribute` を薄くラップし、ページ JS が `style` 属性を直接書いたときも
-//   宣言のリストへ反映する（元の戻り値・例外は変えない）。ページが後から差し替えても同期は
-//   install 時に捕捉した真正な関数を通る。
-// - 上限（JS-6）: 要素ごとの宣言数 256・値 4096 UTF-16 単位・直列化後の合計 32768 UTF-16 単位。
-//   超過分は無視し（例外は投げない）、ページごとに 1 回だけ `consoleMessage` op（warn）で通知する。
-// - プロパティ集合（`in` 判定用）はベンダー接頭辞の無い標準名の最小集合を固定リストで持つ。
-//   `webkit*` / `Moz*` / `ms*` 等の接頭辞付きの名前は定義しない（`'WebkitAnimation' in style` は
-//   false。特定ブラウザの対応可否を装わない。SEC-2）。`crates/fandhe-browser-core/profiles/` の CSSOM プロファイル（PLUG-8）は
-//   ブラウザ別の識別面に近づくため JS の面には反映しない。
-// - ES2015 の範囲に留める（V8 と boa で同一のソース。class / Proxy は使わない）。
-//
+// - 宣言は要素ごとの順序付きリスト（添字演算と null プロトタイプのコンテナ）で持ち、変更のたびに `style` 属性へ `name: value;`（important は `!important` 付き）で直列化する。1 回の変更につき bridge
+//   op は 1 回。
+// - 変更は候補モデルを作り、`style` 属性への書き込みが成功してから確定する（DOM が拒否して例外になっても、読み取りと実属性が食い違わない）。cssText では先の `!important` を後続の通常宣言で上書きしない。
+// - cssText の解析は引用符・括弧の内側を追跡する線形走査で、正規表現のバックトラッキングも eval も使わない。不正な断片は捨て、単一プロパティの値のトップレベルの `;` `{` `}` は無視する（別の宣言を紛れ込ませない）。
+// - `setAttribute` / `removeAttribute` を薄くラップし、ページが `style` 属性を直接書いたときも宣言へ反映する（戻り値・例外は変えない）。同期は install 時に捕捉した真正な関数を通る。
+// - 上限（JS-6）: 要素ごとの宣言数 256・値 4096 UTF-16 単位・直列化後の合計 32768 UTF-16 単位。超過分は例外なく無視し、ページごとに 1 回 `consoleMessage` op（warn）で通知する。
+// - `in` 判定用の固定リストはベンダー接頭辞の無い標準名だけで、`webkit*` / `Moz*` / `ms*` は定義しない（特定ブラウザの対応可否を装わない。SEC-2）。`profiles/` の CSSOM プロファイル（PLUG-8）
+//   は識別面に近づくため JS の面には反映しない。ES2015 の範囲に留める（class / Proxy 不使用）。
 // 未実装（REPAIR-3。黙って成功扱いにはしない）:
-// - `getComputedStyle`・レイアウト（`getBoundingClientRect` 等）・`CSS.supports` と、グローバルの `CSSStyleSheet` /
-//   `CSSRule` は定義しない（最小のシートは stylesheet.js が `sheet` / `styleSheets` の形で提供する）（`typeof getComputedStyle === 'undefined'` のまま。成功を一律に返す
-//   偽の実装を作らない）。将来仕様: core の cssom の computed style と連携した `getComputedStyle`
-//   （JS-5）。
-// - 値の構文検証はしない（書いた値はそのまま読み戻せる。機能検出では「何でも対応」に見える）。
-// - 固定リストに無いプロパティ名の `el.style.foo = v` は own データプロパティになり属性へ同期しない
-//   （Proxy を使わない制約）。`setProperty` / `cssText` では扱える。添字アクセス（`style[0]`）は未対応。
-// - HTML パーサー・`innerHTML` で作られた要素の元の `style` 属性は最初のアクセスで読んで初期化する
-//   が、元の属性が合計 32768 UTF-16 単位の上限を超える場合は解析できず、最初の書き込みで
-//   `style` 属性全体を置き換える。shim が無効と判断した断片も最初の書き込みで直列化から落ち、
-//   直列化は `name: value;` の正規形になる（例: `color:red` は `color: red;`）。
-// - shorthand の展開（`margin` を `margin-top` 等へ）・相対 URL の解決・値の正規化はしない。
+// - `getComputedStyle`・レイアウト・`CSS.supports`・グローバルの `CSSStyleSheet` / `CSSRule` は定義しない（シートは stylesheet.js）。将来仕様: core の cssom と連携する
+//   `getComputedStyle`（JS-5）。
+// - 値の構文検証・shorthand の展開・相対 URL の解決・正規化はしない。固定リストに無い名前の `el.style.foo = v` は属性へ同期しない own データプロパティになる。添字アクセス（`style[0]`）は未対応。
+// - HTML 由来の元の `style` 属性は最初のアクセスで読むが、合計 32768 UTF-16 単位を超えると解析できず、最初の書き込みで属性全体を置き換える。無効な断片は最初の書き込みで落ち、直列化は `name: value;` の正規形になる。
 (function (global) {
     'use strict';
 

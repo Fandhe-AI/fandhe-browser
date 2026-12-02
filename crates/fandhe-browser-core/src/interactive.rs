@@ -278,8 +278,8 @@ pub fn build_interactive_document(snapshot: HostDomSnapshot) -> Result<Interacti
 
 /// [`build_interactive_document`] に、すべての入力欄の値を消すかを足したもの（`AISNAP-17`・TASK-128）。
 ///
-/// `sensitive` の操作があった世代では `redact_all` を真にする（2026-11-19 のオーナー判断。ホストの番号は
-/// 取得ごとに変わり、次の取得で同じ要素を特定できないため、その世代の間はすべて消す）。呼び出し元は ai の同期。
+/// `sensitive` の操作があった世代では `redact_all` を真にする（ホストの番号は取得ごとに変わり、次の取得で
+/// 同じ要素を特定できないため、その世代の間はすべて消す）。呼び出し元は ai の同期。
 pub fn build_interactive_document_with(
     snapshot: HostDomSnapshot,
     redact_all: bool,
@@ -604,7 +604,7 @@ mod tests {
         assert!(!format!("{s:?}").contains("secret-text"));
     }
 
-    /// AISNAP-17・TASK-128: `sensitive` の操作があった世代では、すべての入力欄の値を消す（2026-11-19 の判断）。
+    /// AISNAP-17・TASK-128: `sensitive` の操作があった世代では、すべての入力欄の値を消す。
     /// 伏せる対象かの判定は第 2 層と同じ条件。
     #[test]
     fn aisnap17_redact_all_clears_every_field_and_reports_it() {

@@ -1,58 +1,23 @@
 // js_shim/events.js: 汎用 Event / EventTarget・document / window のリスナー保持・ライフサイクル通知の shim
-// （TASK-109・Issue #781・#1177・ビヘイビア JS-4・JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
-//
-// 役割: ページの bundle が `document.addEventListener('DOMContentLoaded', ...)` /
-// `window.addEventListener('load', ...)` で登録したリスナーを保持し、ページランナー
-// （core の page_runner）が全スクリプトの実行後に呼ぶディスパッチャー `__fandheLifecycle` で
-// 順に呼び出す。DOM やページ状態の実体は持たない（readyState は core 側の bridge op）。
-// 呼び出し元: core の `js_shim::install`（dom.js・window.js・timers.js・abort.js の後に評価。
-// リスナー例外の報告に abort.js の `DOMException` と timers.js の `queueMicrotask` を install 時に捕捉するため）と、
-// ランナーの発火処理。history.js が `window.dispatchEvent` で popstate を配る。
-//
+// （TASK-109・ビヘイビア JS-4・JS-5・JS-6・SEC-2・REPAIR-3。SSOT: js-engine.md「ページ内 JS 実行の設計制約」）。
+// 役割: `document` / `window` の DOMContentLoaded / load 等のリスナーを保持し、ページランナーが全スクリプト実行後に呼ぶ `__fandheLifecycle` で順に呼ぶ。
+// 呼び出し元: core の `js_shim::install`（dom.js・window.js・timers.js・abort.js の後。abort.js の `DOMException` と timers.js の `queueMicrotask` を
+// install 時に捕捉）とランナーの発火処理。
 // 設計上の要点:
-// - ディスパッチャーは決して throw しない。リスナーの例外は try/catch で捕捉し、
-//   `lifecycleListenerError` op で種類の名前・メッセージ（4097 UTF-16 単位で打ち切り）・
-//   stack（先頭 1024 UTF-16 単位。core が opt-in 時のみ保持。Issue #1172）を core に渡して
-//   後続のリスナーを続行する。
-// - `__fandheLifecycle` は non-writable / non-configurable で固定する（__dom と同じ作法）。
-//   再 install 時（同一 global への再評価）は窓口関数を残し、実体とリスナー状態だけを新しい評価のものへ差し替える。
-//   差し替え（setImpl）は core が shim 注入中だけ立てるフラグ（`lifecycleInstallOpen` op）が true のときだけ有効で、
-//   ページ JS が呼んでも dispatcher は変わらない。
-// - DOMContentLoaded は document → window の順（バブリングの近似）、load は window のみ。
-// - 汎用の `Event` / `EventTarget`（#1177・JS-5）: 内部状態は WeakMap とクロージャに置き、getter・メソッドは
-//   brand check する。`dispatchEvent` は対象上で capture → 非 capture の順に登録順で呼び、once・passive・
-//   stopImmediatePropagation を扱う。リスナーの例外は後続を止めず `dispatchEvent` の呼び出し元にも伝えず、
-//   install 時に捕捉した `queueMicrotask` に throw する関数を積んで報告する（timers.js が `timerCallbackError`
-//   〔source microtask〕として診断に残す）。ライフサイクル用の `lifecycleListenerError` op は Rust 側が
-//   DOMContentLoaded / load しか受けないため使わない。配送中の再 dispatch は InvalidStateError（DOMException）。
-// - DOMContentLoaded / load も同じ Event 内部状態（eventStates）で生成し、`instanceof Event` と Event.prototype のメソッドが動く。
-//   初期化済みのイベントへの `Event.call(e, ...)` は TypeError で拒否する。Node の brand check は install 時に捕捉した
-//   Node.prototype で行い、ページによる global.Node の書き換えの影響を受けない。
-// - ページが生成したイベントの `isTrusted` は常に false（信頼済みを装わない。SEC-2）。
-// - `window.onpopstate` は HTML 仕様どおり、最初に非 null を代入した位置で呼ばれる内部エントリで実現する。
-//   `PopStateEvent` / `onpopstate` は主要ブラウザすべてにある標準 API で、UA・navigator 等の識別面を
-//   変えず、未実装を実装済みに見せる機能検出の偽装にもならない（SEC-2 の確認結果。#1177）。
-// - `CustomEvent`（#1242。Playwright の injected script が `new CustomEvent` で対象要素をマークする）はコンストラクタ・`detail`・
-//   `initCustomEvent` を持つ。主要ブラウザすべてにある標準 API で、UA・navigator 等の識別面を変えず、isTrusted は常に false
-//   （SEC-2 の確認結果）。
-// - ES2015 の範囲に留める（V8 と boa で同一のソースを使うため）。
-//
-// - 要素への配送は、dom.js のフォーカス追跡（#1185）が出す focus / blur を対象要素にだけ例外的に行う
-//   （install 中だけの一時グローバル `__fandheDomFocusHandoff` で受け取り、直ちに削除する）。
-//
+// - ディスパッチャーは throw しない。リスナーの例外は捕捉し、`lifecycleListenerError` op で種類の名前・メッセージ（4097 UTF-16 単位で打ち切り）・stack（1024 単位。core が opt-in 時のみ保持）
+//   を渡し後続を続ける。
+// - `__fandheLifecycle` は non-writable / non-configurable。再 install 時の差し替えは `lifecycleInstallOpen` op が true のときだけ。ES2015 の範囲。
+// - 汎用の `Event` / `EventTarget`（JS-5）は WeakMap とクロージャで brand check する。`dispatchEvent` は capture → 非 capture の順に登録順で呼び、
+//   once・passive・stopImmediatePropagation を扱い、配送中の再 dispatch は InvalidStateError。
+// - dispatchEvent のリスナー例外は後続・呼び出し元に伝えず、捕捉済みの `queueMicrotask` に throw する関数を積んで報告する（timers.js が `timerCallbackError` に残す）。
+// - `isTrusted` は常に false（SEC-2）。`PopStateEvent` / `window.onpopstate` / `CustomEvent` は標準 API で識別面を変えない（SEC-2 の確認結果）。dom.js
+//   のフォーカス追跡の focus / blur は一時グローバル `__fandheDomFocusHandoff` で受け取り対象要素にだけ配る。
 // 未実装（REPAIR-3）:
-// - focusin / focusout、FocusEvent / relatedTarget、祖先の capture リスナーへの focus / blur の伝播
-//   （React 17 以降の onFocus / onBlur は root の focusin / focusout を聞くため発火しない）。
-// - DOM の木に沿った capture / bubble の伝播。要素の `dispatchEvent`（#1242）は対象要素の上の capture → 非 capture だけに配り、
-//   bubbles が true でも祖先・document・window へは伝播しない。要素レベルの addEventListener /
-//   removeEventListener は保持のみ（#1151。React createRoot が container に約 80 種を登録するため TypeError で止まらないよう受け付ける）。
-//   ネイティブのイベント源（クリック等）は無く、配送は dispatchEvent とフォーカス追跡からのみ。保持件数は 1 要素 1024 件まで。
-// - `window` / `document` / `AbortSignal` は `EventTarget` を継承しない（`instanceof EventTarget` は false）。
-//   `AbortSignal` は abort.js の自前の保持を使い、`dispatchEvent` も持たない（中途半端な継承で保持先が割れるのを避ける）。
-// - `document.dispatchEvent` は bubbles が true なら window へも配るが、capture フェーズは近似しない。
-// - `addEventListener` の `signal` オプション、`Event.timeStamp` / `composedPath` / `cancelBubble` / `returnValue` / `srcElement` / `initEvent`。
-// - onload / onreadystatechange 等の他のイベントハンドラ属性。
-// - readystatechange イベント。
+// - DOM の木に沿った伝播・focusin / focusout・FocusEvent（要素の `dispatchEvent` は対象要素の上だけ。要素の addEventListener は保持のみで 1 要素 1024 件まで。ネイティブのイベント源は無い）。
+// - `window` / `document` / `AbortSignal` は `EventTarget` を継承しない。`document.dispatchEvent` は bubbles が true なら window へも配る（capture
+//   は近似しない）。
+// - `signal` オプション・`Event.timeStamp` / `composedPath` / `cancelBubble` / `returnValue` / `srcElement` / `initEvent`・onload
+//   等・readystatechange。
 (function (global) {
     'use strict';
 

@@ -352,8 +352,7 @@ pub const MAX_SELECT_VALUE_BYTES: usize = 512;
 /// MS-11・#1632）。
 pub const MAX_PRESS_KEY_BYTES: usize = 32;
 
-/// 操作の種類（`AISNAP-17`・TASK-128・MS-11。2026-11-19 のオーナー判断で `click`・`fill` を先に入れ、
-/// `select`・`press` は #1632 で足した）。`Debug` は入力文字列を出さない。
+/// 操作の種類（`AISNAP-17`・TASK-128・MS-11。`click`・`fill`・`select`・`press`）。`Debug` は入力文字列を出さない。
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ActAction {
@@ -874,7 +873,7 @@ pub enum RenderError {
     ViewportMismatch,
     /// ホストが要求を受け付けなかった（ホストの kind `unsupported`）。操作モードの `load`・`dom_snapshot` では、
     /// 主フレームの `navigator.webdriver` が `true` でない文書を断ったことを表す（SEC-5・#1609。設計 §14.3）。
-    /// ai はこれを `interactive_unavailable` で返す（TASK-127。2026-11-19 のオーナー判断）。`act` では、操作が
+    /// ai はこれを `interactive_unavailable` で返す（TASK-127）。`act` では、操作が
     /// 新しいウィンドウ・ファイル選択を要求したことを表す（`AISNAP-17` の `unsupported`）。
     Unsupported,
     /// 操作の対象が取得の後に変わった（文書・取得・要素・照合値。`AISNAP-17` の `stale`）。

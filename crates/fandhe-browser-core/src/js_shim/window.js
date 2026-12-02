@@ -1,54 +1,23 @@
 // js_shim/window.js: ページ内 JS に見せる window / self / location / document.location / document.URL / navigator / console の shim
-// （TASK-108・Issue #779・#1158・ビヘイビア JS-5・SEC-2。SSOT: js-engine.md「ページ内 JS 実行の設計制約」決定 3）。
-//
-// 役割: ページの bundle が参照する最小のグローバルを揃える。状態（URL・UA・診断）の実体は
-// すべて core 側（dom_bridge.rs）にあり、この shim は値をキャッシュせず毎回
-// `__dom.op(opName, ...args)` で読む。ページ JS が shim のオブジェクトや global を書き換えても
-// 真の値は変わらない。
-// 呼び出し元: core の `js_shim::install`（`JsRuntime::install_dom_shim` 経由）が dom.js の後に評価する。
-//
+// （TASK-108・ビヘイビア JS-5・SEC-2。SSOT: js-engine.md「ページ内 JS 実行の設計制約」決定 3）。
+// 役割: ページの bundle が参照する最小のグローバルを揃える。状態（URL・UA・診断）の実体はすべて core 側（dom_bridge.rs）にあり、shim は値をキャッシュせず毎回 `__dom.op(opName, ...args)` で読む。
+// ページ JS が shim のオブジェクトや global を書き換えても真の値は変わらない。呼び出し元: core の `js_shim::install`（dom.js の後）。
 // 設計上の要点:
-// - location: 読み取りは getLocation。ページ JS が変えられるのは hash だけ（setLocationHash）。
-//   href 等の代入・assign / replace / reload は実行せず ignoreLocationChange で診断に記録する
-//   （遷移も取得も行わない）。document.location は window.location と同一のオブジェクトを返し、
-//   document.URL は location.href と同じ値の読み取り専用 getter（Backtrace SDK 等が
-//   document.location.port を読むため。Issue #1158）。document 側の代入も window 側と同じ
-//   assignLocation 診断に記録する（両者は区別しない簡略化）。
-// - navigator: 自動化ブラウザ fandhe-browser であることを正直に示す（SEC-2）。userAgent は
-//   Fetcher と同じ単一の定数（navigatorUserAgent op）、webdriver は true 固定。UA・webdriver・
-//   window.chrome 等で実ブラウザを装わない・検出回避の目的で操作しない。
-// - console: 出力は持ち越さない。記録対象は log/info/warn/error/debug のみで、ページ由来の文字列は
-//   4097 UTF-16 単位（上限超過を Rust 側で検知させる 1 単位込み）で打ち切って consoleMessage op へ渡す（Rust 側でさらに 4 KiB・文字境界で
-//   切り詰める）。op 予算を使い切らせないよう転送は 64 回まで。決して throw しない。
-//   error / warn に渡された Error 風オブジェクトの stack は、診断専用の opt-in（timerOriginCapture と
-//   同じフラグ）が立っているときだけ 1024 UTF-16 単位まで第 3 引数で渡す。既定では `.stack` に触れない
-//   （Issue #1183・SEC-2）。
-// - matchMedia: 画面サイズ・色テーマ・ポインタ等、環境の実値を一切読まない固定値の最小実装
-//   （#1227・SEC-2。メディアクエリを評価しないので識別面を増やさない）。`matches` は常に false、
-//   `media` は渡された文字列をそのまま返す。
-// - IntersectionObserver: 何も観測しない不活性な最小実装（#1227・SEC-2。ビューポートや要素の寸法を
-//   読まないので識別面を増やさない）。callback は一度も呼ばず、登録も保持しない（無制限に増えない）。
-// - performance.now(): ページ attach からの経過ミリ秒（Rust 側の単調時計 `monotonicNow` op）だけを返す最小実装（#1227。timeOrigin・mark・measure・
-//   getEntries 等は持たない）。
-// - 再 install（ページごと）に耐えるよう、global への定義は configurable にする。
-// - ES2015 の範囲に留める（V8 と boa で同一のソースを使うため。Proxy は使わない）。
-//
-// 未実装（REPAIR-3）:
-// - hashchange 等のイベント（popstate の配送と history の移動は history.js、#1177。DOMContentLoaded / load の addEventListener は events.js、#781）。
-// - location 代入による実際の遷移。
-// - navigator の追加プロパティ（language / platform / plugins 等。事実と異なる値や
-//   フィンガープリント面を作らないため入れていない。必要性は後続 issue で判断する）。
-// - matchMedia は固定値（REPAIR-3・#1227）: 常に `matches: false`（`all` や `(min-width: 1px)` のように
-//   実ブラウザで常に真になるクエリでも false）、`media` を正規化しない、`change` を配らない、
-//   MediaQueryList は EventTarget を継承せず dispatchEvent も無い。将来はレンダリング層の実ビューポートと
-//   連動させる（ただし SEC-2 の範囲で）。
-// - IntersectionObserver は常に交差なし（REPAIR-3・#1227）: callback を呼ばず、`observe` の引数も検証しない。
-//   `root` は null・`rootMargin` は '0px 0px 0px 0px'・`thresholds` は [0] の固定値で、options は無視する。
-//   将来はレンダリング層のレイアウトと連動させる（ただし SEC-2 の範囲で）。
-// - performance は `now()` のみ（REPAIR-3）。単調時計の差分で、壁時計・仮想時間とは連動しない。
-// - 実ブラウザの [LegacyUnforgeable]（location / window の再定義不可。document.location は
-//   document インスタンスではなく Document.prototype に置いている）との差異。真の状態は
-//   Rust 側にあるため安全性は変わらない。DOMException への写像も未対応。
+// - location: 読み取りは getLocation。ページ JS が変えられるのは hash だけ（setLocationHash）。href 等の代入・assign / replace / reload は実行せず
+//   ignoreLocationChange で診断に記録する（遷移も取得も行わない）。document.location は window.location と同一のオブジェクトで、document.URL は location.href
+//   と同じ値の読み取り専用 getter。document 側の代入も同じ診断に記録する。
+// - navigator: 自動化ブラウザ fandhe-browser であることを正直に示す（SEC-2）。userAgent は Fetcher と同じ単一の定数（navigatorUserAgent op）、webdriver は true 固定。
+//   UA・webdriver・window.chrome 等で実ブラウザを装わず、検出回避の目的で操作しない。global への定義は再 install に耐えるよう configurable にする。
+// - console: 記録対象は log/info/warn/error/debug のみ。文字列は 4097 UTF-16 単位（超過を Rust 側で検知させる 1 単位込み）で打ち切って consoleMessage op へ渡し（Rust
+//   側でさらに切り詰める）、op 予算を使い切らせないよう転送は 64 回まで。throw しない。error / warn の Error 風オブジェクトの stack は、診断専用の opt-in（timerOriginCapture と同じフラグ）
+//   が立っているときだけ 1024 UTF-16 単位まで第 3 引数で渡す。既定では `.stack` に触れない（SEC-2）。
+// - matchMedia・IntersectionObserver・performance.now() は環境の実値（画面サイズ・色テーマ・ビューポート・寸法）を読まない固定の最小実装で、識別面を増やさない（SEC-2）。performance は
+//   `now()`（ページ attach からの経過ミリ秒。`monotonicNow` op）だけで、仮想時間とは連動しない。
+// // 未実装（REPAIR-3）:
+// - hashchange 等のイベントと location 代入による遷移。navigator の追加プロパティ（language / platform / plugins 等。偽の値やフィンガープリント面を作らないため入れない）。
+// - matchMedia は常に `matches: false`・`media` は渡された文字列のまま・`change` を配らず、MediaQueryList は EventTarget を継承しない。IntersectionObserver
+//   は常に交差なし（callback を呼ばず、options は無視し、`root` は null・`rootMargin` は '0px 0px 0px 0px'・`thresholds` は [0]）。将来はレンダリング層と連動させる（SEC-2 の範囲で）。
+// - 実ブラウザの [LegacyUnforgeable]（location / window の再定義不可）との差異。真の状態は Rust 側にあるため安全性は変わらない。DOMException への写像も未対応。
 (function (global) {
     'use strict';
 
