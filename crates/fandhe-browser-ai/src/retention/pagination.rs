@@ -1,39 +1,23 @@
-//! ページネーションリンクの DOM 検出（`AISNAP-12`・`TASK-16.2`・`MS-2`・Issue #105）。
+//! ページネーションリンクの DOM 検出（`AISNAP-12`・`TASK-16.2`・`MS-2`）。
 //!
-//! 役割: 親モジュール [`super`]（選択層）は index しか扱わないため、本モジュールが
-//! 一覧・表の各項目（`li`・`tr` 等）のサブツリーから「次へ・前へ・ページ番号・
-//! もっと見る」リンクを検出し、優先候補（[`PriorityCandidate`]）へ変換する。
-//! TASK-16.4（Issue #107）で `compress_table::compress_rows` が
-//! [`priority_candidates`](super::priority_candidates) 経由で `pagination_candidates` を呼び、
-//! 結果を [`select_retained_with_priority`](super::select_retained_with_priority) へ渡す
-//! （統合済み）。
+//! 役割: 親モジュール [`super`]（選択層）は index しか扱わないため、本モジュールが一覧・表の各項目（`li`・`tr` 等）の
+//! サブツリーから「次へ・前へ・ページ番号・もっと見る」リンクを検出し、優先候補（[`PriorityCandidate`]）へ変換する。
+//! TASK-16.4 で `compress_table::compress_rows` が [`priority_candidates`](super::priority_candidates) 経由で
+//! `pagination_candidates` を呼び、結果を [`select_retained_with_priority`](super::select_retained_with_priority) へ渡す。
 //!
-//! # 判定規則（強い根拠から順）
-//!
-//! 対象は HTML 名前空間の `<a>` で、空でない `href` を持ち、自身も祖先も非表示でないもの
-//! （祖先の非表示は [`find_pagination_link`] が項目の祖先を検査する）。
-//!
-//! 無効なリンク（自身または固定深さの祖先が `aria-disabled="true"` / `disabled` class。
-//! `href="#"` は根拠にしない）は、下記の判定に該当しても候補から除外する。
-//!
+//! 判定規則（強い根拠から順）: 対象は HTML 名前空間の `<a>` で、空でない `href` を持ち、自身も祖先も非表示でないもの（祖先の非表示は
+//! [`find_pagination_link`] が検査する）。自身または固定深さの祖先が `aria-disabled="true"` / `disabled` class の
+//! 無効なリンク（`href="#"` は根拠にしない）は、下記に該当しても除外する。
 //! 1. `rel` トークン: `next` / `prev` / `previous`
-//! 2. ラベルの完全一致（`aria-label` を優先、無ければ短い表示テキスト。
-//!    空白正規化・ASCII 小文字化後の完全一致で、部分一致はしない。単独の `more` は
-//!    ページ番号と同じ文脈ガードがある場合だけ）
+//! 2. ラベルの完全一致（`aria-label` を優先、無ければ短い表示テキスト。空白正規化・ASCII 小文字化後の完全一致で、
+//!    部分一致はしない。単独の `more` はページ番号と同じ文脈ガードがある場合だけ）
 //! 3. `class` トークン: `next` / `prev` / `previous` / `morelink`（Hacker News）
-//! 4. 数字だけのラベル（1〜4 桁）は、`aria-current="page"` または
-//!    `pagination`/`pager`/`paging` 系 class の祖先、もしくは `aria-label` が同系語を
-//!    含む `nav`・`role="navigation"` の祖先が近くにある場合に限り
-//!    [`PaginationKind::PageNumber`]（素の `nav` だけではサイト全体ナビと区別できず
-//!    誤検出するため根拠にしない）
+//! 4. 数字だけのラベル（1〜4 桁）は、`aria-current="page"` または `pagination`/`pager`/`paging` 系 class の祖先、もしくは
+//!    `aria-label` が同系語を含む `nav`・`role="navigation"` の祖先が近くにある場合に限り [`PaginationKind::PageNumber`]
+//!    （素の `nav` はサイト全体ナビと区別できず誤検出するため根拠にしない）
 //!
-//! 語表はヒューリスティックで、誤検出はキャップ内の 1 枠を消費するだけ、
-//! 未検出は従来の文書順 `take` へ劣化するだけ（安全側）。語表の拡充は将来課題。
-//!
-//! # 上限（security.md「不安全な設計」）
-//!
-//! ネットワーク由来の HTML を走査するため、ラベル取得・項目サブツリー走査・
-//! 祖先探索はすべて定数上限で打ち切り、明示スタックで再帰しない。
+//! 語表はヒューリスティックで、誤検出はキャップ内の 1 枠を消費するだけ、未検出は従来の文書順 `take` へ劣化するだけ（安全側）。
+//! ネットワーク由来の HTML を走査するため（security.md「不安全な設計」）、走査・祖先探索は定数上限で打ち切り、再帰しない。
 
 use super::{PriorityCandidate, RetentionReason};
 use crate::snapshot::name::{SKIPPED_SUBTREES, is_hidden_element as is_hidden_unbounded};
@@ -671,7 +655,7 @@ mod tests {
         assert_eq!(classify(&html), Some(PaginationKind::Next));
     }
 
-    /// AISNAP-12（TASK-16.2・Codex P0）: 巨大な aria-current は走査せず無視し、
+    /// AISNAP-12（TASK-16.2）: 巨大な aria-current は走査せず無視し、
     /// 上限ちょうどは判定される。
     #[test]
     fn aisnap_12_oversized_aria_current_ignored() {
@@ -683,7 +667,7 @@ mod tests {
         assert_eq!(classify(&html), Some(PaginationKind::PageNumber));
     }
 
-    /// AISNAP-12（TASK-16.2・Codex P0）: 巨大な aria-hidden は走査せず fail-closed で
+    /// AISNAP-12（TASK-16.2）: 巨大な aria-hidden は走査せず fail-closed で
     /// 非表示扱い、上限ちょうどの `true` は従来どおり非表示、`false` は表示。
     #[test]
     fn aisnap_12_oversized_aria_hidden_excluded() {
@@ -704,7 +688,7 @@ mod tests {
         );
     }
 
-    /// AISNAP-12（TASK-16.2・Codex P1）: 無効なリンク（自身の aria-disabled・
+    /// AISNAP-12（TASK-16.2）: 無効なリンク（自身の aria-disabled・
     /// disabled class・祖先 li.disabled）は候補にならず、href="#" は残る。
     #[test]
     fn aisnap_12_disabled_links_excluded() {
@@ -834,7 +818,7 @@ mod tests {
         assert_eq!(find_pagination_link(&doc, select(&doc, "li")), None);
     }
 
-    /// AISNAP-12（TASK-16.2・Codex P1）: ページ番号が多くても、末尾の「次へ」が
+    /// AISNAP-12（TASK-16.2）: ページ番号が多くても、末尾の「次へ」が
     /// 予算不足でページ番号に押し出されず保持される。
     #[test]
     fn aisnap_12_next_outranks_page_numbers_under_tight_budget() {
@@ -863,7 +847,7 @@ mod tests {
         assert_eq!(picked, vec![4, 5, 12]);
     }
 
-    /// AISNAP-12（TASK-16.2・Codex P2）: 残り予算を超える幅の枝は読み飛ばし、
+    /// AISNAP-12（TASK-16.2）: 残り予算を超える幅の枝は読み飛ばし、
     /// 後続の兄弟にある rel=next を見落とさない。
     #[test]
     fn aisnap_12_wide_branch_skipped_then_sibling_next_found() {
@@ -882,7 +866,7 @@ mod tests {
         assert_eq!(find_pagination_link(&doc, select(&doc, "li")), None);
     }
 
-    /// AISNAP-12（TASK-16.2・Codex P1）: 同じ項目内でページ番号の後に「次へ」が
+    /// AISNAP-12（TASK-16.2）: 同じ項目内でページ番号の後に「次へ」が
     /// あっても、項目の種別は移動リンク（Next）になる。
     #[test]
     fn aisnap_12_item_prefers_next_over_earlier_page_number() {

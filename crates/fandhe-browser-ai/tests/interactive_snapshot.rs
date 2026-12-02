@@ -162,8 +162,8 @@ async fn aisnap20_snapshot_reflects_host_dom_and_keeps_min_interval() {
     assert_eq!(host.calls(), 1);
 }
 
-/// `AISNAP-20`・`AISNAP-21`: 同期に失敗したら古い内容を返さずエラーにし、確定結果を無効にする（2026-11-19 の
-/// オーナー判断）。ホストが作り直された（`session` が変わった）結果も差し替えない。無効にした後は、新しい navigate
+/// `AISNAP-20`・`AISNAP-21`: 同期に失敗したら古い内容を返さずエラーにし、確定結果を無効にする。
+/// ホストが作り直された（`session` が変わった）結果も差し替えない。無効にした後は、新しい navigate
 /// まで `/ai/snapshot` は `session_lost`、CDP が読む確定結果は無い（ホストへは取りに行かない）。
 #[tokio::test]
 async fn aisnap21_sync_failure_invalidates_and_does_not_return_old_content() {

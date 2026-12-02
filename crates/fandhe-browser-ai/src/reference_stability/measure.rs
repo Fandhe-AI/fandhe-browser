@@ -1,27 +1,21 @@
-//! 参照破損率の算出と測定出力（`AISNAP-10`・TASK-17.3・Issue #112・`MS-2`）。
+//! 参照破損率の算出と測定出力（`AISNAP-10`・TASK-17.3・`MS-2`）。
 //!
-//! 役割: フィクスチャ 19 ケース（`tests/fixtures/stability/`・TASK-17.2・#111）を親モジュールの
-//! 再特定判定（[`super::check_reidentification`]・TASK-17.1・#110）へ流し、ケース別の判定と
-//! 破損率（%）を求め、Markdown 表として出力する。結果の解釈（10% 以下の達成可否）は
-//! #113（TASK-17.h1・人間）の担当で、ここでは閾値を assert せず現状の実測値を具体値で固定する。
-//! 値が変わる改修（TASK-15 / TASK-16 等）が入るとテストが落ち、レポート
-//! （`docs/design/reference-stability-report.md`）の更新を強制する。
+//! 役割: フィクスチャ 19 ケース（`tests/fixtures/stability/`・TASK-17.2）を親モジュールの再特定判定
+//! （[`super::check_reidentification`]・TASK-17.1）へ流し、ケース別の判定と破損率（%）を求め、Markdown 表として出力する。
+//! 結果の解釈（10% 以下の達成可否）は人間の担当（TASK-17.h1）で、ここでは閾値を assert せず現状の実測値を具体値で固定する。
+//! 値が変わる改修（TASK-15 / TASK-16 等）が入るとテストが落ち、レポート（`docs/design/reference-stability-report.md`）の
+//! 更新を強制する。候補数 `after_candidates` は区別子を付けた後の出力 name（`RefHolder::name`）で数え、基底 name
+//! （`RefHolder::group_name`）では数えない。
 //!
-//! 現在の期待値は出現順の区別子（#1221・#1228）の付与後の実測で、#1223 でレポートへ記録し直した。
-//! 候補数 `after_candidates` は区別子を付けた後の出力 name（`RefHolder::name`）で数え、
-//! 基底 name（`RefHolder::group_name`）では数えない。
+//! 配置: 判定ヘルパーと `build_snapshot_with_holders` が crate 内 `#[cfg(test)]` のため、spec 記載の
+//! `tests/reference_stability.rs`（結合テスト）ではなく crate 内の子モジュールに置く。
 //!
-//! 配置: 判定ヘルパーと `build_snapshot_with_holders` が crate 内 `#[cfg(test)]` のため、
-//! spec 記載の `tests/reference_stability.rs`（結合テスト）ではなく crate 内の子モジュールに置く。
-//!
-//! 集計ルール: `Stable` は非破損。`RefChanged`・`SignatureChanged`・`MissingAfter`・
-//! `Ambiguous { After }`・`OmittedFromSnapshot` は破損。`ref_expected: false` の
-//! `NotInSnapshot` は分母から除外する。契約違反・ケース定義の誤りはエラーにする。
-//! 診断値として、判定ヘルパーが要求するシグネチャの一意性を外し「変化前の ref が変化後も同じ
-//! 対象を一意に指すか」だけを見る ref 同一性ベースの集計も併記する。
-//! なお ref 同一性は「変化前後で同じセレクタが対象を一意に選ぶ」ことを前提にした診断値で、
-//! 変化後にセレクタが一致しなくなったケースは ref が残っていても `Differs` になる（セレクタ依存）。
-//! 変化後の対象を独立に識別するケース情報は現状の `cases.json` に無いため、定義の明示に留める。
+//! 集計ルール: `Stable` は非破損。`RefChanged`・`SignatureChanged`・`MissingAfter`・`Ambiguous { After }`・
+//! `OmittedFromSnapshot` は破損。`ref_expected: false` の `NotInSnapshot` は分母から除外する。契約違反・ケース定義の誤りは
+//! エラーにする。診断値として、判定ヘルパーが要求するシグネチャの一意性を外し「変化前の ref が変化後も同じ対象を一意に
+//! 指すか」だけを見る ref 同一性ベースの集計も併記する。これは変化前後で同じセレクタが対象を一意に選ぶことを前提にした値で、
+//! 変化後にセレクタが一致しなくなったケースは ref が残っていても `Differs` になる（セレクタ依存）。変化後の対象を独立に
+//! 識別するケース情報は現状の `cases.json` に無いため、定義の明示に留める。
 
 use std::path::PathBuf;
 

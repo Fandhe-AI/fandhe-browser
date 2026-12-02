@@ -83,7 +83,7 @@ pub enum SyncFailure {
     /// 同期の間に新しい navigate が始まった、または確定結果が操作モードでなくなった。
     Stale,
     /// ページが操作モードの条件を満たさなくなった（主フレームの `navigator.webdriver` が `true` でない。
-    /// SEC-5・#1609）。`interactive_unavailable` で返す（TASK-127。2026-11-19 のオーナー判断）。
+    /// SEC-5）。`interactive_unavailable` で返す（TASK-127）。
     Unavailable,
     /// ホストの応答の検査・取得に失敗した。
     Failed,

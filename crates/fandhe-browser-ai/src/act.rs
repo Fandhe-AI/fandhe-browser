@@ -1,42 +1,23 @@
 //! `POST /ai/act` の本体（TASK-128・`AISNAP-17`・`AISNAP-21`）。
 //!
-//! HTTP の受け口（Host・Origin・Content-Type の検査と応答）は [`crate::api`]。本モジュールは本文の検査と、
-//! 操作（直前の取り直し → 写しの上での解決 → ホストへの操作）を行う。ブロッキングするため、呼び出し元は
-//! スレッドへ移して呼ぶ（[`fandhe_browser_core::blocking`]）。
+//! HTTP の受け口（Host・Origin・Content-Type の検査と応答）は [`crate::api`]。本モジュールは本文の検査と操作
+//! （直前の取り直し → 写しの上での解決 → ホストへの操作）を行う。ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ（[`fandhe_browser_core::blocking`]）。
 //!
-//! # 2026-11-19 のオーナー判断（TASK-128・#1617）
-//!
-//! - 最初は `click` と `fill` だけを入れる（段階導入）。`select`・`press` は #1632 で足した（`AISNAP-17`・
-//!   TASK-128・MS-11。上限は core の `MAX_SELECT_VALUES` 等で、複製の前に確かめる。`press` のキーの一覧と、
-//!   単一選択に 2 件以上の `select` はホストが検査して `invalid_params`）
-//! - `sensitive`: `sensitive` の `fill`、または解決した時点で伏せる対象だった要素への操作があった世代では、以後
-//!   その世代の間、すべての入力欄の値を要約・CDP に出さない（ホストの番号は取得ごとに変わり、次の取得で同じ
-//!   要素を特定できないため）。印（core の `NavigationState::mark_redact_all`）は操作をホストへ送る前に付ける
-//!   （失敗・時間切れでも途中まで入力されうるため）
-//! - `busy`: 操作の実行中に来た `/ai/snapshot` の同期と別の操作は、待たせずに `busy`（409）
-//!
-//! # spec に未記載の挙動（spec へは後追いで足す）
-//!
-//! - `/ai/snapshot` が操作モードの同期をしている間に来た操作も `busy`（同じ排他を読み側で取るため）
-//! - 成功応答は `{"ok":true,"generation","navigated"}`。取り直し・ホストへの操作の失敗は `act_failed`（502）、
-//!   ナビゲート結果が無ければ `no_navigation`（409。`/ai/snapshot` と同じ）
-//!
-//! # 既知の制約
-//!
-//! - 全部伏せた世代では、`<input type=submit value=…>` の表示名や checkbox の `checked` も消えるため、要約の
-//!   ボタン名・ref が伏せる前と変わりうる（spec の「すべての入力値を伏せる」どおり）
-//! - 要求が固定するのはナビゲーション世代だけで、同じ世代の中でページが別の文書へ遷移していても、取り直した
-//!   文書の上で解決して操作する（クライアントが見た文書とは照合しない）
-//! - CDP からの見え方は [`crate::navigate`] の既知の制約と同じ（操作の結果はセッション付きの `DOM.*` から
-//!   見えない。TASK-130）
-//!
-//! # 流れ
-//!
-//! 本文の検査 → 操作の排他（取れなければ `busy`）→ 確定結果の確認（無い・静的・世代違い）→ 直前の取り直し
-//! （最小間隔によらない。`AISNAP-17`）→ 写しの上で一意に解決（`not_found`・`ambiguous`）→ 必要なら伏せる印 →
-//! ホストへ操作 → 同期の記録を消す（成否によらず。次の `/ai/snapshot` で取り直させる）→ 操作の間に新しい
-//! navigate が始まっていれば `stale`（#1637）。取り直し・ホストへの操作は確かめた世代に固定する（描画ゲートの中で
-//! 別の世代・静的ページに変わっていれば送らずに `stale`）。`stale` の自動の再試行はしない（設計 §14.9 の未決。呼び出し元が `/ai/snapshot` を取り直して再度送る）。
+//! - 操作は `click`・`fill`・`select`・`press`（`AISNAP-17`・TASK-128・MS-11）。上限は core の `MAX_SELECT_VALUES` 等で複製の前に確かめ、`press` の
+//!   キーの一覧と単一選択への 2 件以上の `select` はホストが検査して `invalid_params`
+//! - `sensitive`: `sensitive` の `fill`、または解決時に伏せる対象だった要素への操作があった世代では、以後その世代の間、
+//!   すべての入力欄の値を要約・CDP に出さない（ホストの番号は取得ごとに変わり、次の取得で同じ要素を特定できないため）。
+//!   印（core の `NavigationState::mark_redact_all`）は操作をホストへ送る前に付ける（失敗・時間切れでも途中まで入力されうるため）
+//! - `busy`: 操作の実行中、または操作モードの `/ai/snapshot` の同期中に来た操作・同期は、待たせずに `busy`（409）
+//! - 応答: 成功は `{"ok":true,"generation","navigated"}`、取り直し・ホストへの操作の失敗は `act_failed`（502）、
+//!   ナビゲート結果が無ければ `no_navigation`（409）
+//! - 既知の制約: 全部伏せた世代では `<input type=submit value=…>` の表示名や checkbox の `checked` も消え、要約の
+//!   ボタン名・ref が変わりうる。要求が固定するのは世代だけで、同じ世代内で別文書へ遷移していても取り直した文書の上で
+//!   解決する。CDP からの見え方は [`crate::navigate`] と同じ（セッション付きの `DOM.*` から見えない。TASK-130）
+//! - 流れ: 本文の検査 → 操作の排他 → 確定結果の確認（無い・静的・世代違い）→ 直前の取り直し（最小間隔によらない）→
+//!   一意に解決（`not_found`・`ambiguous`）→ 必要なら伏せる印 → ホストへ操作 → 同期の記録を消す（成否によらず）。
+//!   取り直し・操作は確かめた世代に固定し、別の世代・静的ページに変わっていれば送らずに `stale`。操作の間に新しい
+//!   navigate が始まっても `stale`。`stale` は自動で再試行しない（設計 §14.9 の未決。呼び出し元が取り直して再送する）
 
 use std::fmt;
 use std::sync::TryLockError;
@@ -114,7 +95,7 @@ pub enum ActError {
 }
 
 impl ActError {
-    /// HTTP ステータスとエラーコード（2026-11-19 のオーナー判断の表。`no_navigation` は既存の `/ai/snapshot` と同じ）。
+    /// HTTP ステータスとエラーコード（`no_navigation` は既存の `/ai/snapshot` と同じ）。
     pub fn status_and_code(self) -> (u16, &'static str) {
         match self {
             Self::InvalidParams => (400, "invalid_params"),
@@ -391,7 +372,7 @@ pub(crate) fn check_current(
 mod tests {
     use super::*;
 
-    /// `AISNAP-17`・TASK-128・MS-11・2026-11-19 の判断・#1632: 本文の検査。ref とセレクタは片方だけ。
+    /// `AISNAP-17`・TASK-128・MS-11: 本文の検査。ref とセレクタは片方だけ。
     #[test]
     fn aisnap17_parse_body() {
         let p = |s: &str| parse(s.as_bytes());
@@ -497,7 +478,7 @@ mod tests {
         assert!(p(&escaped).is_ok());
     }
 
-    /// 2026-11-19 の判断の HTTP の表（`not_found` 404・状態は 409・失敗は 502）。
+    /// HTTP の表（`not_found` 404・状態は 409・失敗は 502）。
     #[test]
     fn aisnap21_status_table() {
         use ActError::*;

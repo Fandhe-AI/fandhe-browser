@@ -1,37 +1,20 @@
-//! PoC-4 追加検証で失敗したタスクが、改善後の設計で解消していることを crate 外の公開 API
-//! から固定する回帰テスト（`AISNAP-13`・TASK-18・`MS-2`・Issue #114 配下）。
+//! PoC-4 追加検証で失敗したタスクが、改善後の設計で解消していることを crate 外の公開 API から固定する回帰テスト
+//! （`AISNAP-13`・TASK-18・`MS-2`）。呼び出し文脈は core の `parse_document` -> ai の `build_snapshot`。フィクスチャは
+//! 自作の合成ページで外部通信をせず、入力がリポ内資産のため `expect` を使う。
 //!
-//! extract-04 節（TASK-18.1・Issue #115）: 大規模テーブル 1 行目・15 列目の値抽出。
-//! PoC では「テーブル 1 つあたりのデータセル上限（60 件）」で対象セルが簡約表現から
-//! 欠落して失敗した。
-//!
-//! 2 層構成の理由: 実フィクスチャ `benches/fixtures/large-table.html` は 50 列で
-//! `MAX_COLUMNS`（20）を超えるため圧縮表にならず、幅広表の経路（TASK-23.7・Issue #829。
-//! ヘッダは展開、データ行は `Node::folded_rows` の畳み行）を通る（層 A）。
-//! 圧縮 `TableSummary::rows` 経路は 20 列以下の合成表で確かめる（層 B）。
-//!
-//! extract-05 節（TASK-18.2・Issue #116）: `quotes-list` の 1 件目の引用文本文の抽出。
-//! PoC では `span.text`（価格・表セル以外の地の文）がデータ葉判定の対象外で、簡約表現に
-//! 引用文が現れず失敗した。TASK-15（`AISNAP-11`）で `DataLeafKind::ProseClass` /
-//! `DataLeafKind::Quote` が加わり解消した。
-//!
-//! 契約: Snapshot は地の文葉の本文を `Node::name` に持たない（`span` の role は `generic` で
-//! 内容命名の対象外。値は ref で別途取得する前提・`AISNAP-3`）。本節は「引用要素が ref 付きの
-//! データ葉として公開され、文書順で対応する DOM 要素から本文が読める」ことを固定する。
-//! 文書順対応はフィクスチャ制約（`span.text` より前に除外対象要素が無い）に依存する。
-//!
-//! nav-04 節（TASK-18.3・Issue #117）: 1 セル内に複数リンクが並ぶ上部ナビゲーションで、
-//! 対象リンク（PoC は `past`、評価ハーネスは `login`）を選べること。PoC では表の行圧縮が
-//! セル内の操作要素を先頭 1 件しか拾わず、2 件目以降のリンクに ref が付かず失敗した。
-//! Issue #632 の `TableRow::controls`（行あたり `MAX_ROW_CONTROLS`）で全件を文書順に保持して解消した。
-//!
-//! 2 層構成の理由: 実フィクスチャ `hn-list.html` は入れ子 table のレイアウト表で展開経路
-//! （`row` -> `cell` -> `link`）を通る（層 A）。PoC のバグがあった圧縮経路（`TableRow::controls`）は
-//! `dashboard-table.html` と nav-04 形状の合成表で確かめる（層 B）。ハーネスの nav-04（`login`）と
-//! PoC の nav-04（複数リンクセル内の `past`）は対象が別のため、両方を固定する。
-//!
-//! 呼び出し文脈: core の `parse_document` -> ai の `build_snapshot`。フィクスチャは
-//! 自作の合成ページで外部通信をしない。入力がリポ内資産のため `expect` を使う。
+//! - extract-04 節（TASK-18.1）: 大規模テーブル 1 行目・15 列目の値抽出。PoC ではデータセル上限（60 件）で対象セルが欠落して
+//!   失敗した。実フィクスチャ `benches/fixtures/large-table.html` は 50 列で `MAX_COLUMNS`（20）を超えて圧縮表にならず、幅広表の
+//!   経路（TASK-23.7。ヘッダは展開、データ行は `Node::folded_rows` の畳み行）を通る（層 A）。圧縮 `TableSummary::rows` 経路は
+//!   20 列以下の合成表で確かめる（層 B）
+//! - extract-05 節（TASK-18.2）: `quotes-list` の 1 件目の引用文本文の抽出。PoC では `span.text` がデータ葉判定の対象外で失敗し、
+//!   TASK-15（`AISNAP-11`）で `DataLeafKind::ProseClass` / `DataLeafKind::Quote` が加わり解消した。契約: Snapshot は地の文葉の本文を
+//!   `Node::name` に持たず（`span` の role は `generic` で内容命名の対象外。値は ref で別途取得する前提・`AISNAP-3`）、引用要素が
+//!   ref 付きのデータ葉として公開され、文書順で対応する DOM 要素から本文が読めることを固定する（`span.text` より前に除外対象要素が無いこと
+//!   に依存）
+//! - nav-04 節（TASK-18.3）: 1 セル内に複数リンクが並ぶ上部ナビゲーションで、対象リンク（PoC は `past`、評価ハーネスは `login`）を
+//!   選べること。PoC では表の行圧縮がセル内の操作要素を先頭 1 件しか拾わず失敗し、`TableRow::controls`（行あたり `MAX_ROW_CONTROLS`）で
+//!   全件を文書順に保持して解消した。実フィクスチャ `hn-list.html` は入れ子 table のレイアウト表で展開経路を通り（層 A）、圧縮経路は
+//!   `dashboard-table.html` と nav-04 形状の合成表で確かめる（層 B）。ハーネスの `login` と PoC の `past` は対象が別のため両方を固定する
 
 use std::path::PathBuf;
 

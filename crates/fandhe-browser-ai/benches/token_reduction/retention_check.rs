@@ -1,40 +1,23 @@
-//! 情報保持チェック（7 種）の自動判定モジュール（TASK-14.4・`AISNAP-3`・Issue #95・`MS-2`）。
+//! 情報保持チェック（7 種）の自動判定モジュール（TASK-14.4・`AISNAP-3`・`MS-2`）。
 //!
-//! 役割: 「非インタラクティブなデータ値を含む代表タスク 7 種について、snapshot から
-//! `isDataLeaf` 相当のヒューリスティックで対象要素を判別できるか」を、`build_snapshot` と
-//! `data_leaf`（TASK-13）の実装に対して機械判定する。PoC-4 の `task_check.mjs` の Rust 移植で、
-//! 達成可否の最終判断（6/7 以上）は人間担当の #97 が行うため、本モジュールは判別可否を
-//! タスクごとの具体値で返すだけで合否は決めない。
+//! 役割: 非インタラクティブなデータ値を含む代表タスク 7 種について、snapshot から `isDataLeaf` 相当の
+//! ヒューリスティックで対象要素を判別できるかを、`build_snapshot` と `data_leaf`（TASK-13）に対して
+//! 機械判定する（PoC-4 の `task_check.mjs` の Rust 移植）。合否（6/7 以上）は人間が判断し、本モジュールは
+//! タスクごとの具体値を返すだけ。呼び出し元はベンチ本体（`token_reduction.rs`）と
+//! `retention_check_tests.rs` で、どちらも `#[path]` で本ファイルを取り込む。
 //!
-//! 呼び出し元: ベンチ本体（`token_reduction.rs`）が結果表を stdout へ出し、ユニットテスト
-//! （`retention_check_tests.rs`）が具体値を固定する。どちらも `#[path]` で本ファイルを取り込む。
-//!
-//! # 判定基準（PoC からの読み替え）
-//!
-//! snapshot には ref から DOM 要素へ戻る API も snapshot のテキスト直列化も無いため、PoC の
-//! 「ref がテキストに出現し ref から元ノードへ戻れる」判定はそのまま移植できない。代わりに
-//! 次の ref ベースの基準で判定する。
-//!
+//! # 判定基準
+//! snapshot から ref で DOM 要素へ戻る API が無いため、次の ref ベースで判定する。
 //! 1. フィクスチャの DOM に PoC セレクタの一致要素が 1 件以上ある
-//! 2. snapshot を先行順に平坦化した列に、期待シグネチャ（role・name・`data_leaf`）へ一致し、
-//!    かつ ref のダイジェストと出現番号が「DOM 先頭一致要素から再計算した ref」と一致する
-//!    エントリがある（DOM 要素と snapshot エントリの同一性。下記）
+//! 2. snapshot を先行順に平坦化した列に、期待シグネチャ（role・name・`data_leaf`）と、DOM 先頭一致要素から
+//!    再計算した ref（ダイジェストと出現番号）に一致するエントリがある
 //! 3. 先頭の一致エントリが空でない ref を持つ
 //!
 //! # 同一性の検証（`AISNAP-10`）
-//!
-//! snapshot は NodeId を公開しないため、DOM 先頭一致要素の祖先鎖から `build_snapshot` と同じ規則
-//! （role・name・識別属性・親 ref スコープ）で ref ダイジェストを再計算し、さらに文書順で先行する
-//! 同一ダイジェスト要素の数から出現番号（`-n`）を求めて、エントリの ref と突き合わせる。
-//! これで「対象が snapshot から消えても別要素（兄弟を含む）が同じ role・name を持てば
-//! Identified になる」誤判定を防ぐ。出現番号は DOM のみから再現するため、`build_snapshot` が
-//! 省略する要素（hidden・圧縮等）が先行すると実番号とずれうるが、その場合は一致しない側
-//! （NotIdentified）へ倒れる（fail-closed）。
-//!
-//! 「対象を判別できる」ことと「値を読める」ことは別である。価格（`p.price_color`）などのデータ葉は
-//! TASK-17（Issue #833）以降、値テキストを name に持つ。`price-first` は DOM 先頭一致要素の
-//! テキストとの一致（`NameExpect::DomText`）を要求し、データ葉は name が空なら一致としない
-//! （印と ref だけで合格させない）。一致エントリの name は `matched_name` として出力する。
+//! NodeId は公開されないため、DOM 先頭一致要素の祖先鎖から `build_snapshot` と同じ規則で ref を再計算して
+//! 突き合わせ、別要素が同じ role・name を持つ誤判定を防ぐ。省略される要素が先行して番号がずれたときは
+//! NotIdentified へ倒れる（fail-closed）。データ葉は TASK-17 以降、値テキストを name に持つため、`price-first` は
+//! DOM 先頭一致要素のテキストとの一致（`NameExpect::DomText`）を要求し、name が空なら一致としない。
 
 use std::fmt;
 use std::fs;

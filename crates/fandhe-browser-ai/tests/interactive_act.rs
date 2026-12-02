@@ -363,7 +363,7 @@ fn find_ref(v: &Value, name: &str) -> Option<String> {
         .find_map(|c| find_ref(c, name))
 }
 
-/// `AISNAP-17`・2026-11-19 の判断: `sensitive` の `fill` と、伏せる対象（パスワード）への操作の後は、その世代の間
+/// `AISNAP-17`: `sensitive` の `fill` と、伏せる対象（パスワード）への操作の後は、その世代の間
 /// すべての入力値を要約に出さない。新しい navigate で外れる。
 #[tokio::test]
 async fn aisnap17_sensitive_redacts_all_values_for_the_generation() {
@@ -526,7 +526,7 @@ async fn aisnap21_act_error_mapping() {
     assert_eq!(code(&res), (409, "not_interactive".into()));
 }
 
-/// `AISNAP-17`・2026-11-19 の判断: 操作の実行中は、操作モードの `/ai/snapshot` と別の操作を待たせずに `busy`。
+/// `AISNAP-17`: 操作の実行中は、操作モードの `/ai/snapshot` と別の操作を待たせずに `busy`。
 /// 実行中でなければ `/ai/snapshot` は通る。
 #[tokio::test]
 async fn aisnap17_busy_while_acting() {

@@ -1,34 +1,22 @@
 //! 軽微なページ変化の前後で、対象要素を role+name シグネチャで再特定できるかを判定する
-//! ヘルパーとそのユニットテスト（`AISNAP-10`・TASK-17.1・Issue #110・`MS-2`）。
+//! ヘルパーとそのユニットテスト（`AISNAP-10`・TASK-17.1・`MS-2`）。
 //!
 //! 配置: `build_snapshot` が実際に算出した要素ごとの role・name・ref
-//! （[`crate::snapshot::build::build_snapshot_with_holders`]。crate 内部のテスト専用フック）を
-//! 使うため、crate 内の `#[cfg(test)]` モジュールに置く。名前の再計算はしない（共有予算つきの
-//! `NameIndex` による Snapshot 側の結果と食い違わせないため）。後続の参照破損率の算出
-//! （TASK-17.3・#112）が同じ判定を必要とする場合も、この crate 内のテストから使う想定。
-//!
-//! 呼び出し文脈: core の `parse_document`・`query_selector_all_str` と、ai の
-//! `build_snapshot`（内部フック版）を組み合わせる。フィクスチャ 19 ケース（TASK-17.2・#111）は
-//! `tests/stability_fixtures.rs` が資産として検査し、本ヘルパーには依存しない。
+//! （[`crate::snapshot::build::build_snapshot_with_holders`]。crate 内部のテスト専用フック）を使うため、crate 内の
+//! `#[cfg(test)]` モジュールに置く。名前の再計算はしない（共有予算つきの `NameIndex` による Snapshot 側の結果と
+//! 食い違わせないため）。後続の参照破損率の算出（TASK-17.3）も同じ判定を使う。フィクスチャ 19 ケース
+//! （TASK-17.2）は `tests/stability_fixtures.rs` が資産として検査して本ヘルパーには依存しない（外部通信もしない）。
 //!
 //! PoC（`stability_check.mjs`）との差分:
-//! - core の `Document` に変更 API が無いため、軽微な変化は HTML 文字列（変化前・変化後）で表す
-//! - PoC の `tag::text` シグネチャは、本実装の role+name シグネチャ（`AISNAP-10`）へ置き換える
-//! - PoC の ref は連番で文字列一致を見ていなかったが、本実装は安定設計なので ref 文字列の
-//!   前後一致も成功条件に加える
-//! - 設計上 ref を持たない要素（圧縮表のデータ行セル等）は「破損」と区別して
-//!   [`Reidentification::NotInSnapshot`] で返す
+//! - 軽微な変化は HTML 文字列（変化前・変化後）で表す（core の `Document` に変更 API が無いため）
+//! - PoC の `tag::text` シグネチャは role+name シグネチャ（`AISNAP-10`）へ置き換え、ref 文字列の前後一致も成功条件に加える
+//! - 設計上 ref を持たない要素（圧縮表のデータ行セル等）は「破損」と区別して [`Reidentification::NotInSnapshot`] で返す
 //!
-//! 判定モデル: セレクタは「変化前の対象」を定めるためだけに使い、変化前に 1 要素にだけ一致する
-//! 必要がある（[`locate_in`]）。変化後の判定は、変化前の対象 [`Target`] と前後の [`RefHolder`]
-//! 列だけから観測値 [`Facts`] を求め（[`observe`]）、判定表（[`decide`]。`docs/design/
-//! reference-disambiguation.md` の「判定表」A1〜A9）で結果を決める。変化後の DOM・セレクタ・位置は
-//! 使わない（`check_reidentification` は変化後の `Document` を保持しない）。区別子 ` #n` と ref の
-//! 出現番号 `-n` は出現順で決まるため、順序を決める集合が変わる変化は `Ambiguous` にする。
-//! 名前の変更（accname の変化）は消失と区別できず `MissingAfter`（#1228）。
-//!
-//! 破損率の算出と測定出力は子モジュール `measure`（TASK-17.3・#112）が担う。フィクスチャは
-//! すべて静的なダミー値で、外部通信をしない。
+//! 判定モデル: セレクタは「変化前の対象」を定めるためだけに使い、変化前に 1 要素にだけ一致する必要がある（[`locate_in`]）。
+//! 変化後の判定は、変化前の対象 [`Target`] と前後の [`RefHolder`] 列だけから観測値 [`Facts`] を求め（[`observe`]）、
+//! 判定表（[`decide`]。`docs/design/reference-disambiguation.md` の「判定表」A1〜A9）で決める。変化後の DOM・セレクタ・
+//! 位置は使わない。区別子 ` #n` と ref の出現番号 `-n` は出現順で決まるため、順序を決める集合が変わる変化は `Ambiguous`、
+//! 名前の変更（accname の変化）は消失と区別できず `MissingAfter` にする。参照破損率の算出と測定出力は子モジュール `measure`（TASK-17.3）が担う。
 
 mod measure;
 
@@ -705,8 +693,7 @@ fn aisnap_10_removed_after_is_missing_after() {
 
 /// AISNAP-10・TASK-17.1・Issue #110: 対象が hidden で除外されたうえ同名の別要素が加わる場合、
 /// 変化後は role+name の候補で判定し、b の ref を対象 a のものとして代用しない（`Stable` にしない）。
-/// 区別子 ` #n`（#1221）により変化後の候補は b（素の `Go`）1 件になり、ref が変わったため
-/// `RefChanged`（以前は同名 2 件で `Ambiguous`）。
+/// 区別子 ` #n` により変化後の候補は b（素の `Go`）1 件になり、ref が変わったため `RefChanged`。
 #[test]
 fn aisnap_10_hidden_target_does_not_borrow_sibling_ref() {
     let before = page("<button id=\"a\">Go</button><button id=\"b\">Go</button>");
@@ -1269,9 +1256,8 @@ fn aisnap_10_compressed_cell_with_same_signature_holder_is_not_in_snapshot() {
     );
 }
 
-/// AISNAP-10・Issue #1221（修正 #1228）: 変化後に対象と別のセレクタ一致先へ class が移っても、
-/// 変化後はセレクタを使わないので、role+name と ref が維持されている対象は `Stable`（判定表 A2。
-/// codex P1 の指摘）。
+/// AISNAP-10: 変化後に対象と別のセレクタ一致先へ class が移っても、変化後はセレクタを使わないので、
+/// role+name と ref が維持されている対象は `Stable`（判定表 A2）。
 #[test]
 fn aisnap_10_selector_moved_to_other_element_keeps_stable() {
     let before = page("<button class=\"target\">Go</button><button>Stop</button>");

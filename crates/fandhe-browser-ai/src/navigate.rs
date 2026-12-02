@@ -3,27 +3,19 @@
 //! HTTP の受け口（Host・Origin・Content-Type の検査と応答）は [`crate::api`]。本モジュールは本文の検査（[`parse`]）と、
 //! 2 つのモードの読み込みを行う。
 //!
-//! - 静的モード（`mode` の省略・`static`。#1630）: [`navigate_static_mode`]。取得・ページ JS の処理・確定は core の
+//! - 静的モード（`mode` の省略・`static`）: [`navigate_static_mode`]。取得・ページ JS の処理・確定は core の
 //!   [`navigate_static`]（cdp の `Page.navigate` と同じ経路）。async で、サーバーの tokio ランタイムの上で待つ
-//!   （`Fetcher` は tokio を前提とし、ai は tokio に依存しないため専用のスレッドへは移さない）。操作モードのホストの
-//!   停止は core が別のスレッドで行い、待たない（#1750）
+//!   （`Fetcher` は tokio 前提で ai は tokio に依存しないため専用スレッドへは移さない）。操作モードのホストの
+//!   停止は core が別のスレッドで行い、待たない
 //! - 操作モード（`mode: "interactive"`）: [`navigate_interactive`]。core の [`AppState::load_interactive`] → 検査 →
 //!   [`AppState::commit_interactive`]。ブロッキングするため、呼び出し元はスレッドへ移して呼ぶ（[`fandhe_browser_core::blocking`]）
 //!
-//! # 2026-11-19 のオーナー判断（TASK-127・#1616）
-//!
-//! - ホストが主フレームの `navigator.webdriver` の確認で断った場合（SEC-5・#1609）は、`interactive_unavailable`
-//!   （409）で返し、message で区別する
-//! - 操作モードは、設定（`[rendering] interactive`。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）で許されていて、
-//!   ホストの実際の隔離状態が `Isolated` で、内部アドレスを許さない設定のときだけ始める。満たさなければ
-//!   `interactive_unavailable` で、静的モードへ黙って落とさない。描画ホストが未設定（描画層が無効）のときは、設定で
-//!   許されていても 409 `rendering_disabled` で、`interactive_unavailable` とは区別する
-//!
-//! # 既知の制約（TASK-130 へ引き継ぐ）
-//!
-//! - セッション付きの CDP の `DOM.*`（Playwright・Puppeteer の通常の経路）は target ごとのナビゲーション状態を
-//!   読むため、`/ai/navigate` の結果は見えない（target の前のページが返る）。CDP がこの結果を読むのは
-//!   セッション無しの経路だけ（2026-11-19 のオーナー判断で、既知の制約として記録する）
+//! 操作モード（TASK-127）は、設定（`[rendering] interactive`。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）で許されていて、ホストの実際の
+//! 隔離状態が `Isolated` で、内部アドレスを許さない設定のときだけ始める。満たさなければ `interactive_unavailable` で、静的
+//! モードへ黙って落とさない。ホストが主フレームの `navigator.webdriver` の確認で断った場合（SEC-5）も `interactive_unavailable`
+//! （409）で、message で区別する。描画ホストが未設定（描画層が無効）なら、設定で許されていても 409 `rendering_disabled`。
+//! 既知の制約（TASK-130）: セッション付きの CDP の `DOM.*` は target ごとのナビゲーション状態を読むため、`/ai/navigate` の
+//! 結果は見えない（target の前のページが返る）。CDP がこの結果を読むのはセッション無しの経路だけ。
 
 use std::fmt;
 
@@ -93,7 +85,7 @@ pub enum NavigateError {
 }
 
 impl NavigateError {
-    /// HTTP ステータスとエラーコード（2026-11-19 のオーナー判断の表）。
+    /// HTTP ステータスとエラーコード。
     pub fn status_and_code(self) -> (u16, &'static str) {
         match self {
             Self::InvalidParams => (400, "invalid_params"),
@@ -358,7 +350,7 @@ mod tests {
         }
     }
 
-    /// 2026-11-19 の判断の HTTP の表。
+    /// HTTP ステータスとエラーコードの表。
     #[test]
     fn aisnap21_status_table() {
         use NavigateError::*;

@@ -35,8 +35,7 @@ use std::process::ExitCode;
 
 /// `AISNAP-1` の目標削減率（%）。参考表示専用。
 ///
-/// 旧値 85% は spec の見直し（オーナー判断 2026-10-29・Issue #97・spec#38）で 70% 以上に
-/// 変わった。巨大静的ページの `AISNAP-5`（`huge_static::TARGET_PCT`）は 85% のまま別管理。
+/// 目標は 70% 以上。巨大静的ページの `AISNAP-5`（`huge_static::TARGET_PCT`）は 85% のまま別管理。
 const TARGET_PCT: f64 = 70.0;
 
 /// `AISNAP-4`（14 ページ横断のトークン中央値）の目標上限。この値「未満」が目標。参考表示専用。

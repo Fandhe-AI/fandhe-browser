@@ -1,24 +1,21 @@
-//! 簡約表現生成ハーネス（TASK-21.2・`AISNAP-8`・Issue #120・`MS-2`）。
+//! 簡約表現生成ハーネス（TASK-21.2・`AISNAP-8`・`MS-2`）。
 //!
-//! 役割: 代表タスク 25 件（`tasks.rs`）が指す fixture ページごとに、エージェントへ渡す
-//! 簡約表現テキストを `build_snapshot`（TASK-11〜13）と `snapshot_text::render_snapshot` で生成する。
-//! あわせて golden のロケータを snapshot の ref へ解決し、#121（採点）が照合できる形で返す。
-//! PoC の `generate_reduced.mjs` に相当する準備工程。
+//! 役割: 代表タスク 25 件（`tasks.rs`）が指す fixture ページごとに、エージェントへ渡す簡約表現テキストを
+//! `build_snapshot`（TASK-11〜13）と `snapshot_text::render_snapshot` で生成し、golden のロケータを snapshot の
+//! ref へ解決して採点（`score.rs`）が照合できる形で返す。PoC の `generate_reduced.mjs` に相当する準備工程。
 //!
-//! 呼び出し元: `generate_reduced_tests.rs`（`[[test]] agent_eval_generate_reduced`）。#121 も
-//! `#[path]` で取り込む。本ファイルは `crate::tasks`・`crate::snapshot_text`・`crate::retention_check`
-//! を参照するため、取り込み側のルートが同名の mod を宣言していること。
+//! 呼び出し元: `generate_reduced_tests.rs`（`[[test]] agent_eval_generate_reduced`）と、`#[path]` で取り込む `score.rs`。
+//! 本ファイルは `crate::tasks`・`crate::snapshot_text`・`crate::retention_check` を参照するため、
+//! 取り込み側のルートが同名の mod を宣言していること。
 //!
-//! TASK-22.1（`AISNAP-9`・Issue #124・`MS-2`）: 比較相手の「生 DOM 直渡し」入力もここで生成する
-//! （`generate_raw_dom_page` / `task_inputs`）。Snapshot は通さず、`AISNAP-15` の分母と同じ
-//! `serialize_raw_dom` を使うため、取り込み側のルートは `crate::raw_dom` も宣言すること。
-//! 生 DOM 方式の回答（`{selector, index}`）の採点は `score.rs`（#805・TASK-22.1b）が担当し、
+//! TASK-22.1（`AISNAP-9`・`MS-2`）: 比較相手の「生 DOM 直渡し」入力もここで生成する（`generate_raw_dom_page` /
+//! `task_inputs`）。Snapshot は通さず `AISNAP-15` の分母と同じ `serialize_raw_dom` を使うため、ルートは `crate::raw_dom`
+//! も宣言すること。生 DOM 方式の回答（`{selector, index}`）の採点は `score.rs`（TASK-22.1b）が担い、
 //! 本ファイルは採点用に再パースした Document（`raw_dom_documents`）を返すところまでを持つ。
 //!
-//! 暫定（REPAIR-3）: 簡約表現の形式は `snapshot_text` の暫定行形式であり、`AISNAP-8` が前提とする
-//! `GET /ai/snapshot` の確定応答ではない。TASK-19・`AISNAP-6` の確定後に `snapshot_text` 側を
-//! 差し替えれば本ハーネスも追従する。ref 解決は DOM からの再計算で、先行要素が省略されると
-//! 不一致側（空配列）へ倒れる（fail-closed）。解決できないことはエラーにせず結果として記録する。
+//! 暫定（REPAIR-3）: 簡約表現の形式は `snapshot_text` の暫定行形式で、`AISNAP-8` が前提とする `GET /ai/snapshot` の
+//! 確定応答ではない（TASK-19・`AISNAP-6` の確定後に差し替えれば追従する）。ref 解決は DOM からの再計算で、
+//! 先行要素が省略されると不一致側（空配列）へ倒れる（fail-closed）。解決できないことはエラーにせず結果として記録する。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
