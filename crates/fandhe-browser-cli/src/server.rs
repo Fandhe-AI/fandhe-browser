@@ -1,37 +1,23 @@
-//! cli のサーバー組み立て（TASK-41（41.5）・MS-3・`CDP-1`・`AISNAP-6`）。
+//! cli のサーバー組み立て（TASK-41・MS-3・`CDP-1`・`AISNAP-6`）。
 //!
-//! `main` から呼ばれ、プロファイルを開いて core の `AppState` を 1 つ生成し、cdp の
-//! ルータ・WS 受け口（`fandhe_browser_cdp::endpoints`）を同一リスナーへ載せて待ち受ける。
+//! `main` から呼ばれ、プロファイルを開いて core の `AppState` を 1 つ生成し、cdp のルータ・WS 受け口（`fandhe_browser_cdp::endpoints`）と
+//! AI API ルータ（TASK-19.3。[`default_router_factories`] が返す [`RouterFactory`] 経由）を同じ `Arc<AppState>` から同一リスナーへ載せて待ち受ける。
 //! 依存方向は cli → cdp / ai / core / profile の一方向（`self-repair-design.md` 決定 3）。
-//! AI API ルータ（ai の `/ai/*`。TASK-19.3・#225）は [`default_router_factories`] が返す
-//! [`RouterFactory`] 経由で同じ `Arc<AppState>` から合成する。
 //!
-//! # スタブについて
+//! # スタブについて（REPAIR-3）
 //!
-//! 以下は未実装で、実装済みを装わない（REPAIR-3）。
+//! - graceful shutdown 未対応: `BoundServer::run` で動かし続け、Ctrl-C は OS 既定のシグナル動作で終了する（advisory lock は OS が解放する）。
+//!   `run_until` による正常停止には tokio の `signal` feature（依存変更・要承認）が要る
+//! - bind 先の IP は loopback 固定で変更手段を設けない（SEC-4）。ポートは `launch --port`（`CLI-3`）で指定し、既定は [`DEFAULT_ADDR`]
+//! - 描画ホストパスの設定ファイル指定は未配線（設定キーが core の `Config` に未定義。`render_host`・TASK-38.7・`RENDER-3`）
 //!
-//! - graceful shutdown: 現状は `BoundServer::run` で動かし続け、Ctrl-C は OS 既定の
-//!   シグナル動作で終了する（advisory lock は OS が解放する）。`run_until` による
-//!   正常停止には tokio の `signal` feature（依存変更・要承認）が要る
-//! - ポートは `launch --port` で指定できる（#823・`CLI-3`。`commands::launch`）。bind 先の IP は
-//!   loopback 固定で変更手段を設けない（SEC-4）。既定は [`DEFAULT_ADDR`]
-//! - 描画実装のホストパスを設定ファイルから渡すこと: 設定キーが core の `Config` に未定義のため、
-//!   現状はホストパスを環境変数・本体の隣の実行ファイルからだけ解決する
-//!   （`render_host`。TASK-38.7・#236・`RENDER-3`。設定キーの追加は後続課題）
+//! # 対応 OS・セキュリティ
 //!
-//! # 対応 OS
-//!
-//! Windows ではプロファイルルートが `%LOCALAPPDATA%` 配下のときだけ起動できる
-//! （`XOS-7`・`XOS-10`・Issue #928。新規ルートには保護付き DACL を付け、既存ルートは所有者・DACL を検証して拒否する）。
-//! 配下外・`LOCALAPPDATA` 未設定などでは `Profile::open` が `ProfileError::Unsupported` を
-//! 返し、cli は [`UNSUPPORTED_OS_MESSAGE`] を出して非ゼロ終了する（fail-closed）。
-//! Windows・unix 以外の OS も同じく `Unsupported` で終了する。成功を装うことはしない。
-//!
-//! # セキュリティ
-//!
-//! CDP は任意操作を許すため bind 先は loopback に限定し、それ以外は bind 前に拒否する
-//! （`SEC-2` の観点・OWASP A01/A05）。接続上限・read timeout・body 上限は core の
-//! `Server` 既定値（DoS 安全側）のまま使い、ここでは緩めない。
+//! Windows ではプロファイルルートが `%LOCALAPPDATA%` 配下のときだけ起動できる（`XOS-7`・`XOS-10`。新規ルートには保護付き DACL を付け、
+//! 既存ルートは所有者・DACL を検証して拒否する）。配下外や Windows・unix 以外の OS では `Profile::open` が `Unsupported` を返し、
+//! cli は [`UNSUPPORTED_OS_MESSAGE`] を出して非ゼロ終了する（fail-closed。成功を装わない）。
+//! CDP は任意操作を許すため bind 先は loopback に限定し、それ以外は bind 前に拒否する（`SEC-2`・OWASP A01/A05）。
+//! 接続上限・read timeout・body 上限は core の `Server` 既定値（DoS 安全側）のまま使い、ここでは緩めない。
 
 use std::fmt;
 use std::io;
@@ -1189,13 +1175,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// 定例の撮影用の内部の入口（TASK-127・#1616。2026-11-19 のオーナー判断で、cli の `#[ignore]` テストにした。
-    /// 配布するバイナリと通常のビルドには入らない〔ソースは crate にテストコードとして含まれる〕。設定ファイルを
-    /// 読まずに操作モードを許す）。
+    /// 定例の撮影用の内部の入口（TASK-127）。cli の `#[ignore]` テストとして置き、配布するバイナリと通常のビルドには
+    /// 入らない。設定ファイルを読まずに操作モードを許す。
     ///
     /// 実ホスト（`FANDHE_BROWSER_RENDER_HOST`）を egress 隔離つき（`required`）でつなぎ、操作モードを許した
     /// 本体を loopback に立てて、止められるまで待つ。bind 先は `127.0.0.1` 固定で、ポートは
-    /// `FANDHE_INTERACTIVE_DEMO_PORT`（省略時は OS の割り当て）。手順は issue と PR に書き、README には書かない。
+    /// `FANDHE_INTERACTIVE_DEMO_PORT`（省略時は OS の割り当て）。手順は README には書かない。
     #[tokio::test]
     #[ignore = "manual: interactive demo server (TASK-127). Needs FANDHE_BROWSER_RENDER_HOST"]
     async fn interactive_demo_server() {

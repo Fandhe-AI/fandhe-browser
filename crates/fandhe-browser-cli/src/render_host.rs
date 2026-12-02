@@ -1,26 +1,22 @@
-//! cli の描画実装の選択（TASK-38（38.7）・#236・`RENDER-3`・`PLUG-1`・設計 §2.6・§3.5）。
+//! cli の描画実装の選択（TASK-38・`RENDER-3`・`PLUG-1`・設計 §2.6・§3.5）。
 //!
-//! `main::run_main` が起動時に 1 度だけ呼び、core の `AppState::new` へ渡す `Renderer` を決める。
-//! ホストバイナリが解決できたときだけ render の `HostRenderer` を返し、未設定なら core の
-//! `DisabledRenderer`（常に `RenderingDisabled`）を返す。`HostRenderer` は構築時にホストを起動せず、
-//! 初回の描画要求で遅延起動する（起動時の自動起動はしない）。
+//! `main::run_main` が起動時に 1 度だけ呼び、core の `AppState::new` へ渡す `Renderer` を決める。ホストバイナリが解決できた
+//! ときだけ render の `HostRenderer` を返し、未設定なら core の `DisabledRenderer`（常に `RenderingDisabled`）を返す。
+//! `HostRenderer` は構築時にホストを起動せず、初回の描画要求で遅延起動する。
 //!
-//! ただし解決・検証の後に、ホストの `--version` を上限付きで 1 回だけ実行して CLI との版の一致を
-//! 確かめる（`version` モジュール・#1540）。これは `HostRenderer` の遅延起動とは別物の短命プロセスで、
-//! `HostProcess` と同じ egress 隔離の下で動く（プロキシなし・送信先なし。`required` で隔離できなければ
-//! 実行しない。#1553）。ページ読み込み経路の起動引数（`HostProcess` の `--stdio`）は変えない。
+//! 解決・検証の後に、ホストの `--version` を上限付きで 1 回だけ実行して CLI との版の一致を確かめる（`version` モジュール）。
+//! 遅延起動とは別の短命プロセスで、`HostProcess` と同じ egress 隔離の下で動く（プロキシなし・送信先なし。`required` で
+//! 隔離できなければ実行しない）。ページ読み込み経路の起動引数（`--stdio`）は変えない。
 //!
-//! # スタブについて
+//! `load` の上限（`HostRendererConfig::with_load_timeout_ms`・設計 `servo-host-design.md` §2.4）は `screenshot --timeout`
+//! （TASK-47.5・`CLI-1`）だけが [`renderer_from_process_with_load_timeout`] 経由で渡す。他の入口は `None`（ホスト既定の 30 秒）。
 //!
-//! `[rendering] egress_isolation`（`best-effort` 既定・`required`。`RENDER-3`・#1436）は設定から `HostProcessConfig` へ渡す。
-//! 設定ファイルからのホストパス指定は未配線（REPAIR-3）。設定キーが core の `Config` に未定義のため、
-//! 呼び出し側（`main`）は `configured` に `None` を渡し、ホストパスは環境変数
-//! `FANDHE_BROWSER_RENDER_HOST`・本体の隣の `fandhe-browser-servo-host` の順で解決される。
+//! # スタブについて（REPAIR-3）
+//!
+//! `[rendering] egress_isolation`（`best-effort` 既定・`required`。`RENDER-3`）は設定から `HostProcessConfig` へ渡す。
+//! 設定ファイルからのホストパス指定は未配線（設定キーが core の `Config` に未定義）。呼び出し側（`main`）は `configured` に
+//! `None` を渡し、ホストパスは環境変数 `FANDHE_BROWSER_RENDER_HOST`・本体の隣の `fandhe-browser-servo-host` の順で解決される。
 //! 設定キーを追加したら `main` がその値をここへ渡す。
-//!
-//! `load` の上限（`HostRendererConfig::with_load_timeout_ms`・設計 `servo-host-design.md` §2.4）は
-//! `screenshot --timeout`（TASK-47.5・#1301・`CLI-1`）だけが [`renderer_from_process_with_load_timeout`]
-//! 経由で渡す。`launch` など他の入口は `None`（ホスト既定の 30 秒）のまま。
 
 use std::path::Path;
 use std::sync::Arc;

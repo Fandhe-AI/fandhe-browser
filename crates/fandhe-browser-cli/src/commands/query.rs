@@ -1,36 +1,22 @@
-//! 要素取得コマンド `query`（TASK-47.4・Issue #285・`CLI-1`・MS-5）。
+//! 要素取得コマンド `query`（TASK-47.4・`CLI-1`・MS-5）。
 //!
 //! `query [--all | --attr NAME] [--file PATH] [--] <URL> <SELECTOR>` はプロセス内で core の [`Fetcher`] により URL を
-//! 1 回取得し、HTML をパースして CSS セレクタで照会し、結果を stdout に出して終了する（one-shot）。
-//! PoC-2 の CLI にあった `text`（既定）・`texts`（`--all`）・`attr`（`--attr NAME`）の 3 機能に対応する。
-//! 実行中の `launch` インスタンスへは接続しない（理由は [`super::navigate`] の module doc を参照）ため、
-//! 直前の `navigate` で開いたページは参照できない。
+//! 1 回取得し、HTML を CSS セレクタで照会して結果を stdout に出して終了する（one-shot）。3 OS で同一挙動とし
+//! `cfg(target_os)` 分岐は置かない（`CLI-1`）。実行中の `launch` へは接続しない（理由は [`super::navigate`] の module doc）。
 //!
-//! `--file PATH` を指定するとネットワーク取得の代わりにローカルの HTML ファイルを読む（`query --file PATH SELECTOR`。
-//! URL は取らない）。TASK-104（#397）・`PERF-7` の cold start 計測で「ローカル fixture を処理してプロセス終了で完了する」
-//! 一発実行の対象コマンドとして使う（#824。`core-proto` の `--file` と同じ語彙）。この経路は [`Fetcher`]・
-//! tokio ランタイム・サーバーを構築しない（rustls 等の初期化が cold start のノイズになるため）。
-//! URL 経路の SSRF 防御（`file:` scheme・ループバック・プライベートアドレスの拒否）は緩めず、`--file` は
+//! `--file PATH` はネットワーク取得の代わりにローカルの HTML ファイルを読む（URL は取らない）。TASK-104・`PERF-7` の cold start
+//! 計測用で、この経路は [`Fetcher`]・tokio ランタイム・サーバーを構築しない（rustls 等の初期化がノイズになるため）。
 //! CLI を実行するローカルの操作者だけが指定でき、CDP・AI API などリモートから到達する経路には公開しない。
 //!
-//! 取得は [`super::navigate::fetch_page`] に一本化している（URL 長検査・SSRF 検証を経由しない経路を作らない）。
-//! `FetchOptions::default()`（ループバック・プライベートアドレスを拒否する安全側の既定）で行い、
-//! 緩和オプションは提供しない。4xx/5xx の本文も照会対象とする（`navigate` と同じ扱い）。
-//! 照会は core の `query_selector_str` / `query_selector_all_str` に任せ、セレクタ長の上限と未対応構文の
-//! 検査も core が行う。`cfg(target_os)` 分岐は置かず 3 OS で同一の引数体系・挙動とする（`CLI-1`）。
+//! URL 経路の取得は [`super::navigate::fetch_page`] に一本化し（URL 長検査・SSRF 検証の迂回路を作らない）、
+//! `FetchOptions::default()`（`file:` scheme・ループバック・プライベートアドレスを拒否）のまま緩和しない。4xx/5xx の本文も照会対象。
+//! 出力は JSON 文字列リテラルを 1 値 1 行で出す（`--all` の境界が曖昧にならず、ページ由来の制御文字が端末へ生で届かない）。
 //!
-//! 出力は JSON 文字列リテラルを 1 値 1 行で出す。埋め込み改行を含むテキストでも `--all` の境界が曖昧にならず、
-//! untrusted なページ由来の制御文字（ANSI エスケープ等）が端末へ生で届かない。
+//! # スタブについて（REPAIR-3）
 //!
-//! # スタブについて
-//!
-//! 以下は未実装・暫定で、実装済みを装わない（REPAIR-3）。
-//!
-//! - 出力形式（JSON 文字列リテラルの 1 行 1 値）は暫定。`CLI-3` の出力形式の確定と合わせて見直し、
-//!   その際に上限値も見直す（`--all` は件数 [`MAX_RESULT_COUNT`]・合計バイト数 [`MAX_RESULT_BYTES`] を超えるとエラー）
-//! - `--profile-dir`（TASK-47.6・#287）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
-//! - ページ JS の実行（`[js] execute_page_scripts`）: 未対応。JS が生成する要素は取れない
-//! - 文字コード判定（`CORE-5` (7)）: 未対応。本文は lossy な UTF-8 として扱う（`--file` も同じ）
+//! - 出力形式は暫定。`CLI-3` の確定時に上限値（`--all` の件数 [`MAX_RESULT_COUNT`]・合計バイト数 [`MAX_RESULT_BYTES`]）も見直す
+//! - `--profile-dir`（TASK-47.6）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
+//! - ページ JS の実行（`[js] execute_page_scripts`）・文字コード判定（`CORE-5` (7)）: 未対応（JS 生成の要素は取れず、本文は lossy な UTF-8）
 //! - `query --help`: ハンドラは出力先を受け取らないため未対応（トップレベルの `--help` には載る）
 
 use std::fmt;
