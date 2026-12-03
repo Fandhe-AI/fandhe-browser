@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
 use fandhe_browser_profile::Profile;
 
+use crate::fetch::{FetchOptions, Fetcher};
 use crate::interactive::{
     HostDomSnapshot, InteractiveDocument, InteractivePageId, InteractiveSync,
 };
@@ -1268,6 +1269,7 @@ pub struct AppState {
     /// で渡す。`AISNAP-16`・`AISNAP-21`・TASK-124・TASK-131・MS-11）。
     interactive_allowed: bool,
     profile: Arc<Profile>,
+    profile_fetcher: Option<Fetcher>,
     render: Arc<RenderGate>,
     page_scripts: PageScriptHandle,
     script_contexts: ScriptContextHandle,
@@ -1302,12 +1304,31 @@ impl AppState {
             navigation,
             interactive_allowed: false,
             profile,
+            profile_fetcher: None,
             render,
             // 既定は無効（スレッドも子プロセスも作らない。`JS-1`）。有効化は `with_page_scripts`。
             page_scripts: PageScriptHandle::disabled(),
             // 既定は無効（スレッドも子プロセスも作らない。`PERF-7`）。有効化は `with_script_contexts`。
             script_contexts: ScriptContextHandle::disabled(),
         }
+    }
+
+    /// 共有プロファイルの Cookie を保存・送出する取得器を作る（既定は無し。`PROF-7`・TASK-116・MS-3）。
+    ///
+    /// - 前提: `options` の宛先の検査と上限は、ほかの browser context の取得器と揃える
+    /// - `on_save_failure`: Cookie を保存できなかったときに呼ぶ。取得は失敗にせず、次の読み込みで保存し直す。
+    ///   失敗が続く間は最初の 1 回だけ
+    /// - エラー: 保存済みの Cookie を開けない・読めないときは [`Error::Io`](crate::Error::Io)
+    pub fn with_profile_cookies(
+        mut self,
+        options: FetchOptions,
+        on_save_failure: impl Fn() + Send + Sync + 'static,
+    ) -> crate::Result<Self> {
+        let options = options.with_session_cookies(true);
+        let fetcher = Fetcher::with_profile(options, Arc::clone(&self.profile))?;
+        fetcher.on_cookie_save_failure(Arc::new(on_save_failure));
+        self.profile_fetcher = Some(fetcher);
+        Ok(self)
     }
 
     /// 操作モードを許すかを決める（設定キー `[rendering] interactive` の値。既定 false。`AISNAP-16`・`AISNAP-21`・
@@ -1403,6 +1424,13 @@ impl AppState {
     /// 共有プロファイルを返す。
     pub fn profile(&self) -> &Arc<Profile> {
         &self.profile
+    }
+
+    /// 共有プロファイルの Cookie を使う取得器（[`Self::with_profile_cookies`]）。
+    ///
+    /// 利用者が始めた文書の読み込みだけに使う。使い捨ての browser context には使わない（`PROF-7`・TASK-116・MS-3）。
+    pub fn profile_fetcher(&self) -> Option<&Fetcher> {
+        self.profile_fetcher.as_ref()
     }
 
     /// 描画ハンドルを返す。

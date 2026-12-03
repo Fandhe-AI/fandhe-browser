@@ -45,6 +45,9 @@ pub(crate) struct CookieJar {
 /// ファイルの中身を置き換える処理。
 pub(crate) type WriteFile = dyn Fn(&str) -> io::Result<()> + Send + Sync;
 
+/// 保存に失敗したときに呼ぶ処理。Cookie の値もパスも渡さない。
+pub(crate) type SaveFailureHook = dyn Fn() + Send + Sync;
+
 /// 保存中か、取得器が残っているプロファイルの [`Saving`]。[`CookieJar::open`] が、書き終わっていない中身を引き継ぐ。
 static OPEN: Mutex<Vec<(Weak<Profile>, Weak<Saving>)>> = Mutex::new(Vec::new());
 
@@ -60,6 +63,10 @@ struct SaveState {
     /// 最後の書き込みの失敗。`writing` が偽でこれも `None` なら、`latest` はファイルにある。
     failed: Option<io::ErrorKind>,
     writing: bool,
+    /// 保存に失敗したことの通知先。
+    on_failure: Option<Arc<SaveFailureHook>>,
+    /// 通知済みか。保存できたら偽に戻す。
+    notified: bool,
 }
 
 impl Saving {
@@ -70,6 +77,8 @@ impl Saving {
                 latest: saved.into(),
                 failed: None,
                 writing: false,
+                on_failure: None,
+                notified: false,
             }),
             finished: Condvar::new(),
         })
@@ -123,11 +132,24 @@ impl Saving {
             if state.latest == text {
                 // 待っていた側がすぐプロファイルを開き直せるよう、先に手放す。
                 drop(write);
-                state.failed = result.err().map(|error| error.kind());
                 state.writing = false;
-                self.finished.notify_all();
-                return;
+                return self.finish(state, result.err());
             }
+        }
+    }
+
+    /// 保存の結果を残す。失敗が続く間は、最初の 1 回だけ通知する。
+    fn finish(&self, mut state: MutexGuard<'_, SaveState>, error: Option<io::Error>) {
+        state.failed = error.map(|error| error.kind());
+        let failed = state.failed.is_some();
+        let first = failed && !state.notified;
+        state.notified = failed;
+        let hook = state.on_failure.clone().filter(|_| first);
+        self.finished.notify_all();
+        // 通知先が止まっても、取得と保存を止めない。
+        drop(state);
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }
@@ -270,18 +292,34 @@ impl CookieJar {
             let spawned = std::thread::Builder::new()
                 .name("fandhe-cookie-save".to_owned())
                 .spawn(move || worker.run(write));
-            state.writing = spawned.is_ok();
-            state.failed = spawned.err().map(|error| error.kind());
+            if let Err(error) = spawned {
+                saving.finish(state, Some(error));
+            } else {
+                state.writing = true;
+                state.failed = None;
+            }
         }
-        drop(state);
         Some(Arc::clone(saving))
+    }
+
+    /// 保存に失敗したときに `hook` を呼ぶ。失敗が続く間は最初の 1 回だけ。
+    pub(crate) fn on_save_failure(&self, hook: Arc<SaveFailureHook>) {
+        if let Some((_, saving)) = &self.file {
+            saving.state().on_failure = Some(hook);
+        }
     }
 
     /// `url` からの応答の `Set-Cookie` を覚える。不正・上限超過の Cookie は黙って捨てる。
     ///
     /// ファイルへの書き込みは待たない。書き終わりを待つなら、戻り値の [`Saving::wait`] を使う。
+    /// `Set-Cookie` が無くても、前の保存に失敗していれば保存し直す（待たせないため、戻り値は `None`）。
     pub(crate) fn store(&mut self, headers: &HeaderMap, url: &Url) -> Option<Arc<Saving>> {
         if !headers.contains_key(SET_COOKIE) {
+            let (_, saving) = self.file.as_ref()?;
+            let failed = saving.state().failed.is_some();
+            if failed {
+                self.save();
+            }
             return None;
         }
         let mut store = self.take(url).unwrap_or_default();
@@ -719,6 +757,29 @@ mod tests {
         retry.wait(LONG).expect("saved");
         assert!(root.text().contains("sid=a"));
         assert!(reopened.save().is_none());
+    }
+
+    /// `PROF-7`（TASK-116・MS-3）: 保存の失敗は続く間に 1 回だけ通知し、保存できた後の失敗はまた通知する。
+    #[test]
+    fn prof_7_save_failure_is_notified_once_until_saved() {
+        let (notified, notices) = std::sync::mpsc::channel();
+        let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_full = Arc::clone(&full);
+        let write = move |_: &str| match is_full.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(io::ErrorKind::StorageFull.into()),
+            false => Ok(()),
+        };
+        let mut jar = CookieJar::with_file(Saving::new(""), Arc::new(write));
+        jar.on_save_failure(Arc::new(move || notified.send(()).expect("send")));
+        for (name, fails) in [("a", true), ("b", true), ("c", false), ("d", true)] {
+            full.store(fails, std::sync::atomic::Ordering::SeqCst);
+            let cookie = format!("{name}=1; Max-Age=3600");
+            let saving = start_set(&mut jar, &[&cookie], "https://e.test/").expect("saving");
+            assert_eq!(saving.wait(LONG).is_err(), fails, "{name}");
+        }
+        // 書くスレッドが終わると通知先が閉じ、数え終わる。
+        drop(jar);
+        assert_eq!(notices.iter().count(), 2);
     }
 
     /// `PROF-7`（TASK-116・MS-3）: 壊れたファイル・大きすぎるファイルは空から始め、次の保存で直る。
