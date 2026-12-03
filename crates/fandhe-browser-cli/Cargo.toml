@@ -90,10 +90,10 @@ name = "competitor_lightpanda_measure"
 path = "../../benches/competitor_lightpanda/measure_tests.rs"
 harness = false
 
-# 実 Playwright の撮影を実 Servo ホストで通す手動の入口（#1806・TASK-135・`CDP-8`）。ループバックを許す cdp の
+# 実 Playwright・実 Puppeteer の撮影を実 Servo ホストで通す手動の入口（#1806・#1793・TASK-135・`CDP-8`）。ループバックを許す cdp の
 # `test-support` を明示したときだけビルドされる。パッケージの外にあり、公開する crate には入らない。
 [[example]]
-name = "playwright_real_host"
+name = "cdp_client_real_host"
 path = "../../harness/playwright-connect/real_host.rs"
 required-features = ["fandhe-browser-cdp/test-support"]
 

@@ -904,7 +904,7 @@ Playwright の兄弟結合子（`h1 + p`・`h1 ~ p`）が、例外にならず�
 
 ## 撮影の対応表（#1790・#1806）
 
-実 Servo ホストで撮った結果（種別 A。`CDP-8`・`RENDER-9`・TASK-135・MS-12）。2026-12-03、playwright-core 1.63.0。Mac は main の `88bb43b1`。
+実 Servo ホストで撮った結果（種別 A。`CDP-8`・`RENDER-9`・TASK-135・MS-12）。2026-12-03、playwright-core 1.63.0・puppeteer-core 25.12.0。Mac は Playwright が main の `88bb43b1`、Puppeteer が main の `4c7756ca` に #1793 の試験を足したもの。
 「成功」は実際に走らせて PNG を得た欄だけに書く。大きさは PNG の実測値。
 
 | 撮り方 | 手元の Mac（macOS 26.6.2） | 画面のない Ubuntu（`ubuntu-latest`） |
@@ -913,15 +913,22 @@ Playwright の兄弟結合子（`h1 + p`・`h1 ~ p`）が、例外にならず�
 | Playwright の `page.screenshot({ fullPage: true })` | 成功（1280×2000） | 成功（1280×2000） |
 | Playwright の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Playwright の `locator.screenshot()` | 未対応 | 未対応 |
+| Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 未実施 |
+| Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 未実施 |
+| Puppeteer の `page.screenshot({ clip })` | 未対応 | 未実施 |
+| Puppeteer の `elementHandle.screenshot()` | 未対応 | 未実施 |
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
 `locator.screenshot()` は要る API が足りず、走らせていない（調査は [#1790 のコメント](https://github.com/Fandhe-AI/fandhe-browser/issues/1790#issuecomment-7367515629)）。
+Puppeteer の「未対応」は走らせてエラーになったもの（理由は [puppeteer-compat.md](./puppeteer-compat.md)「実 Servo ホストでの撮影」）。
 
 走らせた命令:
 
 ```bash
 # Mac の Playwright の 3 行（ページはループバックの fixture）
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> PLAYWRIGHT_SHOT_DIR=<PNG の保存先> make test-playwright-connect
+# Mac の Puppeteer の表示範囲と fullPage（ページは Playwright と同じ）
+FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> bash harness/puppeteer-connect/run.sh <PNG の保存先>
 # Mac の要素の撮影
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot --selector p https://example.com/ <出力先>.png
 # Ubuntu の Playwright（表示範囲と fullPage）

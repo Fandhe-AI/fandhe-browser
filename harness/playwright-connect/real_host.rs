@@ -1,7 +1,8 @@
-//! 実 Playwright の `page.screenshot()` を実 Servo ホストで通す入口（#1806・TASK-135・`CDP-8`・`RENDER-9`・MS-12）。
+//! 実 Playwright・実 Puppeteer の `page.screenshot()` を実 Servo ホストで通す入口
+//! （#1806・#1793・TASK-135・`CDP-8`・`RENDER-9`・MS-12）。
 //!
-//! `run.sh` が cli の example として実行する（手動専用）。`playwright_flow.rs` の偽の描画層の代わりに
-//! [`HostRenderer`] を使う。cdp は render に依存できないため、両方に依存する cli に置く。
+//! 引数は `playwright` か `puppeteer`。それぞれの `run.sh` が cli の example として実行する（手動専用）。
+//! `playwright_flow.rs` の偽の描画層の代わりに [`HostRenderer`] を使う。cdp は render に依存できないため、両方に依存する cli に置く。
 //! ループバックの許可は feature `test-support` とこの入口の設定だけにあり、配布物には入らない（`SEC-2`・`RENDER-3`）。
 
 #[path = "../../crates/fandhe-browser-cdp/tests/script_harness/fixture.rs"]
@@ -49,6 +50,12 @@ fn main() -> ExitCode {
 }
 
 fn run(profile_dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    let client = std::env::args().nth(1).unwrap_or_default();
+    let script = match client.as_str() {
+        "playwright" => "harness/playwright-connect/connect.mjs",
+        "puppeteer" => "harness/puppeteer-connect/connect.mjs",
+        _ => return Err("usage: cdp_client_real_host <playwright|puppeteer>".into()),
+    };
     let host = std::env::var_os(HOST_BINARY_ENV);
     let host = resolve_host_binary(None, host.as_deref(), None)?;
     // ビルド直後の最初の起動は遅いことがあるため、起動の期限を延ばす。
@@ -74,12 +81,19 @@ fn run(profile_dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
             .websocket(ws)
             .bind("127.0.0.1:0")
             .await?;
-        let mut node = Command::new("node");
-        node.arg("harness/playwright-connect/connect.mjs")
-            .env(
-                "FANDHE_CDP_WS_ENDPOINT",
-                format!("http://{}", bound.local_addr()?),
+        let addr = bound.local_addr()?;
+        // Playwright は HTTP の入口から、Puppeteer は WebSocket へ直接つなぐ。
+        let endpoint = if client == "puppeteer" {
+            format!(
+                "ws://{addr}/devtools/browser/{}",
+                state.browser_id().as_str()
             )
+        } else {
+            format!("http://{addr}")
+        };
+        let mut node = Command::new("node");
+        node.arg(script)
+            .env("FANDHE_CDP_WS_ENDPOINT", endpoint)
             .env(FIXTURE_URL_ENV, page.url("/index.html"))
             .env("FANDHE_FIXTURE_HEIGHT", PAGE_HEIGHT);
         // サーバーは node が終わるまで動かす。
@@ -89,10 +103,10 @@ fn run(profile_dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
                 status = Some(tokio::task::spawn_blocking(move || node.status()).await);
             })
             .await?;
-        Ok::<_, Box<dyn Error>>(status.ok_or("server stopped before playwright finished")???)
+        Ok::<_, Box<dyn Error>>(status.ok_or("server stopped before the client finished")???)
     })?;
     if !status.success() {
-        return Err(format!("playwright script failed: {status}").into());
+        return Err(format!("{client} script failed: {status}").into());
     }
     Ok(())
 }

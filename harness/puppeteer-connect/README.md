@@ -17,6 +17,7 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 | ファイル | 内容 |
 | -------- | ---- |
 | `connect.mjs` | `puppeteer-core` で段階実行し、結果を 1 行で報告するスクリプト |
+| `run.sh` | 実 Puppeteer と実 Servo ホストで撮る入口（#1793。手動・要ネットワーク・CI 対象外）。サーバーとページは `../playwright-connect/real_host.rs` を共用 |
 | `stages.mjs` | 段階実行の純粋ロジック（クライアント注入可）。connect → newPage → goto → selector → screenshot → disconnect |
 | `contract-sample.mjs` | Rust 側パーサーとの契約テスト用に `stages.mjs` の出力を再現する（`tests/puppeteer_contract.rs` から実行。要 node） |
 | `self-test.mjs` / `self-test.sh` | `stages.mjs` と `connect.mjs` のオフライン自己テスト（`make check-puppeteer-connect`。要 node） |
@@ -29,6 +30,7 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 - WS エンドポイントは環境変数 `FANDHE_CDP_WS_ENDPOINT` で渡す
 - 撮影段階の遷移先（fixture ページ）は環境変数 `FANDHE_FIXTURE_URL` で渡す（ループバックの `http://` のみ。必須。
   Playwright 側と同じ形。`script_harness` の `start_fixture_server` が出す）
+- 任意: `FANDHE_FIXTURE_HEIGHT`（ページ全体の高さの期待値）・`FANDHE_PUPPETEER_SHOT_DIR`（撮った PNG の保存先）
 - stdout に `FANDHE_SCRIPT_RESULT` + 半角スペースで始まる 1 行の JSON を出す:
   `{"ok": bool, "step": string, "error": {"name": string, "message": string} | null}`
 - 任意フィールド `stages`（TASK-45.2）: `[{"name", "status": "ok" | "failed" | "not_reached", "error"}]`。
@@ -46,7 +48,13 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 
 ## 実行方法
 
-実 Puppeteer を使う試験ターゲットは未追加（下記「導入状況」）。現時点で実行できるのは
+実 Puppeteer で撮影まで走らせる（unix のみ。`puppeteer-core` は一時導入して終了時に消す）:
+
+```bash
+FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> bash harness/puppeteer-connect/run.sh <PNG の保存先>
+```
+
+`cargo test` から実 Puppeteer を使う試験ターゲットは未追加（下記「導入状況」）。ほかに実行できるのは
 基盤の自己テスト（`cargo test -p fandhe-browser-cdp --test puppeteer_connect`）と、
 `make check-puppeteer-connect`（`stages.mjs` の自己テストと契約テスト `puppeteer_contract`）のみ。
 `preflight_puppeteer` は `puppeteer-core` 未導入なら skip せず、理由付きで失敗を返す。
@@ -60,19 +68,20 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 
 ## 導入状況
 
-**承認済み（2026-10-29 オーナー）**: `puppeteer-core` を**測定時の一時導入のみ**で使う（`harness/endpoint-swap/run.sh`。
+**承認済み（2026-10-29 オーナー）**: `puppeteer-core` を**測定時の一時導入のみ**で使う（`run.sh` と `harness/endpoint-swap/run.sh`。
 TASK-46・#252。`mktemp -d` へ導入して削除し、版は `scripts/versions.sh` の `PUPPETEER_VERSION` で完全固定）。
 `package.json`・lockfile のコミットと CI 組み込みは引き続き**未承認**で、以下の記述はその範囲について述べる。
 `puppeteer-core` の導入・バージョン固定はユーザー承認が必要で、CI・コミット用としては未承認のため
-`package.json`・`package-lock.json`・CI ジョブは追加していない。したがって実 Puppeteer での
-実行は未検証で、基盤は偽スクリプトで検証している。実試験ターゲットは `cargo test --workspace` で実行されない
+`package.json`・`package-lock.json`・CI ジョブは追加していない。したがって CI では
+基盤を偽スクリプトで検証している。実試験ターゲットは `cargo test --workspace` で実行されない
 `test = false` 形式にせず、依存導入と CI 組み込みと同時に追加する。承認後に追加する内容:
 
 - 実試験ターゲット（実測した段階別 status・失敗段階のエラー・`CdpState::received_methods()` を
   具体値で固定する。TASK-45.2 の受入基準の完全達成はこの実行で満たされる）と `make test-puppeteer-connect`。
   `connect` から `disconnect` までの 5 段階は、一時導入での手動実測（2026-10-31・#1358）で
   すべて ok だった。`screenshot` を足した 6 段階も、`puppeteer-core` 25.12.0 の一時導入と偽の描画層で
-  すべて ok を確かめた（2026-11-28・#1625。Servo ホストでの実測は未実施）（結果は `docs/design/puppeteer-compat.md`）。実試験ターゲットとしての固定は承認待ち
+  すべて ok を確かめた（2026-11-28・#1625）。実 Servo ホストでも
+  すべて ok（2026-12-03・#1793）（結果は `docs/design/puppeteer-compat.md`）。実試験ターゲットとしての固定は承認待ち
 
 - `package.json`（`puppeteer-core` を完全固定）と `package-lock.json`、`.gitignore` の `node_modules/`
 - 導入済み版の照合（`preflight_puppeteer`）

@@ -109,6 +109,25 @@ for (const [at, expected] of [
   }
 }
 {
+  // 高さを渡したときだけ fullPage の高さも見る（実ホスト。#1793）。画像は検査の前に渡す（失敗の調査に使う）。
+  for (const [fullPageHeight, error] of [
+    [1500, null],
+    [2000, { name: "ScreenshotMismatch", message: "expected fullPage height 2000 got 1500" }],
+  ]) {
+    const shots = [];
+    const r = await runStages({
+      puppeteer: fake().puppeteer,
+      endpoint: "ws://127.0.0.1:1/x",
+      fixtureUrl: FIXTURE_URL,
+      fullPageHeight,
+      stageTimeoutMs: 200,
+      onShot: (name, png) => shots.push([name, png.readUInt32BE(20)]),
+    });
+    assert.deepEqual(r.error, error);
+    assert.deepEqual(shots, [["viewport", 600], ["full-page", 1500]]);
+  }
+}
+{
   const r = await run(fake({ nullBody: true }));
   assert.equal(r.step, "selector");
   assert.equal(r.error.name, "SelectorNotFound");

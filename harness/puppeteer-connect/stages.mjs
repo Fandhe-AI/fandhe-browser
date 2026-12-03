@@ -57,8 +57,17 @@ async function withTimeout(promise, ms) {
   }
 }
 
-// onStage は実行中の段階名の通知（unhandledRejection 時の報告用）。
-export async function runStages({ puppeteer, endpoint, fixtureUrl, stageTimeoutMs = 10000, onStage = () => {} }) {
+// onStage は実行中の段階名の通知（unhandledRejection 時の報告用）。onShot は撮れた画像の通知（大きさの検査の前に呼ぶ）。
+// fullPageHeight は fullPage の期待する高さ（省略時は幅だけを見る）。
+export async function runStages({
+  puppeteer,
+  endpoint,
+  fixtureUrl,
+  fullPageHeight,
+  stageTimeoutMs = 10000,
+  onStage = () => {},
+  onShot = () => {},
+}) {
   const stages = STAGE_NAMES.map((name) => ({ name, status: "not_reached", error: null }));
   let browser;
   let page;
@@ -88,13 +97,20 @@ export async function runStages({ puppeteer, endpoint, fixtureUrl, stageTimeoutM
     },
     async () => {
       await page.goto(fixtureUrl, { timeout: stageTimeoutMs });
-      const view = pngSize(await page.screenshot());
+      const viewPng = await page.screenshot();
+      onShot("viewport", viewPng);
+      const view = pngSize(viewPng);
       if (view.width !== VIEWPORT.width || view.height !== VIEWPORT.height) {
         throw mismatch(`expected ${VIEWPORT.width}x${VIEWPORT.height} got ${view.width}x${view.height}`);
       }
-      const full = pngSize(await page.screenshot({ fullPage: true }));
+      const fullPng = await page.screenshot({ fullPage: true });
+      onShot("full-page", fullPng);
+      const full = pngSize(fullPng);
       if (full.width !== VIEWPORT.width) {
         throw mismatch(`expected fullPage width ${VIEWPORT.width} got ${full.width}`);
+      }
+      if (fullPageHeight !== undefined && full.height !== fullPageHeight) {
+        throw mismatch(`expected fullPage height ${fullPageHeight} got ${full.height}`);
       }
     },
   ];
