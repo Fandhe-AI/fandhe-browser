@@ -17,7 +17,7 @@
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { FIXTURE_EXPECT, runStages, toError } from "./stages.mjs";
+import { FIXTURE_EXPECT, runStages, shootElements, toError } from "./stages.mjs";
 
 const PREFIX = "FANDHE_SCRIPT_RESULT ";
 
@@ -78,9 +78,16 @@ const realHost = fixtureHeight > 0 && {
   stageTimeoutMs: 60000,
 };
 const shotDir = process.env.FANDHE_PLAYWRIGHT_SHOT_DIR;
+const onShot = (name, png) => {
+  if (shotDir) writeFileSync(join(shotDir, `${name}.png`), png);
+};
 
 try {
   const { chromium } = createRequire(join(moduleDir, "noop.js"))("playwright-core");
+  if (realHost) {
+    currentStage = "element";
+    await shootElements({ chromium, endpoint, fixtureUrl, timeout: realHost.stageTimeoutMs, onShot });
+  }
   const result = await runStages({
     chromium,
     endpoint,
@@ -88,9 +95,7 @@ try {
     onStage: (name) => {
       currentStage = name;
     },
-    onShot: (name, png) => {
-      if (shotDir) writeFileSync(join(shotDir, `${name}.png`), png);
-    },
+    onShot,
     ...realHost,
   });
   await emit(result);

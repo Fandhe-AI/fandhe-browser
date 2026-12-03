@@ -278,7 +278,7 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
 | `page.screenshot({ fullPage: true })` | 成功（800×2000） |
 | `page.screenshot({ clip })`（表示範囲の中） | 成功（640×200） |
 | `page.screenshot({ clip })`（表示範囲からはみ出す） | 未対応。`-32602`（`unsupported params`）で断る |
-| `elementHandle.screenshot()` | 未対応。`element.isConnected` が無く `Node is detached from document` で止まる |
+| `elementHandle.screenshot()` | 未対応。`SVGElement` が無く止まる |
 
 - `clip` は `captureBeyondViewport: false` を付けると撮れない（`window.visualViewport` が無い。受理した画面の大きさを JS へ写さない決まりのため足さない。`SEC-2`）
 - 要素の撮影は `scrollIntoView: false` を付けても撮れない（`getClientRects` が無い）

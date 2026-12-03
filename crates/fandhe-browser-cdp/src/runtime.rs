@@ -27,8 +27,8 @@ use serde_json::{Value, json};
 mod evaluate;
 
 pub(crate) use evaluate::{
-    DomDescribeNode, DomResolveNode, EvalLimits, RuntimeCallFunctionOn, RuntimeEvaluate,
-    RuntimeReleaseObject,
+    DomDescribeNode, DomResolveNode, ElementBox, EvalLimits, RuntimeCallFunctionOn,
+    RuntimeEvaluate, RuntimeReleaseObject,
 };
 
 use crate::page::main_frame_id;

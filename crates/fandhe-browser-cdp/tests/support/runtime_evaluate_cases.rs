@@ -17,7 +17,7 @@ use fandhe_browser_cdp::test_support::RuntimeDispatcher;
 use fandhe_browser_cdp::{CdpState, SessionId, TargetId, TargetKind};
 use fandhe_browser_core::render::{
     BoundingBox, DisabledRenderer, ElementRef, ElementVisibility, FrozenCapture, FrozenDom,
-    FrozenLayout, RenderError, Renderer, Screenshot, ScreenshotOptions,
+    FrozenElement, FrozenLayout, FrozenStyle, RenderError, Renderer, Screenshot, ScreenshotOptions,
 };
 use fandhe_browser_core::{AppState, Config, ScriptContextHandle};
 use fandhe_browser_profile::Profile;
@@ -295,6 +295,8 @@ pub fn run(engine: &str) {
     rt.block_on(await_promise(engine));
     eprintln!("case: requestAnimationFrame (#1790)");
     rt.block_on(animation_frames(engine));
+    eprintln!("case: element boxes (#1790)");
+    rt.block_on(element_boxes(engine));
     eprintln!("case: DOM.describeNode / DOM.resolveNode");
     rt.block_on(dom_node(engine));
 }
@@ -2053,7 +2055,7 @@ async fn sibling_combinator_selector(engine: &str) {
     );
 }
 
-/// 写しを測った文書の URL を記録する描画層。`size` は今の画面の大きさ、`fail` なら測定に失敗する。
+/// 写しを測った文書の URL を記録する描画層。`size` は今の画面の大きさ、`fail` なら測定に失敗する。実測値は [`BOX_HTML`] のもの。
 struct FrameRenderer {
     size: Mutex<(u32, u32)>,
     fail: Mutex<bool>,
@@ -2082,11 +2084,175 @@ impl Renderer for FrameRenderer {
         if *self.fail.lock().expect("fail") {
             return Err(RenderError::Unsupported);
         }
-        Ok(FrozenLayout::new(Vec::new(), Vec::new(), Vec::new()))
+        let names = ["html", "head", "body", "p", "b", "i", "u", "s"];
+        let ns = || Some("http://www.w3.org/1999/xhtml".to_owned());
+        let style = |edges| FrozenStyle::new(Some("block".to_owned()), None, None, edges);
+        let at = |y, h| Some(BoundingBox::new(10.0, y, 100.0, h));
+        Ok(FrozenLayout::new(
+            names
+                .map(|n| FrozenElement::new(ns(), n, Vec::new()))
+                .to_vec(),
+            vec![
+                style(Some([
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.5, 10.0, 11.0, 12.0,
+                ])),
+                style(None),
+            ],
+            vec![
+                (0, None),
+                (0, None),
+                (0, None),
+                (0, at(20.0, 50.5)),
+                (0, at(750.0, 50.5)),
+                (0, at(-0.5, 50.0)),
+                (1, at(750.0, 50.0)),
+                (1, None),
+            ],
+        ))
+    }
+    fn supports_viewport(&self) -> bool {
+        true
     }
     fn viewport(&self) -> Option<(u32, u32)> {
         Some(*self.size.lock().expect("size"))
     }
+}
+
+impl FrameRenderer {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            size: Mutex::new((1280, 800)),
+            fail: Mutex::new(false),
+            measured: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+/// `p` は表示範囲に収まる。`b` は下へ、`i` は上へはみ出す。`u` は端に接し、幅が測れない。`s` は描かれない。
+const BOX_HTML: &str = "<p>a</p><b>b</b><i>c</i><u>d</u><s>e</s>";
+
+/// 要素の位置と大きさ（`CDP-8`・`SEC-2`・#1790）: 測る API は isolated world だけにあり、`DOM.getBoxModel`・
+/// `DOM.scrollIntoViewIfNeeded` はどちらの world のハンドルでも答える。大きさの指定があれば、どの口も測らずに断る。
+async fn element_boxes(engine: &str) {
+    const TYPES: &str = "[typeof document.body.getBoundingClientRect, typeof getComputedStyle, \
+        typeof scrollX, typeof scrollY, typeof document.body.isConnected].join()";
+    const RECT: &str = "var r = document.querySelector('p').getBoundingClientRect(); \
+        [r.x, r.y, r.width, r.height, getComputedStyle(document.querySelector('p')).display].join()";
+    const NONE: &str = "undefined,undefined,undefined,undefined,undefined";
+    let mut c = Cdp::new(engine);
+    let (p, ctx) = c.ready().await;
+    let f = c.eval(&p, ctx, TYPES, true).await;
+    assert_eq!(ro(&f)["value"], NONE, "{f}");
+    let id = c.handle(&p, ctx, "document.body").await;
+    for m in ["DOM.getBoxModel", "DOM.scrollIntoViewIfNeeded"] {
+        let f = c.call(&p, m, json!({"objectId": id})).await;
+        assert!(is_err(&f[0], -32601, "method not implemented"), "{f:?}");
+    }
+
+    let cfg = Config::from_toml_str(&format!("[js]\nengine = \"{engine}\"\n")).expect("config");
+    let r = FrameRenderer::new();
+    let mut c = Cdp::with_renderer(
+        ScriptContextHandle::new(cfg.js()),
+        RuntimeDispatcher::new().expect("dispatcher"),
+        r.clone(),
+    )
+    .with_html(BOX_HTML);
+    let (p, ctx) = c.ready().await;
+    let f = c.eval(&p, ctx, TYPES, true).await;
+    assert_eq!(
+        ro(&f)["value"],
+        "function,function,number,number,boolean",
+        "{f}"
+    );
+    let f = c.eval(&p, ctx, RECT, true).await;
+    assert_eq!(ro(&f)["value"], "10,20,100,50.5,block", "{f}");
+    const CONNECTED: &str = "[document.querySelector('p'), document, document.createElement('p')].map(n => n.isConnected).join()";
+    let f = c.eval(&p, ctx, CONNECTED, true).await;
+    assert_eq!(ro(&f)["value"], "true,true,false", "{f}");
+    let main = json!({"expression": "document.body"});
+    let f = c.call(&p, "Runtime.evaluate", main).await.pop().unwrap();
+    let body = ro(&f)["objectId"].as_str().expect("objectId").to_owned();
+    let main: u64 = body.split('.').next().unwrap().parse().expect("context");
+    assert_ne!(main, ctx);
+    let f = c.eval(&p, main, TYPES, true).await;
+    assert_eq!(ro(&f)["value"], NONE, "{f}");
+
+    let model = json!({"result": {"model": {
+        "content": [30.0, 25.5, 94.0, 25.5, 94.0, 52.5, 30.0, 52.5],
+        "padding": [18.0, 25.0, 104.0, 25.0, 104.0, 63.5, 18.0, 63.5],
+        "border": [10.0, 20.0, 110.0, 20.0, 110.0, 70.5, 10.0, 70.5],
+        "margin": [6.0, 19.0, 112.0, 19.0, 112.0, 73.5, 6.0, 73.5],
+        "width": 100, "height": 51,
+    }}});
+    let (unseen, unmeasured, outside) = (
+        "Node does not have a layout object",
+        "Could not compute box model.",
+        "element does not fit in the viewport and scrolling is not supported",
+    );
+    for ctx in [ctx, main] {
+        for (selector, box_error, scroll_error) in [
+            ("p", None, None),
+            ("b", None, Some(outside)),
+            ("i", None, Some(outside)),
+            ("u", Some(unmeasured), None),
+            ("s", Some(unseen), Some(unseen)),
+        ] {
+            let expr = format!("document.querySelector('{selector}')");
+            let id = c.handle(&p, ctx, &expr).await;
+            for (method, error) in [
+                ("DOM.getBoxModel", box_error),
+                ("DOM.scrollIntoViewIfNeeded", scroll_error),
+            ] {
+                let f = c.call(&p, method, json!({"objectId": id})).await;
+                match error {
+                    Some(e) => assert!(is_err(&f[0], -32000, e), "{selector} {f:?}"),
+                    None if method == "DOM.scrollIntoViewIfNeeded" => {
+                        assert_eq!(f[0]["result"], json!({}), "{selector} {f:?}");
+                    }
+                    None if selector == "p" => assert_eq!(f[0]["result"], model["result"]),
+                    None => assert!(f[0]["result"]["model"].is_object(), "{f:?}"),
+                }
+            }
+        }
+    }
+    let text = c
+        .handle(&p, ctx, "document.querySelector('p').firstChild")
+        .await;
+    for (params, code, message) in [
+        (json!({"objectId": text}), -32000, unseen),
+        (
+            json!({"objectId": text, "rect": {}}),
+            -32602,
+            "unsupported params",
+        ),
+        (json!({}), -32602, "invalid params"),
+    ] {
+        let f = c.call(&p, "DOM.scrollIntoViewIfNeeded", params).await;
+        assert!(is_err(&f[0], code, message), "{f:?}");
+    }
+
+    // 測った後に大きさの指定が入っても、覚えた値を返さない。解除すれば戻る。
+    let handles = [
+        c.handle(&p, ctx, "document.querySelector('p')").await,
+        c.handle(&p, main, "document.querySelector('p')").await,
+    ];
+    assert_eq!(r.measured.lock().expect("measured").len(), 1);
+    for size in [(1280, 720), (800, 600)] {
+        *r.size.lock().expect("size") = size;
+        for id in &handles {
+            for m in ["DOM.getBoxModel", "DOM.scrollIntoViewIfNeeded"] {
+                let f = c.call(&p, m, json!({"objectId": id})).await;
+                let text = "element boxes are not available while device metrics are overridden";
+                assert!(is_err(&f[0], -32000, text), "{f:?}");
+            }
+        }
+        let f = c.eval(&p, ctx, RECT, true).await;
+        assert!(f["result"]["exceptionDetails"].is_object(), "{f}");
+    }
+    assert_eq!(r.measured.lock().expect("measured").len(), 1);
+    *r.size.lock().expect("size") = (1280, 800);
+    let f = c.eval(&p, ctx, RECT, true).await;
+    assert_eq!(ro(&f)["value"], "10,20,100,50.5,block", "{f}");
 }
 
 /// isolated world の `requestAnimationFrame`（`CDP-8`・`SEC-2`・`REPAIR-3`・#1790）: 1 コマごとに写しを測り直して呼ぶ。
@@ -2099,11 +2265,7 @@ async fn animation_frames(engine: &str) {
     assert_eq!(ro(&f)["value"], "undefined undefined", "{f}");
 
     let cfg = Config::from_toml_str(&format!("[js]\nengine = \"{engine}\"\n")).expect("config");
-    let r = Arc::new(FrameRenderer {
-        size: Mutex::new((1280, 800)),
-        fail: Mutex::new(false),
-        measured: Mutex::new(Vec::new()),
-    });
+    let r = FrameRenderer::new();
     let count = || r.measured.lock().expect("measured").len();
     let mut c = Cdp::with_renderer(
         ScriptContextHandle::new(cfg.js()),

@@ -942,14 +942,17 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | Playwright の `page.screenshot()`（表示範囲） | 成功（1280×720） | 成功（1280×720） |
 | Playwright の `page.screenshot({ fullPage: true })` | 成功（1280×2000） | 成功（1280×2000） |
 | Playwright の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
-| Playwright の `locator.screenshot()` | 未対応 | 未対応 |
+| Playwright の `locator.screenshot()`（`viewport: null`・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 未確認 |
+| Playwright の `locator.screenshot()`（既定の画面サイズ 1280×720） | 断る | 未確認 |
 | Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 成功（800×600） |
 | Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 成功（800×2000） |
 | Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Puppeteer の `elementHandle.screenshot()` | 未対応 | 未実施 |
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
-`locator.screenshot()` は要る API が足りず、走らせていない（調査は [#1790 のコメント](https://github.com/Fandhe-AI/fandhe-browser/issues/1790#issuecomment-7367515629)）。
+`locator.screenshot()` は、画面の大きさの指定（`Emulation.setDeviceMetricsOverride`）があると、要素を測らずに断る（`SEC-2`）。既定の Playwright は
+`newPage` で 1280×720 を指定するため撮れない。大きさは全ページで 1 つのため、その後は `viewport: null` のページも断る。
+表示範囲の外・はみ出す要素はスクロールせずに断る。流れは [cdp-element-screenshot.md](./cdp-element-screenshot.md)。
 Puppeteer の「未対応」は走らせてエラーになったもの（理由は [puppeteer-compat.md](./puppeteer-compat.md)「実 Servo ホストでの撮影」）。
 
 走らせた命令:

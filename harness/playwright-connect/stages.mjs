@@ -12,7 +12,7 @@
 // goto 段階は waitUntil: "domcontentloaded" で遷移し、続けて waitForLoadState("load") を待つ。
 // DOMContentLoaded の lifecycleEvent を cdp が送ること（CDP-2・CDP-4）の実クライアントでの確認。
 // screenshot 段階は表示範囲・fullPage・clip の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が、それぞれ
-// 期待どおりの大きさの PNG を返すことを IHDR の幅・高さで確かめる。要素の撮影は cdp が未対応のため試さない。
+// 期待どおりの大きさの PNG を返すことを IHDR の幅・高さで確かめる。要素の撮影は shootElements（実 Servo ホストのときだけ）。
 
 const MAX_LEN = 500;
 export const STAGE_NAMES = ["connect", "newContext", "newPage", "goto", "selector", "screenshot"];
@@ -71,6 +71,31 @@ async function withTimeout(promise, ms) {
     return await Promise.race([promise, timeout]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// real_host.html の要素と、撮れる大きさ。index は同じセレクタに当たる何番目か。
+export const ELEMENT_EXPECT = [
+  { name: "element-target", selector: "#target", index: 0, width: 1088, height: 36 },
+  { name: "element-header", selector: "header", index: 0, width: 1280, height: 400 },
+  { name: "element-section", selector: "section", index: 0, width: 1280, height: 400 },
+];
+
+// `viewport: null` のページで locator.screenshot() が要素の大きさの PNG を返し、表示範囲の外の要素は失敗することを確かめる
+// （CDP-8・#1790）。画面の大きさは全ページで 1 つのため、既定の newPage が大きさを指定する runStages より先に呼ぶ。
+export async function shootElements({ chromium, endpoint, fixtureUrl, timeout, onShot = () => {} }) {
+  const browser = await chromium.connectOverCDP(endpoint, { noDefaults: true, timeout });
+  const context = await browser.newContext({ acceptDownloads: false, viewport: null });
+  const page = await context.newPage();
+  await page.goto(fixtureUrl, { timeout });
+  for (const { name, selector, index, ...size } of ELEMENT_EXPECT) {
+    const png = await page.locator(selector).nth(index).screenshot({ timeout });
+    onShot(name, png);
+    checkPng(png, size);
+  }
+  const outside = await page.locator("section").nth(1).screenshot({ timeout }).catch(toError);
+  if (!outside.message?.includes("element does not fit in the viewport")) {
+    throw stageError("ScreenshotMismatch", `element outside the viewport: ${outside.message ?? "captured"}`);
   }
 }
 

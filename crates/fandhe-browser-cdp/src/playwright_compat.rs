@@ -1146,7 +1146,7 @@ fn client_default_metrics() -> [(Value, (u32, u32)); 2] {
 }
 
 /// `Emulation.clearDeviceMetricsOverride` で戻す大きさ（ホストの既定。`RENDER-8`）。
-const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
+const DEFAULT_VIEWPORT: (u32, u32) = fandhe_browser_core::IsolatedLayout::VIEWPORT;
 
 /// Emulation の大きさの指定の共通本体（`RENDER-8`・`SEC-2`・`CDP-2`・`CDP-3`・TASK-133）。
 ///
@@ -1224,7 +1224,7 @@ impl CommandHandler for EmulationSetTouchEmulationEnabled {
 /// 描画層があり、`sessionId` が生きたセッションを指すことを確かめる（撮影・大きさの読み取りの前段。`RENDER-8`）。
 /// 描画層が無ければ引数を見ずに `-32601`、`sessionId` なしは `UNSUPPORTED_PARAMS`、未知のセッションは `INVALID_PARAMS`。
 /// 戻り値はセッションのターゲット。
-fn require_host_session(ctx: &CommandContext<'_>) -> Result<TargetId, CdpError> {
+pub(crate) fn require_host_session(ctx: &CommandContext<'_>) -> Result<TargetId, CdpError> {
     if !ctx.state.app_state().renderer().supports_viewport() {
         return Err(CdpError::METHOD_NOT_FOUND);
     }
@@ -5059,6 +5059,14 @@ mod tests {
                 [json!({"id": 30, "error": {"code": -32602, "message": "unsupported params"}})]
             );
             assert_eq!(r.0.lock().unwrap().len(), 3);
+        }
+
+        /// `SEC-2`・#1790: 受ける大きさは、要素を測ってよい大きさ（指定が無いときの値）と違う。同じなら指定中も測ってしまう。
+        #[test]
+        fn sec2_accepted_metrics_differ_from_the_measurable_viewport() {
+            let sizes = client_default_metrics().map(|(_, size)| size);
+            assert_eq!(sizes, [(1280, 720), (800, 600)]);
+            assert!(!sizes.contains(&DEFAULT_VIEWPORT));
         }
 
         /// `RENDER-8`・`CDP-6`: Servo ホストが無い（描画層が無効）なら、正しい引数でも `-32601`（未実装と同じ）。

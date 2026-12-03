@@ -657,6 +657,16 @@ mod tests {
         assert_eq!(MAX_WAIT_TIMEOUT_MS, crate::protocol::MAX_WAIT_TIMEOUT_MS);
     }
 
+    /// `CDP-8`・`SEC-2`・#1790: core が要素を測る画面の大きさは、ホストの既定と同じ（食い違うと、指定が無くても断る）。
+    #[test]
+    fn cdp8_measurable_viewport_matches_protocol() {
+        let (width, height) = fandhe_browser_core::IsolatedLayout::VIEWPORT;
+        assert_eq!(
+            ViewportParams::DEFAULT,
+            ViewportParams::new(width, height).unwrap()
+        );
+    }
+
     /// TASK-128: core が照合値の要素名を検査する上限は、protocol の上限と同じ（食い違うと正しい要求が
     /// 送る直前に `invalid_params` で断られる）。
     #[test]

@@ -129,6 +129,21 @@ impl CdpError {
     /// `DOM.describeNode` のノードが DOM ドメインの ID 空間を持たない（確定後に作られたノード・文書の木に属さない
     /// ノード。偽の ID は返さない。`CDP-2`・`SEC-2`・#1348）。
     pub const NODE_HAS_NO_BACKEND_ID: Self = Self::new(-32000, "node has no backend node id");
+    /// 描かれない要素・要素でないノード（`DOM.getBoxModel`・`DOM.scrollIntoViewIfNeeded`。`CDP-8`）。
+    /// Playwright がこの文言で「見えない要素」と判断する。
+    pub const NO_LAYOUT_OBJECT: Self = Self::new(-32000, "Node does not have a layout object");
+    /// 要素の位置と大きさを測れない（理由は分けない。`CDP-8`）。
+    pub const ELEMENT_BOX_UNAVAILABLE: Self = Self::new(-32000, "Could not compute box model.");
+    /// 画面の大きさの指定があるため、要素を測らない（`CDP-8`・`SEC-2`）。
+    pub const ELEMENT_BOX_OVERRIDDEN: Self = Self::new(
+        -32000,
+        "element boxes are not available while device metrics are overridden",
+    );
+    /// 要素が表示範囲に収まらない。スクロールは未実装で、成功を装わない（`CDP-8`・`REPAIR-3`）。
+    pub const SCROLL_UNSUPPORTED: Self = Self::new(
+        -32000,
+        "element does not fit in the viewport and scrolling is not supported",
+    );
     /// 指定 nodeId が現在の文書の採番表に無い（形式は正しいが対象が無い。`DOM.querySelector`。`CDP-1`）。
     pub const NODE_NOT_FOUND: Self = Self::new(-32000, "node not found");
     /// nodeId の払い出し記録が件数上限に達した（`DOM.getDocument`。他クライアントの記録を
@@ -563,6 +578,14 @@ pub(crate) fn builtin_handlers_with(fetch: FetchOptions) -> Result<HandlerTable,
             Box::new(crate::runtime::DomResolveNode::new(
                 crate::runtime::EvalLimits::default(),
             )),
+        ),
+        (
+            "DOM.getBoxModel",
+            Box::new(crate::runtime::ElementBox::Model),
+        ),
+        (
+            "DOM.scrollIntoViewIfNeeded",
+            Box::new(crate::runtime::ElementBox::ScrollIntoView),
         ),
     ])
 }
