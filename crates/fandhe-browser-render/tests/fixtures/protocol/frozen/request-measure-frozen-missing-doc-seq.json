@@ -1,0 +1,21 @@
+{
+  "case": "measure-frozen-missing-doc-seq",
+  "direction": "request",
+  "method": "measure_frozen",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "method": "measure_frozen",
+    "params": {}
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 3,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "doc_seq は必須"
+}

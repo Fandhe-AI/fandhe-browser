@@ -1,0 +1,29 @@
+{
+  "case": "measure-frozen-bad-element",
+  "direction": "response",
+  "method": "measure_frozen",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "result": {
+      "doc_seq": 3,
+      "styles": [
+        {
+          "display": "block",
+          "visibility": "visible",
+          "cursor": "auto",
+          "edges": null
+        }
+      ],
+      "elements": [
+        [
+          0,
+          8,
+          8
+        ]
+      ]
+    }
+  },
+  "note": "要素は [style] か [style, x, y, width, height]"
+}

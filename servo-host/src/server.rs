@@ -126,6 +126,8 @@ pub(crate) enum Method {
     LoadFrozen,
     /// `load_frozen` のページの要素の並びと、別の文書・shadow root の数（静的モードだけ。設計 `cdp-screenshot-frozen-render.md` の流れ 6）。
     InspectDom,
+    /// `load_frozen` のページの要素の位置と見た目（静的モードだけ。設計 `cdp-element-screenshot.md`「測る口」）。
+    MeasureFrozen,
     Shutdown,
 }
 
@@ -142,6 +144,7 @@ impl Method {
             Self::Wait => "wait",
             Self::LoadFrozen => "load_frozen",
             Self::InspectDom => "inspect_dom",
+            Self::MeasureFrozen => "measure_frozen",
             Self::Shutdown => "shutdown",
         }
     }
@@ -159,6 +162,7 @@ impl Method {
             Self::Wait,
             Self::LoadFrozen,
             Self::InspectDom,
+            Self::MeasureFrozen,
             Self::Shutdown,
         ]
         .into_iter()
@@ -181,7 +185,7 @@ pub(crate) enum ErrorKind {
     InvalidState,
     /// ページがある間に、違う大きさの `set_viewport` を受けた（kind は `invalid_state`。文言だけ分ける。`RENDER-8`・TASK-133・MS-12）。
     ViewportInUse,
-    /// `inspect_dom` の今のページが `load_frozen` で作ったものでない（kind は `invalid_state`。文言だけ分ける。設計の流れ 6）。
+    /// `inspect_dom`・`measure_frozen` の今のページが `load_frozen` で作ったものでない（kind は `invalid_state`。文言だけ分ける。設計の流れ 6）。
     NotFrozen,
     /// 上限を超えた（切り詰めない。操作モード）。
     TooLarge,
@@ -294,6 +298,32 @@ pub(crate) struct InspectedElement {
     pub attrs: Vec<(String, String)>,
 }
 
+/// `measure_frozen` の結果（設計 `cdp-element-screenshot.md`「ホストと本体の間の型」）。
+#[derive(Debug, PartialEq)]
+pub(crate) struct Measured {
+    /// 要素の見た目。同じ値の組は 1 件にまとめる。
+    pub styles: Vec<MeasuredStyle>,
+    /// `inspect_dom` の `elements` と同じ順・同じ件数。
+    pub elements: Vec<MeasuredElement>,
+}
+
+/// 要素の見た目。`None` は決まりに合わない値（`cursor: url(…)` など）・測れない幅。
+#[derive(Debug, PartialEq)]
+pub(crate) struct MeasuredStyle {
+    pub display: Option<String>,
+    pub visibility: Option<String>,
+    pub cursor: Option<String>,
+    /// margin・border・padding の順に、それぞれ上・右・下・左の幅（CSS px）。
+    pub edges: Option<[f64; 12]>,
+}
+
+/// 要素 1 つ。`style` は [`Measured::styles`] の添字、`rect` は x・y・width・height（描かれない要素は `None`）。
+#[derive(Debug, PartialEq)]
+pub(crate) struct MeasuredElement {
+    pub style: usize,
+    pub rect: Option<[f64; 4]>,
+}
+
 /// `act` の結果（設計 §14.4）。`page` は処理の後の値、`navigated` は文書が変わったか。
 pub(crate) struct ActResult {
     pub page: PageInfo,
@@ -365,6 +395,11 @@ pub(crate) trait Handler {
     fn begin_request(&mut self, _method: Option<Method>) {}
     /// `load_frozen` のページの要素の並びを読む（設計 `cdp-screenshot-frozen-render.md` の流れ 6）。既定は `unsupported`。
     fn inspect_dom(&mut self) -> Result<InspectDomResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
+    /// `load_frozen` のページの要素を測る（設計 `cdp-element-screenshot.md`「測る口」）。成功は、測る前も後も文書番号が
+    /// `doc_seq` だったことを表す。既定は `unsupported`。
+    fn measure_frozen(&mut self, _doc_seq: u64) -> Result<Measured, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
     /// 操作（操作モードだけ。設計 §14.4）。既定は `unsupported`。
@@ -685,6 +720,29 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
                 "shadow_roots": r.shadow_roots,
             })
         }),
+        Request::MeasureFrozen { doc_seq } => h.measure_frozen(*doc_seq).map(|r| {
+            let styles: Vec<Value> = r
+                .styles
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "display": s.display,
+                        "visibility": s.visibility,
+                        "cursor": s.cursor,
+                        "edges": s.edges,
+                    })
+                })
+                .collect();
+            let elements: Vec<Value> = r
+                .elements
+                .into_iter()
+                .map(|e| match e.rect {
+                    Some([x, y, w, h]) => json!([e.style, x, y, w, h]),
+                    None => json!([e.style]),
+                })
+                .collect();
+            json!({ "doc_seq": doc_seq, "styles": styles, "elements": elements })
+        }),
         // shutdown は serve が処理する。ここへ来た場合は成功を装わず内部エラーにする。
         Request::Shutdown => Err(HandlerError(ErrorKind::Internal)),
     };
@@ -800,7 +858,9 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
                 let limit = match req {
                     Request::Screenshot(_) => MAX_SCREENSHOT_FRAME_BYTES,
                     Request::DomSnapshot => MAX_DOM_SNAPSHOT_FRAME_BYTES,
-                    Request::InspectDom => MAX_INSPECT_DOM_FRAME_BYTES,
+                    Request::InspectDom | Request::MeasureFrozen { .. } => {
+                        MAX_INSPECT_DOM_FRAME_BYTES
+                    }
                     _ => MAX_RESPONSE_FRAME_BYTES,
                 };
                 let (resp, kind) = dispatch(h, parsed.id, req);
@@ -817,8 +877,13 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
             // 符号化した後のフレーム長で判定する契約のため too_large（切り詰めない。`RENDER-11`）、
             // 他は想定外の超過として internal。
             log_line(log, format_args!("response exceeded size limit"));
-            let replaced = if parsed.label == Method::DomSnapshot.as_str()
-                || parsed.label == Method::InspectDom.as_str()
+            let replaced = if [
+                Method::DomSnapshot,
+                Method::InspectDom,
+                Method::MeasureFrozen,
+            ]
+            .iter()
+            .any(|m| m.as_str() == parsed.label)
             {
                 h.discard_snapshot();
                 ErrorKind::TooLarge

@@ -793,6 +793,7 @@ fn render3_real_host_process_layer() {
             "inspect_dom",
             "load",
             "load_frozen",
+            "measure_frozen",
             "screenshot",
             "screenshot.clip",
             "screenshot.element",

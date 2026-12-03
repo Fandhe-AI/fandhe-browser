@@ -18,11 +18,13 @@
 //! スクリプトは即時関数で、ページのグローバルへ書き込まない。ページは prototype を書き換えて出力を変えられるため、結果は自己申告として扱う
 //! （本体の検査が前提。§14.3）。静的モードの `inspect_dom`（TASK-135・`CDP-8`・設計 `cdp-screenshot-frozen-render.md` の流れ 6・T-3）の
 //! 検査スクリプトと結果の解釈もここに置く。木は prototype の getter を `Reflect.apply` で呼んで読み、別の文書の数と開いた shadow root の数を返す。
+//! 同じ並びの要素の位置と見た目を測る `measure_frozen`（設計 `cdp-element-screenshot.md`「測る口」）も同じ歩き方で読む。
 
 use servo::JSValue;
 
 use crate::server::{
     ErrorKind, InspectedElement, MAX_DOM_SNAPSHOT_HTML_BYTES, MAX_INSPECT_DOM_FRAME_BYTES,
+    Measured, MeasuredElement, MeasuredStyle,
 };
 
 /// 直列化の関数式。引数は HTML の上限（UTF-16 の長さ）で、呼び出し側が整数から整形して渡す。
@@ -121,47 +123,193 @@ pub(crate) fn serialize_script() -> String {
 /// `inspect_dom` の要素数の上限（本体の `MAX_INTERACTIVE_ELEMENTS` と同じ。`RENDER-11`）。超えたら `too_large`。
 pub(crate) const MAX_INSPECT_ELEMENTS: usize = 200_000;
 
-/// 検査の関数式。引数は要素数の上限と、符号化した応答の大きさの見積もりの上限（応答フレームの上限）。見積もりは名前と
-/// 属性の名前・値の UTF-16 の長さに、要素ごと 64・属性ごと 8（JSON の枠と名前空間 URI）を足したもの。値の短い属性を
-/// 大量に並べた文書も、ホストが応答を組み立てる前に断る（ASCII 以外・エスケープで膨らむ分はフレーム長の検査が断る）。
-const INSPECT_FN: &str = r#"(function(MAX_ELEMENTS, MAX_SIZE){
+/// 検査と測定の関数式の共通の前半。要素を前順に歩く `each` を同じにして、並びと件数がずれないようにする。
+/// `each` は要素ごとに `f` を呼び、要素数の上限を超えるか `f` が `false` を返したら `false` で止まる。
+macro_rules! walk_prelude {
+    () => {
+        r#"(function(MAX_ELEMENTS, MAX_SIZE){
 var R = Reflect.apply, D = Object.getOwnPropertyDescriptor;
 function get(o, p) { var d = D(o, p); if (!d || typeof d.get !== "function") { throw new TypeError("getter"); } return d.get; }
 var firstChild = get(Node.prototype, "firstChild"), nextSibling = get(Node.prototype, "nextSibling"),
-  parentNode = get(Node.prototype, "parentNode"), nodeType = get(Node.prototype, "nodeType"),
-  nsOf = get(Element.prototype, "namespaceURI"), localName = get(Element.prototype, "localName"),
-  attributes = get(Element.prototype, "attributes"), shadowRoot = get(Element.prototype, "shadowRoot"),
-  mapLength = get(NamedNodeMap.prototype, "length"), item = D(NamedNodeMap.prototype, "item").value,
-  attrName = get(Attr.prototype, "name"), attrValue = get(Attr.prototype, "value"),
-  frames = get(D(window, "length") ? window : Window.prototype, "length");
-var doc = document, els = [], size = 0, shadows = 0, isEl = false;
+  parentNode = get(Node.prototype, "parentNode"), nodeType = get(Node.prototype, "nodeType");
+var doc = document, isEl = false;
 function next(n) {
   if (isEl) { var c = R(firstChild, n, []); if (c !== null) { return c; } }
   while (n !== doc) { var s = R(nextSibling, n, []); if (s !== null) { return s; } n = R(parentNode, n, []); }
   return null;
 }
-for (var n = R(firstChild, doc, []); n !== null; n = next(n)) {
-  isEl = R(nodeType, n, []) === 1;
-  if (!isEl) { continue; }
-  if (els.length >= MAX_ELEMENTS) { return {tooLarge: true}; }
+function each(f) {
+  for (var n = R(firstChild, doc, []), count = 0; n !== null; n = next(n)) {
+    isEl = R(nodeType, n, []) === 1;
+    if (isEl && (++count > MAX_ELEMENTS || f(n) === false)) { return false; }
+  }
+  return true;
+}
+"#
+    };
+}
+
+/// 検査の関数式。引数は要素数の上限と、符号化した応答の大きさの見積もりの上限（応答フレームの上限）。見積もりは名前と
+/// 属性の名前・値の UTF-16 の長さに、要素ごと 64・属性ごと 8（JSON の枠と名前空間 URI）を足したもの。値の短い属性を
+/// 大量に並べた文書も、ホストが応答を組み立てる前に断る（ASCII 以外・エスケープで膨らむ分はフレーム長の検査が断る）。
+const INSPECT_FN: &str = concat!(
+    walk_prelude!(),
+    r#"var nsOf = get(Element.prototype, "namespaceURI"), localName = get(Element.prototype, "localName"),
+  attributes = get(Element.prototype, "attributes"), shadowRoot = get(Element.prototype, "shadowRoot"),
+  mapLength = get(NamedNodeMap.prototype, "length"), item = D(NamedNodeMap.prototype, "item").value,
+  attrName = get(Attr.prototype, "name"), attrValue = get(Attr.prototype, "value"),
+  frames = get(D(window, "length") ? window : Window.prototype, "length");
+var els = [], size = 0, shadows = 0;
+var done = each(function(n) {
   var name = R(localName, n, []), map = R(attributes, n, []), len = R(mapLength, map, []), e = [R(nsOf, n, []), name];
   size += name.length + 64;
   for (var i = 0; i < len; i++) {
     var a = R(item, map, [i]), an = R(attrName, a, []), av = R(attrValue, a, []);
     size += an.length + av.length + 8;
-    if (size > MAX_SIZE) { return {tooLarge: true}; }
+    if (size > MAX_SIZE) { return false; }
     e.push(an, av);
   }
-  if (size > MAX_SIZE) { return {tooLarge: true}; }
+  if (size > MAX_SIZE) { return false; }
   els.push(e);
   if (R(shadowRoot, n, []) !== null) { shadows++; }
-}
-return [els, R(frames, window, []), shadows];
-})"#;
+});
+return done ? [els, R(frames, window, []), shadows] : {tooLarge: true};
+})"#
+);
 
 /// 検査スクリプト（上限を整数から整形して渡す）。ページ由来の値を含まない固定の文字列。
 pub(crate) fn inspect_script() -> String {
     format!("{INSPECT_FN}({MAX_INSPECT_ELEMENTS}, {MAX_INSPECT_DOM_FRAME_BYTES})")
+}
+
+/// 測定の関数式（設計 `cdp-element-screenshot.md`「ホストと本体の間の型」）。引数は [`INSPECT_FN`] と同じで、見積もりは
+/// まとめた見た目の値の長さだけを足す（実際の応答より必ず小さい。残りはフレーム長の検査が断る）。
+/// 線の無い枠（`border-style` が `none`・`hidden`）は、計算値の幅が残っていても 0 にする。幅が px で決まらない要素と、平行移動以外の変形の
+/// 指定がある要素・その子孫は `edges` を `null` にする（変形が効かない行内の要素も含む。測れない値を作らない側に倒す）。
+const MEASURE_FN: &str = concat!(
+    walk_prelude!(),
+    r#"function fn(o, p) { var d = D(o, p); if (!d || typeof d.value !== "function") { throw new TypeError("method"); } return d.value; }
+var computed = fn(D(window, "getComputedStyle") ? window : Window.prototype, "getComputedStyle"),
+  prop = fn(CSSStyleDeclaration.prototype, "getPropertyValue"),
+  clientRects = fn(Element.prototype, "getClientRects"), boundingRect = fn(Element.prototype, "getBoundingClientRect"),
+  rectCount = get(DOMRectList.prototype, "length"),
+  rx = get(DOMRectReadOnly.prototype, "x"), ry = get(DOMRectReadOnly.prototype, "y"),
+  rw = get(DOMRectReadOnly.prototype, "width"), rh = get(DOMRectReadOnly.prototype, "height");
+var SIDES = ["top", "right", "bottom", "left"], styles = [], els = [], seen = new Map(), warped = new Set(), size = 0;
+function word(v) { return /^[a-z -]{1,64}$/.test(v) ? v : null; }
+function warps(css) {
+  return !/^(none$|matrix\(1, 0, 0, 1, )/.test(css("transform")) || css("rotate") !== "none" || css("scale") !== "none" ||
+    css("translate").replace(/\(.*?\)/g, "").split(" ").length > 2;
+}
+function edges(css) {
+  var out = [];
+  function add(v) { out.push(/px$/.test(v) ? +v.slice(0, -2) : NaN); }
+  SIDES.forEach(function(s) { add(css("margin-" + s)); });
+  SIDES.forEach(function(s) { add(/^(none|hidden)$/.test(css("border-" + s + "-style")) ? "0px" : css("border-" + s + "-width")); });
+  SIDES.forEach(function(s) { add(css("padding-" + s)); });
+  return out.every(isFinite) ? out : null;
+}
+var done = each(function(n) {
+  var decl = R(computed, window, [n]), css = function(p) { return R(prop, decl, [p]); };
+  if (warped.has(R(parentNode, n, [])) || warps(css)) { warped.add(n); }
+  var drawn = R(rectCount, R(clientRects, n, []), []) > 0;
+  var style = [word(css("display")), word(css("visibility")), word(css("cursor")), drawn && !warped.has(n) ? edges(css) : null];
+  var key = style.join(), i = seen.get(key);
+  if (i === undefined) {
+    size += key.length;
+    if (size > MAX_SIZE) { return false; }
+    i = styles.push(style) - 1;
+    seen.set(key, i);
+  }
+  var r = drawn && R(boundingRect, n, []);
+  els.push(drawn ? [i, R(rx, r, []), R(ry, r, []), R(rw, r, []), R(rh, r, [])] : [i]);
+});
+return done ? [styles, els] : {tooLarge: true};
+})"#
+);
+
+/// 測定スクリプト（上限を整数から整形して渡す）。ページ由来の値を含まない固定の文字列。
+pub(crate) fn measure_script() -> String {
+    format!("{MEASURE_FN}({MAX_INSPECT_ELEMENTS}, {MAX_INSPECT_DOM_FRAME_BYTES})")
+}
+
+/// 測定スクリプトの戻り値（`[見た目の並び, 要素の並び]`）を検証して [`Measured`] にする。
+pub(crate) fn parse_measured(value: JSValue) -> Result<Measured, DomError> {
+    let mut it = script_items(value)?.into_iter();
+    let (Some(JSValue::Array(styles)), Some(JSValue::Array(elements)), None) =
+        (it.next(), it.next(), it.next())
+    else {
+        return Err(DomError::Malformed);
+    };
+    let count = styles.len();
+    Ok(Measured {
+        styles: styles
+            .into_iter()
+            .map(|v| measured_style(v).ok_or(DomError::Malformed))
+            .collect::<Result<_, _>>()?,
+        elements: elements
+            .into_iter()
+            .map(|v| measured_element(v, count).ok_or(DomError::Malformed))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+fn measured_style(v: JSValue) -> Option<MeasuredStyle> {
+    let JSValue::Array(parts) = v else {
+        return None;
+    };
+    let [display, visibility, cursor, edges] = <[JSValue; 4]>::try_from(parts).ok()?;
+    let word = |v| match v {
+        JSValue::String(s) => Some(Some(s)),
+        JSValue::Null => Some(None),
+        _ => None,
+    };
+    Some(MeasuredStyle {
+        display: word(display)?,
+        visibility: word(visibility)?,
+        cursor: word(cursor)?,
+        edges: match edges {
+            JSValue::Null => None,
+            // margin（先頭の 4 つ）だけが負になりうる。
+            v => Some(numbers::<12>(&v).filter(|e| e.iter().skip(4).all(|n| *n >= 0.0))?),
+        },
+    })
+}
+
+fn measured_element(v: JSValue, styles: usize) -> Option<MeasuredElement> {
+    let (style, rect) = match numbers::<5>(&v) {
+        Some([style, x, y, w, h]) if w >= 0.0 && h >= 0.0 => (style, Some([x, y, w, h])),
+        Some(_) => return None,
+        None => (numbers::<1>(&v)?[0], None),
+    };
+    let style = usize::try_from(count(JSValue::Number(style)).ok()?).ok()?;
+    (style < styles).then_some(MeasuredElement { style, rect })
+}
+
+/// 有限の数 `N` 個の配列。
+fn numbers<const N: usize>(v: &JSValue) -> Option<[f64; N]> {
+    let JSValue::Array(parts) = v else {
+        return None;
+    };
+    let nums: Vec<f64> = parts
+        .iter()
+        .map(|p| match p {
+            JSValue::Number(n) if n.is_finite() => Some(*n),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    nums.try_into().ok()
+}
+
+/// スクリプトの戻り値の配列。`{tooLarge: true}` は上限超え、ほかの形は不正。
+fn script_items(value: JSValue) -> Result<Vec<JSValue>, DomError> {
+    match value {
+        JSValue::Array(items) => Ok(items),
+        JSValue::Object(map) if map.get("tooLarge") == Some(&JSValue::Boolean(true)) => {
+            Err(DomError::TooLarge)
+        }
+        _ => Err(DomError::Malformed),
+    }
 }
 
 /// 検証済みの検査結果（`doc_seq` は呼び出し元が付ける）。
@@ -174,17 +322,7 @@ pub(crate) struct Inspected {
 
 /// 検査スクリプトの戻り値を検証して [`Inspected`] にする。要素は `[名前空間, 名前, 属性名, 値, …]` の配列。
 pub(crate) fn parse_inspected(value: JSValue) -> Result<Inspected, DomError> {
-    let items = match value {
-        JSValue::Array(items) => items,
-        JSValue::Object(map) => {
-            return Err(match map.get("tooLarge") {
-                Some(JSValue::Boolean(true)) => DomError::TooLarge,
-                _ => DomError::Malformed,
-            });
-        }
-        _ => return Err(DomError::Malformed),
-    };
-    let mut it = items.into_iter();
+    let mut it = script_items(value)?.into_iter();
     let (Some(JSValue::Array(els)), Some(frames), Some(shadows), None) =
         (it.next(), it.next(), it.next(), it.next())
     else {
@@ -258,17 +396,7 @@ impl DomError {
 
 /// スクリプトの戻り値を検証して [`Serialized`] にする。UTF-8 のバイト数で上限を数え直す。
 pub(crate) fn parse_serialized(value: JSValue) -> Result<Serialized, DomError> {
-    let items = match value {
-        JSValue::Array(items) => items,
-        JSValue::Object(map) => {
-            return Err(match map.get("tooLarge") {
-                Some(JSValue::Boolean(true)) => DomError::TooLarge,
-                _ => DomError::Malformed,
-            });
-        }
-        _ => return Err(DomError::Malformed),
-    };
-    let mut it = items.into_iter();
+    let mut it = script_items(value)?.into_iter();
     let (
         Some(JSValue::String(html)),
         Some(JSValue::Array(els)),
@@ -476,6 +604,61 @@ mod tests {
             assert!(!s.contains(&format!(".{p}")), "{p}");
             assert!(p == "childNodes" || s.contains(&format!("\"{p}\"")), "{p}");
         }
+    }
+
+    /// TASK-135・`CDP-8`（設計 `cdp-element-screenshot.md`）: 測定の結果は見た目と要素に分け、決まりから外れる値は受けない。
+    #[test]
+    fn parses_measured_and_rejects_malformed() {
+        let n = |v: &[f64]| JSValue::Array(v.iter().copied().map(JSValue::Number).collect());
+        let style = |edges: JSValue| {
+            let s = |v: &str| JSValue::String(v.to_owned());
+            JSValue::Array(vec![s("block"), s("visible"), JSValue::Null, edges])
+        };
+        let wrap = |style: JSValue, element: JSValue| {
+            JSValue::Array(vec![
+                JSValue::Array(vec![style]),
+                JSValue::Array(vec![element]),
+            ])
+        };
+        let mut edges = [1.0; 12];
+        edges[0] = -1.0;
+        assert_eq!(
+            parse_measured(wrap(style(n(&edges)), n(&[0.0, -1.5, 2.0, 3.0, 0.0]))),
+            Ok(Measured {
+                styles: vec![MeasuredStyle {
+                    display: Some("block".to_owned()),
+                    visibility: Some("visible".to_owned()),
+                    cursor: None,
+                    edges: Some(edges),
+                }],
+                elements: vec![MeasuredElement {
+                    style: 0,
+                    rect: Some([-1.5, 2.0, 3.0, 0.0]),
+                }],
+            })
+        );
+        let mut negative_border = [0.0; 12];
+        negative_border[4] = -1.0;
+        let none = || style(JSValue::Null);
+        for bad in [
+            wrap(style(n(&negative_border)), n(&[0.0])),
+            wrap(style(n(&[0.0; 11])), n(&[0.0])),
+            wrap(n(&[0.0; 4]), n(&[0.0])),
+            // 添字が範囲の外・小数、要素の長さ違い、負の幅、有限でない値。
+            wrap(none(), n(&[1.0])),
+            wrap(none(), n(&[0.5])),
+            wrap(none(), n(&[0.0, 1.0])),
+            wrap(none(), n(&[0.0, 0.0, 0.0, -1.0, 0.0])),
+            wrap(none(), n(&[0.0, f64::NAN, 0.0, 1.0, 0.0])),
+            JSValue::Null,
+        ] {
+            assert_eq!(parse_measured(bad), Err(DomError::Malformed));
+        }
+        let big = HashMap::from([("tooLarge".to_owned(), JSValue::Boolean(true))]);
+        assert_eq!(
+            parse_measured(JSValue::Object(big)),
+            Err(DomError::TooLarge)
+        );
     }
 
     /// スクリプトは固定で、上限は整数から整形して渡す（ページ由来の値を含まない。確定条件 8）。
