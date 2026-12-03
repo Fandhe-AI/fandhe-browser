@@ -893,3 +893,11 @@ Playwright の兄弟結合子（`h1 + p`・`h1 ~ p`）が、例外にならず�
 - **残る差異（`REPAIR-3`）**: core のセレクタは兄弟結合子に未対応で、`querySelector`・`matches`・`closest` に直接渡すと `Unsupported` の例外になる
   （不一致を装わない）。Puppeteer の `queryOne` はセレクタ全体を `querySelector` に渡すため、兄弟結合子は例外になる。
   ParentNode の `children`・`firstElementChild`・`lastElementChild`・`childElementCount` は未実装。不正なセレクタは DOMException ではなく bridge の Error になる。
+
+## 画面のない Ubuntu での `page.screenshot()`（#1806）
+
+画面のない Linux で、実 Playwright 1.63.0 と実 Servo ホストの `page.screenshot()` が通った（種別 A。`CDP-8`・`RENDER-9`・TASK-135・MS-12）。
+
+- **実測条件**: 2026-12-03、GitHub-hosted の `ubuntu-latest`。`DISPLAY`・`WAYLAND_DISPLAY` は未設定。ページはループバックの fixture
+- **結果**: 表示範囲は 1280×720、ページ全体（`fullPage`）は 1280×2000 の PNG
+- **根拠**: PR #1832、[run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`xos-measure.yml` の `suite=playwright-screenshot`）
