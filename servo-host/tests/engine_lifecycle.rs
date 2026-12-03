@@ -1,4 +1,4 @@
-//! Servo ホストバイナリの生成・破棄を外部プロセスとして検証する結合テスト（RENDER-3・#230）。
+//! Servo ホストバイナリの生成・破棄を外部プロセスとして検証する結合テスト（RENDER-3）。
 //!
 //! `--selftest` が制限時間内に終了コード 0 で戻ること（Servo の Drop が止まらない・
 //! 解放漏れ・二重生成の許容がないこと）と、任意の引数が受け付けられないこと（SEC-2）を確かめる。
@@ -62,8 +62,8 @@ fn run_with_env(args: &[&str], envs: &[(&str, &std::path::Path)]) -> (Option<i32
     (status.code(), out, err)
 }
 
-/// #1413: Windows ではホストが結果の出力後に Servo の後始末を通さず終了する（AppContainer 内の
-/// ROUTER の panic 回避）ため、`engine dropped` の段階は出ず終了マーカーが出る。他 OS は従来どおり。
+/// Windows ではホストが結果の出力後に Servo の後始末を通さず終了する（AppContainer 内の
+/// ROUTER の panic 回避）ため、`engine dropped` の段階は出ず終了マーカーが出る。他 OS は通常どおり。
 #[test]
 fn selftest_creates_and_drops_engine_within_limit() {
     let (code, out, err) = run(&["--selftest"]);
@@ -101,7 +101,7 @@ fn unknown_and_missing_args_are_rejected() {
     }
 }
 
-/// RENDER-3・#1540: `--version` の出力形式は CLI 側の版の検査（`fandhe-browser-cli` の
+/// RENDER-3: `--version` の出力形式は CLI 側の版の検査（`fandhe-browser-cli` の
 /// `render_host/version.rs`）が解析する契約。終了コード 0・stdout は 1 行・stderr は空で固定する。
 #[test]
 fn version_output_is_the_contract_read_by_the_cli() {
@@ -114,7 +114,7 @@ fn version_output_is_the_contract_read_by_the_cli() {
     assert_eq!(err, "");
 }
 
-/// RENDER-3・SEC-2（#1435）: `--selftest` と `--version` は egress 引数を受け付けない。
+/// RENDER-3・SEC-2: `--selftest` と `--version` は egress 引数を受け付けない。
 #[test]
 fn selftest_and_version_reject_egress_arguments() {
     for args in [

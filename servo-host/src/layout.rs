@@ -1,29 +1,23 @@
 //! 要素の可視性判定と境界ボックス取得のスクリプト生成・結果解釈（Servo の WebView に触れない純粋な部分）。
 //!
 //! 役割: `page::ServoHandler::visibility`・`bounding_box` が現在ページで JS を評価する前後の処理を担う。
-//! 評価前はセレクタを検証して固定スクリプトへ JSON 文字列リテラルとして埋め込み、評価後は返ってきた
+//! 評価前はセレクタを検証して固定スクリプトへ JSON 文字列リテラルとして埋め込み（5 秒のタイムアウトも両者共通）、評価後は返ってきた
 //! `servo::JSValue` を [`VisibilityResult`]（許可リストの理由だけ）・[`BoundingBoxResult`]（検証済みの
-//! 有限な数値 4 つだけ）へ変換する（`RENDER-3`・`SEC-2`・TASK-38.4・#233、TASK-38.5・#234。設計 §2.2・§2.4・§2.5）。
-//! 境界ボックスも #233 の結論（JS 評価）に合わせ、同じ検証・埋め込み規則と 5 秒のタイムアウトを使う。
+//! 有限な数値 4 つだけ）へ変換する（`RENDER-3`・`SEC-2`・TASK-38.4・TASK-38.5。設計 §2.2・§2.4・§2.5）。
 //!
-//! 取得手段の確認結果: Servo 0.7.0 の `WebView` に要素矩形・computed style を直接返す埋め込み API は
-//! 無く（アクセシビリティツリーはセレクタで引けない）、`WebView::evaluate_javascript` を採用する。
-//! スクリプトは読み取り専用（`querySelector`・`getComputedStyle`・`getBoundingClientRect`・
-//! `innerWidth/innerHeight` のみ）で、DOM 変更・スクロール・フォーカスをしない。
+//! 取得手段: Servo 0.7.0 の `WebView` に要素矩形・computed style を直接返す埋め込み API は無い（アクセシビリティツリーは
+//! セレクタで引けない）ため `WebView::evaluate_javascript` を使う。スクリプトは読み取り専用（`querySelector`・
+//! `getComputedStyle`・`getBoundingClientRect`・`innerWidth/innerHeight` のみ）で、DOM 変更・スクロール・フォーカスをしない。
 //!
 //! 可視の定義: 現在のスクロール位置でビューポート（既定 1280x800。`set_viewport` で変わる）と交差する矩形を持ち、
-//! `display:none`・`visibility:hidden|collapse` でない要素。Playwright はビューポート外を可視とするが、
-//! 本ホストのスクリーンショットはビューポートのみでスクロールもしないため、描画されるかどうかに揃える。
+//! `display:none`・`visibility:hidden|collapse` でない要素。スクリーンショットはビューポートのみでスクロールもしないため、
+//! Playwright と違いビューポート外は不可視とし、描画されるかどうかに揃える。
 //!
-//! 境界ボックスの座標系: `getBoundingClientRect()` のビューポート相対（CSS px）。ホストはスクロールせず
-//! 倍率は 1 で固定なので、スクリーンショットのピクセル座標と一致する。
-//! ビューポート外の要素は負値や範囲外の座標をそのまま返す。`display:none` など描画されない要素は
-//! DOMRect の仕様どおり (0,0,0,0) を返す（プロトコルに null の結果が無く、`not_found` と偽らないため。
-//! 区別が必要な呼び出し元は `visibility` を使う。`REPAIR-3`）。
-//!
-//! 将来仕様: `opacity:0` や他要素による被覆はスキーマの既知値に無いため判定しない（可視扱い。
-//! `REPAIR-3`）。ページが `getComputedStyle` 等を上書きすると判定は偽れるが、応答に載るのは
-//! 許可リストの理由と真偽値だけで、ページ由来の文字列は流れない。
+//! 境界ボックスの座標系: `getBoundingClientRect()` のビューポート相対（CSS px）。スクロールせず倍率は 1 で固定なので、
+//! スクリーンショットのピクセル座標と一致する。ビューポート外は範囲外の座標をそのまま返し、`display:none` など描画されない要素は
+//! DOMRect の仕様どおり (0,0,0,0) を返す（プロトコルに null の結果が無く `not_found` と偽らないため。区別は `visibility`。`REPAIR-3`）。
+//! `opacity:0` や他要素による被覆は判定しない（可視扱い。`REPAIR-3`）。ページが `getComputedStyle` 等を上書きすると判定は偽れるが、
+//! 応答に載るのは許可リストの理由と真偽値だけで、ページ由来の文字列は流れない。
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -132,7 +126,7 @@ pub(crate) fn visibility_script(selector: &str) -> Result<String, LayoutError> {
     selector_script(VISIBILITY_FN, selector)
 }
 
-/// 境界ボックス取得のスクリプトを組む（`RENDER-3`・TASK-38.5・#234）。
+/// 境界ボックス取得のスクリプトを組む（`RENDER-3`・TASK-38.5）。
 pub(crate) fn bounding_box_script(selector: &str) -> Result<String, LayoutError> {
     selector_script(BOUNDING_BOX_FN, selector)
 }
@@ -287,7 +281,7 @@ mod tests {
         assert_eq!(visibility_script("a\nb"), Err(LayoutError::InvalidSelector));
     }
 
-    /// RENDER-3（TASK-38.4・#233）: 既知の結果形状を受理する。
+    /// RENDER-3（TASK-38.4）: 既知の結果形状を受理する。
     #[test]
     fn parse_visibility_accepts_known_shapes() {
         let r = parse_visibility(obj(&[
@@ -317,7 +311,7 @@ mod tests {
         );
     }
 
-    /// RENDER-3（TASK-38.4・#233）: 不正な結果や未知 reason を MalformedResult で拒否する。
+    /// RENDER-3（TASK-38.4）: 不正な結果や未知 reason を MalformedResult で拒否する。
     #[test]
     fn parse_visibility_rejects_malformed_results() {
         let hidden = |extra: &[(&str, JSValue)]| {
@@ -348,7 +342,7 @@ mod tests {
         }
     }
 
-    /// RENDER-3（TASK-38.4・#233）: LayoutError を ErrorKind へ写像する。
+    /// RENDER-3（TASK-38.4）: LayoutError を ErrorKind へ写像する。
     #[test]
     fn layout_error_maps_to_error_kind() {
         assert_eq!(
@@ -359,7 +353,7 @@ mod tests {
         assert_eq!(LayoutError::MalformedResult.kind(), ErrorKind::Internal);
     }
 
-    /// RENDER-4（TASK-38.4・#233）: 要素クエリの待機上限が 5 秒である。
+    /// RENDER-4（TASK-38.4）: 要素クエリの待機上限が 5 秒である。
     #[test]
     fn query_timeout_is_five_seconds() {
         assert_eq!(QUERY_TIMEOUT, Duration::from_secs(5));
@@ -396,7 +390,7 @@ mod tests {
         assert!(BOUNDING_BOX_FN.starts_with(selector_prelude!()));
     }
 
-    /// RENDER-3（TASK-38.5・#234）: 既知の結果形状を具体値で受理する。
+    /// RENDER-3（TASK-38.5）: 既知の結果形状を具体値で受理する。
     #[test]
     fn parse_bounding_box_accepts_known_shapes() {
         let r = parse_bounding_box(bbox(n(10.0), n(20.0), n(30.0), n(40.0))).expect("int");
@@ -439,7 +433,7 @@ mod tests {
         }
     }
 
-    /// RENDER-3（TASK-38.5・#234）: 不正な結果は MalformedResult で拒否する。
+    /// RENDER-3（TASK-38.5）: 不正な結果は MalformedResult で拒否する。
     #[test]
     fn parse_bounding_box_rejects_malformed_results() {
         let ok = || n(1.0);

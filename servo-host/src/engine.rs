@@ -1,10 +1,10 @@
 //! Servo ホストの Servo インスタンスと `SoftwareRenderingContext` のライフサイクル管理。
 //!
 //! 役割: 固定の許可リスト構成で Servo とソフトウェア描画コンテキストを 1 組生成し、
-//! `Drop` で確実に破棄する層（RENDER-3・TASK-38.1・#230。設計 §1・§2.3・§2.6）。
-//! ただし Windows の `main` は #1413 の ROUTER 回避のため、drop 前にプロセスを終了する。
-//! 呼び出し元は `main` の `--selftest`。将来は stdio サーバー（#993）と WebView を扱う
-//! `page`（#231）がこの層の上に載る。
+//! `Drop` で確実に破棄する層（RENDER-3・TASK-38.1。設計 §1・§2.3・§2.6）。
+//! ただし Windows の `main` は ROUTER 回避のため、drop 前にプロセスを終了する。
+//! 呼び出し元は `main` の `--selftest`。stdio サーバーと WebView を扱う
+//! `page` がこの層の上に載る。
 //!
 //! 制約と不変条件:
 //! - Servo は 1 プロセスにつき 1 回しか初期化できない（`servo-config` の `initialize_options`
@@ -13,7 +13,7 @@
 //!   プロセスごと作り直す（設計 §2.7）。
 //! - 起動構成は [`fixed_opts`]・[`fixed_preferences`] のコード内固定値だけで作る。
 //!   argv からは `args` が検証した loopback ポートだけが [`LoopbackProxy`] として proxy pref に入る。
-//!   環境変数・ファイルから Servo の設定へ流す経路は持たない（SEC-2・RENDER-3・#1435）。
+//!   環境変数・ファイルから Servo の設定へ流す経路は持たない（SEC-2・RENDER-3）。
 //!   ビューポートの既定は定数 [`VIEWPORT`]。変えられるのはプロトコルの `set_viewport`（幅・高さだけ。
 //!   `RENDER-8`・TASK-133・MS-12・`page::ServoHandler`）だけで、引数・環境変数からは変えない。起動時に、全ページの文書の最初に走らせる固定の定義
 //!   （[`NAVIGATOR_WEBDRIVER_SCRIPT`]。SEC-5・TASK-119）を登録する
@@ -82,7 +82,7 @@ const DISABLED_HTTP_DISK_CACHE: &str = r"C:\<fandhe-browser-disk-cache-disabled>
 /// `hard_fail: true`（既定）はスレッド失敗時に終了する fail-closed 側なので変えない。
 /// `temporary_storage` でホストがディスクへデータを残さないようにする（設計 §2.6）。
 /// `Opts::default()` の `debug` は `Default::default()` を使い、環境変数（`SERVO_DIAGNOSTICS`）を
-/// 読む `DiagnosticsLogging::new` を経由しない。`HOST_FILE` は Servo 側が読むため、親プロセスの `env_clear`（#994）で防ぐ。
+/// 読む `DiagnosticsLogging::new` を経由しない。`HOST_FILE` は Servo 側が読むため、親プロセスの `env_clear` で防ぐ。
 fn fixed_opts() -> Opts {
     Opts {
         temporary_storage: true,
@@ -100,7 +100,7 @@ fn fixed_opts() -> Opts {
 /// egress プロキシの場所。IP は `127.0.0.1` 固定で、ポートだけを持つ（任意の宛先を運べない型）。
 ///
 /// `args` が検証した `--egress-proxy-port`、または netns 内の中継（`relay`）の待ち受けポートから
-/// `main` が作る。Servo の http・https プロキシ pref にだけ使う（RENDER-3・SEC-2・#1435）。
+/// `main` が作る。Servo の http・https プロキシ pref にだけ使う（RENDER-3・SEC-2）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoopbackProxy(NonZeroU16);
 
@@ -121,7 +121,7 @@ impl LoopbackProxy {
 /// 3 フィールドを常に明示代入して環境由来の値を持ち込ませない（proxy は識別面・SSRF 経路）。
 /// `proxy` が `Some` のときだけ http・https をその URI にする（`no_proxy` は常に空で、loopback 宛ても
 /// 含めて全通信が proxy 経由になる）。
-/// あわせて IntersectionObserver を有効にし（理由は本体のコメント。#1294・#1297）、HTTP ディスク
+/// あわせて IntersectionObserver を有効にし（理由は本体のコメント）、HTTP ディスク
 /// キャッシュを無効にする（[`DISABLED_HTTP_DISK_CACHE`]）。
 /// ほかの pref は既定のまま。UA 等の識別面には触れない（SEC-2）。
 fn fixed_preferences(proxy: Option<LoopbackProxy>) -> Preferences {
@@ -133,8 +133,8 @@ fn fixed_preferences(proxy: Option<LoopbackProxy>) -> Preferences {
         // servo 0.6.0 は IntersectionObserver を既定で無効にしており、これを前提にする
         // Next.js 系のページが `ReferenceError` で JS を止め、白紙を撮影成功として返してしまう。
         // 0.6.0 で有効にすると、ボックスを持たない祖先で包含ブロックの探索が無限ループして Script
-        // スレッドがハングしたため無効に戻していた（#1291・上流 servo/servo#45915）。0.7.0 で上流の
-        // 修正（servo/servo#47693）を取り込んだので再び有効にする（#1294・#1297・#1273・TASK-38・
+        // スレッドがハングしたため無効に戻していた（上流 servo/servo#45915）。0.7.0 で上流の
+        // 修正（servo/servo#47693）を取り込んだので再び有効にする（TASK-38・
         // `RENDER-3`・`RENDER-5`）。標準 API を公開するだけで UA・ヘッダ・`navigator`・画面・TLS・
         // locale 等の識別面は変えない（SEC-2）。Servo 側では実装途中の機能で、IntersectionObserver
         // の panic（servo/servo#47875。未修正）が残る可能性があるため、クラッシュ・ハングが出たら
@@ -155,9 +155,9 @@ fn fixed_preferences(proxy: Option<LoopbackProxy>) -> Preferences {
 /// 入らない、ページは `navigator` の個体を上書きできる、Worker では未定義、getter の `toString()` が見える。
 /// また Servo は登録した定義を `head` 要素が文書に入った時点で走らせるため、`head` の無い XML の文書
 /// （`application/xhtml+xml` 等。HTML と違いパーサーが `head` を補わない）では主フレームでも未定義になる
-/// （2026-11-19 に実ホストで確認。`head` があれば最初のスクリプトから `true`）。操作モードでは、`load` の後と
+/// （実ホストで確認済み。`head` があれば最初のスクリプトから `true`）。操作モードでは、`load` の後と
 /// `dom_snapshot` のたびに主フレームで `true` かを確かめ、満たさなければ `unsupported` で断る（SEC-5。
-/// 2026-11-19 の判断。#1609。`page::CurrentPage::check_webdriver`）。撮影では断らず、未定義のまま撮る。
+/// `page::CurrentPage::check_webdriver`）。撮影では断らず、未定義のまま撮る。
 pub(crate) const NAVIGATOR_WEBDRIVER_SCRIPT: &str = "Object.defineProperty(Navigator.prototype,\"webdriver\",{get:function(){return true},configurable:false,enumerable:true});";
 
 /// Servo とソフトウェア描画コンテキストの組。`Drop` で Servo を停止してから解放する。
@@ -209,7 +209,7 @@ impl Engine {
         })
     }
 
-    /// WebView 生成・イベントループ駆動用の Servo 参照（#231 が使う）。
+    /// WebView 生成・イベントループ駆動用の Servo 参照（`page` が使う）。
     pub(crate) fn servo(&self) -> &Servo {
         &self.servo
     }
@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(prefs.network_http_proxy_uri, "");
         assert_eq!(prefs.network_https_proxy_uri, "");
         assert_eq!(prefs.network_http_no_proxy, "");
-        // #1294・#1297: IntersectionObserver を公開する（0.7.0 で上流のハング修正を取り込み済み）。
+        // IntersectionObserver を公開する（0.7.0 で上流のハング修正を取り込み済み）。
         assert!(prefs.dom_intersection_observer_enabled);
     }
 
@@ -260,7 +260,7 @@ mod tests {
         assert!(!v.is_empty());
     }
 
-    /// RENDER-3・SEC-2（#1435）: 指定時は http・https がその URI になり、`no_proxy` は空のまま。
+    /// RENDER-3・SEC-2: 指定時は http・https がその URI になり、`no_proxy` は空のまま。
     #[test]
     fn loopback_proxy_sets_http_and_https() {
         let proxy = LoopbackProxy::new(NonZeroU16::new(8080).unwrap());

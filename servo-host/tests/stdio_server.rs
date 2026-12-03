@@ -1,10 +1,12 @@
 //! `--stdio` の実バイナリを子プロセスとして起動するブラックボックス結合テスト
-//! （`RENDER-3`・`RENDER-4`・`PLUG-1`・`SEC-2`・#993・#231）。
+//! （`RENDER-3`・`RENDER-4`・`PLUG-1`・`SEC-2`）。
 //!
 //! フレーム（u32 LE 長さ接頭辞 + UTF-8 JSON）を対話的に読み書きし、hello・`load`（ループバック
-//! HTTP サーバー相手。外部ネットワークへ出ない）・`screenshot`（PNG の復号と上下の色。#232）・
+//! HTTP サーバー相手。外部ネットワークへ出ない）・`screenshot`（PNG の復号と上下の色）・
 //! 未実装メソッドの `unsupported`・`shutdown`・プロトコル違反時の終了コード・stdout の純粋性・
-//! ログの秘匿・IntersectionObserver の公開とコールバック（#1294・#1297）・ページから始まる遷移の scheme 制限（`RENDER-10`・#1581）・`navigator.webdriver` の定義（`SEC-5`・TASK-119）・要求を待つ間のページの進み（#1708）を確かめる。このテストバイナリ自体は Servo をリンクしない（`image` は PNG の復号のみ）。
+//! ログの秘匿・IntersectionObserver の公開とコールバック・ページから始まる遷移の scheme 制限（`RENDER-10`）・
+//! `navigator.webdriver` の定義（`SEC-5`・TASK-119）・要求を待つ間のページの進みを確かめる。
+//! このテストバイナリ自体は Servo をリンクしない（`image` は PNG の復号のみ）。
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -106,7 +108,7 @@ impl Host {
     /// stdin を閉じて終了を待ち、(終了コード, 残りの stdout バイト数, stderr) を返す。
     fn finish(mut self) -> (Option<i32>, usize, String) {
         drop(self.stdin.take());
-        // 残りの stdout は別スレッドで読む。EOF 待ちで期限判定より前に固まらないため（#1413）。
+        // 残りの stdout は別スレッドで読む。EOF 待ちで期限判定より前に固まらないため。
         let rest_reader = self.child.stdout.take().map(|mut o| {
             std::thread::spawn(move || {
                 let mut rest = Vec::new();
@@ -114,7 +116,7 @@ impl Host {
                 rest
             })
         });
-        // 終了処理が固まってもテストが固まらないよう上限つきで待つ（#1413）。
+        // 終了処理が固まってもテストが固まらないよう上限つきで待つ。
         let start = std::time::Instant::now();
         let status = loop {
             if let Some(s) = self.child.try_wait().expect("try_wait") {
@@ -218,7 +220,7 @@ const BOX_BODY: &str = "<html><head><title>box</title></head><body style=\"margi
 <div data-k=\"x'y\" style=\"position:absolute;left:100px;top:200px;width:60px;height:70px\"></div>\
 </body></html>";
 
-/// IntersectionObserver 用の fixture 本文（#1294・#1297）。`#exposed` は未公開なら非表示になり、
+/// IntersectionObserver 用の fixture 本文。`#exposed` は未公開なら非表示になり、
 /// `#fired` は意味のある entry でコールバックが呼ばれたときだけ表示される。
 const IO_BODY: &str = "<html><head><title>io</title></head><body style=\"margin:0\">\
 <div id=\"exposed\" style=\"position:absolute;left:0;top:0;width:20px;height:20px\"></div>\
@@ -341,7 +343,7 @@ fn load_succeeds_fails_and_recovers_in_one_process() {
     let (code, rest, stderr) = h.finish();
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(rest, 0, "stdout must contain frames only");
-    // #1413: Windows では Engine 生成後も後始末を通さず終了する。
+    // Windows では Engine 生成後も後始末を通さず終了する。
     assert_eq!(
         stderr.contains("host exiting before servo teardown"),
         cfg!(windows),
@@ -797,10 +799,10 @@ fn visibility_reports_known_states_after_load() {
     let _ = srv.join();
 }
 
-/// RENDER-3・RENDER-5（TASK-38・#1294・#1297・#1273）: IntersectionObserver が公開され、load 後に
+/// RENDER-3・RENDER-5（TASK-38）: IntersectionObserver が公開され、load 後に
 /// コールバックが意味のある entry で呼ばれる。servo 0.7.0 で上流のハング修正（servo/servo#47693）を
-/// 取り込んだため有効にしている（0.6.0 では #1291 でハングした）。ホストに JS 評価メソッドは無いため、
-/// ページ JS の副作用を `visibility` で観測する。外部ネットワークへは出ない（#1003）。
+/// 取り込んだため有効にしている（0.6.0 ではハングした）。ホストに JS 評価メソッドは無いため、
+/// ページ JS の副作用を `visibility` で観測する。外部ネットワークへは出ない。
 #[test]
 fn intersection_observer_is_exposed_and_fires_after_load() {
     let (port, srv, stop) = serve_http_with(IO_BODY, false);
@@ -844,7 +846,7 @@ fn intersection_observer_is_exposed_and_fires_after_load() {
     let _ = srv.join();
 }
 
-/// RENDER-3（TASK-38.5・#234）: 既知のレイアウトの要素に対し正しい境界ボックスを返す。
+/// RENDER-3（TASK-38.5）: 既知のレイアウトの要素に対し正しい境界ボックスを返す。
 /// 描画されない要素は (0,0,0,0)、引用符を含むセレクタはデータとして解釈され、不正・制御文字は
 /// invalid_params、一致なしは not_found。
 #[test]
@@ -1000,10 +1002,10 @@ fn ephemeral_port_range() -> (u32, u32) {
     }
 }
 
-/// 正本は `crates/fandhe-browser-mcp/tests/common/mod.rs`（#1159）。servo-host（別 workspace）と
+/// 正本は `crates/fandhe-browser-mcp/tests/common/mod.rs`。servo-host（別 workspace）と
 /// render の real_host.rs にコピーを置くため、変更時は 3 つを同期する。
 ///
-/// エフェメラル範囲の外から loopback の空きポートを 1 つ bind して返す（Issue #843・#1153）。
+/// エフェメラル範囲の外から loopback の空きポートを 1 つ bind して返す。
 ///
 /// `:0` で取ったポートを閉じて「接続拒否」を再現する方式では、閉じた直後に同じプロセス内の
 /// 別テストの `:0` bind へ同じポートが再割り当てされ、接続が成立して `HostError::Io` になる
@@ -1046,7 +1048,7 @@ fn bind_non_ephemeral_loopback() -> TcpListener {
     panic!("no free non-ephemeral port in {start}-{end}");
 }
 
-/// 接続拒否になるループバックのポート番号を返す（`RENDER-3`・`RENDER-4`・`REPAIR-5`・Issue #1153）。
+/// 接続拒否になるループバックのポート番号を返す（`RENDER-3`・`RENDER-4`・`REPAIR-5`）。
 ///
 /// `:0` で取って閉じる方式では、同じバイナリで並行する `serve_http_with`（`:0`）に同じ番号が
 /// 再割り当てされたり自己接続が成立したりして、load が成功してしまう。エフェメラル範囲の外の
@@ -1056,7 +1058,7 @@ fn closed_port() -> u16 {
     l.local_addr().expect("addr").port()
 }
 
-/// RENDER-3・REPAIR-5・Issue #1153: 接続拒否用ポートはエフェメラル範囲の外にあり、
+/// RENDER-3・REPAIR-5: 接続拒否用ポートはエフェメラル範囲の外にあり、
 /// 閉じた後に `:0` bind へ再割り当てされない。
 #[test]
 fn closed_port_is_outside_ephemeral_range_and_not_reassigned() {
@@ -1087,7 +1089,7 @@ fn assert_starts_and_shuts_down(args: &[&str]) {
     assert_eq!(rest, 0, "stdout must contain frames only");
 }
 
-/// RENDER-3・SEC-2（#1435）: egress 引数つきでも hello を出し、shutdown で 0 終了する。
+/// RENDER-3・SEC-2: egress 引数つきでも hello を出し、shutdown で 0 終了する。
 #[test]
 fn egress_arguments_are_accepted() {
     let port = closed_port().to_string();
@@ -1101,7 +1103,7 @@ fn egress_relay_uds_argument_is_accepted() {
     assert_starts_and_shuts_down(&["--stdio", "--egress-relay-uds", "/nonexistent/proxy.sock"]);
 }
 
-/// RENDER-3・SEC-2（#1435）: 不正な egress 引数は失敗終了（コード 1）し、フレームを出さない。
+/// RENDER-3・SEC-2: 不正な egress 引数は失敗終了（コード 1）し、フレームを出さない。
 #[test]
 fn invalid_egress_arguments_are_rejected_without_frames() {
     for args in [
@@ -1165,7 +1167,7 @@ fn serve_recording_proxy() -> (
     (port, handle, stop_tx, lines)
 }
 
-/// RENDER-3・SEC-2（#1435）: `--egress-proxy-port` で指定した proxy を Servo の通信が実際に通る。
+/// RENDER-3・SEC-2: `--egress-proxy-port` で指定した proxy を Servo の通信が実際に通る。
 /// 解決できないホスト宛て（`.invalid`）の読み込みが、直接のホスト解決ではなく proxy への
 /// CONNECT として届くことで、引数から proxy pref までの受け渡しと CONNECT プロキシとの互換性を
 /// 確かめる（proxy は 502 で拒否するため読み込み自体は失敗する）。外部ネットワークへは出ない。
@@ -1317,7 +1319,7 @@ static SLOW_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// [`SLOW_HTML`] の要求が最初に届いた時刻（遷移が始まった時刻の近似。クリックの処理の時間を測定から外す）。
 static SLOW_ARRIVED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// [`serve_routes`] の擬似種別: ヘッダを書き、[`HEAD_FIRST_RELEASE`] が立つまで本文（`text/html`）を書かない
-/// （ヘッダと本文の間の `dom_snapshot` の試験用。#1707）。[`SLOW_HTML`] とは合図を分ける（別の試験と干渉させない）。
+/// （ヘッダと本文の間の `dom_snapshot` の試験用）。[`SLOW_HTML`] とは合図を分ける（別の試験と干渉させない）。
 const HEAD_FIRST_HTML: &str = "head-first-html";
 /// [`HEAD_FIRST_HTML`] の本文を解放する。使うのは `interactive_snapshot_between_headers_and_body` だけ。
 static HEAD_FIRST_RELEASE: std::sync::atomic::AtomicBool =
@@ -1893,12 +1895,12 @@ fn nav_cases() -> Vec<NavCase> {
     ]
 }
 
-/// RENDER-10（TASK-120・#1581）: ページから始まる主フレームの遷移は、移動先が `data:`・`blob:`・`file:`
+/// RENDER-10（TASK-120）: ページから始まる主フレームの遷移は、移動先が `data:`・`blob:`・`file:`
 /// なら起きず、赤い移動先は描かれない。同じ経路で http の移動先へは遷移する（対照。経路が実際に
 /// 動いたことと待ち時間の目安を与える）。`blob:` の移動先はページ内で作る（`location` 経路のみ）。
 /// 302・`Refresh` ヘッダ・`meta refresh` の移動先の拒否は Servo 内部の制限に頼る経路で、servo の
 /// 版更新で黙って変わらないよう固定する（TASK-117 の ★2 の読み替えの条件）。
-/// 実測（2026-11-18・Servo 0.7.0）: ホストの遷移の検査を外すと、`location`・`window.open(_self)`・
+/// 実測（Servo 0.7.0）: ホストの遷移の検査を外すと、`location`・`window.open(_self)`・
 /// `top.location`・`meta refresh`・`Refresh` ヘッダで `data:`・`blob:` へ移れてしまう（Servo 自身は止めない）。
 /// `file:` は読み込み先の許可リストが、302 の移動先は Servo の fetch が止める。`target=_blank` と別文書への
 /// `history.back()` は `request_navigation` を通らない（前者は新しいウィンドウを作らず、後者は検査済みの
@@ -2237,7 +2239,7 @@ fn interactive_dom_snapshot_numbers_elements_and_redacts() {
     assert!(html.contains("if(1&lt;2){}"), "{html}");
     // 相対 URL の iframe の src は http(s) に解決されるため残す。
     assert!(html.contains("id=\"f3\" src=\"/rel\""), "{html}");
-    // iframe の中身（srcdoc・data:・blob:）は出さず、数を返す（#1581 の引き継ぎ）。
+    // iframe の中身（srcdoc・data:・blob:）は出さず、数を返す。
     for secret in [
         "SRCDOC_SECRET",
         "DATAURL_SECRET",
@@ -2267,7 +2269,7 @@ fn interactive_dom_snapshot_numbers_elements_and_redacts() {
 }
 
 /// RENDER-11・TASK-121 の確定条件 3: ページ自身の `pushState` で doc_seq が上がり、page なしの
-/// dom_snapshot で取り直せる。主フレームが `about:blank` へ移ったら invalid_state（#1581 の引き継ぎ）。
+/// dom_snapshot で取り直せる。主フレームが `about:blank` へ移ったら invalid_state。
 #[test]
 fn interactive_dom_snapshot_follows_document_changes() {
     let (l, port) = bind_loopback();
@@ -2330,7 +2332,7 @@ fn interactive_dom_snapshot_follows_document_changes() {
 }
 
 /// RENDER-11: HTML が 8 MiB を超えるページは、切り詰めずに too_large。
-/// 中身は `hidden` の要素に置き、レイアウトと描画をさせない（#1659）。見える 8 MiB の文字列は読み込みの
+/// 中身は `hidden` の要素に置き、レイアウトと描画をさせない。見える 8 MiB の文字列は読み込みの
 /// 大半をレイアウトと描画に使い、macOS の CI で `load` の 60 秒を超えていた（手元の単独実行で 49 秒。
 /// `hidden` では 8 秒で、16 バイトのページの 7 秒とほぼ同じ）。届く HTML の大きさと、直列化が通る
 /// テキストの経路は変わらない。
@@ -2398,7 +2400,7 @@ fn interactive_failed_snapshot_invalidates_previous_snapshot() {
     finish_host(h, id + 3);
 }
 
-/// RENDER-11・SEC-5（#1726）: HTML は上限内でも、符号化した応答が上限を超えて `too_large` になった取得は
+/// RENDER-11・SEC-5: HTML は上限内でも、符号化した応答が上限を超えて `too_large` になった取得は
 /// 残らない。返していない次の識別子を当てた `act` も `stale`。
 #[test]
 fn interactive_oversized_response_leaves_no_snapshot() {
@@ -2498,7 +2500,7 @@ fn navigator_webdriver_is_true_from_first_script_in_both_modes() {
     finish_host(h, 3);
 }
 
-/// SEC-5・#1609（2026-11-19 の判断。案 2）: 操作モードでは、主フレームで `navigator.webdriver` が `true` でない
+/// SEC-5: 操作モードでは、主フレームで `navigator.webdriver` が `true` でない
 /// 文書（`head` の無い XHTML）を `load`・`dom_snapshot` で `unsupported` として断り、ページを捨てる。遷移した
 /// 先の文書も `dom_snapshot` で断る。撮影（静的モード）では読み込める。
 #[test]
@@ -2597,7 +2599,7 @@ fn interactive_mode_rejects_documents_without_navigator_webdriver() {
     );
     assert_eq!(r["result"]["navigated"], true, "{r}");
     // Servo は遷移先の読み込みの開始より先に URL の変更を届けうる。遷移元の文書が残る間の取得は遷移元を返すため、
-    // 撮影（JS を評価しない）で遷移先の赤い背景が描画されるまで待ってから取得する（入れ替わりの最中の取得は取り直す。#1707）。
+    // 撮影（JS を評価しない）で遷移先の赤い背景が描画されるまで待ってから取得する（入れ替わりの最中の取得は取り直す）。
     let mut sid = 30;
     let (img, _) = poll_shot(&mut h, &mut sid, |i| {
         i.get_pixel(5, i.height() - 5).0 == [255, 0, 0, 255]
@@ -2737,7 +2739,7 @@ fn node_of(html: &str, id: &str) -> u64 {
 /// 操作モードのホストでページを読み込み、`dom_snapshot` を取る。戻り値は (ホスト, 次の id, 取得結果)。
 fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
     let (mut h, hello) = spawn_interactive(proxy);
-    // `wait` はまだ載せない（`AISNAP-18`・TASK-129・MS-11・#1652・#1653）。期待値はパッケージ単体で通るよう
+    // `wait` はまだ載せない（`AISNAP-18`・TASK-129・MS-11）。期待値はパッケージ単体で通るよう
     // ここに置く（契約 fixture `hello-interactive-current` との一致は `src/server/tests.rs` が確かめる）。
     let caps: std::collections::BTreeSet<_> = hello["data"]["capabilities"]
         .as_array()
@@ -3163,7 +3165,7 @@ fn interactive_act_operates_elements_and_rejects_unsafe_targets() {
     assert_eq!(kind(&r), "invalid_params", "{r}");
     id += 1;
 
-    // 待機はまだ実装しない（capabilities に無いため unsupported。`AISNAP-18`・TASK-129・MS-11・#1652・#1653）。
+    // 待機はまだ実装しない（capabilities に無いため unsupported。`AISNAP-18`・TASK-129・MS-11）。
     let page = snap["page"].to_string();
     h.send(&format!(
         r#"{{"v":1,"id":{id},"method":"wait","params":{{"page":{page},"condition":{{"kind":"load_complete"}},"timeout_ms":1000}}}}"#
@@ -3183,7 +3185,7 @@ fn interactive_act_operates_elements_and_rejects_unsafe_targets() {
     );
 }
 
-/// `sensitive` の要素の記憶を試すページ（`AISNAP-17`・#1631）。`add` は本文の先頭に要素を足して番号をずらし、
+/// `sensitive` の要素の記憶を試すページ（`AISNAP-17`）。`add` は本文の先頭に要素を足して番号をずらし、
 /// `rm` は `pw` を消す。`pw` は伏せる対象（第 1 層）でない欄で、`sensitive` の印だけで覚える。
 const SENSITIVE_PAGE: &str = concat!(
     "<!doctype html><html><head><title>s</title><style>body{margin:0}button,input{display:block;width:200px;height:30px}</style></head><body>",
@@ -3195,7 +3197,7 @@ const SENSITIVE_PAGE: &str = concat!(
     "</body></html>"
 );
 
-/// AISNAP-17・#1631: `sensitive` の `fill` をした要素を覚え、`dom_snapshot` の `sensitive` でその取得の番号を返す
+/// AISNAP-17: `sensitive` の `fill` をした要素を覚え、`dom_snapshot` の `sensitive` でその取得の番号を返す
 /// （番号が振り直されても同じ要素）。`sensitive` でない `fill` は覚えない。要素が消えると番号の数が `remembered` より
 /// 少なくなり、`load` で忘れる。失敗した `sensitive` の `fill` は、要素を覚えたうえで数をもう 1 つ足す。
 #[test]
@@ -3425,7 +3427,7 @@ fn interactive_act_reports_navigation() {
     finish_host(h, id + 1);
 }
 
-/// RENDER-10・TASK-126・MS-11（#1592 の残り）: フォーカスの無い欄への `press` はクリックしてから送る、折り返したリンクは
+/// RENDER-10・TASK-126・MS-11: フォーカスの無い欄への `press` はクリックしてから送る、折り返したリンクは
 /// 最初の行を押す、遷移先の応答が 2 秒以上来なければ待ちを打ち切って `navigated` を偽で返す、主フレームが
 /// `about:blank` へ移った後の `act` は `invalid_state`。
 #[test]
@@ -3574,7 +3576,7 @@ fn interactive_act_edge_paths() {
     finish_host(h, id + 1);
 }
 
-/// `RENDER-11`・`SEC-5`・TASK-122・#1707・#1719: 遷移の途中（ヘッダが届き本文がまだ）に `dom_snapshot` を取っても
+/// `RENDER-11`・`SEC-5`・TASK-122: 遷移の途中（ヘッダが届き本文がまだ）に `dom_snapshot` を取っても
 /// ページを捨てず（`unsupported`・`not_loaded` にしない）、本文が届いて確認を通るまで期限内で取り直して遷移先を返す。
 ///
 /// サーバーは本文を合図まで書かない。本文の保留中は取得を繰り返し、応答は成功（遷移元）だけ許す。ホストが応答を
@@ -3653,9 +3655,9 @@ fn interactive_snapshot_between_headers_and_body() {
     finish_host(h, id + 1);
 }
 
-// ---- ページの alert()（#1597） ----
+// ---- ページの alert() ----
 
-/// `RENDER-3`・`RENDER-4`・#1597・設計 §2.1: ページが `alert()` を呼んでも読み込みは止まらず、Servo が書く文字列はフレームの流れにも
+/// `RENDER-3`・`RENDER-4`・設計 §2.1: ページが `alert()` を呼んでも読み込みは止まらず、Servo が書く文字列はフレームの流れにも
 /// ログにも出ない（stdout はフレーム専用のまま）。Windows は付け替えないため対象外（既知の制約）。
 #[cfg(unix)]
 #[test]
@@ -3714,7 +3716,7 @@ fn wait_for_requests(probe: &TcpListener, paths: &[&str]) {
     }
 }
 
-/// #1708・`AISNAP-18`・TASK-129（#1652 の前提 2）: ホストは次の要求を待つ間もイベントループを回す。クリックの
+/// `AISNAP-18`・TASK-129: ホストは次の要求を待つ間もイベントループを回す。クリックの
 /// 1 秒後にページが始める fetch・XHR と遷移の要求が、ホストへ要求を送らない間に届くことを期限つきで待つ
 /// （`act` は遷移の要求を `ACT_SETTLE` しか待たないため、1 秒後の要求は `act` の中では出ない）。
 #[test]
