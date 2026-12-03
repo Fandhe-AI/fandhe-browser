@@ -1223,7 +1223,8 @@ impl CommandHandler for EmulationSetTouchEmulationEnabled {
 
 /// 描画層があり、`sessionId` が生きたセッションを指すことを確かめる（撮影・大きさの読み取りの前段。`RENDER-8`）。
 /// 描画層が無ければ引数を見ずに `-32601`、`sessionId` なしは `UNSUPPORTED_PARAMS`、未知のセッションは `INVALID_PARAMS`。
-fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
+/// 戻り値はセッションのターゲット。
+fn require_host_session(ctx: &CommandContext<'_>) -> Result<TargetId, CdpError> {
     if !ctx.state.app_state().renderer().supports_viewport() {
         return Err(CdpError::METHOD_NOT_FOUND);
     }
@@ -1231,8 +1232,7 @@ fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
     ctx.state
         .registry()
         .session_target(sid)
-        .ok_or(CdpError::INVALID_PARAMS)?;
-    Ok(())
+        .ok_or(CdpError::INVALID_PARAMS)
 }
 
 /// `Page.captureScreenshot` の引数を撮り方に直す（TASK-135・`CDP-8`・`RENDER-8`・`RENDER-9`）。受けるのは
@@ -1301,8 +1301,9 @@ fn screenshot_area(params: &Value, viewport: (u32, u32)) -> Option<FrozenArea> {
 ///
 /// 撮影は core の [`fandhe_browser_core::state::AppState::capture_frozen_screenshot`]（描画ゲートの 1 回の予約の中で、
 /// 伏せた世代・操作モード・伏せる対象の欄や別の文書を含む文書を断り、写しをページのスクリプトを走らせずに描いて撮る）を
-/// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。対象はプロファイルの今の
-/// ページで、セッションのターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。`RENDER-8`）。
+/// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。既定の browser context の
+/// セッションはプロファイルの今のページを撮り、ターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。
+/// `RENDER-8`）。ほかの browser context のセッションは、自分のターゲットの文書だけを撮る（`PROF-7`・TASK-116・MS-3）。
 /// ページが無ければ `no document loaded`。断った・失敗したとき（`NotCapturable`・`Redacted`・`TooLarge`・`Stale`・
 /// `Unsupported`〔写しを描けない・範囲を撮れない旧ホスト〕・`ViewportMismatch`〔照合の後に大きさが変わった〕・`Internal`〔http・https
 /// 以外の URL（`about:blank` を含む）など〕）は、理由を分けずに固定文の `server error`（`-32000`）で、画像を返さない
@@ -1316,15 +1317,26 @@ impl CommandHandler for PageCaptureScreenshot {
         params: &'a Value,
     ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
         Box::pin(async move {
-            require_host_session(&ctx)?;
+            let target = require_host_session(&ctx)?;
             let app = Arc::clone(ctx.state.app_state());
             let viewport = app.renderer().viewport().ok_or(CdpError::SERVER_ERROR)?;
             let area = screenshot_area(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+            let registry = ctx.state.registry();
+            let info = registry.target(&target).ok_or(CdpError::INVALID_PARAMS)?;
+            let own = if *info.browser_context_id() == registry.default_browser_context() {
+                None
+            } else {
+                let nav = ctx.state.navigations().get(&target);
+                Some(nav.ok_or(CdpError::NO_DOCUMENT)?)
+            };
             // 照合した大きさを渡し、描画層が撮影に使う大きさと同じロックの中で比べさせる（違えば撮らない。
             // 別の接続の `Emulation.setDeviceMetricsOverride` が間に挟まっても `clip` と違う画像を返さない）。
-            let shot = run_blocking(move || app.capture_frozen_screenshot(area, Some(viewport)))
-                .await
-                .ok_or(CdpError::SERVER_ERROR)?;
+            let shot = run_blocking(move || match &own {
+                Some(nav) => app.capture_frozen_screenshot_of(nav, area, Some(viewport)),
+                None => app.capture_frozen_screenshot(area, Some(viewport)),
+            })
+            .await
+            .ok_or(CdpError::SERVER_ERROR)?;
             match shot {
                 Ok(c) => {
                     let data = base64::encode(&c.screenshot.data).ok_or(CdpError::SERVER_ERROR)?;
@@ -5085,6 +5097,8 @@ mod tests {
             size: std::sync::Mutex<(u32, u32)>,
             sets: AtomicUsize,
             shots: std::sync::Mutex<Vec<FrozenArea>>,
+            /// 撮影の要求に載った文書。
+            shot_html: std::sync::Mutex<Vec<String>>,
             /// 撮影の要求に載った、照合した大きさ。
             shot_viewports: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
             script_shots: AtomicUsize,
@@ -5098,6 +5112,7 @@ mod tests {
                     size: std::sync::Mutex::new((1280, 800)),
                     sets: AtomicUsize::new(0),
                     shots: std::sync::Mutex::new(Vec::new()),
+                    shot_html: std::sync::Mutex::new(Vec::new()),
                     shot_viewports: std::sync::Mutex::new(Vec::new()),
                     script_shots: AtomicUsize::new(0),
                     frozen_dom: std::sync::Mutex::new(None),
@@ -5120,6 +5135,7 @@ mod tests {
                 check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
             ) -> Result<Screenshot, RenderError> {
                 self.shots.lock().unwrap().push(capture.area);
+                self.shot_html.lock().unwrap().push(capture.html.clone());
                 self.shot_viewports.lock().unwrap().push(capture.viewport);
                 // HostRenderer と同じく、http・https 以外の URL は送る前に断る（到達先の検査。`RENDER-3`）。
                 if !capture.url.starts_with("http://") && !capture.url.starts_with("https://") {
@@ -5432,6 +5448,39 @@ mod tests {
             let g = nav.begin_navigation().unwrap();
             nav.commit_navigation(g, NavigationResult::new("https://a.example/", html))
                 .unwrap();
+        }
+
+        /// `PROF-7`・TASK-116・MS-3、`CDP-8`・TASK-135: 既定以外の browser context のセッションは自分のページだけを撮り、
+        /// 文書が無ければ画像を返さない。既定の browser context のセッションは、今までどおりプロファイルの今のページを撮る。
+        #[tokio::test]
+        async fn prof_7_capture_screenshot_does_not_cross_browser_contexts() {
+            let dir = TempDir::new();
+            let (st, r, c, default_sid) = shot_session(&dir).await;
+            let m = "Page.captureScreenshot";
+            let registry = st.registry();
+            let other = registry.create_browser_context().unwrap();
+            let tid = registry
+                .create_target_in(&other, TargetKind::Page, "")
+                .unwrap();
+            let sid = registry.attach(&tid).unwrap();
+            let sid = sid.as_str();
+
+            let no_document = |id| [serr(-32000, "no document loaded", id, sid)];
+            let req = |id| sreq(id, m, sid, PPTR_SHOT);
+            assert_eq!(call(&st, Some(c), &req(10)).await, no_document(10));
+            let nav = st.navigations().get_or_create(registry, &tid);
+            let g = nav.begin_navigation().unwrap();
+            assert_eq!(call(&st, Some(c), &req(11)).await, no_document(11));
+            assert!(r.shots.lock().unwrap().is_empty());
+
+            let own = NavigationResult::new("https://b.example/", "<p>other</p>");
+            nav.commit_navigation(g, own).unwrap();
+            for (id, sid) in [(12, sid), (13, &*default_sid)] {
+                // 先頭が応答（自動 attach の通知が後ろに付くことがある）。
+                let frames = call(&st, Some(c), &sreq(id, m, sid, PPTR_SHOT)).await;
+                assert_eq!(frames[0]["result"], json!({"data": PNG_SIGNATURE_B64}));
+            }
+            assert_eq!(*r.shot_html.lock().unwrap(), ["<p>other</p>", "<p>a</p>"]);
         }
 
         /// `CDP-8`・`SEC-2`（AGENTS.md「撮影の守りの範囲」）: core が断る文書（伏せる対象の欄・iframe）は描画層へ届かず、
