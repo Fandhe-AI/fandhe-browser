@@ -1,0 +1,152 @@
+# CDP の要素の撮影（`locator.screenshot()`）の設計（TASK-135）
+
+**対象**: TASK-135 / `CDP-8` / `RENDER-8` / `RENDER-9` / `SEC-2` / MS-12
+**状態**: 設計（未実装。実装は下の「実装の PR の切り方」の順で行う）
+**関連**: #1790・[cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md)（撮影の土台。以下「撮影の設計」）
+
+## 目的
+
+既定の画面サイズの Playwright で、`locator.screenshot()` を通す。Playwright は撮る前に要素の大きさと位置を本体へ尋ねるが、
+本体は配置を計算しないため答えられない。Servo ホストで写しを測り、その実測値で答える。
+
+## 前提
+
+- 実測値を CDP の操作側へ返すには、AGENTS.md「CDP の stealth 系メソッド登録」（P0）に例外が要る。
+  決定は `docs/decisions/2026-12-03-element-rect-exception.md`（#1851）。**AGENTS.md に例外が写るまで、値を外へ返す PR（F 以降）は入れない**
+- 撮影の守り（AGENTS.md「撮影の守りの範囲」）は変えない。撮影を断る文書は、測定も断る
+- 測るのは静的モードの確定文書の写しだけ。操作モードの文書は断る（今の撮影と同じ）
+
+## 流れ
+
+1. Playwright が isolated world で `getComputedStyle`・`getBoundingClientRect` を呼ぶ
+2. core は、今の世代・画面の大きさの測定値を覚えていれば、それで答える。無ければ写しを測る（次の節）
+3. Playwright が `requestAnimationFrame` で要素が動いていないかを見る。1 コマごとに写しを測り直し、覚えた値を置き換えてから呼び出す
+4. `DOM.scrollIntoViewIfNeeded` は、要素が表示範囲に収まるときだけ成功にする
+5. `DOM.getBoxModel` は実測値から 4 つの四角形を返す。`scrollX`・`scrollY` は 0（写しは位置 0 から描く）
+6. `Page.captureScreenshot` の `clip` で撮る。この口は実装済みで変えない
+
+## 測る口
+
+撮影の設計の「撮る流れ」の 2〜7 をそのまま使い、8 の `screenshot` を `measure_frozen` に替える。
+予約から測定の終わりまで描画ゲートを持ち続け、伏せた世代・操作モード・伏せる対象の入力欄・iframe などは同じ関数で断る。
+
+```text
+load_frozen { url, html } → inspect_dom → core の検査 → measure_frozen { doc_seq }
+```
+
+既存の `inspect_dom`・`screenshot` の応答には項目を足さない。応答が太ると、今撮れているページが上限で落ちるため。
+
+### ホストと本体の間の型（D と E の契約）
+
+メソッド名は `measure_frozen`。静的モードのホストだけが `hello` の `capabilities` に載せる。
+
+```json
+{ "v": 1, "id": 3, "method": "measure_frozen", "params": { "doc_seq": 3 } }
+```
+
+```json
+{ "v": 1, "id": 3, "result": {
+  "doc_seq": 3,
+  "styles": [
+    { "display": "block", "visibility": "visible", "cursor": "auto",
+      "edges": [8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0] },
+    { "display": "none", "visibility": "visible", "cursor": "auto", "edges": null }
+  ],
+  "elements": [[0, 8, 8, 1264, 18.5], [1]]
+} }
+```
+
+| 項目 | 型と決まり |
+| ---- | ---------- |
+| 要求の `doc_seq` | 必須。`load_frozen` の結果の値。今の文書と違えば `stale` |
+| 応答の `doc_seq` | 測った文書の番号。測る前と後で変われば `stale` で、値を返さない |
+| `elements` | `inspect_dom` の `elements` と同じ順・同じ件数。1 件は `[style, x, y, width, height]`。描かれない要素（`getClientRects()` が空）は `[style]` だけ |
+| `style` | `styles` の添字（0 以上、件数未満の整数） |
+| `x`・`y`・`width`・`height` | `getBoundingClientRect()` の値（CSS px）。有限の数。`width`・`height` は 0 以上 |
+| `styles` | 同じ値の組は 1 件にまとめる。件数は `elements` の件数以下 |
+| `display`・`visibility`・`cursor` | `getComputedStyle` の値。英小文字と `-`・空白の 1〜64 文字。外れる値（`cursor: url(…)` など）は `null` |
+| `edges` | 幅 12 個（margin・border・padding の順に、それぞれ上・右・下・左。CSS px の有限の数。border・padding は 0 以上）。描かれない要素と、平行移動以外の変形（祖先の変形を含む）がかかる要素は `null` |
+
+- 読み方: `inspect_dom` と同じく、ページが上書きできない prototype の関数を取り出して呼ぶ。固定のスクリプトで、ページ由来の値を連結しない
+- ページの寿命: `screenshot` と同じく 1 回だけ答え、成否に関わらず `load_frozen` のページを閉じる
+- 上限: 要素数 200,000・応答のフレーム 12 MiB・期限 30 秒。`inspect_dom` と同じ値を使い、`hello` の `limits` に項目を足さない。超えたら切り詰めず `too_large`
+- 誤り: ページが無い `not_loaded`、`load_frozen` のページでない `invalid_state`（ページは閉じない）、`stale`・`too_large`・`timeout` は既存の意味のまま
+- 本体は応答を信用しない。上の決まりから外れる値・`inspect_dom` と違う件数は、プロトコル違反としてホストを捨てる
+- `capabilities` に `measure_frozen` が無い旧ホストには、`load_frozen` も送らず `Unsupported` にする
+
+### 本体の中の口（E と F の契約）
+
+```rust
+// core::render（既定の実装は Err(RenderError::Unsupported)）
+fn measure_frozen(
+    &self,
+    capture: &FrozenCapture, // area は Viewport。viewport は撮影と同じ照合に使う
+    check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+) -> Result<FrozenLayout, RenderError>;
+
+// core::state（覚えた値があればそれを返す。refresh = true は測り直す）
+pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderError>;
+```
+
+- `FrozenLayout` は、要素の並び（`FrozenDom` と同じ順）と、`measure_frozen` の応答を検証した値を持つ
+- 覚えるのは最後の 1 件だけ。世代と画面の大きさが両方同じときだけ使う。使うたびに、伏せた世代と操作モードでないことを確かめ直す
+- 同時に来た同じ測定は 1 本にまとめ、後から来た側は結果を待つ（isolated world の評価は 1 本のスレッドで直列のため、待ちは全セッションを止める）
+
+## ページ内の API（F・G）
+
+- 足す先は isolated world だけ。main world とページのスクリプトの実行環境には、JS の関数だけでなく Rust 側の口も渡さない
+- 値は要素ごとに返す。全要素をまとめて JS へ渡すと、20,000 要素で応答の上限を超えた（試作）
+- 評価環境の DOM と `FrozenLayout` の並びを比べ、合わなければ例外にする（`noscript` の読み方が違うため）。評価環境の DOM を変えた後も、変える前の値を返さず例外にする
+- `createTreeWalker` は足さない。Playwright は撮影の準備でこれを使って `style` を差し込むため、足すと上の「DOM を変えた後」に当たる見込み（読解。未実測）
+- 最初の呼び出しは測定を**最大 3 秒**待つ。**この 3 秒は案で、未検証**。評価の期限 5 秒に収めるための値で、過ぎたら例外にし、測定は続けて次の呼び出しで使う。例外の後に Playwright がやり直すかは F で確かめる
+- `requestAnimationFrame` は評価の期限の外で進める。コマ数の上限・間隔・1 回の呼び出し全体の期限を置く（値は G で測って決める）
+
+## 断るもの・制約
+
+| 場合 | 扱い |
+| ---- | ---- |
+| 表示範囲の外にある・はみ出す要素 | `DOM.scrollIntoViewIfNeeded` を断る。動かさずに成功を返さない。実際のスクロールは H の後の**別の PR** |
+| `edges` が `null` の要素 | `DOM.getBoxModel` を断る。測れない値を作らない |
+| 撮影を断る文書（伏せる対象の入力欄・iframe など） | 測定も断る |
+| 画像が遅いページ | 測定が 3 秒を超えると、最初の呼び出しは失敗する（試作では 8 秒遅れる画像で 8.2 秒） |
+| 測定と撮影の間のずれ | 別の描画なので、画像などの取り直しで矩形と画素がずれることがある。受け入れる |
+| 画面の大きさが測定と撮影の間で変わる | 今の撮影の照合（`clip` と画面の大きさ）で断る |
+
+## 実装の PR の切り方
+
+| PR | 内容 | 触るところ | 順番 |
+| -- | ---- | ---------- | ---- |
+| A | 決定記録（#1851） | `docs/decisions/` | 最初 |
+| B | P0 の例外を写す | `AGENTS.md`・`docs/design/anti-bot-review.md` | A の後 |
+| C | 本書 | `docs/design/` | A と並行 |
+| D | ホスト: `measure_frozen`・スキーマ・契約 fixture | `servo-host/`・`docs/design/render-host-protocol.schema.json` | C の後。E と並行 |
+| E | 本体: `measure_frozen` の型・`frozen_layout` と守り | core・render | C の後。D と並行 |
+| F | isolated world の矩形と見た目の API | core | B と E の後。G と並行 |
+| G | `requestAnimationFrame` のコマ | cdp | B と E の後。F と並行 |
+| H | `DOM.getBoxModel`・`DOM.scrollIntoViewIfNeeded`・接続試験・対応表 | cdp・`harness/playwright-connect/` | F・G の後 |
+
+契約 fixture（`crates/fandhe-browser-render/tests/fixtures/protocol/frozen/`）は D が足す。E は上の JSON を単体試験に使い、D の fixture を待たない。
+
+## 確認
+
+固定の待ち時間で「起きない」を確かめる試験は書かない。
+
+| # | PR | 確かめること |
+| - | -- | ------------ |
+| M-1 | D | 実 Servo で、測った矩形が同じ要素の撮影画像の実寸と一致する。1280x720 と 800x600 の両方 |
+| M-2 | D | ページが `getBoundingClientRect` などを上書きする HTML でも値が変わらない。`load` のページは `invalid_state`、2 回目は `not_loaded` |
+| M-3 | E | 撮影を断る文書のすべてで、ホストに何も送らない。検査で断ったら `measure_frozen` を送らない。旧ホストにも何も送らない |
+| M-4 | E | 覚えた値を、世代・画面の大きさが変わった後と、伏せた世代・操作モードになった後に返さない |
+| M-5 | E | 件数・添字・数値・文字列の決まりから外れる応答を断る |
+| M-6 | F | main world の評価とページのスクリプトから、API が見えない |
+| M-7 | H | 実 Playwright の `locator.screenshot()` が、既定の画面サイズと `viewport: null` で通り、画像が要素の大きさになる。表示範囲の外の要素は失敗する |
+| M-8 | H | **画面の無い Ubuntu**（`xos-measure.yml` の `suite=playwright-screenshot` に要素の撮影を足す）で、Playwright から要素だけを撮れる。確かめるまで #1790 は閉じない |
+
+## 試作で分かったこと
+
+macOS・実 Servo ホスト（dev ビルド）・playwright-core 1.63.0。試作のコードは残していない。Linux では試していない。
+
+- 既定の画面サイズと `viewport: null` の両方で撮れた。1 回 0.8〜1.3 秒
+- 測る時間は、小さいページ 0.17〜0.27 秒、5,000 要素 0.7 秒、20,000 要素 2.2 秒
+- 毎回測り直す形は重いページで遅い（5,000 要素で 4.5 秒、2 秒遅れる画像で 13.2 秒）。そのため測定値を覚えて使い回す
+- 非表示の要素（`title`）は「Element is not attached to the DOM」になった。原因は未調査（H で見る）
