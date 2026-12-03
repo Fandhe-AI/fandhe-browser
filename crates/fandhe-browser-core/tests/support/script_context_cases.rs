@@ -186,7 +186,7 @@ fn isolated_layout_cases(engine: &str, rt: &tokio::runtime::Runtime) {
         Arc::new(profile),
         Arc::clone(&renderer) as Arc<dyn Renderer>,
     ));
-    let nav = Arc::new(NavigationState::new());
+    let nav = Arc::new(NavigationState::in_context(None));
     let g = nav.begin_navigation().expect("generation");
     nav.commit_navigation(g, NavigationResult::new(URL, HTML))
         .expect("commit");
@@ -194,7 +194,7 @@ fn isolated_layout_cases(engine: &str, rt: &tokio::runtime::Runtime) {
     let h = handle_with(engine, ScriptContextOptions::default());
     let key = |world| ScriptContextKey::new(nav.scope(), g, world);
     let isolated = |world, src: &str| {
-        let layout = IsolatedLayout::new(&app, Arc::clone(&nav), None);
+        let layout = IsolatedLayout::new(&app, Arc::clone(&nav));
         let opts = ScriptEvalOptions::default();
         rt.block_on(h.evaluate_isolated(key(world), Arc::clone(&doc), src, &opts, layout))
             .map(ScriptEvalOutput::into_value)

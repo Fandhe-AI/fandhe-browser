@@ -1324,17 +1324,15 @@ impl CommandHandler for PageCaptureScreenshot {
                 .map_err(|_| CdpError::INVALID_PARAMS)?;
             let own = match context {
                 None => None,
-                Some(context) => {
+                Some(_) => {
                     let nav = ctx.state.navigations().get(&target);
-                    Some((nav.ok_or(CdpError::NO_DOCUMENT)?, context))
+                    Some(nav.ok_or(CdpError::NO_DOCUMENT)?)
                 }
             };
             // 照合した大きさを渡し、描画層が撮影に使う大きさと同じロックの中で比べさせる（違えば撮らない。
             // 別の接続の `Emulation.setDeviceMetricsOverride` が間に挟まっても `clip` と違う画像を返さない）。
             let shot = run_blocking(move || match &own {
-                Some((nav, context)) => {
-                    app.capture_frozen_screenshot_of(nav, area, Some(viewport), Some(context))
-                }
+                Some(nav) => app.capture_frozen_screenshot_of(nav, area, Some(viewport)),
                 None => app.capture_frozen_screenshot(area, Some(viewport)),
             })
             .await
@@ -5498,6 +5496,48 @@ mod tests {
             assert_eq!(*r.shot_html.lock().unwrap(), ["<p>other</p>", "<p>a</p>"]);
             let contexts = [Some(other.as_str().to_owned()), None];
             assert_eq!(*r.shot_contexts.lock().unwrap(), contexts);
+        }
+
+        /// `PROF-7`・TASK-116・MS-3: 初期 `about:blank` から始めたターゲットの撮影も、その browser context の値を渡す。
+        #[tokio::test]
+        async fn prof_7_initial_blank_target_is_captured_in_its_browser_context() {
+            let dir = TempDir::new();
+            let (st, r, c, _) = shot_session(&dir).await;
+            let registry = st.registry();
+            let other = registry.create_browser_context().unwrap();
+            let tid = registry
+                .create_target_in(&other, TargetKind::Page, "")
+                .unwrap();
+            let sid = registry.attach(&tid).unwrap();
+            assert!(st.navigations().commit_initial_blank(registry, &tid));
+            let nav = st.navigations().get(&tid).unwrap();
+            let g = nav.begin_navigation().unwrap();
+            let own = NavigationResult::new("https://b.example/", "<p>other</p>");
+            nav.commit_navigation(g, own).unwrap();
+
+            let req = sreq(10, "Page.captureScreenshot", sid.as_str(), PPTR_SHOT);
+            let frames = call(&st, Some(c), &req).await;
+            assert_eq!(frames[0]["result"], json!({"data": PNG_SIGNATURE_B64}));
+            let contexts = [Some(other.as_str().to_owned())];
+            assert_eq!(*r.shot_contexts.lock().unwrap(), contexts);
+        }
+
+        /// `PROF-7`・TASK-116・MS-3: 閉じたターゲットの状態は、既定の browser context のものとして描かない。
+        #[tokio::test]
+        async fn prof_7_closed_target_state_is_not_drawn() {
+            let dir = TempDir::new();
+            let (st, r, _, _) = shot_session(&dir).await;
+            let registry = st.registry();
+            let tid = registry.create_target(TargetKind::Page, "").unwrap();
+            registry.close_target(&tid).unwrap();
+            let nav = st.navigations().get_or_create(registry, &tid);
+            let g = nav.begin_navigation().unwrap();
+            let own = NavigationResult::new("https://b.example/", "<p>closed</p>");
+            nav.commit_navigation(g, own).unwrap();
+            let app = st.app_state();
+            let shot = app.capture_frozen_screenshot_of(&nav, FrozenArea::Viewport, None);
+            assert!(matches!(shot, Err(RenderError::NotCapturable)));
+            assert!(r.shots.lock().unwrap().is_empty());
         }
 
         /// `CDP-8`・`SEC-2`（AGENTS.md「撮影の守りの範囲」）: core が断る文書（伏せる対象の欄・iframe）は描画層へ届かず、
