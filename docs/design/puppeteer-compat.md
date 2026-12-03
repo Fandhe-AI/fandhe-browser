@@ -278,13 +278,31 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
 | `page.screenshot({ fullPage: true })` | 成功（800×2000） |
 | `page.screenshot({ clip })`（表示範囲の中） | 成功（640×200） |
 | `page.screenshot({ clip })`（表示範囲からはみ出す） | 未対応。`-32602`（`unsupported params`）で断る |
-| `elementHandle.screenshot()` | 未対応。`SVGElement` が無く止まる |
+| `elementHandle.screenshot()` | 未対応。理由は[要素の撮影が未対応の理由](#要素の撮影が未対応の理由1875) |
 
 - `clip` は `captureBeyondViewport: false` を付けると撮れない（`window.visualViewport` が無い。受理した画面の大きさを JS へ写さない決まりのため足さない。`SEC-2`）
-- 要素の撮影は `scrollIntoView: false` を付けても撮れない（`getClientRects` が無い）
 - **制約**: `fullPage: true` に `captureBeyondViewport: false` を付けると、エラーにならず表示範囲（800×600）だけの画像が返る（#1839）。
   ページ全体を撮るときは `captureBeyondViewport` を付けない
   - Puppeteer は文書の `scrollWidth`・`scrollHeight` を測って画面の大きさを変えてから、`fullPage` でない撮影と同じ引数の `Page.captureScreenshot` を送る
   - 本体の JS に 2 つの値が無いため、画面の大きさは 800×600 のまま送られ、サーバーは通常の撮影と区別できない
 
-`run.sh` が撮るのは「成功」の 3 行。「未対応」の行と補足は、同じ構成で手で 1 回ずつ走らせた結果。
+`run.sh` が撮るのは「成功」の 3 行。「未対応」の行と補足は、同じ構成で手で 1 回ずつ走らせた結果（要素の撮影だけは次の節の条件）。
+
+### 要素の撮影が未対応の理由（#1875）
+
+`elementHandle.screenshot()` は、今の決まりの範囲では成り立たないため、未対応のままにする（種別 A。`CDP-8`・`RENDER-9`・`SEC-2`）。
+
+- **実測条件**: 2026-12-04、main の `152133fe`、macOS 26.6.2、実 Servo ホスト（debug ビルド）、puppeteer-core 25.12.0。Ubuntu では測っていない
+- **調べ方**: そのままでは 1 で止まる。2〜4 は、手前の不足を測定スクリプトの側で仮に補って確かめた。製品のコードには無い
+
+| 順 | 足りないもの | エラー | 今の決まりで足せるか |
+| -- | ------------ | ------ | -------------------- |
+| 1 | `SVGElement` | `SVGElement is not defined` | 足せる（測った値ではない） |
+| 2 | `IntersectionObserver` の `intersectionRatio` | `promise was not settled` | 足せない |
+| 3 | `getClientRects` | `element.getClientRects is not a function` | 足せない |
+| 4 | `visualViewport` の `pageLeft`・`pageTop` | `window.visualViewport is not supported.` | 足せる見込み（未確認。幅と高さは足さない） |
+
+- **足せない理由**: 2 と 3 は、要素を測った値を返す。測った値を返してよい先は、CDP の isolated world の `getBoundingClientRect`・`getComputedStyle` と
+  `DOM.getBoxModel` に限っている（[決定記録](../decisions/2026-12-03-element-rect-exception.md)）。測らずに作った値を返すこともしない
+- **`scrollIntoView: false`**: 付けると 1 と 2 は通らないが、3 で止まる
+- **代わりの書き方**: 撮る範囲の座標が分かっていれば、`page.screenshot({ clip: { x, y, width, height } })` で撮れる（表示範囲の中に限る）

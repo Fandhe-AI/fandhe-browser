@@ -947,12 +947,12 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 成功（800×600） |
 | Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 成功（800×2000） |
 | Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
-| Puppeteer の `elementHandle.screenshot()` | 未対応 | 未実施 |
+| Puppeteer の `elementHandle.screenshot()` | 未対応（2026-12-04・`152133fe`） | 未実施 |
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
 `locator.screenshot()` は、今の画面の大きさで要素を測って撮る（`SEC-2`）。大きさは全ページで 1 つのため、既定の `newPage` の後は
 `viewport: null` のページも 1280×720 になる。表示範囲の外・はみ出す要素はスクロールせずに断る。流れは [cdp-element-screenshot.md](./cdp-element-screenshot.md)。
-Puppeteer の「未対応」は走らせてエラーになったもの（理由は [puppeteer-compat.md](./puppeteer-compat.md)「実 Servo ホストでの撮影」）。
+Puppeteer の「未対応」は走らせてエラーになったもの。理由と代わりの書き方（`page.screenshot({ clip })`）は [puppeteer-compat.md](./puppeteer-compat.md#要素の撮影が未対応の理由1875)。
 
 走らせた命令:
 
