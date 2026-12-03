@@ -911,9 +911,9 @@ Playwright の兄弟結合子（`h1 + p`・`h1 ~ p`）が、例外にならず�
 | ------ | -------------------------- | ------------------------------------ |
 | Playwright の `page.screenshot()`（表示範囲） | 成功（1280×720） | 成功（1280×720） |
 | Playwright の `page.screenshot({ fullPage: true })` | 成功（1280×2000） | 成功（1280×2000） |
-| Playwright の `page.screenshot({ clip })` | 成功（640×200） | 未実施 |
+| Playwright の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Playwright の `locator.screenshot()` | 未対応 | 未対応 |
-| コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 未実施 |
+| コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
 `locator.screenshot()` は要る API が足りず、走らせていない（調査は [#1790 のコメント](https://github.com/Fandhe-AI/fandhe-browser/issues/1790#issuecomment-7367515629)）。
 
@@ -926,6 +926,12 @@ FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> PLAYWRIGHT_SHOT_DIR=<PNG �
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot --selector p https://example.com/ <出力先>.png
 # Ubuntu の Playwright（表示範囲と fullPage）
 gh workflow run xos-measure.yml --ref test/1806-playwright-headless-shots -f suite=playwright-screenshot
+# Ubuntu の Playwright の clip
+gh workflow run xos-measure.yml --ref main -f suite=playwright-screenshot
+# Ubuntu の要素の撮影
+gh workflow run xos-measure.yml --ref test/1806-headless-element-shot -f suite=playwright-screenshot
 ```
 
-Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）
+Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）
+
+要素の撮影が Mac より高いのは、文字の折り返しが 4 行になったため（字体の違いによると推定）。
