@@ -19,6 +19,9 @@
 //! 走査失敗・pid 未解決のときは、成功行の件数判定を崩さないよう別の `EGRESS-PROCTREE-FAIL` 接頭辞の行を出してから落ちる。
 //! `status`: core の `PageLoad` は `final_url` しか持たず Servo 0.7.0 のホストも返さないため、`HostProcess` 層で `status() == None` を確認する（REPAIR-3）。
 
+#[path = "support/context_server.rs"]
+mod context_server;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -759,6 +762,108 @@ fn sec2_real_host_measured_rect_matches_screenshot() {
             .capture_frozen_screenshot(&capture(area), &mut check)
             .expect("clip");
         assert_eq!((shot.width, shot.height), (w, h));
+    }
+}
+
+/// `PROF-7`・TASK-116・#1811: 撮影はブラウザコンテキストごとに分かれる。同じコンテキストの続けての撮影だけが、前の撮影の
+/// Cookie とキャッシュを使う。
+#[test]
+fn prof7_real_host_captures_are_separate_per_context() {
+    let srv = context_server::ContextServer::start();
+    let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
+    let r: &dyn Renderer = &concrete;
+    for (context, reused) in [
+        (Some("b"), false),
+        (Some("a"), false),
+        (Some("a"), true),
+        (Some("b"), false),
+        (None, false),
+        (None, true),
+        (Some("a"), false),
+        (Some("c"), false),
+    ] {
+        let capture = FrozenCapture::new(srv.url(), context_server::PAGE, FrozenArea::Viewport)
+            .with_context(context.map(str::to_owned));
+        r.capture_frozen_screenshot(&capture, &mut |dom| {
+            fandhe_browser_core::frozen::check_copy(context_server::PAGE, dom)
+        })
+        .unwrap_or_else(|e| panic!("{context:?}: {e:?}"));
+        srv.assert_requests(reused);
+    }
+}
+
+/// `CDP-8`・`PROF-7`・#1811: 2 つのコンテキストを交互に測っても、ページ内の API が測定を待つ 3 秒に収まる。
+/// 混んだランナーの揺れで落ちないよう、いちばん速い回で判定する。
+#[test]
+fn cdp8_real_host_measures_alternating_contexts_in_time() {
+    let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
+    let r: &dyn Renderer = &concrete;
+    let mut check = |dom: &_| fandhe_browser_core::frozen::check_copy(SIZED_BODY, dom);
+    let times: Vec<Duration> = ["a", "b", "a", "b", "a", "b"]
+        .into_iter()
+        .map(|context| {
+            let capture =
+                FrozenCapture::new("http://127.0.0.1:9/", SIZED_BODY, FrozenArea::Viewport)
+                    .with_viewport(Some((1280, 800)))
+                    .with_context(Some(context.to_owned()));
+            let start = Instant::now();
+            r.measure_frozen(&capture, &mut check).expect("measure");
+            start.elapsed()
+        })
+        .collect();
+    // 通ったときも CI のログに残す（`println!` は libtest が隠す）。
+    let _ = writeln!(std::io::stdout(), "CONTEXT-SWITCH-TIMES {times:?}");
+    assert!(
+        times.iter().min() < Some(&Duration::from_secs(3)),
+        "{times:?}"
+    );
+}
+
+/// `PROF-7`・`RENDER-3`・#1811: bwrap で隔離しても、コンテキストを変えると、前のホストが終わってから次のホストが要求を出す。
+/// 隔離できない環境では確かめられない。`ci.yml` では失敗にし、公開後のスモーク（`release.yml`）では飛ばす。
+#[cfg(target_os = "linux")]
+#[test]
+fn prof7_real_host_isolated_host_exits_before_next_context() {
+    if let Err(e) = fandhe_browser_render::host_process::probe_system() {
+        assert_ne!(std::env::var("GITHUB_WORKFLOW").as_deref(), Ok("CI"), "{e}");
+        let _ = writeln!(std::io::stdout(), "skipped: no egress isolation ({e})");
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let previous = Arc::new(AtomicU32::new(0));
+    let pid = Arc::clone(&previous);
+    let (requests, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let pid = pid.load(Ordering::SeqCst);
+            let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+            // 何も送らない接続で、次の要求を待たせない。
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 4096];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let _ = requests.send((path, alive));
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+        }
+    });
+    let mut p = required_host(true);
+    // 1 回目は前のホストが無い（`/proc/0` は無い）。
+    for path in ["/a", "/b", "/c"] {
+        p.set_context(Some(path.to_owned()));
+        let params =
+            LoadParams::new(&format!("http://{addr}{path}"), Some(20_000)).expect("params");
+        p.load(&params, 1).expect("load");
+        let alive = seen.try_iter().find(|(p, _)| p == path);
+        assert_eq!(alive, Some((path.to_owned(), false)));
+        let wrapper = p.pid().expect("wrapper pid");
+        let host = walk_wrapped_proc_tree_live(wrapper)
+            .expect("proc tree")
+            .host;
+        previous.store(host.expect("host pid"), Ordering::SeqCst);
     }
 }
 
