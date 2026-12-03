@@ -1340,6 +1340,7 @@ async fn prof_7_redirects_behave_the_same_with_and_without_cookies() {
 }
 
 /// `PROF-7`（TASK-116・MS-3）: `with_profile` は開き直しても Cookie を返す。Cookie が無効なら何も保存しない。
+/// Windows では保存せず、同じ取得器の中でだけ返す（`Profile::delete` が未実装。`PROF-5`・TASK-53・MS-3）。
 #[tokio::test]
 async fn prof_7_with_profile_keeps_login_after_reopen() {
     let root = fandhe_browser_profile::test_base_dir()
@@ -1355,8 +1356,19 @@ async fn prof_7_with_profile_keeps_login_after_reopen() {
     let saved = std::fs::read_dir(root.join("cookies")).expect("read dir");
     assert_eq!(saved.count(), 0);
 
-    get_text(&open(true), &format!("{base}/remember")).await;
-    let (status, body) = get_text(&open(true), &format!("{base}/home")).await;
+    let fetcher = open(true);
+    get_text(&fetcher, &format!("{base}/remember")).await;
+    let same = get_text(&fetcher, &format!("{base}/home")).await;
+    drop(fetcher);
+    let file = root.join("cookies").join("cookies.toml").exists();
+    let reopened = get_text(&open(true), &format!("{base}/home")).await;
     let _ = std::fs::remove_dir_all(&root);
-    assert_eq!((status, body.as_str()), (200, "sid=kept"));
+    assert_eq!(same, (200, "sid=kept".to_string()));
+    let expected = if cfg!(windows) {
+        (401, "-")
+    } else {
+        (200, "sid=kept")
+    };
+    assert_eq!((reopened.0, reopened.1.as_str()), expected);
+    assert_eq!(file, !cfg!(windows));
 }

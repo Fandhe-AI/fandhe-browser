@@ -441,7 +441,7 @@ pub(crate) struct PageNavigate {
     options: FetchOptions,
     /// ターゲット別の遷移状態は `CdpState::navigations()`（`DOM.getDocument` も読む。`CDP-1`）に置く。
     /// `sessionId` なし（ブラウザレベル）は従来どおり `AppState::navigation()` を直接使う。
-    /// 成功した遷移は `AppState::navigation()` へ「直近にナビゲートしたページ」としてミラーする。
+    /// 既定の browser context で成功した遷移は、`AppState::navigation()` へ「直近にナビゲートしたページ」としてミラーする。
     /// ai（`AISNAP-6`）と `sessionId` なしの `DOM.getDocument` が共有状態を読むため維持する。
     ///
     /// 以下の `gate`・`published` はハンドラ（= ディスパッチャ）単位で、遷移状態表は `CdpState` 単位。
@@ -694,7 +694,8 @@ impl CommandHandler for PageNavigate {
                                     // ブラウザレベル遷移の進行中などでミラーを見送る場合も、確定順
                                     // （`seq`）は記録する。記録しないと、見送った新しい確定（B）より
                                     // 古い確定（A）が後から条件を通り、共有状態に古い HTML が残る。
-                                    if c.seq > published.seq {
+                                    // ミラーも採番も既定の browser context だけ（`PROF-7`・TASK-116・MS-3）。
+                                    if slot.is_none() && c.seq > published.seq {
                                         published.seq = c.seq;
                                         if published.browser_in_flight != 0 {
                                             // 見送った最新の確定を、進行中記録の解放時に反映する。
@@ -2089,6 +2090,46 @@ mod tests {
             st.registry().dispose_browser_context(&a).unwrap();
             let c = st.registry().create_browser_context().unwrap();
             assert_eq!(open_in(&d, &st, &c, &base).await, "-");
+        }
+
+        /// `PROF-7`・TASK-116・MS-3: 共有の状態は、既定の browser context で開いたページだけで変わる。
+        #[tokio::test]
+        async fn prof_7_shared_state_follows_only_default_context() {
+            let dir = TempDir::new();
+            let st = state(&dir);
+            let options = FetchOptions::new().with_allow_private_network_access(true);
+            let h = Arc::new(PageNavigate::new(options).unwrap());
+            let handler = Box::new(SharedHandler(Arc::clone(&h)));
+            let d = Dispatcher::from_handlers(vec![("Page.navigate", handler)]).unwrap();
+            let base = serve_cookie_echo();
+            let default = st.registry().default_browser_context();
+            let other = st.registry().create_browser_context().unwrap();
+            let shared = || {
+                st.app_state()
+                    .navigation()
+                    .latest()
+                    .map(|r| r.url().to_string())
+            };
+
+            open_in(&d, &st, &other, &format!("{base}/other")).await;
+            assert_eq!(shared(), None);
+            let first = format!("{base}/first");
+            open_in(&d, &st, &default, &first).await;
+            assert_eq!(shared(), Some(first.clone()));
+            open_in(&d, &st, &other, &format!("{base}/other")).await;
+            assert_eq!(shared(), Some(first));
+            let second = format!("{base}/second");
+            open_in(&d, &st, &default, &second).await;
+            assert_eq!(shared(), Some(second));
+
+            // `sessionId` なしの遷移の進行中に見送った分も同じ。
+            let (app_nav, gate) = (st.app_state().navigation(), st.commit_gate());
+            let flight = BrowserFlight::enter(&h.published, app_nav, st.registry(), gate);
+            let third = format!("{base}/third");
+            open_in(&d, &st, &default, &third).await;
+            open_in(&d, &st, &other, &format!("{base}/other")).await;
+            drop(flight);
+            assert_eq!(shared(), Some(third));
         }
 
         /// 成功遷移は `frameNavigated` → `loadEventFired` を具体値で送出する

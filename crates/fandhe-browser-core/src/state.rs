@@ -890,6 +890,10 @@ impl RenderGate {
                     // 確定結果は丸ごと置き換わるだけで、この `Arc` の HTML は変わらない。検査と描画は同じ写しを使う（T-1）。
                     let tree_a = crate::frozen::inspect_copy(latest.html())?;
                     self.take_release_locked();
+                    // 操作モードのページがホストに残っていれば、閉じさせずに断る（`nav` が共有の状態でないとき。`AISNAP-16`）。
+                    if self.interactive_generation.load(Ordering::SeqCst) != 0 {
+                        return Err(RenderError::NotCapturable);
+                    }
                     // ここから先は描画層が今のページを閉じうる。どう終わっても、次の描画系の呼び出しで読み直させる
                     // （検査で断ったときも、写しのページはホストが次の要求の前に閉じる）。
                     *loaded = None;
@@ -1326,6 +1330,19 @@ impl AppState {
         viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
         self.render.capture_frozen(&self.navigation, area, viewport)
+    }
+
+    /// [`Self::capture_frozen_screenshot`] と同じ撮影を、共有の状態ではなく `nav` の確定文書で行う
+    /// （既定以外の browser context のページ。`PROF-7`・TASK-116・MS-3）。
+    ///
+    /// 共有の状態の操作モードのページがホストに残っている間は、それを閉じずに [`RenderError::NotCapturable`] で断る。
+    pub fn capture_frozen_screenshot_of(
+        &self,
+        nav: &NavigationState,
+        area: FrozenArea,
+        viewport: Option<(u32, u32)>,
+    ) -> Result<CapturedScreenshot, RenderError> {
+        self.render.capture_frozen(nav, area, viewport)
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
@@ -2022,6 +2039,31 @@ mod tests {
         assert_eq!(err(&app), "NotCapturable");
         assert!(r.frozen().is_empty(), "nothing reaches the renderer");
         assert_eq!(r.frozen_shots(), 0);
+    }
+
+    /// `PROF-7`・TASK-116・MS-3、`AISNAP-16`・TASK-127・MS-11: 別の遷移状態の撮影はその文書だけを撮り、共有の状態の
+    /// 操作モードのページがホストにある間は、何も送らずに断る。
+    #[test]
+    fn prof_7_frozen_capture_of_other_state_keeps_interactive_page() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-of");
+        let other = NavigationState::new();
+        let shot = || app.capture_frozen_screenshot_of(&other, FrozenArea::Viewport, None);
+        commit_static_page(&app, "<p>shared</p>");
+        assert!(matches!(shot(), Err(RenderError::PageNotLoaded)));
+
+        navigate(&other, "https://other.example/");
+        shot().unwrap();
+        let sent = [("https://other.example/".to_owned(), FrozenArea::Viewport)];
+        assert_eq!(r.frozen(), sent);
+
+        commit_interactive_page(&app);
+        assert!(matches!(shot(), Err(RenderError::NotCapturable)));
+        assert_eq!((r.frozen(), r.releases()), (sent.to_vec(), 0));
+
+        // 操作モードを抜けたら撮れる。
+        commit_static_page(&app, "<p>shared</p>");
+        shot().unwrap();
     }
 
     /// `CDP-8`・S-6: 描画層の DOM が写しの木と食い違う（欄が増えた・属性が違う）・別の文書や shadow root がある・`Stale`
