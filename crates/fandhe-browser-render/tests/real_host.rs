@@ -776,6 +776,7 @@ fn render3_real_host_process_layer() {
             "load",
             "load_frozen",
             "screenshot",
+            "screenshot.clip",
             "screenshot.element",
             "screenshot.full_page",
             "set_viewport",

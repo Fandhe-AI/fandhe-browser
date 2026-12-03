@@ -81,8 +81,8 @@ pub(crate) struct ElementClip {
     pub height: u32,
 }
 
-/// 要素の境界ボックス `(x, y, width, height)`（ビューポート相対の CSS px。`layout::parse_bounding_box` で有限・0 以上に
-/// 検証済み）から撮影の範囲を決める。外側の画素まで含むよう端を整数へ丸める。スクロールしないため、描画先の左右・上へ
+/// 要素の境界ボックスか要求の `clip`。`(x, y, width, height)`（ビューポート相対の CSS px。`layout::parse_bounding_box`・
+/// `request::clip_rect` で有限・幅と高さは 0 以上に検証済み）から撮影の範囲を決める。外側の画素まで含むよう端を整数へ丸める。スクロールしないため、描画先の左右・上へ
 /// はみ出した部分は写らず、下へはみ出した部分は描画先を伸ばして写す（[`full_page_size`] と同じく幅は変えない）。
 /// 大きさ 0、または写る部分が無ければ `not_actionable`（[`ErrorKind::EmptyElement`]）、伸ばす高さ・総画素数が上限を
 /// 超えたら `too_large`（伸ばす前に断り、切り詰めない）。

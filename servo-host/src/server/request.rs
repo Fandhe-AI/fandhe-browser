@@ -37,11 +37,14 @@ pub(crate) struct LoadFrozenParams {
 }
 
 /// `screenshot` のパラメータ。大きさは持たない（`set_viewport` で決めた描画の大きさで撮る。`RENDER-8`・TASK-133・MS-12）。
-/// `full_page: true` と `selector` は同時に受けない（`RENDER-9`・TASK-134・MS-12）。
+/// `full_page: true`・`selector`・`clip` は 1 つだけ受ける（`RENDER-9`・TASK-134・MS-12）。
 pub(crate) struct ScreenshotParams {
     pub full_page: bool,
     /// 撮る要素のセレクタ（長さだけ検証した値。文字種は `layout` が検証する）。
     pub selector: Option<String>,
+    /// 撮る範囲 `(x, y, width, height)`（ビューポート相対の CSS px。幅・高さは 0 以上）。`load_frozen` のページだけが
+    /// 受ける（TASK-135・`CDP-8`）。
+    pub clip: Option<(f64, f64, f64, f64)>,
     /// 撮る文書の番号（`load_frozen` の結果）。撮る前と後に今の番号と比べ、違えば `stale`（設計
     /// `cdp-screenshot-frozen-render.md` の流れ 8）。`load_frozen` のページの撮影では必須。
     pub doc_seq: Option<u64>,
@@ -190,7 +193,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
             }))
         }
         Method::Screenshot => {
-            if !has_only_keys(p, &["full_page", "selector", "doc_seq"]) {
+            if !has_only_keys(p, &["full_page", "selector", "clip", "doc_seq"]) {
                 return Err(invalid);
             }
             let doc_seq = match p.get("doc_seq") {
@@ -210,12 +213,19 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
                         .to_owned(),
                 ),
             };
-            if full_page && selector.is_some() {
+            let clip = match p.get("clip") {
+                None => None,
+                Some(v) => Some(clip_rect(v).ok_or(invalid)?),
+            };
+            if (full_page && selector.is_some())
+                || (clip.is_some() && (full_page || selector.is_some()))
+            {
                 return Err(invalid);
             }
             Ok(Request::Screenshot(ScreenshotParams {
                 full_page,
                 selector,
+                clip,
                 doc_seq,
             }))
         }
@@ -431,6 +441,17 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// `screenshot` の `clip`。4 つの数がすべて要り、幅・高さは 0 以上（大きさと上限は `screenshot::element_clip` が見る）。
+fn clip_rect(v: &Value) -> Option<(f64, f64, f64, f64)> {
+    let o = v.as_object()?;
+    if !has_only_keys(o, &["x", "y", "width", "height"]) {
+        return None;
+    }
+    let num = |k| o.get(k)?.as_f64().filter(|n| n.is_finite());
+    let (width, height) = (num("width")?, num("height")?);
+    (width >= 0.0 && height >= 0.0).then_some((num("x")?, num("y")?, width, height))
 }
 
 /// すべてのキーが許可リストに含まれるか（未知キーは識別面を含めて拒否する。fail-closed）。

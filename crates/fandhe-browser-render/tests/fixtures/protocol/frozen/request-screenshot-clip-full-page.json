@@ -1,0 +1,30 @@
+{
+  "case": "screenshot-clip-full-page",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "screenshot",
+    "params": {
+      "doc_seq": 3,
+      "clip": {
+        "x": 10,
+        "y": 20.5,
+        "width": 100,
+        "height": 50
+      },
+      "full_page": true
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "範囲と全ページは同時に指定できない"
+}

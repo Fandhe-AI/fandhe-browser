@@ -228,7 +228,7 @@ impl ErrorKind {
             Self::TooLarge => "Result exceeds the size limit.",
             Self::Stale => "The page or element is stale.",
             Self::NotActionable => "The element is not actionable.",
-            Self::EmptyElement => "The element has no area to capture.",
+            Self::EmptyElement => "The target has no area to capture.",
         }
     }
 }
@@ -331,6 +331,8 @@ pub(crate) struct BoundingBoxResult {
 pub(crate) const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
 /// 撮影の拡張: 要素（`screenshot` の `selector`。`RENDER-9`・TASK-134・MS-12）。載せ方は [`SCREENSHOT_FULL_PAGE`] と同じ。
 pub(crate) const SCREENSHOT_ELEMENT: &str = "screenshot.element";
+/// 撮影の拡張: 範囲（`screenshot` の `clip`。TASK-135・`CDP-8`）。`load_frozen` を持つ静的モードだけが載せる。
+pub(crate) const SCREENSHOT_CLIP: &str = "screenshot.clip";
 
 /// 実処理の差し替え点。サーバーは検証済みの params だけを渡す。
 pub(crate) trait Handler {

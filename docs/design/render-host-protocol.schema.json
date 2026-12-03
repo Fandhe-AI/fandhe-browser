@@ -108,7 +108,7 @@
           }
         },
         "capabilities": {
-          "description": "ホストが実装しているメソッド名と、その後に続くメソッドの拡張（`<method>.<feature>`。`screenshot.full_page` は全ページ、`screenshot.element` は要素の撮影。RENDER-9・TASK-134）。クライアントは知らない名前を無視する。",
+          "description": "ホストが実装しているメソッド名と、その後に続くメソッドの拡張（`<method>.<feature>`。`screenshot.full_page` は全ページ、`screenshot.element` は要素、`screenshot.clip` は範囲の撮影。RENDER-9・TASK-134・TASK-135）。クライアントは知らない名前を無視する。",
           "type": "array",
           "maxItems": 32,
           "items": { "type": "string", "maxLength": 64 }
@@ -198,6 +198,18 @@
           "minLength": 1,
           "maxLength": 1024
         },
+        "clip": {
+          "description": "撮る範囲（ビューポート相対の CSS px）。load_frozen のページだけが受け、load のページは invalid_state。capabilities に screenshot.clip を載せるホストだけが受ける。full_page: true・selector とは同時に指定できない。丸め・はみ出し・上限の扱いは selector と同じ（TASK-135・CDP-8）。",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "width": { "type": "number", "minimum": 0 },
+            "height": { "type": "number", "minimum": 0 }
+          }
+        },
         "doc_seq": {
           "description": "撮る文書の番号（load_frozen の結果）。load_frozen のページの撮影では必須で、無ければ invalid_params。ホストは撮る前と後に今の文書の番号と比べ、違えば画像を返さず stale（TASK-135・CDP-8。設計 cdp-screenshot-frozen-render.md の T-7）。",
           "type": "integer",
@@ -208,7 +220,15 @@
       "not": {
         "required": ["full_page", "selector"],
         "properties": { "full_page": { "const": true } }
-      }
+      },
+      "oneOf": [
+        { "not": { "required": ["clip"] } },
+        {
+          "required": ["clip"],
+          "properties": { "full_page": { "const": false } },
+          "not": { "required": ["selector"] }
+        }
+      ]
     },
     "ScreenshotResult": {
       "description": "バイナリは base64 inline で返し、一時ファイルのパスは返さない。",

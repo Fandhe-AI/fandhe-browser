@@ -536,7 +536,12 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         assert!(forbidden.iter().all(|f| !keys.contains(*f)), "{def}");
     }
     for (def, keys) in emitted {
-        assert_eq!(keys, props(def), "{def}");
+        let mut expected = props(def);
+        if def == "ScreenshotParams" {
+            // 範囲の撮影はホストだけが持ち、本体はまだ送らない（#1790）。
+            assert!(expected.remove("clip"));
+        }
+        assert_eq!(keys, expected, "{def}");
     }
     assert!(Request::Shutdown.to_json(id).get("params").is_none());
     // `InspectDomParams` は properties を持たず、追加のキーを許さない。
