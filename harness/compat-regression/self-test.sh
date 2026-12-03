@@ -4,7 +4,7 @@
 # に対してチェッカーを実行し、終了コードと集計値（passed=/total=）を具体値で厳密比較する。
 # 呼び出し元は .github/workflows/ci.yml の harness-* ジョブの [compat-regression] ステップと Makefile の
 # check-compat-regression ターゲットで、実マトリクス（harness/compat-practical/
-# results/matrix.json。TASK-71.3 の実測としてコミット済み・#920）の判定に先立って毎回実行し、
+# results/matrix.json。TASK-71.3 の実測としてコミット済み）の判定に先立って毎回実行し、
 # 「閾値未満で fail する」ことをログに証跡として残す。
 set -euo pipefail
 
@@ -88,7 +88,7 @@ expect_contains "$LAST_OUTPUT" "category form: passed=1 total=4 threshold=70 res
 
 # --all-categories: --categories を指定しなくても、マトリクス内に実在する全ての
 # cat 値（このフィクスチャでは static/spa/form）を判定対象にし、閾値未満の類型を
-# 検出できることを確認する（TASK-9.2 レビュー指摘。COMPAT-1 の類型別回帰検出漏れ対策）。
+# 検出できることを確認する（TASK-9.2。COMPAT-1 の類型別回帰検出漏れ対策）。
 expect_exit "below category with --all-categories fails without --categories" 1 --matrix "$FIXTURES/below-category.json" --all-categories
 expect_contains "$LAST_OUTPUT" "category form: passed=1 total=4 threshold=70 result=FAIL" "all-categories form counts"
 
@@ -106,11 +106,9 @@ CASES=$((CASES + 1))
 expect_contains "$LAST_OUTPUT" "category static: passed=3 total=3 threshold=70 result=PASS" "all-categories discovers static too"
 
 # cat 値に改行を含む場合、スキーマ検証（^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$）で
-# 明示的に拒否することを確認する（codex review 指摘, PR #452）。制限前は
-# 「weird\ncase」を 1 カテゴリとして正しく集計できることを検証していたが、
-# label をそのまま CI ログへ echo する judge() 経由で改行以降が GitHub Actions
-# のワークフローコマンドとして誤解釈され得るため、cat の文字種そのものを
-# 制限する方針に変更した（スキーマエラーで拒否するのが正しい挙動になった）。
+# 明示的に拒否することを確認する。label をそのまま CI ログへ echo する judge() 経由で
+# 改行以降が GitHub Actions のワークフローコマンドとして誤解釈され得るため、
+# cat の文字種そのものを制限し、スキーマエラーで拒否するのが正しい挙動。
 expect_exit "cat value containing a newline is rejected by schema validation" 2 \
   --matrix "$FIXTURES/newline-cat.json"
 expect_contains "$LAST_OUTPUT" "cat must match" "newline cat rejected by the charset schema rule"
@@ -118,8 +116,7 @@ expect_exit "cat value containing a newline is rejected with all-categories" 2 \
   --matrix "$FIXTURES/newline-cat.json" --all-categories
 
 # cat 値が末尾に改行を含む場合（例: "spa\n"）も同じスキーマ検証で拒否される
-# ことを確認する（codex review 指摘 discussion_r4111644746, Windows self-test
-# 失敗, PR #452）。jq の正規表現エンジン（Oniguruma）は "$" が末尾改行の直前にも
+# ことを確認する（Windows self-test で顕在化）。jq の正規表現エンジン（Oniguruma）は "$" が末尾改行の直前にも
 # マッチするため、アンカーには "\A"/"\z" を使う必要がある（"^...$" のままだと
 # "spa\n" がスキーマを通過してしまう。実測で確認済み）。
 expect_exit "cat value with a trailing newline is rejected by schema validation" 2 \
@@ -129,7 +126,7 @@ expect_exit "cat value with a trailing newline is rejected with all-categories" 
   --matrix "$FIXTURES/trailing-newline-cat.json" --all-categories
 
 # cat 値に NUL 文字（\u0000）を含む場合も同じスキーマ検証で拒否する
-# （codex review 指摘, PR #452。bash の変数・コマンド置換は NUL を保持できず、
+# （bash の変数・コマンド置換は NUL を保持できず、
 # --all-categories の列挙・判定を通すと "static\u0000spa" が "staticspa" 相当に
 # 化けて誤ったカテゴリへ結合され得るため、静かな誤判定ではなく exit 2 の
 # 診断可能なエラーにする）。
@@ -162,14 +159,14 @@ expect_exit "duplicate id" 2 --matrix "$FIXTURES/duplicate-id.json"
 expect_exit "empty array" 2 --matrix "$FIXTURES/empty.json"
 expect_exit "missing category entries" 2 --matrix "$FIXTURES/missing-category.json" --categories static,spa,form
 
-# 空文字列の cat はスキーマ違反として拒否する（COMPAT-1 レビュー指摘。空文字列を
+# 空文字列の cat はスキーマ違反として拒否する（COMPAT-1。空文字列を
 # 許容したまま --all-categories の走査で無条件に skip すると、cat: "" の失敗
 # ケースが類型別判定から漏れて回帰ゲートを通過してしまう）。
 expect_exit "empty cat rejected" 2 --matrix "$FIXTURES/empty-cat.json"
 expect_exit "empty cat rejected with all-categories" 2 --matrix "$FIXTURES/empty-cat.json" --all-categories
 
 # 1 ファイル内に複数のトップレベル JSON 値（配列）が連続する場合を拒否する
-# ことを確認する（TASK-9.2 レビュー指摘。codex review, PR #452。1 つ目の配列
+# ことを確認する（TASK-9.2。1 つ目の配列
 # が合格でも 2 つ目の配列を無視して合格してはならない。README.md の
 # 「トップレベルは単一の JSON 配列」契約に対する検証）。
 expect_exit "multiple top-level JSON values rejected" 2 --matrix "$FIXTURES/multi-document.json"

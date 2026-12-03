@@ -1,4 +1,4 @@
-// Playwright / Puppeteer のアダプタ（TASK-46・#252、ビヘイビア CDP-4。関連 CDP-2・CDP-3・SEC-2）。
+// Playwright / Puppeteer のアダプタ（TASK-46、ビヘイビア CDP-4。関連 CDP-2・CDP-3・SEC-2）。
 // 呼び出し元は run_swap.mjs（実ライブラリ）と self-test.mjs（偽ライブラリ）。swap_lib.mjs の executeTask が
 // 期待する形（stages / connect / newContext / newPage / goto / queryFirst / evaluate / version / cleanup）を返す。
 //
@@ -7,7 +7,7 @@
 //
 // 接続オプション（両接続先に同じものを渡す。測定条件として README に明記する）:
 //   Playwright: connectOverCDP(endpoint, { noDefaults: true })・newContext({ acceptDownloads: false, viewport: null })。
-//     spec の CDP-2（2026-10-27 オーナー判断。根拠 #943）が適合判定にこの指定を使うと定めている。
+//     spec の CDP-2（オーナー判断）が適合判定にこの指定を使うと定めている。
 //   Puppeteer : connect({ defaultViewport: null })（Playwright の viewport: null に相当する公開オプション。
 //     既定の 800x600 エミュレーションが送る Emulation.* を避ける。--puppeteer-viewport default で既定値に戻せる）。
 

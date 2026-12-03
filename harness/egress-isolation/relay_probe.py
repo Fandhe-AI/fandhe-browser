@@ -1,42 +1,23 @@
 #!/usr/bin/env python3
 """netns の中から UDS の中継経由で CONNECT プロキシに届くかを測る、Servo を使わないプローブ（Linux 専用）。
-
 役割・責務境界:
-    Issue #1431（TASK-38・`RENDER-3`・`SEC-2`・`XOS-1`）。設計 `docs/design/servo-host-egress-isolation.md` §8.1
-    （#1003 の 2026-11-02 の見直し）は Linux の方式を B（bwrap `--unshare-net`）とし、外への通信は本体の許可リスト付き
-    CONNECT プロキシ（§7 の承認事項。未実装）だけを通す想定にした。`--unshare-net` の中からは親の loopback に届かないため、
-    「netns 内のクライアント → netns 内 `127.0.0.1:R`（中継）→ bind マウントした UDS → 親の CONNECT プロキシ → 宛先」
-    の構成が成り立つかを、本番に組み込む前にここで確かめる。`measure.py`（Servo を駆動）とは独立したエントリポイント
-    （`appcontainer_probe.py`・`platform_probe.py` と同じ位置づけ）。結果 JSON の `mode` は `proxy-relay`。
-
+    TASK-38・`RENDER-3`・`SEC-2`・`XOS-1`。設計 `docs/design/servo-host-egress-isolation.md` §8.1 は Linux の方式を B
+    （bwrap `--unshare-net`）とし、外への通信は本体の許可リスト付き CONNECT プロキシ（§7 の承認事項。未実装）だけを通す想定。
+    `--unshare-net` の中からは親の loopback に届かないため、「netns 内のクライアント → netns 内 `127.0.0.1:R`（中継）→
+    bind マウントした UDS → 親の CONNECT プロキシ → 宛先」の構成が成り立つかを、本番に組み込む前にここで確かめる。
+    `measure.py` とは独立したエントリポイント（`appcontainer_probe.py`・`platform_probe.py` と同じ位置づけ）。結果 JSON の `mode` は `proxy-relay`。
 測る 5 項目（判定は `judge_relay`。pass / fail / unobservable の fail-closed）:
-    - `lo`: `--unshare-net` の中で `lo` が使えるか（127.0.0.1 に bind・listen し、同じ netns から往復できるか）。
-    - `uds`: 親で listen するファイルシステム上の UDS を `--bind`（rw）/ `--ro-bind`（ro）で見せたとき、中から connect できるか。
+    - `lo`: `--unshare-net` の中で `lo` が使えるか。 `uds`: ファイルシステム上の UDS を `--bind`（rw）/ `--ro-bind`（ro）で見せたとき中から connect できるか。
     - `relay`: 中継を通して親のプロキシ経由で外側の listener に届くか（陽性対照。200 応答と nonce の往復まで）。
-    - `direct`: 中継を通さない直接 connect が netns で失敗するか（陰性対照。ベースラインでは届くことが前提）。
-      netns 内の `127.x` は netns 自身の `lo` に向かう性質に頼る測定で、外へ出る経路の遮断そのものは設計 §6.4 の実測が担う。
+    - `direct`: 中継を通さない直接 connect が netns で失敗するか（陰性対照。ベースラインでは届くことが前提。netns 内の `127.x` は自身の `lo` に向かう性質に頼る）。
     - `ip_recheck`: プロキシが接続先 IP を再検査し、内部アドレス（127.0.0.2）への CONNECT を拒否できるか。
-
-テスト用プロキシのポリシーは測定用のフィクスチャで、本番のプロキシではない。本番のポリシーは loopback を含む内部アドレスを
-すべて拒否するはずで、ここでは 127.0.0.4 を「許可先」の代役、127.0.0.2 を「許可リストに載ったが内部 IP に解決された名前」
-の代役として使う。本番のプロキシの実装・servo-host への注入は §7 の承認事項で、このファイルでは行わない。
-
-安全上の規則:
-    - 宛先は 127.0.0.0/8 のダミーだけ。プロキシは 127.0.0.0/8 以外へは（許可リストに載っていても）connect しない。
-    - プロキシは UDS（0700 のディレクトリ内）でだけ待ち受ける。TCP の listen は loopback の echo listener と netns 内の中継のみ。
-    - authority は IPv4 リテラルだけを受け付け、名前解決はしない。ヘッダ長・同時接続数・転送量・アイドル時間に上限を置く。
-    - 結果に残すのは件数・バイト数・errno 名・ステータスコード・判定コードだけ（nonce の値・要求の本文は残さない）。
-    - bwrap はホストの FS を `--ro-bind / /`＋`--dev /dev` で読み取り専用に「見せる」（読み取りは制限せず、書き込みだけを制限する）。
-      書き込めるのは tmpfs の `/run`・UDS ディレクトリ・inner の出力用サブディレクトリ（`out/inner`）だけで、外側が書く
-      `result.json`・`summary.md` のある `out/` 直下は書き込めない（#1433・#1442）。このプローブが測るのはネットワーク
-      （netns・中継・プロキシ）で、FS の隔離は測定の対象外。
-    - bwrap の argv は定数のリスト（シェル不使用）。依存・`unsafe`・ctypes は使わない。
-
-終了コード: 0（完走。合否は result.json の verdicts を見る）／ 1（計測の失敗）／ 2（引数の不正・Linux 以外・bwrap 無しなど前提の不成立。
-可能な範囲で unobservable の結果 JSON を書く）。
-
-使い方:
-    python3 -I -B harness/egress-isolation/relay_probe.py --out "$(mktemp -d)"
+テスト用プロキシのポリシーは測定用のフィクスチャで、本番のプロキシではない。127.0.0.4 を「許可先」、127.0.0.2 を「許可リストに載ったが内部 IP に解決された名前」の代役にする。
+安全上の規則: 宛先は 127.0.0.0/8 のダミーだけ。プロキシは UDS（0700 のディレクトリ内）でだけ待ち受け、authority は IPv4 リテラルのみ（名前解決しない）。
+    ヘッダ長・同時接続数・転送量・アイドル時間に上限を置く。結果に残すのは件数・バイト数・errno 名・ステータスコード・判定コードだけ（nonce・要求本文は残さない）。
+    bwrap は `--ro-bind / /`＋`--dev /dev` で書き込みだけを制限し、書けるのは tmpfs の `/run`・UDS ディレクトリ・`out/inner` だけ（`out/` 直下は書けない）。FS の隔離は測定対象外。
+    bwrap の argv は定数のリスト（シェル不使用）。依存・`unsafe`・ctypes は使わない。
+終了コード: 0（完走。合否は result.json の verdicts）／ 1（計測の失敗）／ 2（引数の不正・Linux 以外・bwrap 無しなど前提の不成立。可能なら unobservable の結果 JSON を書く）。
+使い方: python3 -I -B harness/egress-isolation/relay_probe.py --out "$(mktemp -d)"
 """
 
 from __future__ import annotations
@@ -144,7 +125,7 @@ def build_relay_argv(*, netns: bool, sockdir: str, inner_dir: str, inner_out: st
 
     root FS は `--ro-bind / /` で読み取り専用に見せ、sandbox の中で書き込めるのは tmpfs の `/run`・UDS ディレクトリ（rw マウント）・
     inner の出力用サブディレクトリ `inner_dir`（`out/inner`。外側が書く `result.json` とは分ける）だけにする
-    （#1433・#1442。以前は `--dev-bind / /` でホストの FS 全体に、その後は `out` 全体に書けた）。
+    （ホストの FS 全体や `out` 全体には書けない）。
     `inner_dir` の bind は `/run` 配下でも隠れないよう tmpfs と UDS の bind より後に置く。
     `inner_out` が `inner_dir` の直下でなければ ValueError（書き込み先を bind した範囲に閉じるため）。
     """
@@ -278,7 +259,7 @@ def _get(d: Any, *keys: str) -> Any:
 
 
 def _errlabel(d: Any) -> str:
-    """direct の根拠欄用。errno を取れなかった（欠落）ことを `unknown` と出す（判定には使わない。#1442）。"""
+    """direct の根拠欄用。errno を取れなかった（欠落）ことを `unknown` と出す（判定には使わない）。"""
     return str(d.get("errno")) if isinstance(d, dict) and d.get("errno") else "unknown"
 
 
@@ -462,7 +443,7 @@ class ConnectProxy:
                 self._count("closed_early")
                 return
             # ヘッダ読みで期限に合わせて縮めた timeout が後続の sendall（_reply・pump）に残ると、期限間際に届いた
-            # 正当な転送が数 ms で切れる。通常値へ戻す（#1442）。総時間は deadline で引き続き抑えており、
+            # 正当な転送が数 ms で切れる。通常値へ戻す。総時間は deadline で引き続き抑えており、
             # 超過しうるのは _reply 1 回分（最大 CONN_TIMEOUT_S）だけで有限。
             conn.settimeout(CONN_TIMEOUT_S)
             status, ip, port = parse_connect_request(buf)

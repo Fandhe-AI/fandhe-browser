@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 #
 # 28 タスクを実装リポの `fandhe-browser` バイナリ（CDP サーバー）で実行し、成否を JSONL に記録する
-# （TASK-71.2・MEAS-4。関連 JS-2・COMPAT-4・REPAIR-3・SEC-2）。
-# 結果は matrix.json 生成（TASK-71.3・#312）が id で Chromium 実測と突合し、測定レポート（#309）の入力になる。
-#
-# 実行経路は CDP クライアント方式。CLI サブコマンド（TASK-47）は未実装で、バイナリは引数なしで
-# 127.0.0.1:9333 に CDP サーバーを立てるだけのため、run_core.mjs が Page.navigate・DOM.* を送る。
-# ページ内 JS（JS-4〜JS-6）は既定オフ。--page-js <v8|boa> を付けると、固定文面の設定ファイル
-# （[js] engine=<..>, execute_page_scripts=true）を FANDHE_BROWSER_CONFIG で渡して起動する。
-# --page-modules を足すと同じ設定へ execute_modules=true も加える（ES module 実行。JS-2・#1119。--page-js が必須）。
+# （TASK-71.2・MEAS-4。関連 JS-2・COMPAT-4・REPAIR-3・SEC-2）。結果は matrix.json 生成（TASK-71.3）が id で Chromium 実測と突合する。
+# 実行経路は CDP クライアント方式。CLI サブコマンド（TASK-47）は未実装で、バイナリは引数なしで 127.0.0.1:9333 に
+# CDP サーバーを立てるだけのため、run_core.mjs が Page.navigate・DOM.* を送る。
+# ページ内 JS（JS-4〜JS-6）は既定オフ。--page-js <v8|boa> は固定文面の設定ファイル（[js] engine=<..>, execute_page_scripts=true）を
+# FANDHE_BROWSER_CONFIG で渡して起動する。--page-modules は execute_modules=true も加える（ES module 実行。JS-2。--page-js が必須）。
 # 付けない起動では呼び出し元の FANDHE_BROWSER_CONFIG を外し、meta の page_js_executed=false を事実と一致させる（REPAIR-3）。
 # page_js_executed は「実行を有効にして起動した」意味で、ページごとの実行成否ではない。--no-spawn では確認できないため併用不可。
 #
@@ -112,9 +109,8 @@ type -P node >/dev/null 2>&1 || die "node is required but was not found on PATH"
 node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' || die "node has no built-in WebSocket (Node 22+ is required)"
 
 # endpoint の /json/version が 2xx で応答するか（応答すれば 0）。curl に依存せず node の組み込み http で判定する。
-# 以前は fetch + AbortSignal.timeout(1500) の単発だったが、Windows ランナーで fetch の初回ロード（undici の遅延
-# 読み込み）と接続確立が 1.5 秒を超えて abort し、健全な偽サーバーを「無応答」と誤判定した疑いがある（#956。
-# 同じ偽サーバーが約 4 秒後に 22 件を処理できていた）。期限は要求を作った後に数え、1 回の上限を 3 秒とする。
+# Windows ランナーでは fetch の初回ロード（undici の遅延読み込み）と接続確立が 1.5 秒を超えうるため、fetch の単発 abort は使わない。
+# 期限は要求を作った後に数え、1 回の上限を 3 秒とする。
 # 引数 $1（任意）は全体の期限（epoch ミリ秒）。指定時は試行前に残り時間を確認し、1 回の上限を min(3000ms, 残り) にし、
 # 成功時も期限内であることを確認する（期限後の応答を成功扱いにしない）。
 # 終了コード: 0=2xx / 3=接続拒否 / 4=期限切れ / 5=2xx 以外の HTTP / 6=その他 / 7=全体の期限超過（試行せず）。
@@ -154,7 +150,7 @@ req.on("error", (e) => {
   return "$rc"
 }
 
-# --no-spawn 用の接続確認。--startup-timeout を予算に、期限切れ・その他の失敗だけを有界リトライする（#956）。
+# --no-spawn 用の接続確認。--startup-timeout を予算に、期限切れ・その他の失敗だけを有界リトライする。
 # 接続拒否（待ち受けが無い）と 2xx 以外は待っても好転しないため即失敗し、成功を装わない（REPAIR-5）。
 wait_ready_no_spawn() {
   local start=$SECONDS attempts=0 rc=0 deadline last=""

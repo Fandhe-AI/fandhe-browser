@@ -2,7 +2,7 @@
 
 `capture_screenshots.py` と同様、実機（Servo・Chromium）には依存せず、
 合成 PNG・ダミーの bbox JSON を使ったオフラインテストで完結する。
-実機での測定・RENDER-5 / MEAS-3 の最終合否判定は #55（TASK-37.h1）の範囲。
+実機での測定・RENDER-5 / MEAS-3 の最終合否判定は TASK-37.h1 の範囲。
 """
 
 from __future__ import annotations
@@ -198,11 +198,10 @@ class DecodePngGrayTest(unittest.TestCase):
                 ms.decode_png_gray(path)
 
     def test_accepts_plte_chunk_in_truecolor(self) -> None:
-        # Bugbot 指摘: PLTE は color type 2/6（truecolor・truecolor+alpha）では
+        # PLTE は color type 2/6（truecolor・truecolor+alpha）では
         # 任意（減色表示用の推奨パレット）であり、画素データは IDAT の RGB(A)
-        # そのものを使う。未対応の critical chunk を一律 fatal 扱いにしていた
-        # 従来実装では、正当な PLTE を含むこれらの PNG まで `PngDecodeError`
-        # になっていた。
+        # そのものを使う。正当な PLTE を含むこれらの PNG は `PngDecodeError`
+        # にしない。
         width, height = 8, 8
         plte = bytes([0, 0, 0, 255, 255, 255])
         png_bytes = build_png(width, height, rgb_pixel, color_type=2)
@@ -234,7 +233,7 @@ class DecodePngGrayTest(unittest.TestCase):
 
     def test_rejects_plte_chunk_in_grayscale(self) -> None:
         # 仕様上 PLTE は grayscale/grayscale+alpha（color type 0/4）では不正。
-        # truecolor 系のみを許容対象とし、それ以外は従来どおり fatal のまま。
+        # truecolor 系のみを許容対象とし、それ以外は fatal のまま。
         width, height = 8, 8
         plte = bytes([0, 0, 0, 255, 255, 255])
         png_bytes = build_png(width, height, gray_pixel, color_type=0)
@@ -288,7 +287,7 @@ class DecodePngGrayTest(unittest.TestCase):
                 ms.decode_png_gray(path)
 
     def test_rejects_pixel_count_over_ssim_limit_before_decompression(self) -> None:
-        # RENDER-5 / codex・Bugbot 指摘（P0/Medium）: 画素数上限は IDAT の
+        # RENDER-5: 画素数上限は IDAT の
         # 展開・配列確保より前、IHDR の寸法だけで検証されなければならない。
         # ここでは IDAT に検証を通過しないゴミバイト列を置き、それでも
         # （zlib エラーではなく）画素数上限の `PngDecodeError` で弾かれる
@@ -309,7 +308,7 @@ class DecodePngGrayTest(unittest.TestCase):
             self.assertIn("exceeds", str(ctx.exception))
 
     def test_rejects_corrupt_zlib_stream_without_crashing(self) -> None:
-        # RENDER-5 / Cursor Bugbot 指摘（High）: IDAT の CRC は正しいが zlib
+        # RENDER-5: IDAT の CRC は正しいが zlib
         # ストリームとして不正な場合、`zlib.error` が未処理のまま漏れず
         # `PngDecodeError` に変換されることを確認する。
         ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
@@ -326,7 +325,7 @@ class DecodePngGrayTest(unittest.TestCase):
                 ms.decode_png_gray(path)
 
     def test_rejects_trailing_data_after_zlib_stream_end_in_idat(self) -> None:
-        # codex/review 指摘（P1・PR #532 discussion_r4126465186）: zlib ストリーム
+        # zlib ストリーム
         # （`decompressor.eof`）終端後に IDAT 内へ余分な圧縮データを連結しても、
         # 正しい画素データの展開サイズ自体は変わらず一致してしまう。
         # `unused_data` を検証せず measured 採用しないことを確認する。
@@ -340,11 +339,10 @@ class DecodePngGrayTest(unittest.TestCase):
             self.assertIn("trailing data after the zlib stream end", str(ctx.exception))
 
     def test_rejects_trailing_data_after_eof_with_large_output_without_hanging(self) -> None:
-        # codex/review 指摘（P0・PR #532 discussion_r4126569503）: 展開結果が
-        # 65536 バイトを超え、zlib ストリームの後ろに余剰バイトがある IDAT では、
-        # 旧実装は `decompressor.eof` が真になっても `unconsumed_tail` に余剰
-        # バイトが残り続け、`remaining` が空にならず展開ループが無限に続いて
-        # いた（非信頼 PNG による DoS）。ここでは実際に 65536 バイトを超える
+        # 展開結果が 65536 バイトを超え、zlib ストリームの後ろに余剰バイトがある IDAT では、
+        # `decompressor.eof` が真になっても `unconsumed_tail` に余剰
+        # バイトが残り続け、`remaining` が空にならず展開ループが無限に続きうる
+        # （非信頼 PNG による DoS）。ここでは実際に 65536 バイトを超える
         # 展開結果を作り、別スレッドで実行して有限時間内に `PngDecodeError` で
         # 終わることを確認する（無限ループへ後退した場合はスレッドが
         # タイムアウトまで生き残ったままとなり、テストが失敗する）。
@@ -396,7 +394,7 @@ class DecodePngGrayTest(unittest.TestCase):
                 ms.decode_png_gray(path)
 
     def test_rejects_trns_chunk(self) -> None:
-        # Codex P2 指摘: tRNS（透過色）は解釈せず読み飛ばすと透明画素を不透明扱いに
+        # tRNS（透過色）は解釈せず読み飛ばすと透明画素を不透明扱いに
         # してしまうため、明示的に拒否する。
         data = build_png(2, 2, lambda x, y: (10, 20, 30))
         idat_pos = data.index(b"IDAT") - 4
@@ -543,7 +541,7 @@ class MeasureSsimPairTest(unittest.TestCase):
             self.assertIn("exceeds", result["reason"])
 
     def test_viewport_mismatch_is_error(self) -> None:
-        # RENDER-5 / Bugbot 指摘: 両 PNG の寸法が一致していても、宣言された
+        # RENDER-5: 両 PNG の寸法が一致していても、宣言された
         # viewport と食い違う場合は撮影条件不一致として error を返す。
         with tempfile.TemporaryDirectory() as tmp:
             p1 = Path(tmp) / "a.png"
@@ -749,7 +747,7 @@ class LoadBboxesTest(unittest.TestCase):
                 ms.load_bboxes(link)
 
     def test_refuses_symlinked_engine_directory(self) -> None:
-        # codex レビュー指摘（P1）: `path.is_symlink()` は bbox ファイル自体
+        # `path.is_symlink()` は bbox ファイル自体
         # しか検査しないため、`servo` のようなエンジンディレクトリ自体が
         # 別ディレクトリへの symlink になっていると、capture-dir 外（または
         # 別エンジン）の bbox JSON を無検証で読んでしまう。
@@ -769,7 +767,7 @@ class LoadBboxesTest(unittest.TestCase):
                 ms.load_bboxes(capture_dir / "servo" / "a.bboxes.json")
 
     def test_rejects_invalid_utf8_without_crashing(self) -> None:
-        # Cursor Bugbot 指摘（Medium）: `UnicodeDecodeError` を `BboxError`
+        # `UnicodeDecodeError` を `BboxError`
         # へ変換せず素通りしていないことを確認する。
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "chromium" / "site.bboxes.json"
@@ -779,10 +777,10 @@ class LoadBboxesTest(unittest.TestCase):
                 ms.load_bboxes(path)
 
     def test_rejects_overflow_integer_value(self) -> None:
-        # codex レビュー指摘（P1）: `x`/`y`/`width`/`height` が JSON の `int`
+        # `x`/`y`/`width`/`height` が JSON の `int`
         # としては読み込める桁数（`json` の桁数上限未満）でも、`float()` 変換で
         # `OverflowError` を送出しうる巨大整数（400 桁）だと未処理例外で
-        # `measure_site` の部分失敗処理を経由せず落ちていた。`BboxError` へ
+        # `measure_site` の部分失敗処理を経由せず落ちる。`BboxError` へ
         # 変換されることを確認する。
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write(tmp, {})
@@ -796,9 +794,9 @@ class LoadBboxesTest(unittest.TestCase):
                 ms.load_bboxes(path)
 
     def test_rejects_deeply_nested_json_without_crashing(self) -> None:
-        # codex レビュー指摘（P1）: 深くネストした bbox JSON は `json.loads` が
-        # `RecursionError` を送出しうるが、`BboxError` へ変換されず未処理例外
-        # として計測プロセス全体を止めていた。
+        # 深くネストした bbox JSON は `json.loads` が
+        # `RecursionError` を送出しうる。`BboxError` へ変換し、未処理例外
+        # として計測プロセス全体を止めない。
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "chromium" / "site.bboxes.json"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -809,8 +807,8 @@ class LoadBboxesTest(unittest.TestCase):
 
 
 class BboxPngBindingTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.2: `_bbox_png_binding_mismatch`（Codex P1 対応。
-    mtime ではなく `png_sha256` で bbox と PNG を対応付ける。生成順序に非依存）。"""
+    """RENDER-5 / TASK-37.2: `_bbox_png_binding_mismatch`。
+    mtime ではなく `png_sha256` で bbox と PNG を対応付ける。生成順序に非依存。"""
 
     def _write(self, tmp: str, payload: dict) -> tuple[Path, Path]:
         bbox_path = Path(tmp) / "site.bboxes.json"
@@ -979,7 +977,7 @@ class CompareBboxesTest(unittest.TestCase):
         self.assertFalse(result["passed"])
 
     def test_missing_servo_bbox_file_is_not_measured(self) -> None:
-        # Codex レビュー指摘 P1: `target=None`（Servo 側 bbox ファイル不在）を
+        # `target=None`（Servo 側 bbox ファイル不在）を
         # 空の辞書と同一視すると `status` が `measured` になり、README が
         # 定義する「ファイル不在は not_measured」という入力契約に反する。
         # reference は正常な bbox を渡し、target のみ `None` にして区別する。
@@ -1004,9 +1002,9 @@ class CompareBboxesTest(unittest.TestCase):
         self.assertEqual(result["status"], "error")
 
     def test_single_element_full_match_does_not_pass(self) -> None:
-        # codex レビュー指摘 P2: 基準側の要素が 1 件だけでも完全一致すると
-        # rate=1.0 になり、5〜10 件を想定する PoC-6 の合格基準から外れたまま
-        # `passed=True` になっていた。`BBOX_MIN_ELEMENTS_FOR_PASS` 未満の
+        # 基準側の要素が 1 件だけでも完全一致すると
+        # rate=1.0 になるが、5〜10 件を想定する PoC-6 の合格基準から外れるため
+        # `passed=True` にしない。`BBOX_MIN_ELEMENTS_FOR_PASS` 未満の
         # 要素数では一致率 100% でも不合格として扱う。
         ref = {"a": {"x": 0, "y": 0, "width": 100, "height": 100}}
         tgt = {"a": {"x": 0, "y": 0, "width": 100, "height": 100}}
@@ -1090,7 +1088,7 @@ class LoadCaptureResultTest(unittest.TestCase):
             self.assertEqual(skipped, [])
 
     def test_accepts_saved_pages_mode_extra_keys(self) -> None:
-        # Issue #1281: 保存済みページモードの結果 JSON は `mode`・`isolation` を
+        # 保存済みページモードの結果 JSON は `mode`・`isolation` を
         # トップレベルに足す（schema_version は 1 のまま）。読み込みが拒否しないこと。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
@@ -1213,7 +1211,7 @@ class LoadCaptureResultTest(unittest.TestCase):
                 ms.load_capture_result(capture_dir)
 
     def test_rejects_invalid_utf8_without_crashing(self) -> None:
-        # Cursor Bugbot 指摘（Medium）: capture-result.json 側も同様に
+        # capture-result.json 側も同様に
         # `UnicodeDecodeError` を `CaptureResultError` へ変換する。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
@@ -1222,9 +1220,9 @@ class LoadCaptureResultTest(unittest.TestCase):
                 ms.load_capture_result(capture_dir)
 
     def test_rejects_deeply_nested_json_without_crashing(self) -> None:
-        # codex レビュー指摘（P1）: 深くネストした capture-result.json は
-        # `json.loads` が `RecursionError` を送出しうるが、`CaptureResultError`
-        # へ変換されず未処理例外として計測プロセス全体を止めていた。
+        # 深くネストした capture-result.json は
+        # `json.loads` が `RecursionError` を送出しうる。`CaptureResultError`
+        # へ変換し、未処理例外として計測プロセス全体を止めない。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
             depth = 200_000
@@ -1235,10 +1233,9 @@ class LoadCaptureResultTest(unittest.TestCase):
                 ms.load_capture_result(capture_dir)
 
     def test_rejects_huge_integer_literal_without_crashing(self) -> None:
-        # codex レビュー指摘（P1）: 桁数上限を超える整数リテラルは `json.loads`
-        # が `ValueError` を送出するが、`load_bboxes` と異なり
-        # `load_capture_result` は `JSONDecodeError`・`RecursionError` しか
-        # 変換していなかったため未処理例外で終了コード 2 の契約を破っていた。
+        # 桁数上限を超える整数リテラルは `json.loads`
+        # が `ValueError` を送出する。`load_capture_result` もこれを変換し、
+        # 未処理例外で終了コード 2 の契約を破らない。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
             huge_int = "9" * 5000
@@ -1271,7 +1268,7 @@ class LoadCaptureResultTest(unittest.TestCase):
                 ms.load_capture_result(capture_dir)
 
     def test_rejects_duplicate_site_engine_entries(self) -> None:
-        # codex レビュー指摘（P1）: 同じ site_id・engine のエントリが複数あると
+        # 同じ site_id・engine のエントリが複数あると
         # 後勝ちで上書きされ、先に failed・後に ok が来た不正な結果を正常な
         # ペアとして計測できてしまう。重複が見つかった site_id は無条件に
         # skipped 扱いにし、pairs に混入させない。
@@ -1296,10 +1293,10 @@ class LoadCaptureResultTest(unittest.TestCase):
             self.assertIn("duplicate", skipped[0]["reason"])
 
     def test_rejects_png_path_from_another_engine(self) -> None:
-        # codex レビュー指摘（P1）: `_resolve_capture_png` は capture-dir 内に
-        # 収まることだけを確認していたため、servo のエントリに chromium の
+        # `_resolve_capture_png` が capture-dir 内に
+        # 収まることだけを確認すると、servo のエントリに chromium の
         # PNG パスを指定でき、同一ファイル同士の SSIM が機械的に 1 になって
-        # しまっていた。各エントリの png は `<engine>/<site_id>.png` に
+        # しまう。各エントリの png は `<engine>/<site_id>.png` に
         # 限定し、他エンジン・他サイトのファイルを参照できないことを確認する。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
@@ -1342,9 +1339,8 @@ class LoadCaptureResultTest(unittest.TestCase):
             self.assertEqual(skipped[0]["site_id"], "b")
 
     def test_rejects_capture_not_declared_in_sites(self) -> None:
-        # codex レビュー指摘（P1）: `load_capture_result` は `captures` だけを
-        # 検証し、同じ JSON の `sites`（撮影対象として宣言された代表サイト
-        # 一覧）との対応を確認していなかった。`sites: []` でも任意の
+        # `captures` だけを検証すると、同じ JSON の `sites`（撮影対象として宣言された代表サイト
+        # 一覧）との対応を確認できない。`sites: []` でも任意の
         # `site_id` の撮影ペアを受け入れ `passing_sites` に算入できてしまう。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
@@ -1367,8 +1363,8 @@ class LoadCaptureResultTest(unittest.TestCase):
             self.assertIn("not declared", skipped[0]["reason"])
 
     def test_declared_site_without_captures_is_skipped(self) -> None:
-        # Codex P2 指摘: `sites` に宣言されても `captures` に 1 件もないサイトが
-        # `skipped` に出なかった。
+        # `sites` に宣言されても `captures` に 1 件もないサイトは
+        # `skipped` に出す。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
             self._write_result(capture_dir, [], sites=[{"id": "ghost", "url": "https://example.com/"}])
@@ -1408,7 +1404,7 @@ class LoadCaptureResultTest(unittest.TestCase):
 
     def test_case_variant_site_ids_in_sites_raises(self) -> None:
         # 大文字小文字だけが異なる宣言 ID は大文字小文字非区別 FS で同一ファイルを
-        # 指すため、二重計上を避けて拒否する（codex P1・3 OS 対応）。
+        # 指すため、二重計上を避けて拒否する（3 OS 対応）。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
             self._write_result(capture_dir, [], sites=[{"id": "siteA"}, {"id": "sitea"}])
@@ -1416,7 +1412,7 @@ class LoadCaptureResultTest(unittest.TestCase):
                 ms.load_capture_result(capture_dir)
 
     def test_rejects_png_via_symlinked_engine_directory(self) -> None:
-        # codex レビュー指摘（P1）: `full.is_symlink()` は PNG 自体しか検査
+        # `full.is_symlink()` は PNG 自体しか検査
         # しないため、`servo` ディレクトリ自体を `chromium` への symlink に
         # すると、両エントリの `png` は symlink ではなくても解決後は同一
         # ファイルを指し、capture-dir 内に収まったまま SSIM が機械的に 1 に
@@ -1470,7 +1466,7 @@ class LoadCaptureResultTest(unittest.TestCase):
 
 
 class WriteResultTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.2: `write_result`（symlink 追随防止。#53 と同じ問題）。"""
+    """RENDER-5 / TASK-37.2: `write_result`（symlink 追随防止）。"""
 
     def test_writes_normally(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1514,12 +1510,12 @@ class MainIntegrationTest(unittest.TestCase):
         payload: dict = {"schema_version": 1, "elements": elements}
         png = capture_dir / engine / f"{site_id}.png"
         if png.exists():
-            # 対応 PNG のハッシュを付与する（`png_sha256` は必須。Codex P1 対応）。
+            # 対応 PNG のハッシュを付与する（`png_sha256` は必須）。
             payload["png_sha256"] = hashlib.sha256(png.read_bytes()).hexdigest()
         path.write_text(json.dumps(payload), encoding="utf-8")
 
     def test_bbox_without_png_hash_does_not_pass(self) -> None:
-        # Codex P1 対応: `png_sha256` の無い bbox（--out-dir 再利用で残った古い bbox）は
+        # `png_sha256` の無い bbox（--out-dir 再利用で残った古い bbox）は
         # SSIM が閾値を満たしていても合格判定に使わない。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
@@ -1551,7 +1547,7 @@ class MainIntegrationTest(unittest.TestCase):
             "generated_at": "2026-01-01T00:00:00Z",
             # `_make_site_pngs` が生成する PNG は 12x12（テスト高速化のため）。
             # `_measure_ssim_pair` が PNG 寸法と viewport の一致を要求する
-            # ようになったため（Bugbot 指摘）、ここも実際の PNG 寸法に揃える。
+            # ようになっているため、ここも実際の PNG 寸法に揃える。
             "viewport": {"width": 12, "height": 12},
             "sites": [{"id": s, "url": f"https://example.invalid/{s}", "category": "static", "catalog_id": s} for s in site_ids],
             "captures": captures,
@@ -1597,7 +1593,7 @@ class MainIntegrationTest(unittest.TestCase):
             self.assertEqual(result["summary"]["verdict"], "below_threshold")
 
     def test_bbox_with_mismatched_png_hash_does_not_pass(self) -> None:
-        # Codex P1 対応: 再撮影で PNG だけが更新され bbox が前回のままの場合、
+        # 再撮影で PNG だけが更新され bbox が前回のままの場合、
         # bbox の `png_sha256` が今回の PNG と一致しないため不合格にする。
         with tempfile.TemporaryDirectory() as tmp:
             capture_dir = Path(tmp)
@@ -1680,10 +1676,10 @@ class MainIntegrationTest(unittest.TestCase):
             self.assertEqual(by_site["bad"]["ssim"]["status"], "error")
 
     def test_rejects_bbox_pair_resolving_to_the_same_file(self) -> None:
-        # RENDER-5 / TASK-37.2 codex レビュー指摘 P1 対応: chromium/servo の
+        # RENDER-5 / TASK-37.2: chromium/servo の
         # bbox JSON がハードリンクで同一 inode を指していても、`load_bboxes` の
-        # symlink 拒否だけではすり抜けてしまい、内容が同一のため一致率 1.0 で
-        # 誤って合格になっていた。PNG 側の `os.path.samefile` 検査（
+        # symlink 拒否だけではすり抜け、内容が同一のため一致率 1.0 で
+        # 誤って合格になりうる。PNG 側の `os.path.samefile` 検査（
         # `test_rejects_pair_resolving_to_the_same_file`）と対になる防御が
         # bbox 側にも効くことを確認する。SSIM は measured になる条件（PNG は
         # 別ファイル・同一内容）にして、bbox だけが error になることを見る。
@@ -1744,7 +1740,7 @@ class MainIntegrationTest(unittest.TestCase):
 
 
 class WriteResultHardlinkTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.2: `write_result` がハードリンク先を破壊しない（codex P0）。"""
+    """RENDER-5 / TASK-37.2: `write_result` がハードリンク先を破壊しない。"""
 
     def test_hardlinked_measure_result_is_replaced_not_truncated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,26 +1,20 @@
 #!/usr/bin/env python3
 """保存済みページ撮影（`--saved-pages`）の前提となるネットワーク隔離を撮影前に確かめる。
 
-役割・責務境界:
-    Issue #1281（TASK-37・`RENDER-5`・関連 `MEAS-3`）。#55 のオーナー判断（2026-10-27）で、
-    `docker run --network none` のコンテナは RUNBOOK 5.1 の再開条件を満たす隔離として
-    認められた。本モジュールは「実際にそのコンテナの中で外部へ出られないこと」と
-    「loopback の `pages.test` からページが取れること」を、エンジンを起動する前に
-    確かめる。1 項目でも外れる・判定できない場合は `isolated: false`（fail-closed）。
+役割（TASK-37・`RENDER-5`・関連 `MEAS-3`）: `docker run --network none` のコンテナは RUNBOOK 5.1 の再開条件を満たす隔離として
+    認められている。本モジュールは「実際にそのコンテナの中で外部へ出られないこと」と「loopback の `pages.test` から
+    ページが取れること」を、エンジンを起動する前に確かめる。1 項目でも外れる・判定できない場合は `isolated: false`（fail-closed）。
 
 呼び出し文脈:
-    - `capture_screenshots.py --saved-pages` が撮影直前にプロセス内で `run_isolation_check`
-      を呼び、結果を結果 JSON の `isolation` に埋め込む。外部のレポートファイルは
-      読み込まない（古い・差し替えられたレポートを受け付けないため）。
-    - `container/run-in-container.sh` が単体 CLI として呼び、`/out/isolation-report.json`
-      に記録を残す。
-    ネットワーク操作（名前解決・接続・HTTP GET・`/proc/net/dev`）は引数で差し替え可能で、
-    自己テスト（`test_isolation_check.py`）は実ソケットを使わない。
+    - `capture_screenshots.py --saved-pages` が撮影直前にプロセス内で `run_isolation_check` を呼び、結果を結果 JSON の
+      `isolation` に埋め込む。外部のレポートファイルは読み込まない（古い・差し替えられたレポートを受け付けないため）。
+    - `container/run-in-container.sh` が単体 CLI として呼び、`/out/isolation-report.json` に記録を残す。
+    ネットワーク操作（名前解決・接続・HTTP GET・`/proc/net/dev`）は引数で差し替え可能で、自己テスト
+    （`test_isolation_check.py`）は実ソケットを使わない。
 
 セキュリティ上の注意:
-    外部接続の試行は TCP の connect のみで、接続できた場合も何も送らず即座に閉じる。
-    レポートの `detail` はエラー種別・errno 程度に限り、取得した本文は載せない。
-    プロキシ系の環境変数は値を出さず有無だけを記録する。Python 標準ライブラリのみ。
+    外部接続の試行は TCP の connect のみで、接続できた場合も何も送らず即座に閉じる。レポートの `detail` はエラー種別・errno
+    程度に限り、取得した本文は載せない。プロキシ系の環境変数は値を出さず有無だけを記録する。Python 標準ライブラリのみ。
 """
 
 from __future__ import annotations

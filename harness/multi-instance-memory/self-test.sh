@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# harness/multi-instance-memory の自己テスト（TASK-81・Issue #319、ビヘイビア PERF-4・MEAS-6）。
+# harness/multi-instance-memory の自己テスト（TASK-81、ビヘイビア PERF-4・MEAS-6）。
 # 小さな N で measure.sh の起動・プロセスツリー走査・PSS 合算・JSON 出力・後始末を確認する。
 # 実測値の妥当性や 50 インスタンスの結果は検証しない（それはオーナーの実測）。CI には組み込まない。
 # Linux 専用。
@@ -213,7 +213,7 @@ import net from "node:net";
 const srv = net.createServer(() => {}).listen(0, "127.0.0.1", () => console.log(srv.address().port));
 HANG_EOF
   node "$TMP/hang.mjs" >"$TMP/hang.port" & hang_pid=$!
-  # 待ち上限は 30 秒（遅い CI ランナーで node の起動が 5 秒を超えた実例があるため。#938）。空のポートのまま進むと
+  # 待ち上限は 30 秒（遅い CI ランナーで node の起動が 5 秒を超えた実例があるため）。空のポートのまま進むと
   # navigate.mjs が URL 不正で exit 1 になり、タイムアウト検証が偽の成功になるため、取得できなければ失敗にする
   for _ in $(seq 1 300); do [ -s "$TMP/hang.port" ] && break; sleep 0.1; done
   [ -s "$TMP/hang.port" ] || fail "hang server did not report its port within 30s"
@@ -371,7 +371,7 @@ LISTEN_EOF
   else
     # (a) 既に使用中 -> 起動前に終了コード 2
     node "$TMP/listener.mjs" 9401 & lp=$!
-    # 待ち上限は 30 秒（#938 と同じ理由）。listener が立たないまま測定すると原因の分かりにくい失敗になるため先に検出する
+    # 待ち上限は 30 秒（上と同じ理由）。listener が立たないまま測定すると原因の分かりにくい失敗になるため先に検出する
     for _ in $(seq 1 300); do port_busy 9401 && break; sleep 0.1; done
     port_busy 9401 || fail "listener did not bind 127.0.0.1:9401 within 30s"
     st=0
@@ -478,7 +478,7 @@ ok "fake binary x2: processes=$procs pss_kib=$pss (process tree walked, JSON emi
 if pgrep -f "$FAKE" >/dev/null 2>&1; then fail "leftover processes after run"; fi
 ok "no leftover processes"
 
-# ---- ページ JS（--page-js）とピーク記録（Issue #957、TASK-81、PERF-4・MEAS-6） ----
+# ---- ページ JS（--page-js）とピーク記録（TASK-81、PERF-4・MEAS-6） ----
 # --page-js の値は v8|boa のみ。--skip-fandhe との併用、呼び出し側の FANDHE_BROWSER_CONFIG は起動前に終了コード 2
 for bad in spidermonkey V8 ""; do
   expect_usage_error "--page-js '$bad'" --page-js "$bad"

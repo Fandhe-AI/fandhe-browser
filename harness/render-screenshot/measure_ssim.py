@@ -1,33 +1,23 @@
 #!/usr/bin/env python3
 """TASK-37.2（ビヘイビア `RENDER-5`。関連: `MEAS-3`）/ MS-1 対応。
 
-`capture_screenshots.py`（#53・TASK-37.1）が書き出した `capture-result.json` と
-両エンジンの PNG を入力とし、サイトごとに以下 2 つを数値で算出する。
-
+`capture_screenshots.py`（TASK-37.1）が書き出した `capture-result.json` と両エンジンの PNG を入力とし、
+サイトごとに次の 2 つを数値で算出する。
 - SSIM（構造的類似度。Wang et al. 2004・7x7 一様窓・母分散/母共分散）
-- 境界ボックス一致率（エンジンごとに別途用意する `<engine>/<site_id>.bboxes.json`
-  を読み、4 辺それぞれのずれが viewport 寸法の ±5% 以内かで判定）
+- 境界ボックス一致率（エンジンごとの `<engine>/<site_id>.bboxes.json` を読み、4 辺それぞれのずれが viewport 寸法の ±5% 以内か）
 
-RENDER-5 の判定基準（代表 5 サイト以上で SSIM 0.90 以上・境界ボックス一致率
-80% 以上）と機械的に比較した結果を `<capture-dir>/measure-result.json` へ
-書き出す。**この比較は閾値との機械的な比較に過ぎず、実機（Linux）で撮影した
-PNG に対する RENDER-5 / MEAS-3 の最終合否判定ではない**（それは #55・
-TASK-37.h1 で人間が担当する。REPAIR-3: 実装済みの判定機能を装わない）。
+RENDER-5 の判定基準（代表 5 サイト以上で SSIM 0.90 以上・境界ボックス一致率 80% 以上）と機械的に比較した結果を
+`<capture-dir>/measure-result.json` へ書き出す。**この比較は閾値との機械的な比較に過ぎず、実機（Linux）で撮影した PNG に対する
+RENDER-5 / MEAS-3 の最終合否判定ではない**（TASK-37.h1 で人間が担当する。REPAIR-3: 実装済みの判定機能を装わない）。
 
-範囲外（本スクリプトが担わないもの。詳細は README「スコープ外・申し送り」）:
-
-- 境界ボックスの抽出処理そのもの（Chromium の CDP `DOM.getBoxModel` 等・
-  Servo 側の API。TASK-36/38 の成果次第）
-- ±5%・80% という閾値の解釈と、SSIM 算出パラメータの確定（#55 で確認する）
+範囲外（詳細は README「スコープ外・申し送り」）:
+- 境界ボックスの抽出処理そのもの（Chromium の CDP `DOM.getBoxModel` 等・Servo 側の API。TASK-36/38 の成果次第）
+- ±5%・80% という閾値の解釈と、SSIM 算出パラメータの確定
 - 16bit・パレット・インターレース PNG への対応
 
-同じ `harness/render-screenshot/` ディレクトリの `capture_screenshots.py`
-（以下 `cs`）が定義する定数・ヘルパーの一部（`SITE_ID_RE`・`MAX_PNG_*`・
-`MIN_VIEWPORT`/`MAX_VIEWPORT`・`PNG_SIGNATURE`・`_write_bytes_nofollow` 等）を
-再利用する。`_write_bytes_nofollow` は先頭が `_` の非公開関数だが、これは
-crate 間の公開 API 契約ではなく同一 harness ディレクトリ内でのヘルパー再利用
-であり、symlink 追随防止の実装を 2 箇所で別々に持たないための意図した再利用
-である。
+同じディレクトリの `capture_screenshots.py`（以下 `cs`）が定義する定数・ヘルパー（`SITE_ID_RE`・`MAX_PNG_*`・
+`MIN_VIEWPORT`/`MAX_VIEWPORT`・`PNG_SIGNATURE`・`_write_bytes_nofollow` 等）を再利用する。非公開の `_write_bytes_nofollow` は、
+symlink 追随防止の実装を 2 箇所で別々に持たないための意図した同一 harness 内の再利用である。
 """
 
 from __future__ import annotations
@@ -56,16 +46,14 @@ RESULT_SCHEMA_VERSION = 1
 REFERENCE_ENGINE = "chromium"
 TARGET_ENGINE = "servo"
 
-# RENDER-5 の判定基準（PoC-6 成功基準）。#55 で実機測定に基づき確認・確定する。
+# RENDER-5 の判定基準（PoC-6 成功基準）。実機測定に基づき確認・確定する。
 SSIM_MIN = 0.90
 BBOX_RATE_MIN = 0.80
 BBOX_TOLERANCE = 0.05
 DEFAULT_MIN_SITES = 5
 # PoC-6 が想定する主要要素数の下限（5〜10 件）。基準（Chromium）側の
 # 境界ボックス要素数がこれを下回る場合、一致率が 80% 以上でもサイト合格
-# としない（codex レビュー指摘 P2: 要素 1 件だけの一致で rate=1.0・
-# passed=true になり、5 サイト分揃えば meets_threshold に到達できてしまう
-# のを防ぐ）。
+# としない（要素 1 件だけの一致で rate=1.0・passed=true になるのを防ぐ）。
 BBOX_MIN_ELEMENTS_FOR_PASS = 5
 
 # 非信頼入力（capture-result.json・bbox JSON）のサイズ上限。無制限確保による
@@ -118,14 +106,13 @@ def _resolve_capture_png(capture_dir: Path, png_rel: Any, engine: str, site_id: 
 
     パストラバーサル・symlink 経由での capture-dir 外参照を拒否する
     （security.md「プロファイル境界」と同じ考え方を capture-dir に適用）。
-    加えて `capture_screenshots.write_result`（#53）が常に
+    加えて `capture_screenshots.write_result` が常に
     `<engine>/<site_id>.png`（`_capture_one` の `out_path = out_dir / engine /
     f"{site.site_id}.png"`）という固定レイアウトで書き出す契約を逆に検証し、
     このエントリが宣言する `engine`/`site_id` に対応する PNG 以外は拒否する。
     これを検証しないと、Servo エントリに Chromium の PNG パス（capture-dir 内の
     別ファイル）を指定でき、同一ファイル同士の比較になって SSIM が機械的に 1 に
-    なってしまう（codex レビュー指摘 P1: PNG パスを撮影エンジンとサイトに
-    対応付けて検証する）。
+    なってしまうため、PNG パスを撮影エンジンとサイトに対応付けて検証する。
     """
     if not isinstance(png_rel, str) or not png_rel:
         raise CaptureResultError(f"'png' must be a non-empty string: {png_rel!r}")
@@ -147,7 +134,7 @@ def _resolve_capture_png(capture_dir: Path, png_rel: Any, engine: str, site_id: 
     # （例: `servo` -> `chromium`）になっていると、PNG 自体は symlink で
     # なくても解決後は capture-dir 内の別ファイル（別エンジンの PNG）を
     # 指してしまい、同一ファイル同士の比較で SSIM が機械的に 1 になる
-    # （codex レビュー指摘 P1）。エンジンディレクトリの symlink も拒否する。
+    # ため、エンジンディレクトリの symlink も拒否する。
     if full.is_symlink() or full.parent.is_symlink():
         raise CaptureResultError(f"refusing to follow symlink: {full}")
     resolved_capture_dir = capture_dir.resolve()
@@ -161,7 +148,7 @@ def load_capture_result(
 ) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
     """`<capture_dir>/capture-result.json` を読み込み検証する。
 
-    `capture_screenshots.write_result`（#53）が書いた JSON を入力契約とする。
+    `capture_screenshots.write_result` が書いた JSON を入力契約とする。
     戻り値は `(viewport, pairs, skipped)`。`pairs` は両エンジンとも
     `status == "ok"` だったサイト（`site_id` 昇順）、`skipped` はペアに
     ならなかったサイト（理由付き・`site_id` 昇順）。
@@ -183,7 +170,7 @@ def load_capture_result(
         )
     # `stat` での確認後に非信頼ファイルが拡大・差し替えられる TOCTOU を防ぐため、
     # 読み込み自体も上限 + 1 バイトに制限し、実際に読んだ長さを検証する
-    # （`capture_screenshots._load_sites` と同じ方針。codex レビュー指摘）。
+    # （`capture_screenshots._load_sites` と同じ方針）。
     try:
         with result_path.open("rb") as fh:
             raw_bytes = fh.read(MAX_CAPTURE_RESULT_BYTES + 1)
@@ -197,15 +184,14 @@ def load_capture_result(
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         # UTF-8 として不正なバイト列（`UnicodeDecodeError`）は `OSError` の
-        # サブクラスではなく素通りしていた（Bugbot 指摘）。壊れた
-        # capture-result.json も未処理例外で落とさず `CaptureResultError`
-        # として扱う（§2.6 の設計制約と同じ fail-closed 方針）。
+        # サブクラスではない。壊れた capture-result.json も未処理例外で落とさず
+        # `CaptureResultError` として扱う（§2.6 の設計制約と同じ fail-closed 方針）。
         raise CaptureResultError(f"failed to read capture-result.json: {exc}") from exc
     try:
         payload = json.loads(text)
     except (json.JSONDecodeError, ValueError) as exc:
         # 巨大な整数リテラル（桁数上限超過）は `json` の実装上 `ValueError` に
-        # なることがある（`load_bboxes` と同じ理由。codex レビュー指摘）。
+        # なることがある（`load_bboxes` と同じ理由）。
         # `JSONDecodeError` と合わせて `CaptureResultError` に変換し、
         # `main` の 1 サイト単位のエラー処理経路（終了コード 2）を通す。
         raise CaptureResultError(f"invalid JSON in capture-result.json: {exc}") from exc
@@ -213,7 +199,7 @@ def load_capture_result(
         # 深くネストした JSON（非信頼入力）は `json.loads` の再帰的パースで
         # `RecursionError` を送出しうる。`main` の 1 サイト単位のエラー処理
         # 経路（`CaptureResultError`）を通さず計測プロセス全体を落とさないため
-        # 変換する（codex レビュー指摘。§2.6 の fail-closed 方針と同じ扱い）。
+        # 変換する（§2.6 の fail-closed 方針と同じ扱い）。
         raise CaptureResultError(f"capture-result.json JSON nesting too deep: {exc}") from exc
 
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
@@ -237,11 +223,11 @@ def load_capture_result(
 
     # `sites`（`capture_screenshots.write_result` が撮影対象として宣言した
     # 代表サイト一覧。`{"id": ..., "url": ..., "category": ..., "catalog_id":
-    # ...}` の形。#53 の契約）を検証し、宣言された site_id の集合を作る。
+    # ...}` の形）を検証し、宣言された site_id の集合を作る。
     # `captures` だけを見て `sites` との対応を確認しないと、`sites: []`
     # （撮影対象が 0 件）でも任意の `site_id` の撮影ペアを受け入れてしまい、
     # RENDER-5 が求める「代表サイト」の判定契約から外れたサイトまで
-    # `passing_sites` に算入できてしまう（codex レビュー指摘 P1）。
+    # `passing_sites` に算入できてしまう。
     raw_sites = payload.get("sites")
     if not isinstance(raw_sites, list):
         raise CaptureResultError("capture-result.json: 'sites' must be a list")
@@ -278,7 +264,7 @@ def load_capture_result(
     # 辞書代入だけでは同じキーへの 2 回目の書き込みが 1 回目を無条件に
     # 上書きしてしまい、例えば同じ site_id・engine で先に `failed`・後に `ok`
     # が来た不正な capture-result.json を正常なペアとして計測できてしまう
-    # （codex レビュー指摘 P1: 重複する撮影エントリを後勝ちで採用しない）。
+    # （重複する撮影エントリを後勝ちで採用しない）。
     # そのため重複が見つかった (site_id, engine) は `duplicate_sites` に
     # 記録し、後段でそのサイト全体を無条件に不合格（skipped）にする。
     seen_site_engine: set[tuple[str, str]] = set()
@@ -290,7 +276,7 @@ def load_capture_result(
         engine = entry.get("engine")
         status = entry.get("status")
         # `site_id`/`engine` を辞書キーに使う前に文字列であることを確認する
-        # （unhashable な値だと main 全体が落ちる。#53 レビュー指摘と同種）。
+        # （unhashable な値だと main 全体が落ちる）。
         if not isinstance(site_id, str) or not cs.SITE_ID_RE.fullmatch(site_id):
             continue
         if not isinstance(engine, str) or not isinstance(status, str):
@@ -304,7 +290,7 @@ def load_capture_result(
     pairs: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     # `sites` に宣言されているのに `captures` に 1 件もないサイトも、結果から
-    # 落とさず理由付きで `skipped` に含める（Codex P2 指摘。宣言済み ID 基準の走査）。
+    # 落とさず理由付きで `skipped` に含める（宣言済み ID 基準の走査）。
     for declared_id in sorted(declared_site_ids - by_site.keys()):
         skipped.append(
             {
@@ -403,7 +389,7 @@ def _read_png_chunks(
         raise PngDecodeError(f"refusing to follow symlink: {path}")
     # `stat` での確認後に非信頼ファイルが拡大・差し替えられる TOCTOU を防ぐため、
     # 読み込み自体も上限 + 1 バイトに制限し、実際に読んだ長さを検証する
-    # （`capture_screenshots._load_sites` と同じ方針。codex レビュー指摘）。
+    # （`capture_screenshots._load_sites` と同じ方針）。
     try:
         with path.open("rb") as fh:
             data = fh.read(cs.MAX_PNG_BYTES + 1)
@@ -499,13 +485,10 @@ def _read_png_chunks(
             # PLTE は color type 3（パレット。§2.7 で非対応）では必須だが、
             # truecolor / truecolor+alpha（color type 2/6）では PNG 仕様上
             # 任意（減色表示用の推奨パレット）であり、画素データは PLTE の
-            # 有無に関わらず IDAT の RGB(A) 値そのもの。従来は未対応の
-            # critical chunk を一律 fatal 扱いにしており、正当な PLTE を
-            # 含む truecolor/RGBA PNG まで `PngDecodeError` にしていた
-            # （Bugbot 指摘）。color_type が確定済み（IHDR は最初のチャンクと
-            # して既に検証済み）の 2/6 のときのみ許容し、内容は使わず読み
-            # 飛ばす。grayscale 系（0/4。仕様上 PLTE 不可）・color_type
-            # 未確定の場合は従来どおり fatal のまま（fail-closed）とする。
+            # 有無に関わらず IDAT の RGB(A) 値そのもの。color_type が確定済み
+            # （IHDR は最初のチャンクとして検証済み）の 2/6 のときのみ許容し、
+            # 内容は使わず読み飛ばす。grayscale 系（0/4。仕様上 PLTE 不可）・
+            # color_type 未確定の場合は fatal のまま（fail-closed）とする。
             if color_type not in (2, 6):
                 raise PngDecodeError(
                     f"PLTE chunk is not allowed for color_type={color_type}: {path}"
@@ -513,7 +496,7 @@ def _read_png_chunks(
         elif ctype == b"tRNS":
             # tRNS（透過色・パレット透過）は補助チャンクだが画素の透明度を変える。
             # 本スクリプトは tRNS を解釈して白背景へ合成しないため、読み飛ばすと
-            # 透明画素を不透明として SSIM を計算してしまう（Codex P2 指摘）。
+            # 透明画素を不透明として SSIM を計算してしまう。
             # 誤った計測値を出さないよう明示的に拒否する（fail-closed）。
             raise PngDecodeError(
                 f"tRNS chunk (transparency) is not supported by measure_ssim: {path}"
@@ -803,8 +786,7 @@ def _measure_ssim_pair(
     `viewport` は `capture-result.json` が宣言した撮影時の viewport
     （`load_capture_result` が検証済み）で、両 PNG の寸法一致だけでなく
     撮影条件どおりの寸法かも照合する。撮影後に両 PNG が同じ誤った寸法へ
-    差し替わっていた場合、寸法一致のみのチェックでは検出できないため
-    （Bugbot 指摘）。
+    差し替わっていた場合、寸法一致のみのチェックでは検出できないため。
     """
     try:
         expected = (viewport["width"], viewport["height"])
@@ -872,8 +854,8 @@ def load_bboxes(path: Path) -> dict[str, dict[str, float]] | None:
     # <site_id>.bboxes.json` の形で組み立てるため、中間要素はエンジン
     # ディレクトリ（`path.parent`）のみだが、そこが symlink（例: `servo` ->
     # `chromium`）になっていると、bbox ファイル自体は symlink でなくても
-    # capture-dir 内の別エンジンの bbox を読んでしまう（codex レビュー
-    # 指摘 P1 と同種。PNG 側の `_resolve_capture_png` と同じ対策）。
+    # capture-dir 内の別エンジンの bbox を読んでしまう（PNG 側の
+    # `_resolve_capture_png` と同じ対策）。
     if path.is_symlink() or path.parent.is_symlink():
         raise BboxError(f"refusing to follow symlink: {path}")
     try:
@@ -884,7 +866,7 @@ def load_bboxes(path: Path) -> dict[str, dict[str, float]] | None:
         raise BboxError(f"bbox file exceeds the {MAX_BBOX_FILE_BYTES} byte limit: {path}")
     # `stat` での確認後に非信頼ファイルが拡大・差し替えられる TOCTOU を防ぐため、
     # 読み込み自体も上限 + 1 バイトに制限し、実際に読んだ長さを検証する
-    # （`capture_screenshots._load_sites` と同じ方針。codex レビュー指摘）。
+    # （`capture_screenshots._load_sites` と同じ方針）。
     try:
         with path.open("rb") as fh:
             raw_bytes = fh.read(MAX_BBOX_FILE_BYTES + 1)
@@ -895,7 +877,7 @@ def load_bboxes(path: Path) -> dict[str, dict[str, float]] | None:
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        # capture-result.json の読み込みと同じ理由（Bugbot 指摘）で
+        # capture-result.json の読み込みと同じ理由で
         # `UnicodeDecodeError` も明示的に `BboxError` へ変換する。
         raise BboxError(f"failed to read bbox file: {path}: {exc}") from exc
     try:
@@ -906,7 +888,7 @@ def load_bboxes(path: Path) -> dict[str, dict[str, float]] | None:
         # `JSONDecodeError` と合わせて `BboxError` に変換する（§2.6）。
         raise BboxError(f"invalid bbox JSON: {path}: {exc}") from exc
     except RecursionError as exc:
-        # capture-result.json と同じ理由（codex レビュー指摘）で、深くネストした
+        # capture-result.json と同じ理由で、深くネストした
         # bbox JSON による `RecursionError` も `BboxError` へ変換し、1 サイト
         # 単位のエラー処理（`measure_site` の部分失敗処理）を経由させる。
         raise BboxError(f"bbox JSON nesting too deep: {path}: {exc}") from exc
@@ -945,7 +927,7 @@ def load_bboxes(path: Path) -> dict[str, dict[str, float]] | None:
                 # 整数（例: 400 桁）は `float()` 変換で `OverflowError` を
                 # 送出する。`BboxError` へ変換しないと `measure_site` の
                 # 1 サイト単位の部分失敗処理を経由せず計測プロセス全体が
-                # 未処理例外で終了する（codex レビュー指摘。§2.6）。
+                # 未処理例外で終了する（§2.6）。
                 raise BboxError(f"bbox element {eid!r}: {key} out of range: {path}") from exc
             if not math.isfinite(value) or abs(value) > MAX_BBOX_VALUE_ABS:
                 raise BboxError(f"bbox element {eid!r}: {key} out of range: {path}")
@@ -996,8 +978,7 @@ def compare_bboxes(
         # 辞書（ファイルは存在するが elements が空）と区別して `not_measured`
         # を返す。ここを区別しないと「未計測」と「通常の不一致（空 elements）」
         # が `status: "measured"` に丸められ、後続の利用者が両者を判別
-        # できなくなる（Codex レビュー指摘 P1。README の入力契約: ファイル
-        # 不在は not_measured）。
+        # できなくなる（README の入力契約: ファイル不在は not_measured）。
         return {
             "status": "not_measured",
             "matched": 0,
@@ -1058,9 +1039,8 @@ def compare_bboxes(
     rate = matched / total
     # 一致率だけで合格判定すると、基準側の要素数が少ない（極端には 1 件）
     # 場合でも 1 件一致するだけで rate=1.0 になり、PoC-6 が意図する
-    # 「主要要素の 80% 以上が一致」という判定から外れて合格してしまう
-    # （codex レビュー指摘 P2）。要素数が `BBOX_MIN_ELEMENTS_FOR_PASS`
-    # 未満のサイトは、一致率に関わらず不合格として扱う（fail-closed）。
+    # 「主要要素の 80% 以上が一致」という判定から外れて合格してしまう。
+    # 要素数が `BBOX_MIN_ELEMENTS_FOR_PASS` 未満のサイトは、一致率に関わらず不合格として扱う（fail-closed）。
     insufficient_elements = total < BBOX_MIN_ELEMENTS_FOR_PASS
     if insufficient_elements:
         warnings.append(
@@ -1085,9 +1065,9 @@ _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 def _bbox_png_binding_mismatch(bbox_path: Path, png_path: Path) -> str | None:
     """bbox JSON の必須フィールド `png_sha256` と PNG 実体の SHA-256 を照合する。
 
-    `capture_screenshots.py`（#53）の再撮影では PNG だけが差し替わり、bbox JSON
+    `capture_screenshots.py` の再撮影では PNG だけが差し替わり、bbox JSON
     （TASK-36/38 の抽出処理が本スクリプトの外側で書き出す別ファイル）が前回撮影
-    のまま残る可能性がある（Codex P1 指摘）。ファイル更新時刻は bbox と PNG の
+    のまま残る可能性がある。ファイル更新時刻は bbox と PNG の
     生成順序に依存し、正常な撮影（bbox 先行記録 → PNG 保存）を誤って落とすため
     使わない。代わりに bbox JSON が持つ `png_sha256`（対応 PNG の SHA-256
     小文字 16 進 64 桁）で撮影と対応付ける。生成順序に依存しない検証である。
@@ -1095,7 +1075,7 @@ def _bbox_png_binding_mismatch(bbox_path: Path, png_path: Path) -> str | None:
     - フィールドが無い・形式が不正・不一致: 対応付け不能または前回撮影の混入と
       みなし、理由の文字列を返す（呼び出し側が fail-closed で不合格にする。
       フィールド欠落を受理すると `--out-dir` 再利用時に古い bbox を今回の
-      測定値として合格判定に使えてしまう。Codex P1 指摘）。
+      測定値として合格判定に使えてしまう）。
     - bbox JSON の再読み込み・解析失敗、PNG 読み込み失敗: 検証不能として理由を
       返す（`None` は「対応付け検証に成功」のみを意味する。fail-closed）。
     RENDER-5 / TASK-37.2。
@@ -1105,7 +1085,7 @@ def _bbox_png_binding_mismatch(bbox_path: Path, png_path: Path) -> str | None:
             raw = fh.read(MAX_BBOX_FILE_BYTES + 1)
         payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_constant)
     except (OSError, ValueError, RecursionError, BboxError) as exc:
-        # 再読み込み失敗を「不一致なし」と解釈させない（fail-closed。Codex P1 指摘）。
+        # 再読み込み失敗を「不一致なし」と解釈させない（fail-closed）。
         return f"failed to re-read bbox JSON for PNG binding: {exc}"
     if not isinstance(payload, dict):
         return "bbox JSON must be an object (cannot bind the bbox to the captured PNG)"
@@ -1116,7 +1096,7 @@ def _bbox_png_binding_mismatch(bbox_path: Path, png_path: Path) -> str | None:
         return "png_sha256 must be a 64-character lowercase hex string"
     # ハッシュ計算前に symlink 拒否とサイズ上限を適用する（PNG デコーダ
     # `_read_png_chunks` と同じ方針。巨大ファイル・特殊デバイスへの symlink による
-    # ハング防止。Bugbot 指摘）。読み込みも上限 + 1 バイトで打ち切る（TOCTOU 対策）。
+    # ハング防止）。読み込みも上限 + 1 バイトで打ち切る（TOCTOU 対策）。
     try:
         if png_path.is_symlink():
             return "PNG is a symlink (refusing to hash)"
@@ -1164,8 +1144,7 @@ def measure_site(
             "reason": str(exc),
         }
     else:
-        # PNG 側（`_resolve_capture_png` 呼び出し元）には `os.path.samefile` による
-        # 同一ファイル検査があるが、bbox 側には無かった（codex レビュー指摘 P1）。
+        # PNG 側（`_resolve_capture_png` 呼び出し元）と同じ `os.path.samefile` の同一ファイル検査を bbox 側にも置く。
         # `load_bboxes` の symlink 拒否は末尾要素と親ディレクトリの symlink しか
         # 防げず、ハードリンク（同一 inode・別パス）はすり抜けて 2 エンジン分の
         # bbox として両方読めてしまい、内容が同一になるため一致率 1.0 で誤って

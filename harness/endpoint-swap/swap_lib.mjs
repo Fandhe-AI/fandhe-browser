@@ -1,4 +1,4 @@
-// エンドポイント差し替え測定の共通ロジック（TASK-46・#252、ビヘイビア CDP-4。関連 CDP-2・CDP-3・MEAS-2・SEC-2）。
+// エンドポイント差し替え測定の共通ロジック（TASK-46、ビヘイビア CDP-4。関連 CDP-2・CDP-3・MEAS-2・SEC-2）。
 // 呼び出し元は run_swap.mjs（実行）・summarize.mjs（集計）・self-test.mjs（偽クライアントでのオフライン検証）。
 //
 // 役割: tasks.json の 1 タスクを「ライブラリの API だけ」で実行して成否を判定する純粋ロジック。
@@ -10,8 +10,7 @@
 //   texts : 先頭一致 1 件の textContent が空白除去後に非空（件数は捏造しない。method: "first_match"）
 //   form  : 先頭一致要素の子孫に name 属性が非空の input / textarea / select が 1 件以上
 // reason の語彙も run_core と揃える: no_match / empty_result / timeout / fetch_error / cdp_error / blocked。
-// 追加の reason は http_error（goto の応答が 4xx・5xx。下記）。
-// 追加の failed_stage は connect / newContext（Playwright のみ）/ newPage / goto / selector。
+// 追加の reason は http_error（goto の応答が 4xx・5xx。下記）。追加の failed_stage は connect / newContext（Playwright のみ）/ newPage / goto / selector。
 //
 // HTTP ステータス条件（両接続先・両ライブラリに共通。403・anti-bot の失敗を失敗として数える契約。SEC-2・SEC-3）:
 //   goto の応答が 4xx・5xx なら要素取得の結果にかかわらず失敗（failed_stage: goto・reason: http_error・detail: "HTTP <status>"）。

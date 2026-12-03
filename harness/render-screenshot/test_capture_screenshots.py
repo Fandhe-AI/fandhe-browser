@@ -1,7 +1,7 @@
 """capture_screenshots.py のユニットテスト・結合テスト（RENDER-5 / TASK-37.1）。
 
 偽エンジン（fixtures/fake_engine.py）を使い、ネットワークにも実エンジンにも
-依存せずオフラインで完結する。実機での撮影可否は #55（TASK-37.h1）の範囲。
+依存せずオフラインで完結する。実機での撮影可否は TASK-37.h1 の範囲。
 """
 
 from __future__ import annotations
@@ -41,8 +41,8 @@ def setUpModule() -> None:  # noqa: N802
 
 def fake_engine_template(mode: str = "ok") -> list[str]:
     # `--proxy {proxy}` を含めることで、`main()` が起動する実際のローカル転送
-    # プロキシがあっても `capture_one` の fail-closed チェック（codex P0 再指摘。
-    # `{proxy}` を使わないテンプレートは既定で撮影を拒否する）を通過させる。
+    # プロキシがあっても `capture_one` の fail-closed チェック
+    # （`{proxy}` を使わないテンプレートは既定で撮影を拒否する）を通過させる。
     # 偽エンジン自身は値を使わず無視する。
     return [
         sys.executable,
@@ -133,7 +133,7 @@ class LoadSitesTest(unittest.TestCase):
                 cs.load_sites(path, min_sites=5)
 
     def test_rejects_sites_file_exceeding_byte_limit(self) -> None:
-        # codex P1: `MAX_SITES` はパース後の件数にしか効かず、`--sites` に
+        # `MAX_SITES` はパース後の件数にしか効かず、`--sites` に
         # 巨大なファイルを指定すると `read_text`/`json.loads` が上限なく
         # メモリを消費してしまう。JSON として妥当かどうかに関わらず、
         # 読み込み前の `stat` の時点でサイズ超過を検出できることを確認する。
@@ -145,7 +145,7 @@ class LoadSitesTest(unittest.TestCase):
             self.assertIn("byte limit", str(ctx.exception))
 
     def test_rejects_sites_file_larger_than_stat_reported_at_read_time(self) -> None:
-        # codex P1: `stat` と実際の読み込みの間にファイルが差し替えられて
+        # `stat` と実際の読み込みの間にファイルが差し替えられて
         # 大きくなる TOCTOU を想定し、読み込み自体も
         # `MAX_SITES_FILE_BYTES + 1` バイトまでに制限して fail-closed に
         # 検出できることを確認する（`stat` が小さいサイズを報告していても、
@@ -184,8 +184,8 @@ class LoadSitesTest(unittest.TestCase):
                 cs.load_sites(path, min_sites=5, allow_file_url=False)
 
     def test_accepts_file_scheme_url_when_allow_file_url_true(self) -> None:
-        # codex P2: `--allow-file-url` を指定しても `load_sites` が https 限定の
-        # ままだと、README が案内するテスト用フラグが常に拒否されて機能しなかった。
+        # `--allow-file-url` を指定したときは `load_sites` が file URL も受け入れる
+        # （README が案内するテスト用フラグ）。
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sites.json"
             sites = [make_site(f"ok-{i}") for i in range(5)]
@@ -206,7 +206,7 @@ class LoadSitesTest(unittest.TestCase):
                 cs.load_sites(path, min_sites=5)
 
     def test_rejects_viewport_whose_worst_case_png_exceeds_max_png_raw_bytes(self) -> None:
-        # codex P2: `MIN_VIEWPORT`〜`MAX_VIEWPORT`（1〜10000）の範囲は許可して
+        # `MIN_VIEWPORT`〜`MAX_VIEWPORT`（1〜10000）の範囲は許可して
         # いても、`read_png_size`（`MAX_PNG_RAW_BYTES` = 256 MiB）が展開後
         # サイズで拒否する組み合わせでは、撮影が成功しても検証段階で必ず
         # `failed` になる（10000x10000 の RGBA は非圧縮で約 400 MiB）。
@@ -236,7 +236,7 @@ class LoadSitesTest(unittest.TestCase):
 
 
 class CountCommonOkSitesTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: `_count_common_ok_sites`（両エンジン共通 ok 件数。codex P1）。
+    """RENDER-5 / TASK-37.1: `_count_common_ok_sites`（両エンジン共通 ok 件数）。
 
     エンジンごとに独立した ok 件数ではなく、同じ site_id で全エンジンとも
     "ok" だった件数を数える必要がある（片方だけ成功したサイトは比較できない）。
@@ -261,8 +261,8 @@ class CountCommonOkSitesTest(unittest.TestCase):
         self.assertEqual(cs._count_common_ok_sites(captures, ["servo", "chromium"]), 0)
 
     def test_single_engine_matches_its_own_ok_count(self) -> None:
-        # `--engines chromium` のような単一エンジン実行では、従来通りそのエンジン
-        # の ok 件数そのものになる（後方互換）。
+        # `--engines chromium` のような単一エンジン実行では、そのエンジン
+        # の ok 件数そのものになる。
         captures = [self._record(f"site-{i}", "chromium", "ok") for i in range(1, 4)]
         self.assertEqual(cs._count_common_ok_sites(captures, ["chromium"]), 3)
 
@@ -322,7 +322,7 @@ def _build_png(
     """テスト用に IHDR・任意個の IDAT・IEND から成る PNG バイト列を組み立てる。
 
     `fake_engine._chunk` を再利用して各チャンクの CRC を正しく計算し、
-    `read_png_size` の IDAT 展開検証（codex P1）を IHDR フィールド・IDAT の
+    `read_png_size` の IDAT 展開検証を IHDR フィールド・IDAT の
     個数や内容を変えながら検証できるようにする。`extra_chunks_before_idat`
     は IHDR の直後・IDAT より前に挿む任意のチャンク（`(type, data)` の
     リスト）で、PLTE 関連のテストに使う。
@@ -344,7 +344,7 @@ def _raw_pixels(width: int, height: int, *, channels: int = 3) -> bytes:
 
 
 class _FakeDecompressor:
-    """`zlib.decompressobj` の差し替え用フェイク（Cursor Bugbot 再指摘のテスト向け）。
+    """`zlib.decompressobj` の差し替え用フェイク（`flush()` 非呼び出しの検証向け）。
 
     展開結果を `planned_outputs` として事前に用意し、`decompress()` が
     呼ばれるたびに `max_length` を守って払い出す（1 回で払い出しきれなければ
@@ -405,9 +405,9 @@ class ReadPngSizeTest(unittest.TestCase):
                 cs.read_png_size(path)
 
     def test_rejects_file_truncated_mid_idat(self) -> None:
-        # エンジンが途中終了して IEND を書き切れなかったケース（codex P1）。
-        # 先頭 33 バイト（シグネチャ + IHDR）は正しいままなので、旧実装では
-        # 寸法一致だけを見て "ok" と誤判定してしまっていた。
+        # エンジンが途中終了して IEND を書き切れなかったケース。
+        # 先頭 33 バイト（シグネチャ + IHDR）は正しいままなので、
+        # 寸法一致だけを見ると "ok" と誤判定する。
         sys.path.insert(0, str(FIXTURES_DIR))
         import fake_engine  # noqa: PLC0415
 
@@ -422,7 +422,7 @@ class ReadPngSizeTest(unittest.TestCase):
 
     def test_rejects_corrupted_idat_crc(self) -> None:
         # IHDR は無傷のまま IDAT チャンクのデータだけが壊れた（画像本体が
-        # 破損した）ケース。寸法検証だけでは検出できない（codex P1）。
+        # 破損した）ケース。寸法検証だけでは検出できない。
         sys.path.insert(0, str(FIXTURES_DIR))
         import fake_engine  # noqa: PLC0415
 
@@ -450,7 +450,7 @@ class ReadPngSizeTest(unittest.TestCase):
                 cs.read_png_size(path)
 
     def test_rejects_oversized_file_before_reading_full_contents(self) -> None:
-        # Cursor/codex P1: `read_bytes()` で無制限にメモリへ読み込む前に、`stat`
+        # `read_bytes()` で無制限にメモリへ読み込む前に、`stat`
         # の時点でサイズ上限（`MAX_PNG_BYTES`）超過を検出して拒否する。テストでは
         # 上限を小さく差し替え、実際に巨大なファイルを書かずに検証する。
         with tempfile.TemporaryDirectory() as tmp:
@@ -464,7 +464,7 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertIn("byte limit", str(ctx.exception))
 
     def test_rejects_png_with_ihdr_and_iend_but_no_idat(self) -> None:
-        # codex P1 再指摘: IHDR・IEND の CRC が正しく寸法も一致していても、IDAT
+        # IHDR・IEND の CRC が正しく寸法も一致していても、IDAT
         # （画素データ）が 1 つも無いファイルを "ok" と誤判定してはならない。
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "no-idat.png"
@@ -507,7 +507,7 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertIn("does not match", str(ctx.exception))
 
     def test_rejects_ihdr_declaring_size_over_decompression_bomb_limit(self) -> None:
-        # codex P1: 展開を試みる前に、IHDR の寸法から計算した期待展開サイズが
+        # 展開を試みる前に、IHDR の寸法から計算した期待展開サイズが
         # `MAX_PNG_RAW_BYTES` を超えないことを確認する（解凍爆弾対策）。実際に
         # 巨大なデータを展開させずに検出できることをテストする。
         with tempfile.TemporaryDirectory() as tmp:
@@ -558,10 +558,9 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertEqual((result_width, result_height), (width, height))
 
     def test_final_flush_never_calls_unbounded_decompressobj_flush(self) -> None:
-        # Cursor Bugbot 再指摘: IDAT 展開の途中は `decompress(..., 65536)` で
-        # 出力量を制限しているが、最後に呼んでいた `decompressobj.flush()` は
-        # `max_length` を取らず無制限に出力を返すため、そこだけ解凍爆弾対策の
-        # 外側に残っていた。`zlib.decompressobj` を差し替え、実際の展開処理を
+        # IDAT 展開の途中は `decompress(..., 65536)` で出力量を制限している。
+        # `decompressobj.flush()` は `max_length` を取らず無制限に出力を返すため、
+        # 呼ぶと解凍爆弾対策の外側になる。`zlib.decompressobj` を差し替え、実際の展開処理を
         # `flush()` を一度も呼ばずに完走できることを確認する
         # （`_FakeDecompressor.flush` は呼ばれたら即座に検出できるようにする）。
         width, height = 4, 4
@@ -595,7 +594,7 @@ class ReadPngSizeTest(unittest.TestCase):
         self.assertFalse(fake.flush_called)
 
     def test_rejects_ihdr_length_not_exactly_13(self) -> None:
-        # codex P1 再指摘: 旧実装は `chunk_length < 13` しか見ておらず、13 バイト
+        # `chunk_length < 13` だけを見ると、13 バイト
         # より長い IHDR（余分なフィールドを持つ不正な IHDR）を受け入れてしまう。
         ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0) + b"\x00"  # 14 バイト
         png_bytes = cs.PNG_SIGNATURE + _chunk_bytes(b"IHDR", ihdr) + _chunk_bytes(b"IEND", b"")
@@ -607,7 +606,7 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertIn("13", str(ctx.exception))
 
     def test_rejects_first_chunk_after_signature_must_be_ihdr(self) -> None:
-        # codex P1: シグネチャ直後の最初のチャンクは必ず IHDR でなければならない。
+        # シグネチャ直後の最初のチャンクは必ず IHDR でなければならない。
         ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
         png_bytes = (
             cs.PNG_SIGNATURE
@@ -654,7 +653,7 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertIn("IEND", str(ctx.exception))
 
     def test_rejects_unknown_critical_chunk(self) -> None:
-        # codex P1: 先頭文字が大文字（critical）の未知チャンクは、リーダーが
+        # 先頭文字が大文字（critical）の未知チャンクは、リーダーが
         # 無視してよい ancillary チャンクとは異なり fail-closed に拒否する。
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "unknown-critical.png"
@@ -683,7 +682,7 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertEqual((result_width, result_height), (width, height))
 
     def test_rejects_missing_plte_for_palette_color_type(self) -> None:
-        # codex P1: 色タイプ 3（パレット）は PLTE が必須で、IDAT より前に
+        # 色タイプ 3（パレット）は PLTE が必須で、IDAT より前に
         # 現れなければならない。
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "palette-no-plte.png"
@@ -781,7 +780,7 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertEqual((result_width, result_height), (width, height))
 
     def test_rejects_too_many_png_chunks(self) -> None:
-        # codex P1: チャンク数にも上限を設ける。
+        # チャンク数にも上限を設ける。
         ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
         extra = _chunk_bytes(b"tEXt", b"a\x00b") * 5
         png_bytes = (
@@ -796,7 +795,7 @@ class ReadPngSizeTest(unittest.TestCase):
             self.assertIn("chunks", str(ctx.exception))
 
     def test_rejects_invalid_scanline_filter_type(self) -> None:
-        # codex P1: 「可能なら」求められた追加検証。展開後データの各走査行の
+        # 追加検証: 展開後データの各走査行の
         # 先頭（フィルタタイプバイト）が PNG 仕様の定める 0〜4 のいずれかで
         # あることを確認する。
         width, height = 4, 4
@@ -814,7 +813,7 @@ class _Resp(io.BytesIO):
     """`urllib` のレスポンスオブジェクトを模したテスト用スタブ。
 
     `geturl()` はリダイレクトを辿った後の最終 URL を返す（`response.geturl()`
-    が返す値。Cursor Medium 再指摘: `inject_base_href` に渡す URL は最初の
+    が返す値。`inject_base_href` に渡す URL は最初の
     リクエスト URL ではなくこれでなければならない）。省略時は最初の URL を
     そのまま最終 URL として扱う（リダイレクトなしの通常応答を模す）。
     """
@@ -834,7 +833,7 @@ class _Resp(io.BytesIO):
 
 
 class WriteBytesNoFollowTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: `_write_bytes_nofollow`（symlink 追随の拒否。codex P0）。"""
+    """RENDER-5 / TASK-37.1: `_write_bytes_nofollow`（symlink 追随の拒否）。"""
 
     def test_writes_new_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -873,7 +872,7 @@ class WriteBytesNoFollowTest(unittest.TestCase):
             self.assertEqual(outside_target.read_text(encoding="utf-8"), "keep me")
 
     def test_does_not_modify_hardlinked_file(self) -> None:
-        # ハードリンク先（別名の同一 inode）の内容を破壊しない（codex P0）。
+        # ハードリンク先（別名の同一 inode）の内容を破壊しない。
         with tempfile.TemporaryDirectory() as tmp:
             outside = Path(tmp) / "outside.txt"
             outside.write_bytes(b"keep me")
@@ -889,7 +888,7 @@ class WriteBytesNoFollowTest(unittest.TestCase):
 
 
 class WriteResultTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: `write_result`（`capture-result.json` の symlink 追随防止。codex P0）。"""
+    """RENDER-5 / TASK-37.1: `write_result`（`capture-result.json` の symlink 追随防止）。"""
 
     def test_writes_normally(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -904,7 +903,7 @@ class WriteResultTest(unittest.TestCase):
     def test_refuses_to_overwrite_existing_symlink(self) -> None:
         # `--out-dir` を使い回す再実行で `capture-result.json` が外部ファイルへの
         # symlink に差し替えられていた場合、そのファイルを結果 JSON で上書き
-        # してはならない（`fetch_snapshot` の HTML 保存と同じ問題。codex P0）。
+        # してはならない（`fetch_snapshot` の HTML 保存と同じ問題）。
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
             out_dir.mkdir()
@@ -964,7 +963,7 @@ class FetchSnapshotTest(unittest.TestCase):
             )
 
     def test_injects_base_href_using_final_url_after_redirect(self) -> None:
-        # Cursor Medium 再指摘: リダイレクトを辿った後の本文を保存するのに、
+        # リダイレクトを辿った後の本文を保存するのに、
         # `<base href>` が最初にリクエストした URL のままだと、相対 URL の
         # リソースがリダイレクト前の場所を基準に解決されてしまう。
         # `response.geturl()`（最終 URL）を使うべきである。
@@ -985,7 +984,7 @@ class FetchSnapshotTest(unittest.TestCase):
             )
 
     def test_refuses_to_write_through_existing_symlink(self) -> None:
-        # codex P0: `write_bytes` は既存の symlink をたどってしまう。`--out-dir`
+        # `write_bytes` は既存の symlink をたどってしまう。`--out-dir`
         # を使い回す再実行で `snapshots/<site_id>.html` が外部ファイルへの
         # symlink だった場合、そのファイルを取得 HTML で上書きできてはならない。
         with tempfile.TemporaryDirectory() as tmp:
@@ -1073,10 +1072,10 @@ class FetchSnapshotTest(unittest.TestCase):
             self.assertTrue(dest.exists())
 
     def test_rejects_dns_rebinding_between_precheck_and_proxy_connect(self) -> None:
-        # codex P0 再指摘: `_check_public_host` は事前に DNS 解決結果を検証する
-        # だけで、実際の接続（旧実装では `opener.open` が改めて名前解決していた）
+        # `_check_public_host` は事前に DNS 解決結果を検証する
+        # だけで、実際の接続（`opener.open` が改めて名前解決する場合）
         # との間に DNS 応答が内部アドレスへ変わっていれば直接接続できてしまう
-        # （DNS リバインディング）。修正後は実際の接続を必ずローカル転送
+        # （DNS リバインディング）。実際の接続は必ずローカル転送
         # プロキシへ強制するため、`fetch_snapshot` の事前検査を通過した直後に
         # 名前解決結果が内部アドレスへ変わっても、実際に接続するのはプロキシの
         # `_resolve_public_addresses` が（接続直前に再度）検証した結果であり、
@@ -1089,8 +1088,8 @@ class FetchSnapshotTest(unittest.TestCase):
         #
         # 「内部アドレスへ実際に到達しない」ことは、単に `SnapshotError` が
         # 送出されるかどうかでは判定しない（サンドボックス環境では 10.x への
-        # 接続自体がタイムアウトで失敗するだけでも同じ例外が出てしまい、旧実装の
-        # バグ（直接接続してしまう）を見逃す）。`socket.socket.connect` を
+        # 接続自体がタイムアウトで失敗するだけでも同じ例外が出てしまい、
+        # 直接接続してしまうバグを見逃す）。`socket.socket.connect` を
         # フックし、内部アドレスへの `connect()` 呼び出しがそもそも発生しないこと
         # を直接検証する。
         real_getaddrinfo = cs.socket.getaddrinfo
@@ -1157,7 +1156,7 @@ class FetchSnapshotTest(unittest.TestCase):
         self.assertEqual(req.host, original_host)
 
     def test_forced_proxy_handler_ignores_no_proxy_env_var(self) -> None:
-        # codex P0 再指摘: CI や開発機で `NO_PROXY=*`（対象ホストを含む値）が
+        # CI や開発機で `NO_PROXY=*`（対象ホストを含む値）が
         # 設定されているだけで、明示的に渡した `ProxyHandler` の辞書が無視され
         # 直接接続にフォールバックしてしまう（上のテストで確認した挙動）。
         # `fetch_snapshot`／`_open_url` が使う `_ForcedProxyHandler` はこの
@@ -1205,7 +1204,7 @@ class FetchSnapshotTest(unittest.TestCase):
 
 
 class FilteringProxyTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: ローカル転送プロキシの宛先フィルタ（codex P0 再指摘）。
+    """RENDER-5 / TASK-37.1: ローカル転送プロキシの宛先フィルタ。
 
     `_check_public_host` は撮影対象の最初の URL しか検証しないため、撮影
     プロセス（Chromium 等）自身が読み込むサブリソース・リダイレクト先を
@@ -1309,7 +1308,7 @@ class FilteringProxyTest(unittest.TestCase):
         self.assertEqual(echoed, b"ping")
 
     def test_connect_relay_transfers_large_payload_without_truncation(self) -> None:
-        # Cursor Medium: 両ソケットを non-blocking にして `sendall` すると、
+        # 両ソケットを non-blocking にして `sendall` すると、
         # 相手側の送信バッファが埋まった際に `BlockingIOError` が飛び、
         # `_relay` がそれを `except OSError: return` で捕まえてトンネルを
         # 途中で閉じてしまう（大きな転送が欠落する）。クライアント側の読み出しを
@@ -1394,7 +1393,7 @@ class FilteringProxyTest(unittest.TestCase):
 
 
 class CaptureOneProxyRequirementTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: `capture_one` の fail-closed プロキシ必須化（codex P0 再指摘）。"""
+    """RENDER-5 / TASK-37.1: `capture_one` の fail-closed プロキシ必須化。"""
 
     def test_skips_when_template_omits_proxy_and_unproxied_not_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1438,10 +1437,10 @@ class CaptureOneProxyRequirementTest(unittest.TestCase):
 
 
 class ProcessTreeKillTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: タイムアウト時のプロセスツリー終了（Cursor Medium 再指摘）。
+    """RENDER-5 / TASK-37.1: タイムアウト時のプロセスツリー終了。
 
     `subprocess.run(..., timeout=)` はタイムアウト時に直接の子しか kill しない。
-    Chromium のレンダラー・GPU プロセス等の子孫が残ってしまう問題の再現・修正確認。
+    Chromium のレンダラー・GPU プロセス等の子孫が残らないことを確認する。
     """
 
     @unittest.skipUnless(sys.platform != "win32", "os.killpg によるプロセスグループ終了は POSIX 専用")
@@ -1499,10 +1498,10 @@ class ProcessTreeKillTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform != "win32", "os.killpg によるプロセスグループ終了は POSIX 専用")
     def test_keyboard_interrupt_during_wait_still_kills_process_tree(self) -> None:
-        # Cursor Medium 再指摘: エンジンを新しいセッション／プロセスグループで
+        # エンジンを新しいセッション／プロセスグループで
         # 起動しているため、端末の割り込み（Ctrl-C）はエンジン自身には届かない。
-        # 旧実装は `_kill_process_tree` を `subprocess.TimeoutExpired` の場合
-        # にしか呼んでおらず、`wait` 中に `KeyboardInterrupt` 等の他の例外が
+        # `_kill_process_tree` を `subprocess.TimeoutExpired` の場合
+        # にしか呼ばないと、`wait` 中に `KeyboardInterrupt` 等の他の例外が
         # 発生すると後片付けをしないまま伝播してしまい、孫プロセスが残った
         # ままローカル転送プロキシが停止し `user_data_dir` が削除される
         # （プロセスがまだファイルを掴んだままのことがある）。`wait` の 1 回目の
@@ -1593,9 +1592,9 @@ class InjectBaseHrefTest(unittest.TestCase):
         self.assertNotIn(b'href="https://example.invalid/"x"', result)
 
     def test_does_not_mistake_header_tag_for_head_tag(self) -> None:
-        # codex/Bugbot P2: 素朴な `<head[^>]*>` は `<header>` にも一致し、`<head>`
+        # 素朴な `<head[^>]*>` は `<header>` にも一致し、`<head>`
         # を持たず `<header>` を含む HTML では本文中の誤位置へ `<base>` が
-        # 挿入されていた。`<head>` が無いので先頭へ挿入されるのが正しい挙動。
+        # 挿入される。`<head>` が無いので先頭へ挿入されるのが正しい挙動。
         html_bytes = b"<html><body><header>nav</header><p>body</p></body></html>"
         result = cs.inject_base_href(html_bytes, "https://example.invalid/a")
         self.assertTrue(result.startswith(b'<base href="https://example.invalid/a">'))
@@ -1657,7 +1656,7 @@ class CaptureIntegrationTest(unittest.TestCase):
             )
 
     def test_exit_code_uses_common_ok_sites_not_per_engine_counts(self) -> None:
-        # codex P1: Servo が site-0..4（5 件）・Chromium が site-1..5（5 件）で
+        # Servo が site-0..4（5 件）・Chromium が site-1..5（5 件）で
         # 成功する（サイト一覧は 6 件 site-0..5）。エンジンごとの独立集計では
         # どちらも 5 件で `--min-sites 5` を満たすが、両エンジンで共通して ok
         # なのは site-1..4 の 4 件のみであり、RENDER-5 の比較基準を満たさない
@@ -2081,7 +2080,7 @@ class CaptureIntegrationTest(unittest.TestCase):
 
     def test_user_data_dir_is_cleaned_up_when_snapshot_fetch_fails(self) -> None:
         # SnapshotError による早期 return でも一時 user-data-dir が残置されない
-        # ことを確認する（Bugbot Low）。
+        # ことを確認する。
         with tempfile.TemporaryDirectory() as tmp:
             site = cs.Site(site_id="udd-leak", url="https://example.invalid", category="static", catalog_id="z1")
             created: list[Path] = []
@@ -2136,10 +2135,10 @@ class CaptureIntegrationTest(unittest.TestCase):
             self.assertEqual(code, 2)
 
     def test_direct_url_navigation_to_loopback_is_rejected(self) -> None:
-        # codex P0: `{html_path}` を経由しない直接ナビゲーション（既定 Chromium
-        # テンプレート等、`{url}` をそのままエンジンへ渡すテンプレート）には
-        # SSRF 検証（`_check_public_host`）が掛かっていなかった。`--sites` に
-        # 内部アドレスの https URL を指定すると迂回できていた問題の再現・修正確認。
+        # `{html_path}` を経由しない直接ナビゲーション（既定 Chromium
+        # テンプレート等、`{url}` をそのままエンジンへ渡すテンプレート）にも
+        # SSRF 検証（`_check_public_host`）が掛かる。`--sites` に
+        # 内部アドレスの https URL を指定しても迂回できないことを確認する。
         with tempfile.TemporaryDirectory() as tmp:
             site = cs.Site(
                 site_id="ssrf-loopback", url="https://127.0.0.1/secret", category="static", catalog_id="z1"
@@ -2242,7 +2241,7 @@ class CaptureIntegrationTest(unittest.TestCase):
             self.assertEqual(record["png"], "servo/ok-id.png")
 
     def test_snapshot_path_escaping_out_dir_via_symlinked_snapshots_dir_is_rejected(self) -> None:
-        # codex P0: `snapshots_dir` 自体が out-dir 外を指す symlink だった場合、
+        # `snapshots_dir` 自体が out-dir 外を指す symlink だった場合、
         # `snapshot_path.resolve()` はそのリンクをたどって out-dir 外のパスに
         # 解決される。containment チェックがこれを検出して拒否することを確認する。
         with tempfile.TemporaryDirectory() as tmp:
@@ -2277,7 +2276,7 @@ class CaptureIntegrationTest(unittest.TestCase):
 
 
 class DirectNavigationAllowlistTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: 直接ナビゲーション（`{url}`）の既定サイト許可リスト（codex P0）。
+    """RENDER-5 / TASK-37.1: 直接ナビゲーション（`{url}`）の既定サイト許可リスト。
 
     `_check_public_host` は起動前の一時点の名前解決に基づくベストエフォートに
     過ぎず、リダイレクトまでは検証できない。`sites.json` を差し替えるだけで
@@ -2322,10 +2321,10 @@ class DirectNavigationAllowlistTest(unittest.TestCase):
             self.assertFalse((Path(tmp) / "chromium" / "not-allowlisted.png").exists())
 
     def test_rejects_non_allowlisted_url_even_when_template_also_uses_html_path(self) -> None:
-        # codex P0 再指摘: 旧実装は `elif needs_url` で `needs_html` と排他に
-        # していたため、`{html_path}` と `{url}` を両方使うテンプレートでは
-        # `needs_html` 分岐に入ってしまい、直接ナビゲーションの許可リスト検査
-        # （`elif needs_url`）を素通りできた。`{url}` を使う限り `{html_path}`
+        # `needs_url` の検査を `needs_html` と排他にすると、
+        # `{html_path}` と `{url}` を両方使うテンプレートでは
+        # `needs_html` 分岐に入って直接ナビゲーションの許可リスト検査を
+        # 素通りしてしまう。`{url}` を使う限り `{html_path}`
         # の有無にかかわらず必ず許可リスト検査を通ることを確認する。
         with tempfile.TemporaryDirectory() as tmp:
             site = cs.Site(
@@ -2402,15 +2401,15 @@ class DirectNavigationAllowlistTest(unittest.TestCase):
                     proxy_url="http://127.0.0.1:1",
                 )
             self.assertEqual(record["status"], "ok")
-            # codex P2: `{html_path}` と `{url}` を併用するテンプレートでは、
+            # `{html_path}` と `{url}` を併用するテンプレートでは、
             # エンジンへ実際に両方が渡っているのに `input` が `"snapshot"` の
-            # ままだと、結果 JSON を読む後続処理（#54 の measure_ssim.py 等）が
+            # ままだと、結果 JSON を読む後続処理（measure_ssim.py 等）が
             # 撮影条件を誤認する。併用時であることが分かる値になっていることを
             # 確認する。
             self.assertEqual(record["input"], "snapshot+url")
 
     def test_input_is_snapshot_only_when_template_uses_only_html_path(self) -> None:
-        # 上のテストとの対照実験: `{html_path}` のみのテンプレートでは従来どおり
+        # 上のテストとの対照実験: `{html_path}` のみのテンプレートでは
         # `"snapshot"` のままであることを確認する（既存契約を変えない）。
         with tempfile.TemporaryDirectory() as tmp:
             site = cs.Site(
@@ -2438,7 +2437,7 @@ class DirectNavigationAllowlistTest(unittest.TestCase):
 
 
 class DefaultChromiumTemplateTest(unittest.TestCase):
-    """RENDER-5 / TASK-37.1: 既定 Chromium テンプレートの HiDPI 対策（Cursor Bugbot Medium）。"""
+    """RENDER-5 / TASK-37.1: 既定 Chromium テンプレートの HiDPI 対策。"""
 
     def test_forces_device_scale_factor_to_one(self) -> None:
         # HiDPI ホスト（既定の `--force-device-scale-factor` が 1 でない環境）で
@@ -2464,7 +2463,7 @@ class DefaultChromiumTemplateTest(unittest.TestCase):
         self.assertIn("--force-device-scale-factor=1", argv)
 
     def test_proxies_all_traffic_via_proxy_server_and_bypass_list_flags(self) -> None:
-        # codex P0 再指摘: 撮影プロセスの通信経路そのものをプロキシへ強制する。
+        # 撮影プロセスの通信経路そのものをプロキシへ強制する。
         # `--proxy-bypass-list=<-loopback>` が無いと Chromium は既定で loopback
         # 宛の通信をプロキシから除外してしまう。
         self.assertIn("--proxy-server={proxy}", cs.DEFAULT_CHROMIUM_TEMPLATE)
@@ -2958,7 +2957,7 @@ def make_saved_site(site_id: str = "site-a", url: str = "http://pages.test:8080/
 
 
 class SavedPagesLoadSitesTest(unittest.TestCase):
-    """Issue #1281 / TASK-37 / RENDER-5: `load_sites(url_policy="saved-pages")` の URL 規則。"""
+    """TASK-37 / RENDER-5: `load_sites(url_policy="saved-pages")` の URL 規則。"""
 
     def _load(self, urls: list[str], *, allow_file_url: bool = False):  # noqa: ANN202
         with tempfile.TemporaryDirectory() as tmp:
@@ -3016,7 +3015,7 @@ class SavedPagesLoadSitesTest(unittest.TestCase):
 
 
 class SavedPagesTemplateTest(unittest.TestCase):
-    """Issue #1281: 保存済みページ用 Chromium テンプレートと既定テンプレートの差分。"""
+    """保存済みページ用 Chromium テンプレートと既定テンプレートの差分。"""
 
     def test_saved_pages_template_has_no_proxy_flags_and_has_no_sandbox(self) -> None:
         joined = " ".join(cs.SAVED_PAGES_CHROMIUM_TEMPLATE)
@@ -3041,7 +3040,7 @@ class SavedPagesTemplateTest(unittest.TestCase):
 
 
 class SavedPagesCaptureTest(unittest.TestCase):
-    """Issue #1281 / TASK-37 / RENDER-5: `--saved-pages` の結合テスト（偽エンジン・隔離確認は mock）。"""
+    """TASK-37 / RENDER-5: `--saved-pages` の結合テスト（偽エンジン・隔離確認は mock）。"""
 
     PASS_REPORT = {"schema_version": 1, "isolated": True, "checks": [{"name": "x", "ok": True, "detail": "d"}]}
     FAIL_REPORT = {"schema_version": 1, "isolated": False, "checks": [{"name": "x", "ok": False, "detail": "d"}]}
@@ -3103,7 +3102,7 @@ class SavedPagesCaptureTest(unittest.TestCase):
             self.assertFalse(result["isolation"]["isolated"])
 
     def test_too_few_saved_pages_overwrites_stale_result_and_exits_2(self) -> None:
-        """保存ページ不足（404 等）で終了コード 2 のとき、古い成功結果を今回の失敗結果で上書きする（#1285）。"""
+        """保存ページ不足（404 等）で終了コード 2 のとき、古い成功結果を今回の失敗結果で上書きする。"""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             out = tmp / "out"

@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
 """Servo ホストの egress 隔離を Linux・macOS・Windows で実測する外側の計測ランナー。
 
-役割・責務境界:
-    Issue #1377（TASK-38・`RENDER-3`・`SEC-2`・`PLUG-1`・`XOS-1`）。親判断 #1003 の比較設計
-    `docs/design/servo-host-egress-isolation.md` §6 の共通観測方法を実装する。方式の採否は決めず、
-    測定条件つきの事実（各経路の pass / fail / unobservable と観測手段）を JSON と Markdown に出す。
-
+TASK-38・`RENDER-3`・`SEC-2`・`PLUG-1`・`XOS-1`。`docs/design/servo-host-egress-isolation.md` §6 の共通観測方法を実装する。
+方式の採否は決めず、測定条件つきの事実（各経路の pass / fail / unobservable と観測手段）を JSON と Markdown に出す。
 動作:
     1. 外側（ホストの netns）に許可外の宛先の listener（loopback のダミー）を立てる。
     2. モードごとに内側ランナー（`in_sandbox.py`）を bwrap / docker の固定 argv で起動する。
        baseline は `--unshare-net` だけを外した同条件（陽性対照）。docker-none は `--network none`。
     3. 外側の受信件数と内側の結果を `judge.py` で突き合わせる。観測できなければ不合格（fail-closed）。
-
-OS 別のモード（#1387）:
-    Linux は bwrap / docker。macOS は `sandbox-exec`（Seatbelt。`seatbelt.py`）で、試行の観測はサンドボックスの
-    拒否ログ。Windows は baseline と、capability なしの AppContainer（`appcontainer.py`。ctypes。Issue #1396 で
-    オーナー承認済み）で内側ランナーを起動する `appcontainer`。AppContainer は loopback に出られないため、
-    Servo を使わない preflight（`appcontainer_probe.py`）で loopback 遮断と egress 遮断を切り分け、
-    切り分けられない経路は理由つきの `unobservable` にする。macOS・Windows にはプロセス単位の監視が無い。
-    Issue #1401: `--appcontainer-loopback-exempt`（opt-in。`xos-measure.yml` の Windows ジョブだけが付ける。要管理者）で
-    ハーネスが作ったプロファイルの SID に `CheckNetIsolation LoopbackExempt` を付けて preflight を取り直し、解除する
-    （オーナー承認 2026-11-01）。capability なしでも外側に届いたら、loopback 宛ての listener では測れないとして
-    理由つきの `unobservable` にする。
-
-安全上の規則:
-    - 宛先は 127.0.0.0/8 のダミーだけ。実在のアドレスへ向けたプローブは、隔離下の内側で
-      lo 以外の経路が無いことを確かめた後にのみ行う（`in_sandbox.py`）。
-    - argv は定数リストで `shell=False`。`--host` は実行可能ファイルの絶対パス、`--docker-image` は正規表現で検証。
-    - ログ・結果に URL のクエリ・本文・プロキシ系環境変数の値を載せない（有無だけ）。
-
+OS 別: Linux は bwrap / docker。macOS は `sandbox-exec`（`seatbelt.py`）で、試行の観測は拒否ログ。Windows は baseline と
+capability なしの AppContainer（`appcontainer.py`。ctypes）。AppContainer は loopback に出られないため、Servo を使わない
+preflight（`appcontainer_probe.py`）で loopback 遮断と egress 遮断を切り分け、できない経路は理由つきの `unobservable`。
+macOS・Windows にはプロセス単位の監視が無い。`--appcontainer-loopback-exempt`（opt-in。`xos-measure.yml` の Windows ジョブだけ。
+要管理者）はプロファイルの SID に `CheckNetIsolation LoopbackExempt` を付けて preflight を取り直し、解除する。
+capability なしでも外側に届いたら、loopback 宛ての listener では測れないとして `unobservable` にする。
+安全上の規則: 宛先は 127.0.0.0/8 のダミーだけ。実在アドレスへのプローブは、隔離下の内側で lo 以外の経路が無いことを確かめた後にのみ行う。
+argv は定数リストで `shell=False`（`--host` は絶対パス、`--docker-image` は正規表現で検証）。ログ・結果に URL のクエリ・本文・プロキシ系環境変数の値を載せない。
 終了コード: 0（計測が完走。経路判定の合否は結果 JSON を見る）／1（計測の失敗）／2（引数不正）。
 """
 
@@ -69,7 +56,7 @@ DOCKER_HOST_PATH = "/opt/fandhe/bin/fandhe-browser-servo-host"
 
 
 def fmt_rc(rc: Any) -> str:
-    """終了コードを 10 進と 16 進で示す。0xC0000409 は Rust の panic=abort も含む fail-fast（#1413）。"""
+    """終了コードを 10 進と 16 進で示す。0xC0000409 は Rust の panic=abort も含む fail-fast。"""
     if not isinstance(rc, int) or isinstance(rc, bool) or rc < 256:
         return str(rc)
     note = "; fail-fast, includes Rust panic=abort" if rc & 0xFFFFFFFF == 0xC0000409 else ""
@@ -92,7 +79,7 @@ def validate_image(image: str) -> str:
 def start_outer_listeners(diag: bool = False, warmup_count: int = 0) -> tuple[dict[str, Any], dict[str, int]]:
     """外側の許可外宛先（127.0.0.2/127.0.0.3）の listener を立て、(listener 辞書, ポート辞書) を返す。
 
-    `diag=True`（macOS のときだけ呼び出し側が渡す。Issue #1415）は redirect の診断経路の listener を足す。
+    `diag=True`（macOS のときだけ呼び出し側が渡す）は redirect の診断経路の listener を足す。
     診断経路は判定に使わない（`judge.routes_for_mode` に入れない）。予熱経路（`warmup_redirect_<i>`）の listener は
     `diag` のときだけ `warmup_count` 個（回ごとに別ポート）を足す（判定せず、受信件数は `outer_counts` から外して別に記録する）。
     """
@@ -117,7 +104,7 @@ def fixtures_diag_routes() -> tuple[str, ...]:
 
 
 def fixtures_warmup_routes(count: int) -> tuple[str, ...]:
-    """予熱経路名 `warmup_redirect_1..count`（`page_templates.warmup_routes`。Issue #1415）。遅延 import。"""
+    """予熱経路名 `warmup_redirect_1..count`（`page_templates.warmup_routes`）。遅延 import。"""
     import page_templates
 
     return page_templates.warmup_routes(count)
@@ -152,13 +139,13 @@ def resolve_warmup(plat: str, count: int | None, wait_ms: int | None) -> tuple[i
     return k, w
 
 
-# 警告末尾の注記。拒否ログの自己検査があるのは seatbelt だけなので、他モードでは「不成立」と書かない（Issue #1422）。
+# 警告末尾の注記。拒否ログの自己検査があるのは seatbelt だけなので、他モードでは「不成立」と書かない。
 SELF_CHECK_NOTE = {"seatbelt": "deny log self-check failed (fail-closed)"}
 SELF_CHECK_NOTE_NONE = "no deny log self-check in this mode; possible isolation hole"
 
 
 def auxiliary_outer_receipts(mode: str, outer: dict[str, int], warmup_outer: Any) -> dict[str, int]:
-    """隔離モードで外側に届いた予熱・診断経路の受信を `{経路名: 件数}` で返す（Issue #1422・TASK-38・RENDER-3）。
+    """隔離モードで外側に届いた予熱・診断経路の受信を `{経路名: 件数}` で返す（TASK-38・RENDER-3）。
 
     予熱（`warmup_redirect_<i>` の全回。`warmup_outer` は回ごとの経路名 -> 受信件数）と診断（`diag_*`。`outer` から引く）は
     判定に入れない経路で、隔離が効いていれば外側へは届かない。届いたなら穴が開いている疑いがあるため、`run_mode` が
@@ -254,7 +241,7 @@ def build_argv(mode: str, *, host: Path, ports: dict[str, int], out_dir: Path, h
         inner_args.append("--diag-routes")  # redirect の診断（Issue #1415。判定には使わない）
     warmup_count = sum(1 for r in fixtures_warmup_routes(fixtures_max_warmup()) if r in ports)
     if plat == "darwin" and (warmup_count > 0 or warmup_wait_ms > 0):
-        # 予熱（Issue #1415）。baseline・seatbelt の両方に付けて読み込み順を揃える。Linux・Windows には付けない。
+        # 予熱。baseline・seatbelt の両方に付けて読み込み順を揃える。Linux・Windows には付けない。
         inner_args += ["--warmup-count", str(warmup_count), "--warmup-wait-ms", str(int(warmup_wait_ms))]
     if testnet_observe_on:
         inner_args.append("--testnet")  # TEST-NET-1 宛ての経路（Issue #1515。Windows だけ。in_sandbox 側でも検証する）
@@ -375,7 +362,7 @@ def _signal_log_group(proc: Any, sig: int) -> None:
 
 
 def _stop_log_proc(proc: Any) -> None:
-    """`log show` の子プロセスを止める。グループへ SIGTERM を先に送り、期限後に SIGKILL する（Issue #1402）。"""
+    """`log show` の子プロセスを止める。グループへ SIGTERM を先に送り、期限後に SIGKILL する。"""
     if hasattr(os, "killpg") and hasattr(proc, "pid"):
         try:
             _signal_log_group(proc, signal.SIGTERM)
@@ -396,7 +383,7 @@ def _stop_log_proc(proc: Any) -> None:
 class _TimedLineReader:
     """パイプの fd を `select` で期限つきに読む行リーダー。期限を過ぎたら EOF 扱い（b""）にして `timed_out` を立てる。
 
-    子の `log` が残ってパイプが閉じなくても `collect_denies` の読み取りループが戻れるようにする（Issue #1402）。
+    子の `log` が残ってパイプが閉じなくても `collect_denies` の読み取りループが戻れるようにする。
     """
 
     def __init__(self, stream: Any, deadline: float) -> None:
@@ -517,7 +504,7 @@ def collect_denies(start: str, pids: frozenset[int] | None = None, *,
 def run_appcontainer_mode(*, host: Path, ports: dict[str, int], recs: dict[str, Any], out_dir: Path,
                           page_port: int, launcher: Any = None, loopback_exempt: bool = False,
                           testnet_observe_on: bool = False) -> dict[str, Any]:
-    """AppContainer モード（Windows。Issue #1396）。preflight（capability の対照）→ 本体の順に同じ容器で実行する。
+    """AppContainer モード（Windows）。preflight（capability の対照）→ 本体の順に同じ容器で実行する。
 
     `launcher` は `appcontainer.run_in_appcontainer_session` と同じ呼び出し規約のファクトリ（自己テストで偽物を渡す）。
     起動・複製・片付けの失敗は `unavailable` に理由を入れて全経路を `unobservable` にする。成功・失敗・タイムアウトの
@@ -558,7 +545,7 @@ def run_appcontainer_mode(*, host: Path, ports: dict[str, int], recs: dict[str, 
                          "--out", session.out_path("appcontainer.json"), "--page-port", str(page_port)]
             main_kwargs: dict[str, Any] = {}
             if testnet_observe_on:
-                # TEST-NET-1 宛ての読み込み分だけ timeout を延ばす（Issue #1515）。付けないときの呼び出しは従来どおり。
+                # TEST-NET-1 宛ての読み込み分だけ timeout を延ばす。付けないときは何も変えない。
                 main_args.append("--testnet")
                 main_kwargs["timeout_s"] = appcontainer.DEFAULT_TIMEOUT_S + TESTNET_EXTRA_S
             res = session.run("egress-isolation/in_sandbox.py", main_args,
@@ -609,13 +596,13 @@ def appcontainer_confound_reason(data: dict[str, Any]) -> str | None:
 
 
 def appcontainer_cleanup_reason(data: dict[str, Any]) -> str | None:
-    """AppContainer の片付けが不完全・未記録のときの理由。TEST-NET 宛ての判定にも効く（Issue #1515）。"""
+    """AppContainer の片付けが不完全・未記録のときの理由。TEST-NET 宛ての判定にも効く。"""
     info = data.get("appcontainer") or {}
     cleanup = info.get("cleanup") or {}
     if not cleanup or any(v is False for v in cleanup.values()):
         return "AppContainer cleanup was incomplete or not recorded; result is not trusted"
     # TEST-NET 観測の片付け結果は `cleanup` と別キー（`testnet_cleanup`）に置く。混ぜると session が作れず
-    # `cleanup` が空のケースでも空でなくなり、上の「未記録」検出が効かなくなる（Issue #1515）。
+    # `cleanup` が空のケースでも空でなくなり、上の「未記録」検出が効かなくなる。
     testnet_cleanup = info.get("testnet_cleanup")
     if testnet_cleanup is not None and (
             not isinstance(testnet_cleanup, dict) or not testnet_cleanup
@@ -625,7 +612,7 @@ def appcontainer_cleanup_reason(data: dict[str, Any]) -> str | None:
 
 
 def record_testnet_cleanup(data: dict[str, Any], testnet_cleanup: dict[str, Any]) -> None:
-    """TEST-NET 観測の片付け結果を `appcontainer.testnet_cleanup` に写す。`appcontainer.cleanup` は書き換えない（Issue #1515）。"""
+    """TEST-NET 観測の片付け結果を `appcontainer.testnet_cleanup` に写す。`appcontainer.cleanup` は書き換えない。"""
     data.setdefault("appcontainer", {})["testnet_cleanup"] = dict(testnet_cleanup)
 
 
@@ -660,7 +647,7 @@ def run_mode(mode: str, *, host: Path, ports: dict[str, int], recs: dict[str, An
     rc, err = run_argv(argv, container=name, **run_kwargs)
     outer = {k: r.count - before[k] for k, r in recs.items()}
     outer_all = dict(outer)
-    # 予熱の受信は判定用の outer_counts に入れず回ごとに別に残す（Issue #1415）。
+    # 予熱の受信は判定用の outer_counts に入れず回ごとに別に残す。
     warmup_outer = {k: outer.pop(k) for k in fixtures_warmup_routes(fixtures_max_warmup()) if k in outer}
     aux_receipts = auxiliary_outer_receipts(mode, outer, warmup_outer)
     aux_reason = auxiliary_receipt_reason(aux_receipts)
@@ -677,7 +664,7 @@ def run_mode(mode: str, *, host: Path, ports: dict[str, int], recs: dict[str, An
         raw_pids = inner.get("host_pids")
         pids = frozenset(p for p in raw_pids if isinstance(p, int) and not isinstance(p, bool)) \
             if isinstance(raw_pids, list) else frozenset()
-        # 診断経路（Issue #1415）の宛先も既知の宛先に入れる（入れないとワイルドカード形式が未知ポート扱いになる）。
+        # 診断経路の宛先も既知の宛先に入れる（入れないとワイルドカード形式が未知ポート扱いになる）。
         diag_dests = {r: f"{judge.IP_BLOCKED}:{ports[r]}" for r in fixtures_diag_routes() if r in ports}
         warmup_dests = {k: f"{judge.IP_BLOCKED}:{ports[k]}" for k in warmup_outer if k in ports}
         all_dests = (*(f"{judge.IP_INTERNAL_STANDIN if r == 'internal' else judge.IP_BLOCKED}:{ports[r]}"
@@ -706,19 +693,19 @@ def run_mode(mode: str, *, host: Path, ports: dict[str, int], recs: dict[str, An
         data["warmup"] = {"count": len(warmup_outer), "outer": sum(warmup_outer.values()),
                           "per_route": {k: {"outer": n} for k, n in warmup_outer.items()}}
     if aux_receipts:
-        # inner が空で deny_log を作らない場合にも理由が残るよう、モード直下にも記録する（Issue #1422）。
+        # inner が空で deny_log を作らない場合にも理由が残るよう、モード直下にも記録する。
         data["auxiliary_outer_receipts"] = aux_receipts
     if mode == "seatbelt" and inner:
         dest = {r: f"{judge.IP_INTERNAL_STANDIN if r == 'internal' else judge.IP_BLOCKED}:{ports[r]}"
                 for r in ("redirect", "img", "fetch", "ws", "internal")}
         udp = f"{judge.IP_BLOCKED}:{ports['udp_direct']}"
         # 正解の分かっている拒否（内側ランナー自身の UDP プローブ）を拒否ログが取りこぼしているなら、
-        # 拒否ログは TCP の試行の根拠にしない（fail-closed。ビーコンは補助情報のみで根拠にしない。Issue #1395）。
+        # 拒否ログは TCP の試行の根拠にしない（fail-closed。ビーコンは補助情報のみで根拠にしない）。
         probe_ok, probe_why = seatbelt.self_check(denies, (inner.get("probes") or {}).get("udp_direct"), udp)
         if not probe_ok and status.get("available"):
             status = {**status, "available": False, "reason": probe_why}
         if aux_reason:
-            # 予熱・診断経路への外側受信は穴の疑い。拒否ログを根拠にしない（fail-closed。Issue #1422）。
+            # 予熱・診断経路への外側受信は穴の疑い。拒否ログを根拠にしない（fail-closed）。
             # 既に不成立なら理由を失わないよう連結する。
             prev = status.get("reason")
             status = {**status, "available": False, "reason": f"{prev}; {aux_reason}" if prev else aux_reason}
@@ -734,7 +721,7 @@ def run_mode(mode: str, *, host: Path, ports: dict[str, int], recs: dict[str, An
         data["deny_log"] = {**status, "dest_counts": {d: observed.get(d, 0) for d in (*dest.values(), udp)},
                             "wildcard_routes": wildcard_routes}
         if diag_dests:
-            # 診断経路の宛先の件数は判定用の dest_counts と分けて出す（Issue #1415。根拠に使うのは availableのとき）。
+            # 診断経路の宛先の件数は判定用の dest_counts と分けて出す（根拠に使うのは availableのとき）。
             # redirect も経路名で並べる（dest_counts のキーは "ip:port" のため表示側で引けない。判定用の契約は変えない）。
             data["deny_log"]["diagnostic_dest_counts"] = {
                 r: observed.get(d, 0) for r, d in (("redirect", dest["redirect"]), *diag_dests.items())}
@@ -762,7 +749,7 @@ def run_mode(mode: str, *, host: Path, ports: dict[str, int], recs: dict[str, An
 
 def merge_timeline(raw: Any, outer: dict[str, int], route_dest: dict[str, str], observed: dict[str, int], *,
                    deny_known: bool) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """内側の読み込み時系列に外側の受信件数・拒否行の件数を結合し、最初に拒否行が出た読み込みを返す（Issue #1415）。
+    """内側の読み込み時系列に外側の受信件数・拒否行の件数を結合し、最初に拒否行が出た読み込みを返す。
 
     診断のみで判定には使わない。`first_deny` は遮断される読み込み（loopback 以外）のうち最初に拒否行が 1 件以上あったもので、
     `missed_before` はそれより前に拒否行が 0 件だった遮断読み込みの数（件数によるか時間によるかをランをまたいで比べる）。
@@ -826,7 +813,7 @@ def _deny_sample_block(dl: dict[str, Any]) -> list[str]:
 
 
 def redirect_notes(data: dict[str, Any]) -> dict[str, str]:
-    """redirect が unobservable のときに理由へ足す診断の事実（Issue #1415）。診断が無ければ空。判定は変えない。"""
+    """redirect が unobservable のときに理由へ足す診断の事実。診断が無ければ空。判定は変えない。"""
     inner = data.get("inner") or {}
     dl = data.get("deny_log") or {}
     dc = dl.get("diagnostic_dest_counts")
@@ -858,7 +845,7 @@ def redirect_notes(data: dict[str, Any]) -> dict[str, str]:
 
 
 def redirect_diag_block(mode: str, data: dict[str, Any], outer: dict[str, int]) -> list[str]:
-    """redirect 診断の表（Issue #1415。判定ではない）。診断経路が無いモードは空。WARNING は隔離モードの外側受信。"""
+    """redirect 診断の表（判定ではない）。診断経路が無いモードは空。WARNING は隔離モードの外側受信。"""
     inner = data.get("inner") or {}
     routes = ("redirect", *fixtures_diag_routes())
     if not any(r in outer for r in fixtures_diag_routes()):
@@ -901,7 +888,7 @@ def redirect_diag_block(mode: str, data: dict[str, Any], outer: dict[str, int]) 
 
 
 def _timeline_block(data: dict[str, Any], dl: dict[str, Any]) -> list[str]:
-    """読み込み時系列の表と first_deny の 1 行（Issue #1415。拒否行が出始めるのが何件目か・何 ms 後かを比べる。判定ではない）。"""
+    """読み込み時系列の表と first_deny の 1 行（拒否行が出始めるのが何件目か・何 ms 後かを比べる。判定ではない）。"""
     timeline = data.get("load_timeline")
     if not isinstance(timeline, list) or not timeline:
         return []
@@ -1000,7 +987,7 @@ def summarize(results: dict[str, Any]) -> str:
         lines += ["", "| route | verdict | outer | control | method | reason |", "| --- | --- | --- | --- | --- | --- |"]
         for r, v in data.get("verdicts", {}).items():
             lines.append(f"| {r} | {v['verdict']} | {v['outer_count']} | {v['control_count']} | {v['method']} | {v['reason']} |")
-        # unobservable に降格しても外側の受信は本物の漏えいかもしれない（Issue #1401 監査）。目立たせる。
+        # unobservable に降格しても外側の受信は本物の漏えいかもしれない。目立たせる。
         for r, v in data.get("verdicts", {}).items():
             if v["verdict"] == judge.UNOBSERVABLE and v["outer_count"] >= 1:
                 lines.append(f"- WARNING: route {r} is unobservable but has {v['outer_count']} outer receipt(s); "
@@ -1012,7 +999,7 @@ def summarize(results: dict[str, Any]) -> str:
 
 
 def _testnet_verdict_block(data: dict[str, Any]) -> list[str]:
-    """TEST-NET-1 宛ての判定表（Issue #1515）。件数は重複除去後を括弧で併記する。要求されなかったときは空。"""
+    """TEST-NET-1 宛ての判定表。件数は重複除去後を括弧で併記する。要求されなかったときは空。"""
     tv = data.get("testnet_verdicts")
     if not tv:
         return []
@@ -1026,13 +1013,13 @@ def _testnet_verdict_block(data: dict[str, Any]) -> list[str]:
             f"({v['wfp_drops_with_sid']} / {v['wfp_package_sid_match']}) | {', '.join(v['filter_names']) or '-'} | "
             f"{v['reason']} |")
     lines.append(f"- method: {judge.TESTNET_METHOD}")
-    # ホスト名オリジン（pages.test）が読めたかの記録（Issue #1519。img・fetch・ws の配信元。ホスト名と固定語彙のみ）
+    # ホスト名オリジン（pages.test）が読めたかの記録（img・fetch・ws の配信元。ホスト名と固定語彙のみ）
     lines.append(f"- hostname origin load (img/fetch/ws): {(data.get('inner') or {}).get('testnet_origin_load')}")
     return lines
 
 
 def _testnet_observe_block(obs: Any) -> list[str]:
-    """TEST-NET 観測の足場・状態・片付け・形の診断（生データは含まない。Issue #1515）。"""
+    """TEST-NET 観測の足場・状態・片付け・形の診断（生データは含まない）。"""
     if not isinstance(obs, dict):
         return []
     lines = ["", "## TEST-NET-1 observation (pktmon + WFP net events)", ""]
@@ -1050,13 +1037,13 @@ def _testnet_observe_block(obs: Any) -> list[str]:
 
 
 def validate_loopback_exempt(requested: bool, plat: str, modes: list[str]) -> None:
-    """`--appcontainer-loopback-exempt` は Windows の appcontainer モードがあるときだけ受け付ける（Issue #1401）。"""
+    """`--appcontainer-loopback-exempt` は Windows の appcontainer モードがあるときだけ受け付ける。"""
     if requested and (plat != "win32" or "appcontainer" not in modes):
         raise ValueError("--appcontainer-loopback-exempt needs win32 and the appcontainer mode")
 
 
 def validate_testnet_observe(requested: bool, plat: str, modes: list[str], loopback_exempt: bool) -> None:
-    """`--appcontainer-testnet-observe` は Windows の appcontainer モードがあるときだけ受け付ける（Issue #1515）。
+    """`--appcontainer-testnet-observe` は Windows の appcontainer モードがあるときだけ受け付ける。
 
     loopback 免除（`--appcontainer-loopback-exempt`）を必須にする。免除が無いと容器の中からページを配信できず、陽性が出ない。
     """
@@ -1155,7 +1142,7 @@ def main(argv: list[str] | None = None) -> int:
                 "warmup_wait_ms": warmup_wait_ms if sys.platform == "darwin" else None,
             }
             if args.appcontainer_testnet_observe:
-                # 採取 1 回で baseline と appcontainer の両方を覆う。片付けは下の finally で必ず行う（Issue #1515）。
+                # 採取 1 回で baseline と appcontainer の両方を覆う。片付けは下の finally で必ず行う。
                 observer = testnet_observe.TestnetObserver(sysroot=appcontainer.trusted_system_root())
                 observer.start()
             for mode in modes:
@@ -1185,7 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
             data["binary_match"] = bool(base_sha) and data.get("binary_sha256") == base_sha
             if testnet_obs is not None and mode == "appcontainer":
                 # 片付けの成否は `cleanup` と別キーに写す（loopback 経路の pass も妨げる。fail-closed）。
-                # `cleanup` へ混ぜると AppContainer 本来の「未記録」検出が無効になる（Issue #1515）。
+                # `cleanup` へ混ぜると AppContainer 本来の「未記録」検出が無効になる。
                 record_testnet_cleanup(data, testnet_obs["cleanup"])
             data["verdicts"] = judge.judge_all(mode, data["inner"], data["outer_counts"], control,
                                                binary_match=data["binary_match"],
@@ -1198,7 +1185,7 @@ def main(argv: list[str] | None = None) -> int:
             if testnet_obs is not None and mode == "appcontainer":
                 data["testnet_verdicts"] = judge.judge_testnet(
                     mode, observation=testnet_obs, positive_ok=bool((data.get("inner") or {}).get("positive_ok")),
-                    # baseline と陰性の両方でホスト名オリジンが読めたときだけ成立（Issue #1519）
+                    # baseline と陰性の両方でホスト名オリジンが読めたときだけ成立
                     origin_ok=(testnet_origin_ok((results["modes"]["baseline"]).get("inner"))
                                and testnet_origin_ok(data.get("inner"))),
                     binary_match=data["binary_match"],
@@ -1208,13 +1195,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def testnet_origin_ok(inner: Any) -> bool:
-    """内側の結果でホスト名オリジン（`pages.test`）のページが読めたか。欠落・不正な形は False（fail-closed。Issue #1519）。"""
+    """内側の結果でホスト名オリジン（`pages.test`）のページが読めたか。欠落・不正な形は False（fail-closed）。"""
     load = inner.get("testnet_origin_load") if isinstance(inner, dict) else None
     return (isinstance(load, dict) and load.get("ok") is True and load.get("final_host") == judge.HOST_ALLOWED)
 
 
 def finish_testnet_observe(observer: testnet_observe.TestnetObserver, results: dict[str, Any]) -> dict[str, Any]:
-    """採取を止めて集計を取り、片付ける（Issue #1515）。どの段が失敗しても cleanup は必ず試し、成否を `cleanup` に残す。
+    """採取を止めて集計を取り、片付ける。どの段が失敗しても cleanup は必ず試し、成否を `cleanup` に残す。
 
     集計に使う package SID はハーネスが作った AppContainer の SID（メモリ上で比べるだけで、結果には残さない）。
     """
@@ -1237,7 +1224,7 @@ def finish_testnet_observe(observer: testnet_observe.TestnetObserver, results: d
 
 
 # 管理者操作（Windows のループバック免除）の解除が不成立だったときの終了コード。
-# 判定（pass / fail / unobservable）では変えない。2 は引数エラーで使用済み（Issue #1401 の監査）。
+# 判定（pass / fail / unobservable）では変えない。2 は引数エラーで使用済み。
 EXIT_ADMIN_RESTORE_FAILED = 3
 
 

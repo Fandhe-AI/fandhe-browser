@@ -1,44 +1,22 @@
 #!/usr/bin/env python3
 """Chromium を `--remote-debugging-pipe` の CDP で駆動し、PNG と境界ボックス JSON を書き出す駆動スクリプト。
-
-役割（Issue #1288・TASK-37・`RENDER-5`・`MEAS-3`）:
-    #55 の境界ボックス一致率は Chromium 側の要素矩形（reference）と Servo 側（target）を比べる。
-    Servo 側は `servo_bbox_driver.py`（#1282）が書くが、Chromium 側の取得手段がリポに無かったため
-    全サイトが bbox `not_measured` になっていた。本スクリプトが Chromium 側を同じ契約
-    （`<stem>.bboxes.json`・`png_sha256`・`coordinate_space: viewport_css_px`）で書く。
-
-呼び出し文脈:
-    - `capture_screenshots.py --saved-pages` の `--chromium-cmd` として差し込む（`{chromium_bin}`・
-      `{width}`・`{height}`・`{url}`・`{out}` を受ける）。`container/run-in-container.sh` が
-      `BBOX_SELECTORS` 指定時に組み立てる。
-    - `measure_ssim.py` は PNG と bbox の対応を `png_sha256` で照合する（`_bbox_png_binding_mismatch`）。
-      そのため `--screenshot` の別撮影ではなく、同じセッションで CDP `Page.captureScreenshot` の PNG を撮る
-      （オーナー判断 2026-10-27・#1288）。
-    - 単体でも実行できる（`--assume-isolated` が必須）。使い方・信頼境界は README「`chromium_bbox_driver.py`」。
-
-撮影時点（オーナー判断 2026-10-27）:
-    load（`Page.navigate` の `loaderId` に紐付く `Page.lifecycleEvent`）-> `document.fonts.ready` -> `requestAnimationFrame` 1 回の後に撮る。
-
-座標の意味論:
-    Servo ホストと同じ JS 関数式（`servo-host/src/layout.rs` の `selector_prelude!()` +
-    `BOUNDING_BOX_FN`）を `Runtime.evaluate` で評価する。`querySelector` の最初の一致・
-    `getBoundingClientRect`・ビューポート相対の CSS px で、`DOM.getBoxModel`（ページ座標の quad）は使わない。
-    両者の一致は `test_chromium_bbox_driver.py` のパリティテストが検査する。
-
+役割（TASK-37・`RENDER-5`・`MEAS-3`）: 境界ボックス一致率は Chromium 側の要素矩形（reference）と Servo 側（target。
+    `servo_bbox_driver.py`）を比べる。本スクリプトは Chromium 側を同じ契約（`<stem>.bboxes.json`・`png_sha256`・`coordinate_space: viewport_css_px`）
+    で書く。`measure_ssim.py` が PNG と bbox を `png_sha256` で照合する（`_bbox_png_binding_mismatch`）ため、PNG も同じセッションの
+    CDP `Page.captureScreenshot` で撮る。
+呼び出し文脈: `capture_screenshots.py --saved-pages` の `--chromium-cmd` として差し込む（`{chromium_bin}`・`{width}`・`{height}`・
+    `{url}`・`{out}` を受ける。`container/run-in-container.sh` が組み立てる）。単体でも実行できる（`--assume-isolated` が必須。
+    使い方は README「`chromium_bbox_driver.py`」）。
+撮影時点: load（`Page.navigate` の `loaderId` に紐付く `Page.lifecycleEvent`）-> `document.fonts.ready` -> `requestAnimationFrame` 1 回の後。
+    座標は Servo ホストと同じ JS 関数式（`servo-host/src/layout.rs` の `selector_prelude!()` + `BOUNDING_BOX_FN`）を
+    `Runtime.evaluate` で評価したビューポート相対の CSS px（`DOM.getBoxModel` は不使用）。
 信頼境界:
     - URL は `capture_screenshots.check_saved_pages_url`（`http://pages.test:<port>` のみ）を共有する。
-    - Chromium はシェルを介さず argv のリストで起動し、TCP のデバッグポートは開かない（pipe のみ）。
-      フラグは `SAVED_PAGES_CHROMIUM_TEMPLATE` 由来で、UA・ヘッダ・デバイスメトリクス・locale は
-      フラグでも CDP でも上書きしない（`SEC-2`）。環境変数は親をそのまま継承する（SSIM の reference の
-      撮影条件を `capture_one` の既存経路と揃えるため）。
-    - CDP の応答は untrusted として検証する（id・sessionId・result/error の排他・型・範囲・長さ）。
-      未知フィールドは無視する（`REPAIR-4`）。出力にページ由来の文字列は載せない。
-
-未実装（実装済みを装わない。`REPAIR-3`）:
-    - 実 Chromium・実 Servo ホストでの動作は未検証。偽 Chromium（`fixtures/fake_chromium.py`）による
-      オフライン検証のみ（#55 で人間が確認する）。
-    - POSIX のみ（pipe の fd 3・4 を使う）。測定はコンテナ（Linux）で行うため Windows は対象外。
-
+    - Chromium はシェルを介さず argv のリストで起動し、TCP のデバッグポートは開かない（pipe のみ）。UA・ヘッダ・
+      デバイスメトリクス・locale は上書きしない（`SEC-2`）。環境変数は親を継承する（reference の撮影条件を揃えるため）。
+    - CDP の応答は untrusted として検証する（id・sessionId・result/error の排他・型・範囲・長さ）。未知フィールドは無視する
+      （`REPAIR-4`）。出力にページ由来の文字列は載せない。
+未実装（`REPAIR-3`）: 実 Chromium・実 Servo ホストでの動作は未検証（偽 Chromium `fixtures/fake_chromium.py` のみ）。POSIX のみ。
 終了コード: 0（PNG を書いた）／1（Chromium・CDP・ページ読み込みの失敗）／2（引数・入力・URL 規則の違反）。
 """
 

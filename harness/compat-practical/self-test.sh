@@ -270,7 +270,7 @@ expect_contains "$(cat "$LOG")" "--resolve example.com:443:93.184.216.34" "dns p
 expect_exit "dns pin ipv6" 0 env PATH="$STUB_DIR:$PATH" STUB_LOG="$LOG" STUB_RESOLVE_IP=2606:4700::1 STUB_IP=2606:4700::1 bash "$CHECK" --tasks "$WORK/net.json" --out "$WORK/pin6.jsonl"
 expect_contains "$(cat "$LOG")" "--resolve example.com:443:[2606:4700::1]" "ipv6 pinned to validated ip"
 
-# MEAS-4・#1276: dual-stack は単一のカンマ連結 --resolve で渡し、IPv6 非到達でも IPv4 で到達できる
+# MEAS-4: dual-stack は単一のカンマ連結 --resolve で渡し、IPv6 非到達でも IPv4 で到達できる
 : >"$LOG"
 expect_exit "dual-stack ipv6 unreachable" 0 env PATH="$STUB_DIR:$PATH" STUB_LOG="$LOG" STUB_V6_UNREACHABLE=1 STUB_RESOLVE_IP="2606:4700::1 93.184.216.34" bash "$CHECK" --tasks "$WORK/net.json" --out "$WORK/ds.jsonl"
 expect_eq "$(jq -r 'select(.id=="x1") | .reachable' "$WORK/ds.jsonl")" "true" "dual-stack reachable via ipv4"
@@ -414,11 +414,10 @@ trap 'for p in ${FAKE_PIDS[@]+"${FAKE_PIDS[@]}"}; do kill "$p" 2>/dev/null || tr
 
 # start_fake [<fake の追加引数>...]: 偽サーバーを起動して FAKE_PORT へポートを設定する（親シェルで実行すること）
 # ポートの待ち上限は 30 秒（0.1 秒 × 300 回）。成功時はポートが書かれた時点で抜けるため通常の所要時間は変わらない。
-# 上限の根拠: Windows ランナーで node の起動に 5 秒を超えた実例がある（#938。旧上限 5 秒で 31 件が連鎖失敗した）。
+# 上限の根拠: Windows ランナーで node の起動に 5 秒を超えた実例があり、上限が短いと後続が連鎖失敗する。
 # 取得できない場合（上限超過・偽サーバーの早期終了・数字でない出力）は FAIL を 1 件数えて FAKE_PORT を空にする。
 # 後続ケースはそのまま走るため、原因の行が連鎖失敗より先に出る。
-# #956: run_core synthetic の接続失敗（Windows）は CI ログ上、偽サーバー側は健全で（約 4 秒後に同じサーバーで 22 件が通った）、
-# クライアント側 probe（単発 1.5 秒の fetch）の誤判定が有力と切り分けた。次回の再発を確定できるよう、偽サーバーの
+# run_core synthetic の接続失敗（Windows）の原因を切り分けられるよう、偽サーバーの
 # stderr を FAKE_ERR に残し、待ち時間を info 行へ出す（失敗時は dump_fake_diag が使う）。
 FAKE_PID=""
 FAKE_ERR=""
@@ -445,7 +444,7 @@ start_fake() {
       ;;
   esac
 }
-# dump_fake_diag <pid> <port> <errfile>: 接続失敗時の切り分け材料を stderr へ出す（FAIL の件数は変えない。#956）。
+# dump_fake_diag <pid> <port> <errfile>: 接続失敗時の切り分け材料を stderr へ出す（FAIL の件数は変えない）。
 # 偽サーバーの生存・stderr 末尾・ポートの状態・自己テストとは独立した probe 1 回の結果を並べる。
 # 偽サーバーの出力は制御文字を除き行数を抑える（::error:: 風の文字列による CI ログ注入の防止）。
 dump_fake_diag() {
@@ -547,7 +546,7 @@ else
   expect_exit "run_core total timeout" 0 bash "$RUN_CORE" --no-spawn --endpoint "$EP" --tasks "$WORK/hang.json" --out "$WORK/hang2.out.jsonl" --task-timeout 5 --total-timeout 1
   expect_eq "$(jq -sc '[.[] | select(.type=="result") | .reason]' "$WORK/hang2.out.jsonl")" '["blocked","blocked"]' "run_core blocked after total timeout"
 
-  # 回帰（Issue #844・MEAS-4）: タイマー発火が時計上の期限より僅かに早い状況を preload で再現し、
+  # 回帰（MEAS-4）: タイマー発火が時計上の期限より僅かに早い状況を preload で再現し、
   # 全体期限のタスクが timeout に化けず blocked で確定すること、個別期限のタスクは blocked に化けないことを確認する
   cat >"$WORK/early_timer.cjs" <<'EARLY'
 const orig = globalThis.setTimeout;
@@ -572,13 +571,13 @@ EARLY
   expect_contains "$LAST_OUTPUT" "last=" "run_core no endpoint reports last reason"
   expect_eq "$(cat "$WORK/keep.jsonl")" "KEEP" "run_core keeps existing out on failure"
 
-  # 応答しないサーバーでは成功を装わず、予算内で再試行して失敗する（#956 受入基準 3）
+  # 応答しないサーバーでは成功を装わず、予算内で再試行して失敗する
   start_fake --hang-http
   expect_exit "run_core hang endpoint" 2 bash "$RUN_CORE" --no-spawn --endpoint "http://127.0.0.1:$FAKE_PORT" --startup-timeout 3 --out "$WORK/keep.jsonl"
   expect_contains "$LAST_OUTPUT" "last=timeout" "run_core hang endpoint reports timeout"
   expect_eq "$(cat "$WORK/keep.jsonl")" "KEEP" "run_core hang keeps existing out"
 
-  # 予算が小さいときは各試行が残り時間で打ち切られ、期限内に失敗する（#956 指摘: probe は常に 3 秒待たない）
+  # 予算が小さいときは各試行が残り時間で打ち切られ、期限内に失敗する（probe は常に 3 秒待たない）
   t0=$(date +%s)
   expect_exit "run_core hang short budget" 2 bash "$RUN_CORE" --no-spawn --endpoint "http://127.0.0.1:$FAKE_PORT" --startup-timeout 1 --out "$WORK/keep.jsonl"
   t1=$(date +%s)
@@ -634,7 +633,7 @@ STUB
       expect_eq "$(jq -c 'select(.type=="meta") | [.page_js_executed,.page_js_engine]' "$WORK/sp_j.jsonl")" '[true,"v8"]' "run_core --page-js meta"
       expect_eq "$(jq -c 'select(.type=="meta") | .page_modules_executed' "$WORK/sp_j.jsonl")" "false" "run_core --page-js meta modules false"
       expect_eq "$(jq -c 'select(.type=="meta") | .page_modules_executed' "$WORK/sp_d.jsonl")" "false" "run_core default meta modules false"
-      # --page-modules: 設定へ execute_modules=true を足し、meta に記録する（#1119）
+      # --page-modules: 設定へ execute_modules=true を足し、meta に記録する
       expect_exit "run_core --page-js v8 --page-modules" 0 env FC_TEST_ALLOW_SPAWN_PORT=1 bash "$RUN_CORE" --page-js v8 --page-modules --bin "$STUB_BIN/ok" --endpoint "http://127.0.0.1:$RC_PORT" --tasks "$WORK/rc.json" --out "$WORK/sp_m.jsonl"
       expect_eq "$(cat "$WORK/stub.cfg")" "$(printf '[js]\nengine = "v8"\nexecute_page_scripts = true\nexecute_modules = true')" "run_core --page-modules config content"
       expect_eq "$([ -e "$(cat "$WORK/stub.cfgpath")" ] && echo present || echo removed)" "removed" "run_core --page-modules config removed"
@@ -671,7 +670,7 @@ STUB
       expect_exit "run_core spawn on (simulated) windows with opt-in" 0 env PATH="$FAKE_WIN/bin:$PATH" LOCALAPPDATA="$FAKE_WIN/la" FC_TEST_ALLOW_SPAWN_PORT=1 bash "$RUN_CORE" --windows-localappdata-profile --bin "$FAKE_WIN/bin/winstub" --endpoint "http://127.0.0.1:$RC_PORT" --tasks "$WORK/rc.json" --out "$WORK/sp_w2.jsonl"
       expect_contains "$(cat "$WORK/winstub.args")" "launch --profile-dir $FAKE_WIN/la/fandhe-ct-" "run_core simulated windows passes launch --profile-dir under LOCALAPPDATA"
       expect_eq "$(find "$FAKE_WIN/la" -mindepth 1 | wc -l | tr -d ' ')" "0" "run_core simulated windows removes its LOCALAPPDATA area"
-      # 回帰（PR #1319 の P1 指摘）: プロファイル領域の作成に失敗しても、本実行で作っていない既存データを消さない。
+      # 回帰: プロファイル領域の作成に失敗しても、本実行で作っていない既存データを消さない。
       # LOCALAPPDATA 配下の mktemp だけを失敗させる偽 mktemp（それ以外は実物へ委譲）と、既存の中身を置いた
       # fandhe-ct-* ディレクトリを用意し、die 後も既存の中身が残ることを確かめる
       FAKE_MK="$WORK/fakemk"
@@ -814,7 +813,7 @@ expect_eq "$(jq -c '[.[].fandhe_browser_core]' "$REAL_OUT")" \
 expect_eq "$(jq -c '[.[].chromium]' "$REAL_OUT")" \
   "$(jq -c '[.[].success]' "$SCRIPT_DIR/reference/chromium_results.json")" "real matrix chromium equals reference success"
 expect_eq "$(jq -c '[.[].cat]' "$REAL_OUT")" "$(jq -c '[.[].cat]' "$TASKS")" "real matrix cat follows tasks.json"
-# コミット済み results/matrix.json は make_matrix.sh の再生成結果と一致する（手書き・改ざんの検出。REPAIR-3・#920）
+# コミット済み results/matrix.json は make_matrix.sh の再生成結果と一致する（手書き・改ざんの検出。REPAIR-3）
 expect_eq "$(jq -cS . "$SCRIPT_DIR/results/matrix.json" | tr -d '\r')" \
   "$(jq -cS . "$REAL_OUT" | tr -d '\r')" "committed matrix.json equals make_matrix output"
 expect_exit "make_matrix real validate-only" 0 bash "$MAKE_MATRIX" --validate-only
@@ -969,7 +968,7 @@ expect_exit "summarize_repeats needs a file" 2 bash "$SUM"
 expect_exit "summarize_repeats unknown option" 2 bash "$SUM" --bogus "$SR/r1.jsonl"
 jq 'map(select(.id != "c4"))' "$TASKS_JSON" >"$SR/tasks27.json"
 expect_exit "summarize_repeats rejects a changed 22-task definition" 1 bash "$SUM" --tasks "$SR/tasks27.json" "$SR/r1.jsonl"
-# 回帰（PR #1319 の P2 指摘）: 失敗した回があっても元の実行番号を保ち、欠測の回を表に残す。
+# 回帰: 失敗した回があっても元の実行番号を保ち、欠測の回を表に残す。
 # 第 2 回が欠けた入力（--run 1 と --run 3 だけ渡す）で、第 3 回が「3」のまま、第 2 回が「欠測」になること
 expect_exit "summarize_repeats keeps run numbers with a missing run" 0 bash "$SUM" --total 3 --run 1 "$SR/r1.jsonl" --run 3 "$SR/r2.jsonl"
 expect_contains "$LAST_OUTPUT" "| 1 | 28/28 | 100% | 22/22 | 100% |" "summarize_repeats gap: run 1 row"
@@ -1018,7 +1017,7 @@ expect_exit "repeat_core rejects 6" 2 bash "$SCRIPT_DIR/repeat_core.sh" --repeat
 expect_exit "repeat_core requires --repeat" 2 bash "$SCRIPT_DIR/repeat_core.sh" --bin /bin/true --out-dir "$REP/o6"
 expect_exit "repeat_core requires --bin" 2 bash "$SCRIPT_DIR/repeat_core.sh" --repeat 1 --out-dir "$REP/o7"
 expect_exit "repeat_core rejects a forwarded --out" 2 bash "$SCRIPT_DIR/repeat_core.sh" --repeat 1 --bin /bin/true --out-dir "$REP/o8" --out x
-# 回帰（PR #1319 の Codex P2）: 前回の成果物が残る出力先は拒否し、前回のファイルを触らない
+# 回帰: 前回の成果物が残る出力先は拒否し、前回のファイルを触らない
 expect_exit "repeat_core rejects an out-dir that already has results" 2 env FC_REPEAT_RUN_CORE="$REP/fake_run_core.sh" bash "$SCRIPT_DIR/repeat_core.sh" --repeat 2 --bin /bin/true --out-dir "$REP/out"
 expect_contains "$LAST_OUTPUT" "output directory already has results" "repeat_core stale out-dir message"
 mkdir -p "$REP/stale1" "$REP/stale2"
@@ -1036,7 +1035,7 @@ expect_exit "repeat_core rejects --tasks" 2 env FC_REPEAT_RUN_CORE="$REP/fake_ru
 expect_contains "$LAST_OUTPUT" "--tasks is not supported" "repeat_core --tasks message"
 expect_eq "$([ -e "$REP/o9" ] && echo present || echo absent)" "absent" "repeat_core creates nothing when --tasks is rejected"
 
-# --- stop_spawned（lib.sh。run_core.sh の cleanup。PR #1319 の Cursor Bugbot 指摘）---
+# --- stop_spawned（lib.sh。run_core.sh の cleanup）---
 # Windows 経路は実 Windows でしか動かない。ここでは偽 uname・ps・taskkill を PATH に置き、分岐の論理
 # （Windows の PID の取得・taskkill の引数・有界待機・Unix 経路の不変）だけを検証する。実際の Windows 動作は
 # CI の workflow_dispatch（xos-measure.yml）でしか確かめられない

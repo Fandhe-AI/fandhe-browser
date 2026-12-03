@@ -1,36 +1,23 @@
-//! environment: testharness.js を読み込める最小のグローバル環境と、結果の受け渡し
-//! アダプタ（`PLUG-10`・TASK-101.2.1・MS-8・Issue #553）。
+//! environment: testharness.js を読み込める最小のグローバル環境と、結果の受け渡しアダプタ
+//! （`PLUG-10`・TASK-101.2.1・MS-8）。
 //!
-//! 後続の #554（TASK-101.2.2。WPT の取得・実行・合否集計）が、ファイルごとに作った
-//! [`JsRuntime`] へ次の順で呼ぶ契約とする。
+//! ランナー（TASK-101.2.2）は、ファイルごとに作った [`JsRuntime`] へ次の順で呼ぶ。
 //!
 //! 1. [`install_testharness_globals`]: 結果受け取り用ネイティブ関数を注入し、`self` を定義する
-//! 2. testharness.js を評価する
-//! 3. [`attach_result_reporter`]: testharness.js の `add_result_callback` /
-//!    `add_completion_callback` へアダプタを登録する（testharnessreport.js 相当）
-//! 4. テストファイルを評価する
-//! 5. [`ResultCollector::take`] で結果を取り出す
+//! 2. testharness.js を評価し、[`attach_result_reporter`] で `add_result_callback` / `add_completion_callback` へアダプタを登録する
+//! 3. テストファイルを評価し、[`ResultCollector::take`] で結果を取り出す
 //!
-//! # 方針
+//! `document`・`window`・`location`・`setTimeout` は意図的に定義しない。testharness.js は `document` が無ければ
+//! ShellTestEnvironment を選ぶため、偽の DOM やタイマーで装わず、DOM を要するテストはその判定で失敗させる
+//! （security.md・REPAIR-3）。評価するスクリプトは本ファイルの固定定数だけで、外部文字列を JS 評価文字列へ連結しない。
 //!
-//! `document`・`window`・`location`・`setTimeout` は意図的に定義しない。testharness.js は
-//! `document` が無ければ ShellTestEnvironment を選ぶため、偽の DOM やタイマーで動作を
-//! 装わず、DOM を要するテストは testharness.js 自身の判定で失敗させる（security.md・REPAIR-3）。
-//! 評価するスクリプトは本ファイルの固定定数だけで、外部文字列を JS 評価文字列へ連結しない。
+//! # 制限（簡易実装。REPAIR-3）
 //!
-//! # 制限（簡易実装。実装済みを装わない。REPAIR-3）
-//!
-//! - DOM を要するテストは Shell 環境で失敗する（合否は testharness.js の判定のまま返す）
-//! - `setTimeout`・イベントループが無いため `async_test`・`promise_test`・`step_timeout`
-//!   系は未対応
-//! - microtask の実行はエンジン依存（V8 実装は microtask checkpoint を保証せず、boa の
-//!   `eval` は job を実行しない）。completion の通知時期・有無は保証せず、確実な経路は
-//!   同期 `test()` の result 通知だけ
-//! - 子プロセスの再起動（`EngineUnavailable`・`ResourceLimitExceeded`・context 破棄を伴う
-//!   `Timeout`）では注入関数は再登録されるが、prelude・testharness.js・アダプタの状態は
-//!   失われる。#554 はファイル単位の失敗として扱い、ファイルごとに新しい `JsRuntime` を作る
-//! - 評価 1 回あたりの上限（スクリプト 1 MiB・実行 2 秒）は js crate の固定値に従う
-//! - `JsValue` はスカラーのみのため、受け渡しは文字列・数値に限る
+//! - DOM を要するテストは Shell 環境で失敗する。`setTimeout`・イベントループが無く `async_test`・`promise_test`・`step_timeout` 系は未対応
+//! - microtask の実行はエンジン依存。completion の通知時期・有無は保証せず、確実な経路は同期 `test()` の result 通知だけ
+//! - 子プロセスの再起動（`EngineUnavailable`・`ResourceLimitExceeded`・`Timeout`）ではアダプタの状態が失われるため、
+//!   ランナーはファイル単位の失敗として扱い、ファイルごとに新しい `JsRuntime` を作る
+//! - 評価 1 回の上限（スクリプト 1 MiB・実行 2 秒）は js crate の固定値。`JsValue` はスカラーのみで、受け渡しは文字列・数値に限る
 
 use fandhe_browser_core::js_stub::JsRuntime;
 

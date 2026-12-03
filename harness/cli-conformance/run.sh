@@ -1,33 +1,23 @@
 #!/usr/bin/env bash
 #
-# CLI 基本操作コマンドのコンフォーマンステストの実行スクリプト（TASK-49・`CLI-1`。関連 `CLI-3`・`MEAS-5`・
-# `XOS-7`・`XOS-10`・`PROF-1`）。仕様は docs/design/cli-conformance-tests.md（以下「仕様書」）。
-# 1 回の実行は 1 つの OS（実行したランナー / 端末）だけを測る。必須 5 ケース（`CT-<コマンド>-<OS>`）と補助ケース
-# （`CT-<コマンド>-E<n>`）を実行し、仕様書 5 章の記録表の列に合わせて JSONL と Markdown 表を出す。
-# 3 OS の一致判定（同じケースの正規化後の結果比較）は、OS ごとに出した JSONL を突き合わせる側で行う。
-#
-# 判定は pass（合格）/ fail（不合格）/ unmet（前提未充足）の 3 値。前提未充足は合格に数えない:
-#   - CT-SHOT: 描画ホストが解決できない固定シグネチャ（仕様書 3.4）のときだけ unmet。それ以外の失敗は fail
-#   - CT-LAUNCH: 127.0.0.1:9333 が使用中のとき unmet
-#   - CT-NAV・CT-QUERY: FIXTURE_URL の事前確認（仕様書 2.3）が期待と食い違うとき unmet
-#
-# 使い方: run.sh [--bin P] [--render-host P] [--out-jsonl P] [--out-md P] [--commit SHA]
-#                [--outside-dir DIR] [--timeout SEC] [--only ID[,ID...]] [--strict]
-#   --bin           対象バイナリ（既定: <repo>/target/release/fandhe-browser。Windows は .exe）
-#   --render-host   描画ホスト fandhe-browser-servo-host（FANDHE_BROWSER_RENDER_HOST で渡す。未指定なら環境変数を外す）
-#   --out-jsonl     結果 JSONL（既定: <repo>/target/cli-conformance/results.jsonl）
-#   --out-md        結果の Markdown 表（既定: 同ディレクトリの results.md）
-#   --commit        記録する commit SHA（既定: GITHUB_SHA、無ければ git rev-parse HEAD）
-#   --outside-dir   Windows の CT-PROFILE-E4 用に %LOCALAPPDATA% の外にあるディレクトリ（既定: RUNNER_TEMP）
-#   --timeout       コマンド 1 回の上限秒（既定 60。screenshot は 2 倍）
-#   --only          指定したケース ID だけ実行する（再実行・デバッグ用）。この OS のケース集合にない ID は終了コード 2
-#   --strict        必須ケースに fail または unmet があれば終了コード 1（既定は記録完了で 0）
-# 環境変数（自己テスト用。実測では設定しない）: CT_LAUNCH_PORT（既定 9333）・CT_FIXTURE_CURL（既定 curl）
-# 終了コード: 0=記録完了（fail があっても 0。成否は計測結果）、1=--strict で必須ケースが非合格、2=入力・環境エラー
-#
-# 隔離（仕様書 2.5）: Linux・macOS は HOME・XDG_DATA_HOME をケースごとの一時ディレクトリへ向ける。Windows は
-# LOCALAPPDATA を差し替えられない（`...\AppData\Local` で終わる必要がある）ため実領域を使い、実行前に
-# `%LOCALAPPDATA%\fandhe-browser` が無いことを確認して（あれば exit 2）、本スクリプトが作った分だけを消す。
+# CLI 基本操作コマンドのコンフォーマンステストの実行スクリプト（TASK-49・`CLI-1`。関連 `CLI-3`・`MEAS-5`・`XOS-7`・`XOS-10`・`PROF-1`）。
+# 仕様は docs/design/cli-conformance-tests.md（以下「仕様書」）。1 回の実行は 1 つの OS だけを測り、必須 5 ケース
+# （`CT-<コマンド>-<OS>`）と補助ケース（`CT-<コマンド>-E<n>`）を実行して、仕様書 5 章の列に合わせた JSONL と Markdown 表を出す。
+# 3 OS の一致判定は、OS ごとの JSONL を突き合わせる側で行う。
+# 判定は pass / fail / unmet（前提未充足。合格に数えない）。unmet になるのは次だけ:
+#   CT-SHOT は描画ホストが解決できない固定シグネチャ（仕様書 3.4）、CT-LAUNCH は 127.0.0.1:9333 が使用中、
+#   CT-NAV・CT-QUERY は FIXTURE_URL の事前確認（仕様書 2.3）が期待と食い違うとき。それ以外の失敗は fail
+# 使い方: run.sh [--bin P] [--render-host P] [--out-jsonl P] [--out-md P] [--commit SHA] [--outside-dir DIR] [--timeout SEC] [--only ID[,ID...]] [--strict]
+#   --bin: 対象バイナリ（既定 <repo>/target/release/fandhe-browser。Windows は .exe）
+#   --render-host: 描画ホスト fandhe-browser-servo-host（FANDHE_BROWSER_RENDER_HOST で渡す。未指定なら環境変数を外す）
+#   --out-jsonl / --out-md: 結果（既定 <repo>/target/cli-conformance/results.jsonl と同ディレクトリの results.md）
+#   --commit: 記録する SHA（既定 GITHUB_SHA、無ければ git rev-parse HEAD）
+#   --outside-dir: Windows の CT-PROFILE-E4 用に %LOCALAPPDATA% の外にあるディレクトリ（既定 RUNNER_TEMP）
+#   --timeout: コマンド 1 回の上限秒（既定 60。screenshot は 2 倍）
+#   --only: 指定したケース ID だけ実行する。この OS のケース集合にない ID は終了コード 2。--strict: 必須ケースの fail / unmet で終了コード 1
+# 環境変数（自己テスト用）: CT_LAUNCH_PORT（既定 9333）・CT_FIXTURE_CURL（既定 curl）。終了コード: 0=記録完了、1=--strict で必須ケースが非合格、2=入力・環境エラー
+# 隔離（仕様書 2.5）: Linux・macOS は HOME・XDG_DATA_HOME をケースごとの一時ディレクトリへ向ける。Windows は LOCALAPPDATA を差し替えられない
+# （`...\AppData\Local` で終わる必要がある）ため実領域を使い、`%LOCALAPPDATA%\fandhe-browser` が無いことを確認して（あれば exit 2）、作った分だけを消す。
 # 外部アクセス: example.com（FIXTURE_URL）と 127.0.0.1 のみ。SSRF の既定拒否を緩める手順は含まない（仕様書 6 章）。
 set -euo pipefail
 

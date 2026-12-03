@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 #
-# 50 インスタンス同時起動時の集約メモリ（PSS）計測（TASK-81・Issue #319、ビヘイビア PERF-4・MEAS-6）。
+# 50 インスタンス同時起動時の集約メモリ（PSS）計測（TASK-81、ビヘイビア PERF-4・MEAS-6）。
 # fandhe-browser（`fandhe-browser-cli` のサーバー起動）と Chromium ヘッドレスを N 個ずつ起動し、
 # 各プロセスツリーの /proc/<pid>/smaps_rollup の Pss を合算して JSON で出力する。
-# 計測の実行と判定（Chromium 比 50% 以上削減か）はオーナーが行う。本スクリプトの
-# `reduction_pct` と `reference_threshold_met` は参考値で、合否の確定ではない。
-#
+# 計測の実行と判定（Chromium 比 50% 以上削減か）はオーナーが行う。`reduction_pct` と `reference_threshold_met` は参考値。
 # Linux 専用（/proc/<pid>/smaps_rollup を使う）。macOS・Windows では終了コード 2 で終わる。
 # 依存: bash・ps・awk・curl・sleep・kill・（netns 分離時）unshare・nsenter・ip、
 #       （loaded 条件）node 22 以降（navigate.mjs。npm 依存なし。fandhe・Chromium 双方の遷移確認）、

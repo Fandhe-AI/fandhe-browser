@@ -172,7 +172,7 @@ expect_eq "fixture-minified: QUERY pass" "pass" "$(verdict minified "CT-QUERY-$L
 node -e 'const s=require("net").createServer();s.listen(Number(process.argv[1]),"127.0.0.1");setInterval(()=>{try{process.kill(process.ppid,0)}catch{process.exit(0)}},200)' "$PORT" &
 HOLDER_PID=$!
 for _ in $(seq 1 25); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.2; done
-# 回帰（PR #1319 の Cursor Bugbot 指摘への確認）: `node -e` では process.argv[1] が最初の引数（ポート）になり、
+# 回帰: `node -e` では process.argv[1] が最初の引数（ポート）になり、
 # 占有プロセスは実際に $PORT を握っている。占有後に同じポートへ bind すると EADDRINUSE になることで、
 # 「接続できる」だけでなく「他者が bind できない」ことまで確かめる（run.sh の aux_launch_bind と同じ占有の書き方）
 expect_eq "node -e passes the port as process.argv[1]" "2 $PORT" "$(node -e 'console.log(process.argv.length, Number(process.argv[1]))' "$PORT")"
@@ -203,7 +203,7 @@ expect_eq "args: bad --timeout exits 2" "2" "$rc_c"
 expect_eq "args: missing render host exits 2" "2" "$rc_d"
 expect_eq "args: bad --only exits 2" "2" "$rc_e"
 
-# --- 8b. 回帰: --only は現在の OS のケース集合にない ID を使用エラーで拒否する（PR #1319 の P2 指摘）---
+# --- 8b. 回帰: --only は現在の OS のケース集合にない ID を使用エラーで拒否する---
 # 別 OS の必須 ID（現在の OS 以外のラベル）と、誤記の ID。0 件実行で --strict が exit 0 になってはならない
 case "$LABEL" in LINUX) OTHER_LABEL=WINDOWS ;; *) OTHER_LABEL=LINUX ;; esac
 set +e
@@ -225,7 +225,7 @@ all_ids="$(printf '%s\n' $REQ $AUX | paste -sd, -)"
 FAKE_MODE="" FAKE_FIXTURE=ok run_suite onlyall --only "$all_ids"
 expect_eq "only: every known ID runs" "25" "$(jq -s '[.[]|select(.type=="result")]|length' "$WORK/onlyall.jsonl")"
 
-# --- 9. 回帰: Windows 経路の期待値と jq の CRLF（PR #1319 の P1 指摘 2 件）---
+# --- 9. 回帰: Windows 経路の期待値と jq の CRLF---
 # (a) Windows 分岐は Linux・macOS では実行できないため、run.sh の check_run / aux_simple 呼び出しを静的に走査し、
 #     期待値の第 1 文字が check_text の接頭辞（= ~ - + *）であることを確かめる（接頭辞なしは `internal: bad expectation` で exit 2 になる）
 bad_expect=""

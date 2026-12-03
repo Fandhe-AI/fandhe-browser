@@ -92,7 +92,7 @@ if ! [[ "$KEY" =~ ^[A-Za-z0-9_]+$ ]]; then
 fi
 # マトリクス側の cat 値と同じ文字種（英数字・`.`・`_`・`-`、先頭は英数字、64 文字
 # 以内）に揃える。ここが cat 側より狭いと、マトリクスに合法に存在し得る cat 値
-# （例: "lazy-load"）を --categories で指定できなくなる（PR #452 レビュー指摘）。
+# （例: "lazy-load"）を --categories で指定できなくなる。
 CATEGORY_ITEM_RE='[A-Za-z0-9][A-Za-z0-9._-]{0,63}'
 if [ -n "$CATEGORIES" ] && ! [[ "$CATEGORIES" =~ ^${CATEGORY_ITEM_RE}(,${CATEGORY_ITEM_RE})*$ ]]; then
   echo "error: --categories must be a comma-separated list of values matching ^${CATEGORY_ITEM_RE}\$" >&2
@@ -107,7 +107,7 @@ fi
 if [ ! -f "$MATRIX" ]; then
   if [ "$ALLOW_MISSING" -eq 1 ]; then
     # 汎用の暫定運用オプション。実マトリクス（harness/compat-practical/results/matrix.json）は
-    # TASK-71.3 の実測としてコミット済み（#920）のため、ci.yml・scripts/harness.sh は
+    # TASK-71.3 の実測としてコミット済みのため、ci.yml・scripts/harness.sh は
     # このフラグを渡さず、ファイル不在は exit 2（fail-closed）になる。
     echo "::warning::compat matrix not found at $MATRIX; regression gate inactive"
     exit 0
@@ -127,12 +127,12 @@ fi
 # レベルは単一の JSON 配列」であり、以降のスキーマ検証・集計はすべて最初の
 # トップレベル値だけを見る箇所がある（例: 187 行目以降の `read` は jq 出力の
 # 先頭行だけを受け取る）ため、2 つ目以降の配列に不合格な内容を混入させても
-# 検出されずに合格し得る（TASK-9.2 レビュー指摘。codex review, PR #452）。
+# 検出されずに合格し得る（TASK-9.2）。
 # `jq -s`（slurp）でトップレベル値の個数を数え、1 個以外は拒否する。
 # jq は Windows ネイティブ実行時に CRLF を出力しうるため、コマンド置換結果の
 # 末尾に \r が残ると正当な単一ドキュメント（"1"）が "1\r" となり文字列比較で
-# 不一致になる（windows-latest で compat-regression が誤って exit 2 になる。
-# Cursor Bugbot 指摘。PR #452）。`set -o pipefail` 済みのため、jq の非ゼロ
+# 不一致になる（windows-latest で compat-regression が誤って exit 2 になる）。
+# `set -o pipefail` 済みのため、jq の非ゼロ
 # 終了は tr を挟んでもパイプライン全体の失敗として検出できる。
 if ! DOC_COUNT=$(jq -s 'length' "$MATRIX" 2>&1 | tr -d '\r'); then
   echo "error: failed to parse matrix as JSON: $DOC_COUNT" >&2
@@ -160,13 +160,11 @@ if ! SCHEMA_ERR=$(jq -r --arg key "$KEY" '
       "each entry requires a non-empty string cat"
     elif ([.[] | select((.cat? | type) == "string" and ((.cat | test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\z")) | not))] | length) > 0 then
       # cat は英数字・`.`・`_`・`-` のみ、先頭は英数字、64 文字以内に制限する
-      # （codex review 指摘, PR #452）。制限前は任意の非空文字列を許していたため、
-      # 改行・NUL・制御文字を含む cat 値を label に埋め込んでそのまま `echo` する
-      # judge() 経由で、改行以降が GitHub Actions のワークフロー
-      # コマンド（`::add-mask::`・`::stop-commands::` 等）として CI ログで解釈
-      # されるおそれがあった。あわせて NUL を含む値は bash の変数・コマンド置換
-      # で保持できず（C 文字列前提で切り詰められる）、--all-categories の列挙・
-      # 判定で別カテゴリへ誤結合し得た。安全な文字種への制限はこれらを一括で
+      # 改行・NUL・制御文字を含む cat 値は、label に埋め込んでそのまま `echo` する
+      # judge() 経由で、改行以降が GitHub Actions のワークフローコマンド
+      # （`::add-mask::`・`::stop-commands::` 等）として CI ログで解釈されるおそれがある。
+      # NUL を含む値は bash の変数・コマンド置換で保持できず（C 文字列前提で切り詰められる）、
+      # --all-categories の列挙・判定で別カテゴリへ誤結合し得る。安全な文字種への制限はこれらを一括で
       # 塞ぐ（"\\A"・"\\z" を使うのは、Oniguruma の "$" が末尾改行の直前にも
       # マッチし "spa\n" のような値を通してしまうため。実測で確認済み）。
       "cat must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ (newlines, NUL, and other control characters are rejected to avoid CI log / workflow-command injection)"
@@ -252,16 +250,14 @@ fi
 # （COMPAT-1 は「静的・SPA・フォーム等の類型別」動作率を要求するが、スキーマ上
 # "cat" は任意の文字列を許すため、--categories の固定 CSV だけでは呼び出し側が
 # 列挙し忘れた類型〔例: lazy・table〕がマトリクスに含まれていても閾値未満のまま
-# 検出されずに通過してしまう。TASK-9.2 レビュー指摘。--categories 側で既に
+# 検出されずに通過してしまう（TASK-9.2）。--categories 側で既に
 # 判定済みの値は重複判定を避けるため除外する）。
 if [ "$ALL_CATEGORIES" -eq 1 ]; then
   # 上のスキーマ検証で cat は ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ に制限済みのため、
   # 改行・CR・NUL を一切含み得ない。したがってプロセス置換からの出力を通常の
   # 行区切りで読んでも、埋め込み改行による誤分割（"weird\ncase" が別カテゴリへ
   # 分かれる）やコマンド置換の末尾改行剥ぎ取りによる誤結合（"spa\n" と "spa" の
-  # 混同）は起こり得ない（従来は cat に任意の非空文字列を許していたためこれらの
-  # 対策として NUL 区切り読み取りを使っていたが、スキーマ制限により不要になった。
-  # codex review 指摘, PR #452）。
+  # 混同）は起こり得ない（スキーマ制限により NUL 区切り読み取りは不要）。
   while IFS= read -r cat; do
     already_judged=0
     if [ -n "$CATEGORIES" ]; then
@@ -277,8 +273,8 @@ if [ "$ALL_CATEGORIES" -eq 1 ]; then
     fi
   # jq は Windows ネイティブ実行時に行区切りとして CRLF を出す場合があり、
   # 残った \r が cat 値に混入すると同名カテゴリ（例: "spa" と "spa\r"）が
-  # 誤って別カテゴリとして扱われる（windows-latest self-test 失敗の原因。
-  # PR #452）。`tr -d '\r'` で除去してから 1 行 1 値として読む。
+  # 誤って別カテゴリとして扱われる（windows-latest self-test 失敗の原因）。
+  # `tr -d '\r'` で除去してから 1 行 1 値として読む。
   done < <(jq -r '[.[].cat] | unique | .[]' "$MATRIX" | tr -d '\r')
 fi
 
