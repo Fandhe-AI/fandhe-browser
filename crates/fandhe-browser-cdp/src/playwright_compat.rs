@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use fandhe_browser_core::base64;
 use fandhe_browser_core::blocking::run_blocking;
-use fandhe_browser_core::render::{FrozenArea, RenderError};
+use fandhe_browser_core::render::{DEFAULT_VIEWPORT, FrozenArea, RenderError};
 use serde_json::{Value, json};
 
 use crate::conn_state::{
@@ -1144,9 +1144,6 @@ fn client_default_metrics() -> [(Value, (u32, u32)); 2] {
         ),
     ]
 }
-
-/// `Emulation.clearDeviceMetricsOverride` で戻す大きさ（ホストの既定。`RENDER-8`）。
-const DEFAULT_VIEWPORT: (u32, u32) = fandhe_browser_core::IsolatedLayout::VIEWPORT;
 
 /// Emulation の大きさの指定の共通本体（`RENDER-8`・`SEC-2`・`CDP-2`・`CDP-3`・TASK-133）。
 ///
@@ -5061,12 +5058,12 @@ mod tests {
             assert_eq!(r.0.lock().unwrap().len(), 3);
         }
 
-        /// `SEC-2`・#1790: 受ける大きさは、要素を測ってよい大きさ（指定が無いときの値）と違う。同じなら指定中も測ってしまう。
+        /// `SEC-2`・#1790: 受ける大きさは、実測値と撮影画像の一致を実 Servo で固定した 2 つだけ
+        /// （render の `sec2_real_host_measured_rect_matches_screenshot`）。
         #[test]
-        fn sec2_accepted_metrics_differ_from_the_measurable_viewport() {
+        fn sec2_accepted_metrics_are_the_sizes_checked_on_the_real_host() {
             let sizes = client_default_metrics().map(|(_, size)| size);
             assert_eq!(sizes, [(1280, 720), (800, 600)]);
-            assert!(!sizes.contains(&DEFAULT_VIEWPORT));
         }
 
         /// `RENDER-8`・`CDP-6`: Servo ホストが無い（描画層が無効）なら、正しい引数でも `-32601`（未実装と同じ）。

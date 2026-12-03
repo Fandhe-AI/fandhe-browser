@@ -2132,7 +2132,8 @@ impl FrameRenderer {
 const BOX_HTML: &str = "<p>a</p><b>b</b><i>c</i><u>d</u><s>e</s>";
 
 /// 要素の位置と大きさ（`CDP-8`・`SEC-2`・#1790）: 測る API は isolated world だけにあり、`DOM.getBoxModel`・
-/// `DOM.scrollIntoViewIfNeeded` はどちらの world のハンドルでも答える。大きさの指定があれば、どの口も測らずに断る。
+/// `DOM.scrollIntoViewIfNeeded` はどちらの world のハンドルでも答える。大きさの指定があれば、その大きさで
+/// 測り直して答える。main world に口が無いことと、画面の大きさを表す値がどちらの world にも無いことは変わらない。
 async fn element_boxes(engine: &str) {
     const TYPES: &str = "[typeof document.body.getBoundingClientRect, typeof getComputedStyle, \
         typeof scrollX, typeof scrollY, typeof document.body.isConnected].join()";
@@ -2231,32 +2232,36 @@ async fn element_boxes(engine: &str) {
         assert!(is_err(&f[0], code, message), "{f:?}");
     }
 
-    // 測った後に大きさの指定が入っても、覚えた値を返さない。解除すれば戻る。
-    let handles = [
-        c.handle(&p, ctx, "document.querySelector('p')").await,
-        c.handle(&p, main, "document.querySelector('p')").await,
-    ];
+    // 大きさの指定が入ったら、覚えた値を使わずに測り直す。収まるかの判定もその大きさで行う（`u` の下端は 800）。
+    const SCREEN: &str = "[typeof innerWidth, typeof innerHeight, typeof screen].join()";
+    let fits = c.handle(&p, ctx, "document.querySelector('p')").await;
+    let below = c.handle(&p, main, "document.querySelector('u')").await;
     assert_eq!(r.measured.lock().expect("measured").len(), 1);
-    for size in [(1280, 720), (800, 600)] {
+    for (size, measures) in [((1280, 720), 2), ((800, 600), 3)] {
         *r.size.lock().expect("size") = size;
-        for id in &handles {
-            for m in ["DOM.getBoxModel", "DOM.scrollIntoViewIfNeeded"] {
-                let f = c.call(&p, m, json!({"objectId": id})).await;
-                let text = "element boxes are not available while device metrics are overridden";
-                assert!(is_err(&f[0], -32000, text), "{f:?}");
-            }
-        }
         let f = c.eval(&p, ctx, RECT, true).await;
-        assert!(f["result"]["exceptionDetails"].is_object(), "{f}");
+        assert_eq!(ro(&f)["value"], "10,20,100,50.5,block", "{f}");
+        let f = c
+            .call(&p, "DOM.getBoxModel", json!({"objectId": fits}))
+            .await;
+        assert_eq!(f[0]["result"], model["result"]);
+        let scroll = "DOM.scrollIntoViewIfNeeded";
+        let f = c.call(&p, scroll, json!({"objectId": fits})).await;
+        assert_eq!(f[0]["result"], json!({}), "{f:?}");
+        let f = c.call(&p, scroll, json!({"objectId": below})).await;
+        assert!(is_err(&f[0], -32000, outside), "{f:?}");
+        let f = c.eval(&p, main, TYPES, true).await;
+        assert_eq!(ro(&f)["value"], NONE, "{f}");
+        for world in [ctx, main] {
+            let f = c.eval(&p, world, SCREEN, true).await;
+            assert_eq!(ro(&f)["value"], "undefined,undefined,undefined", "{f}");
+        }
+        assert_eq!(r.measured.lock().expect("measured").len(), measures);
     }
-    assert_eq!(r.measured.lock().expect("measured").len(), 1);
-    *r.size.lock().expect("size") = (1280, 800);
-    let f = c.eval(&p, ctx, RECT, true).await;
-    assert_eq!(ro(&f)["value"], "10,20,100,50.5,block", "{f}");
 }
 
 /// isolated world の `requestAnimationFrame`（`CDP-8`・`SEC-2`・`REPAIR-3`・#1790）: 1 コマごとに写しを測り直して呼ぶ。
-/// main world と描画層の無い構成には無い。大きさの指定があるとき・測れないときは例外、上限では未決着のまま終える。
+/// main world と描画層の無い構成には無い。大きさの指定があっても進む。測れないときは例外、上限では未決着のまま終える。
 async fn animation_frames(engine: &str) {
     const TYPES: &str = "typeof requestAnimationFrame + ' ' + typeof cancelAnimationFrame";
     let mut c = Cdp::new(engine);
@@ -2307,33 +2312,25 @@ async fn animation_frames(engine: &str) {
         assert_eq!(count(), 12, "{expr}");
     }
 
-    // 大きさの指定があれば、測らずに例外。大きさは文言に出さない。測れないときも例外。
-    for (size, fail, text, measures) in [
-        (
-            (1280, 720),
-            false,
-            "Error: animation frames are not available while device metrics are overridden",
-            12,
-        ),
-        (
-            (1280, 800),
-            true,
-            "Error: animation frame could not be drawn",
-            13,
-        ),
-    ] {
-        *r.size.lock().expect("size") = size;
-        *r.fail.lock().expect("fail") = fail;
-        let f = c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
-        let f = f.last().expect("frame");
-        assert_eq!(
-            f["result"]["exceptionDetails"]["text"], "uncaught exception",
-            "{f}"
-        );
-        let description = ro(f)["description"].as_str().expect("description");
-        assert_eq!(description.lines().next(), Some(text), "{f}");
-        assert_eq!(count(), measures);
-    }
+    // 大きさの指定があっても、同じように進む。
+    *r.size.lock().expect("size") = (1280, 720);
+    c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
+    let f = c.eval(&p, ctx, "log.join()", true).await;
+    assert_eq!(ro(&f)["value"], "number,true", "{f}");
+    assert_eq!(count(), 14);
+
+    // 測れないときは例外。
+    *r.fail.lock().expect("fail") = true;
+    let f = c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
+    let f = f.last().expect("frame");
+    assert_eq!(
+        f["result"]["exceptionDetails"]["text"], "uncaught exception",
+        "{f}"
+    );
+    let description = ro(f)["description"].as_str().expect("description");
+    let text = "Error: animation frame could not be drawn";
+    assert_eq!(description.lines().next(), Some(text), "{f}");
+    assert_eq!(count(), 15);
     *r.fail.lock().expect("fail") = false;
 
     // 後から別のページが遷移しても、自分の文書を測る。
@@ -2343,5 +2340,5 @@ async fn animation_frames(engine: &str) {
     c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
     let urls = r.measured.lock().expect("measured").clone();
     let own = format!("http://127.0.0.1:{}/", c.port);
-    assert_eq!(urls, vec![own; 15]);
+    assert_eq!(urls, vec![own; 17]);
 }

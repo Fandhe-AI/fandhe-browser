@@ -112,8 +112,9 @@ pub trait Renderer: Send + Sync {
         false
     }
 
-    /// 次の描画の大きさ（CSS px の幅・高さ。[`Self::set_viewport`] の値か実装の既定）。cdp の `Page.captureScreenshot` が
-    /// `clip` の照合に読む（TASK-135・`CDP-8`・`RENDER-8`）。受理した大きさを API の応答へ写す用途には使わない（`SEC-2`）。
+    /// 次の描画の大きさ（CSS px の幅・高さ。[`Self::set_viewport`] の値か実装の既定）。`clip` の照合と、写しを測る大きさ・
+    /// 要素が表示範囲に収まるかの判定に読む（TASK-135・`CDP-8`・`RENDER-8`）。受理した大きさを API の応答へ写す用途には
+    /// 使わない（`SEC-2`）。
     /// 既定実装は `None`（大きさを持たない）。
     fn viewport(&self) -> Option<(u32, u32)> {
         None
@@ -327,6 +328,9 @@ impl FrozenStyle {
     }
 }
 
+/// 描画の画面の大きさの既定（CSS px の幅・高さ。`RENDER-8`。ホストの既定と同じ）。
+pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
+
 /// 写しの全要素の位置・大きさと見た目の値（`CDP-8`・#1790。[`Renderer::measure_frozen`] の結果）。
 /// `Debug` は要素の数だけを出す（ページの内容をログへ出さない）。
 #[derive(Clone, PartialEq)]
@@ -334,6 +338,7 @@ pub struct FrozenLayout {
     elements: Vec<FrozenElement>,
     styles: Vec<FrozenStyle>,
     boxes: Vec<(usize, Option<BoundingBox>)>,
+    viewport: (u32, u32),
 }
 
 impl FrozenLayout {
@@ -348,7 +353,14 @@ impl FrozenLayout {
             elements,
             styles,
             boxes,
+            viewport: (0, 0),
         }
+    }
+
+    /// 測ったときの画面の大きさを持たせる（[`Self::in_viewport`] が使う）。
+    pub(crate) fn at_viewport(mut self, viewport: (u32, u32)) -> Self {
+        self.viewport = viewport;
+        self
     }
 
     /// 要素の並び（[`FrozenDom::elements`] と同じ順）。
@@ -364,6 +376,18 @@ impl FrozenLayout {
     /// `index` 番目の要素の矩形（表示範囲の左上から。CSS px）。描かれない要素は `None`。
     pub fn rect(&self, index: usize) -> Option<BoundingBox> {
         self.boxes.get(index)?.1
+    }
+
+    /// `index` 番目の要素が、測ったときの表示範囲に完全に収まるか。描かれない要素は `None`。
+    pub fn in_viewport(&self, index: usize) -> Option<bool> {
+        let r = self.rect(index)?;
+        let (width, height) = self.viewport;
+        Some(
+            r.x >= 0.0
+                && r.y >= 0.0
+                && r.x + r.width <= f64::from(width)
+                && r.y + r.height <= f64::from(height),
+        )
     }
 }
 

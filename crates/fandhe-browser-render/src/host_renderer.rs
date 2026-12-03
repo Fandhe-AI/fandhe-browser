@@ -657,10 +657,10 @@ mod tests {
         assert_eq!(MAX_WAIT_TIMEOUT_MS, crate::protocol::MAX_WAIT_TIMEOUT_MS);
     }
 
-    /// `CDP-8`・`SEC-2`・#1790: core が要素を測る画面の大きさは、ホストの既定と同じ（食い違うと、指定が無くても断る）。
+    /// `RENDER-8`: core の既定の画面の大きさは、ホストの既定と同じ（食い違うと、指定を解除しても元の大きさに戻らない）。
     #[test]
-    fn cdp8_measurable_viewport_matches_protocol() {
-        let (width, height) = fandhe_browser_core::IsolatedLayout::VIEWPORT;
+    fn render8_default_viewport_matches_protocol() {
+        let (width, height) = fandhe_browser_core::render::DEFAULT_VIEWPORT;
         assert_eq!(
             ViewportParams::DEFAULT,
             ViewportParams::new(width, height).unwrap()

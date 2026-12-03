@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fandhe_browser_core::blocking::run_blocking;
-use fandhe_browser_core::render::RenderError;
 use fandhe_browser_core::{
     DEFAULT_SCRIPT_EVAL_TIMEOUT, IsolatedLayout, MAX_SCRIPT_CONTEXT_SOURCE_BYTES,
     NavigationGeneration, NavigationResult, NavigationScope, NavigationState, RestartCause,
@@ -71,9 +70,6 @@ const MAX_FRAME_CALLBACKS: usize = 1024;
 const MAX_FRAMES: u32 = 10;
 /// この時間を過ぎたら次のコマを始めない。始めた測定は、描画層の期限まで待つ。
 const FRAMES_DEADLINE: Duration = Duration::from_secs(10);
-/// 大きさの指定があるときの例外の文言。
-const FRAME_OVERRIDDEN: &str =
-    "animation frames are not available while device metrics are overridden";
 /// 写しを測れなかったときの例外の文言（理由は分けない）。
 const FRAME_FAILED: &str = "animation frame could not be drawn";
 /// `objectId` の最大バイト長。
@@ -779,15 +775,12 @@ impl EvalSite<'_> {
 
     /// コマを 1 つ描く: 写しを測り直し、覚えた値を置き換える（`CDP-8`・#1790。設計
     /// `docs/design/cdp-element-screenshot.md`）。評価の期限の外で待つ。エラーは JS の例外の固定文言。
-    ///
-    /// 大きさの指定があるときは [`IsolatedLayout::measure`] が測らずに断る（`SEC-2`）。
     async fn draw_frame(&self) -> Result<(), &'static str> {
         let layout = self.located.layout(self.state);
         let doc = Arc::clone(&self.located.doc);
         // 測定が 1 コマの長さより長いため、コマの間に待ちは足さない。
         match run_blocking(move || layout.measure(&doc, true)).await {
             Some(Ok(_)) => Ok(()),
-            Some(Err(RenderError::ViewportMismatch)) => Err(FRAME_OVERRIDDEN),
             _ => Err(FRAME_FAILED),
         }
     }

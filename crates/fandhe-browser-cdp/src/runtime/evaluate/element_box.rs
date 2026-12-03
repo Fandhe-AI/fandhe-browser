@@ -1,14 +1,12 @@
 //! `DOM.getBoxModel`・`DOM.scrollIntoViewIfNeeded`（`CDP-8`・`SEC-2`・TASK-135・MS-12。設計
 //! `docs/design/cdp-element-screenshot.md`）。
 //!
-//! Playwright の `locator.screenshot()` が撮る前に送る。答えは Servo ホストで写しを測った値から作り、測れない要素・
-//! 画面の大きさの指定があるときは断る（判定は core の `IsolatedLayout::measure`）。
+//! Playwright の `locator.screenshot()` が撮る前に送る。答えは Servo ホストで写しを測った値から作り、測れない要素は断る。
 //! - 値は撮影に使う写しのもの。評価環境で変えた DOM は、撮影と同じく反映しない（`REPAIR-3`）。
 //! - 未実装（`REPAIR-3`）: スクロール。`scrollIntoViewIfNeeded` は、要素が表示範囲に収まるときだけ成功する。
 
 use std::sync::Arc;
 
-use fandhe_browser_core::IsolatedLayout;
 use fandhe_browser_core::blocking::run_blocking;
 use fandhe_browser_core::render::{BoundingBox, RenderError};
 use serde_json::{Value, json};
@@ -43,7 +41,6 @@ impl CommandHandler for ElementBox {
                 .await
                 .ok_or(CdpError::SERVER_ERROR)?
                 .map_err(|e| match e {
-                    RenderError::ViewportMismatch => CdpError::ELEMENT_BOX_OVERRIDDEN,
                     RenderError::ElementNotFound => CdpError::NO_LAYOUT_OBJECT,
                     _ => CdpError::ELEMENT_BOX_UNAVAILABLE,
                 })?;
@@ -53,7 +50,7 @@ impl CommandHandler for ElementBox {
                     let edges = layout.style(index).and_then(|s| s.edges);
                     box_model(rect, edges.ok_or(CdpError::ELEMENT_BOX_UNAVAILABLE)?)
                 }
-                Self::ScrollIntoView if in_viewport(rect) => json!({}),
+                Self::ScrollIntoView if layout.in_viewport(index) == Some(true) => json!({}),
                 Self::ScrollIntoView => return Err(CdpError::SCROLL_UNSUPPORTED),
             };
             Ok(HandlerOutput::result(result))
@@ -71,15 +68,6 @@ fn parse_params(params: &Value) -> Result<(u64, u64), CdpError> {
         .and_then(Value::as_str)
         .and_then(parse_object_id)
         .ok_or(CdpError::INVALID_PARAMS)
-}
-
-/// `r` が表示範囲に完全に収まるか。
-fn in_viewport(r: BoundingBox) -> bool {
-    let (width, height) = IsolatedLayout::VIEWPORT;
-    r.x >= 0.0
-        && r.y >= 0.0
-        && r.x + r.width <= f64::from(width)
-        && r.y + r.height <= f64::from(height)
 }
 
 /// border box の矩形と辺の幅（margin・border・padding の順に、上・右・下・左）から `BoxModel` を作る。

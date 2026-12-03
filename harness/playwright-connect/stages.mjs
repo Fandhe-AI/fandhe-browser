@@ -74,29 +74,38 @@ async function withTimeout(promise, ms) {
   }
 }
 
-// real_host.html の要素と、撮れる大きさ。index は同じセレクタに当たる何番目か。
+// real_host.html の要素と、撮れる大きさ（どれも、下の 2 つの画面の大きさに収まる）。
 // ページは行の高さを px で決まる値にしてある（書体で変わると位置が端数になり、撮れる大きさが 1px 増える）。
 export const ELEMENT_EXPECT = [
-  { name: "element-target", selector: "#target", index: 0, width: 1088, height: 36 },
-  { name: "element-header", selector: "header", index: 0, width: 1280, height: 400 },
-  { name: "element-section", selector: "section", index: 0, width: 1280, height: 400 },
+  { name: "target", selector: "#target", width: 1088, height: 36 },
+  { name: "header", selector: "header", width: 1280, height: 400 },
+  { name: "heading", selector: "h2", width: 1088, height: 36 },
 ];
 
-// `viewport: null` のページで locator.screenshot() が要素の大きさの PNG を返し、表示範囲の外の要素は失敗することを確かめる
-// （CDP-8・#1790）。画面の大きさは全ページで 1 つのため、既定の newPage が大きさを指定する runStages より先に呼ぶ。
+// newPage の画面の大きさの指定と、その表示範囲に収まらない最初の section（1 つ目は y 400〜800）。画面の大きさは全ページで
+// 1 つのため、指定しない方（1280x800）を先に撮る。
+export const ELEMENT_PAGES = [
+  { name: "no-viewport", options: { viewport: null }, outside: 1 },
+  { name: "default", options: {}, outside: 0 },
+];
+
+// どちらの newPage でも、locator.screenshot() が要素の大きさの PNG を返し、表示範囲の外の要素は失敗することを確かめる
+// （CDP-8・#1790）。
 export async function shootElements({ chromium, endpoint, fixtureUrl, timeout, onShot = () => {} }) {
   const browser = await chromium.connectOverCDP(endpoint, { noDefaults: true, timeout });
-  const context = await browser.newContext({ acceptDownloads: false, viewport: null });
-  const page = await context.newPage();
-  await page.goto(fixtureUrl, { timeout });
-  for (const { name, selector, index, ...size } of ELEMENT_EXPECT) {
-    const png = await page.locator(selector).nth(index).screenshot({ timeout });
-    onShot(name, png);
-    checkPng(png, size);
-  }
-  const outside = await page.locator("section").nth(1).screenshot({ timeout }).catch(toError);
-  if (!outside.message?.includes("element does not fit in the viewport")) {
-    throw stageError("ScreenshotMismatch", `element outside the viewport: ${outside.message ?? "captured"}`);
+  for (const { name: pageName, options, outside } of ELEMENT_PAGES) {
+    const context = await browser.newContext({ acceptDownloads: false, ...options });
+    const page = await context.newPage();
+    await page.goto(fixtureUrl, { timeout });
+    for (const { name, selector, ...size } of ELEMENT_EXPECT) {
+      const png = await page.locator(selector).first().screenshot({ timeout });
+      onShot(`element-${pageName}-${name}`, png);
+      checkPng(png, size);
+    }
+    const result = await page.locator("section").nth(outside).screenshot({ timeout }).catch(toError);
+    if (!result.message?.includes("element does not fit in the viewport")) {
+      throw stageError("ScreenshotMismatch", `element outside the viewport: ${result.message ?? "captured"}`);
+    }
   }
 }
 

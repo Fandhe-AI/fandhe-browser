@@ -942,23 +942,22 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | Playwright の `page.screenshot()`（表示範囲） | 成功（1280×720） | 成功（1280×720） |
 | Playwright の `page.screenshot({ fullPage: true })` | 成功（1280×2000） | 成功（1280×2000） |
 | Playwright の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
-| Playwright の `locator.screenshot()`（`viewport: null`・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 未確認 |
-| Playwright の `locator.screenshot()`（既定の画面サイズ 1280×720） | 断る | 未確認 |
+| Playwright の `locator.screenshot()`（`viewport: null`・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 成功（1088×36・1280×400） |
+| Playwright の `locator.screenshot()`（既定の画面サイズ 1280×720・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 未確認 |
 | Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 成功（800×600） |
 | Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 成功（800×2000） |
 | Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Puppeteer の `elementHandle.screenshot()` | 未対応 | 未実施 |
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
-`locator.screenshot()` は、画面の大きさの指定（`Emulation.setDeviceMetricsOverride`）があると、要素を測らずに断る（`SEC-2`）。既定の Playwright は
-`newPage` で 1280×720 を指定するため撮れない。大きさは全ページで 1 つのため、その後は `viewport: null` のページも断る。
-表示範囲の外・はみ出す要素はスクロールせずに断る。流れは [cdp-element-screenshot.md](./cdp-element-screenshot.md)。
+`locator.screenshot()` は、今の画面の大きさで要素を測って撮る（`SEC-2`）。大きさは全ページで 1 つのため、既定の `newPage` の後は
+`viewport: null` のページも 1280×720 になる。表示範囲の外・はみ出す要素はスクロールせずに断る。流れは [cdp-element-screenshot.md](./cdp-element-screenshot.md)。
 Puppeteer の「未対応」は走らせてエラーになったもの（理由は [puppeteer-compat.md](./puppeteer-compat.md)「実 Servo ホストでの撮影」）。
 
 走らせた命令:
 
 ```bash
-# Mac の Playwright の 3 行（ページはループバックの fixture）
+# Mac の Playwright（ページはループバックの fixture）
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> PLAYWRIGHT_SHOT_DIR=<PNG の保存先> make test-playwright-connect
 # Mac の Puppeteer の表示範囲・fullPage・clip（ページは Playwright と同じ）
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> bash harness/puppeteer-connect/run.sh <PNG の保存先>
@@ -970,10 +969,12 @@ gh workflow run xos-measure.yml --ref test/1806-playwright-headless-shots -f sui
 gh workflow run xos-measure.yml --ref main -f suite=playwright-screenshot
 # Ubuntu の要素の撮影
 gh workflow run xos-measure.yml --ref test/1806-headless-element-shot -f suite=playwright-screenshot
+# Ubuntu の Playwright の locator.screenshot()（viewport: null）
+gh workflow run xos-measure.yml --ref feat/1790-cdp-element-screenshot -f suite=playwright-screenshot
 # Ubuntu の Puppeteer の表示範囲・fullPage・clip
 gh workflow run xos-measure.yml --ref ci/1806-puppeteer-screenshot-ubuntu -f suite=puppeteer-screenshot
 ```
 
-Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）・[run 47057687133](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47057687133)（Puppeteer。`7f2afe96`）
+Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）・[run 47057687133](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47057687133)（Puppeteer。`7f2afe96`）・[run 47141526494](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47141526494)（`locator.screenshot()`。#1864 の `2f4356cc`）
 
 要素の撮影が Mac より高いのは、文字の折り返しが 4 行になったため（字体の違いによると推定）。

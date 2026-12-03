@@ -1,7 +1,7 @@
 // stages.mjs のオフライン自己テスト（TASK-44.1・#476、ビヘイビア CDP-2）。
 // 偽 chromium で段階別結果を具体値検証する。Playwright・ネットワーク不要。
 import assert from "node:assert/strict";
-import { ELEMENT_EXPECT, FIXTURE_EXPECT, runStages, shootElements } from "./stages.mjs";
+import { ELEMENT_EXPECT, ELEMENT_PAGES, FIXTURE_EXPECT, runStages, shootElements } from "./stages.mjs";
 
 // PNG の署名と IHDR（幅・高さ）だけのバイト列。
 function pngHead(w, h) {
@@ -185,19 +185,24 @@ for (const at of ALL) {
   assert.deepEqual(seen, ALL);
 }
 {
-  // 要素の撮影: 大きさが違う・表示範囲の外の要素が撮れてしまう・別の理由で失敗する、のどれも失敗にする。
+  // 要素の撮影: 指定なし・既定の newPage の順に撮る。大きさが違う・表示範囲の外の要素が撮れてしまう・別の理由で失敗する、のどれも失敗にする。
+  let contexts;
   const shoot = async ({ height = 0, outside = new Error("element does not fit in the viewport") }) => {
-    const shots = ELEMENT_EXPECT.map((e) => pngHead(e.width, e.height + height));
+    const inside = ELEMENT_EXPECT.map((e) => pngHead(e.width, e.height + height));
+    const shots = ELEMENT_PAGES.flatMap(() => [...inside, outside]);
     const screenshot = async () => {
-      const next = shots.shift() ?? outside;
+      const next = shots.shift();
       if (next instanceof Error) throw next;
       return next;
     };
-    const page = { goto: async () => {}, locator: () => ({ nth: () => ({ screenshot }) }) };
-    const browser = { newContext: async (o) => (assert.equal(o.viewport, null), { newPage: async () => page }) };
+    const locator = { first: () => ({ screenshot }), nth: () => ({ screenshot }) };
+    const page = { goto: async () => {}, locator: () => locator };
+    contexts = [];
+    const browser = { newContext: async (o) => (contexts.push(o), { newPage: async () => page }) };
     return shootElements({ chromium: { connectOverCDP: async () => browser } }).then(() => "ok", (e) => e.message);
   };
   assert.equal(await shoot({}), "ok");
+  assert.deepEqual(contexts, [{ acceptDownloads: false, viewport: null }, { acceptDownloads: false }]);
   assert.equal(await shoot({ height: 1 }), "expected 1088x36 got 1088x37");
   assert.equal(await shoot({ outside: pngHead(1, 1) }), "element outside the viewport: captured");
   assert.equal(await shoot({ outside: new Error("boom") }), "element outside the viewport: boom");

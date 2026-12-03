@@ -719,7 +719,7 @@ struct RenderGate {
 /// ブラウザコンテキストの値を返しうる）。`Weak` は確保した場所を残すため、別の結果が同じ位置に来ない。
 struct LayoutKey {
     document: Weak<NavigationResult>,
-    viewport: Option<(u32, u32)>,
+    viewport: (u32, u32),
 }
 
 impl LayoutKey {
@@ -924,18 +924,12 @@ impl RenderGate {
     ///
     /// 覚えた値を返すときも、伏せた世代・操作モードの文書は毎回断る。同時に来た測定は先の 1 本の結果を待って使う
     /// （失敗したら次の呼び出しが測り直す）。測る間に文書か画面の大きさが変わったら [`RenderError::Stale`]。
-    /// `only` があれば、その大きさのときだけ答える（[`AppState::frozen_layout_at`]）。
     fn frozen_layout(
         &self,
         nav: &NavigationState,
-        only: Option<(u32, u32)>,
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
         let key = self.layout_key(nav)?;
-        // 下の測定と覚えた値の照合も、ここで読んだ大きさを使う（読み直すと、間に入った指定の大きさの値が返る）。
-        if only.is_some() && key.viewport != only {
-            return Err(RenderError::ViewportMismatch);
-        }
         let remembered = || {
             let layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
             layout
@@ -960,10 +954,10 @@ impl RenderGate {
                 let (layout, _) = self.with_frozen(
                     nav,
                     FrozenArea::Viewport,
-                    key.viewport,
+                    Some(key.viewport),
                     |renderer, capture, check| renderer.measure_frozen(capture, check),
                 )?;
-                Arc::new(layout)
+                Arc::new(layout.at_viewport(key.viewport))
             }
         };
         if !self.layout_key(nav)?.same(&key) {
@@ -974,12 +968,16 @@ impl RenderGate {
         Ok(layout)
     }
 
-    /// いま測ってよい文書と画面の大きさ。測れない文書は撮影と同じエラーで断る。描画ゲートは待たない。
+    /// いま測ってよい文書と画面の大きさ。測れない文書は撮影と同じエラーで、大きさが分からなければ
+    /// [`RenderError::ViewportMismatch`] で断る。描画ゲートは待たない。
     fn layout_key(&self, nav: &NavigationState) -> Result<LayoutKey, RenderError> {
         let document = nav.reserve(|generation, latest| frozen_source(nav, generation, latest))?;
         Ok(LayoutKey {
             document: Arc::downgrade(&document),
-            viewport: self.renderer.viewport(),
+            viewport: self
+                .renderer
+                .viewport()
+                .ok_or(RenderError::ViewportMismatch)?,
         })
     }
 
@@ -1460,7 +1458,7 @@ impl AppState {
     /// `docs/design/cdp-element-screenshot.md`「本体の中の口」）。
     ///
     /// - 断る条件とエラー: [`Self::capture_frozen_screenshot`] と同じ。測る間に文書か画面の大きさが変われば
-    ///   [`RenderError::Stale`] か [`RenderError::ViewportMismatch`]
+    ///   [`RenderError::Stale`] か [`RenderError::ViewportMismatch`]（大きさが分からないときも後者）
     /// - 同じ文書・同じ画面の大きさで測った値があれば、それを返す。`refresh` なら測り直す
     /// - 同期でブロックしうる（async の呼び出し元は `spawn_blocking` 等で呼ぶ）
     pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderError> {
@@ -1474,18 +1472,7 @@ impl AppState {
         nav: &NavigationState,
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
-        self.render.frozen_layout(nav, None, refresh)
-    }
-
-    /// [`Self::frozen_layout_of`] を、画面の大きさが `viewport` のときだけ行う。違えば（分からないときも）測らずに
-    /// [`RenderError::ViewportMismatch`]。ほかの大きさで測った値は返さない（`SEC-2`・#1790）。
-    pub(crate) fn frozen_layout_at(
-        &self,
-        nav: &NavigationState,
-        viewport: (u32, u32),
-        refresh: bool,
-    ) -> Result<Arc<FrozenLayout>, RenderError> {
-        self.render.frozen_layout(nav, Some(viewport), refresh)
+        self.render.frozen_layout(nav, refresh)
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
