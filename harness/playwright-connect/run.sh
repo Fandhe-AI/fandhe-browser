@@ -53,7 +53,7 @@ node "$SCRIPT_DIR/../playwright-trace/verify-install.mjs" "$WORK" playwright-cor
 cd "$REPO_ROOT"
 if [ -n "$SHOT_DIR" ]; then
   FANDHE_PLAYWRIGHT_MODULE_DIR="$WORK" FANDHE_PLAYWRIGHT_SHOT_DIR="$SHOT_DIR" \
-    cargo run --locked -p fandhe-browser-cli --features fandhe-browser-cdp/test-support --example playwright_real_host
+    cargo run --locked -p fandhe-browser-cli --features fandhe-browser-cdp/test-support --example cdp_client_real_host -- playwright
   exit
 fi
 out="$(FANDHE_PLAYWRIGHT_MODULE_DIR="$WORK" FANDHE_PLAYWRIGHT_VERSION="$PW_VERSION" \

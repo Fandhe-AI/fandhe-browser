@@ -24,7 +24,7 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 | `contract-sample.mjs` | Rust 側パーサーとの契約テスト用に `stages.mjs` の出力を再現する |
 | `self-test.mjs` / `self-test.sh` | オフライン自己テスト（`make check-playwright-connect`。要 node。Playwright・ネットワーク不要） |
 | `run.sh` | 実 Playwright 実行の入口（`make test-playwright-connect`。手動・要ネットワーク・CI 対象外） |
-| `real_host.rs` / `real_host.html` | 実 Servo ホストで撮る入口（cli の example。#1806）と、撮るページ（文書の高さ 2000px） |
+| `real_host.rs` / `real_host.html` | 実 Servo ホストで撮る入口（cli の example。#1806。Puppeteer と共用。#1793）と、撮るページ（文書の高さ 2000px） |
 | `tests/script_harness/fixture.rs` | ローカル fixture HTTP サーバー（`127.0.0.1:0` のみ。到達パスを記録） |
 | `tests/playwright_flow.rs` | 基盤の自己テスト（node 不要）と実 Playwright 実行テスト。独自 `main`（`harness = false`。V8 ワーカー役を兼ねる）で、ケース名 `cdp2_real_playwright_goto_and_selector` を引数に渡したときだけ実ケースを実行する（TASK-44.9・#1220） |
 | `tests/playwright_contract.rs` | `stages.mjs` と Rust パーサーの契約テスト（`#[ignore]`。`self-test.sh` が実行し、0 件実行は fail） |

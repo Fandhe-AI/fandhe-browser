@@ -260,3 +260,24 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
 ## 文書の Network イベント（#1364）
 
 `Network.enable` 済みの page session に、`Page.navigate` が取得した文書の `Network.requestWillBeSent`・`responseReceived`（`hasExtraInfo:false`）・`loadingFinished` を送る。ソース読解（B。puppeteer-core 25.12.0 の `NetworkManager`・`HTTPRequest`・`HTTPResponse`）: ナビゲーション要求は `requestId === loaderId && type === "Document"`、`response.url()` は request の URL（確定 URL）、`hasExtraInfo` が真だと応答が保留されるため偽にする、`timing`・`securityDetails` の欠落は許容。実 Puppeteer での `page.goto()` の `status()` の実測は未検証（試験ターゲットは未導入。Playwright 側は A で確認）。差異は `docs/design/playwright-compat.md` と同じ。
+
+## 実 Servo ホストでの撮影（#1793）
+
+実 Puppeteer 25.12.0 と実 Servo ホストで、`connect` から `disconnect` までの 6 段階（`screenshot` を含む）がすべて ok（種別 A。`CDP-3`・`CDP-8`・TASK-135・MS-12）。
+
+- **実測条件**: 2026-12-03、macOS 26.6.2、debug ビルド、既定のビューポート（800×600）。ページはループバックの fixture（文書の高さ 2000px）
+- **ループバックの許可**: feature `test-support` の試験用の口だけを使う。製品の構成には無い（`SEC-2`・`RENDER-3`）
+- **命令**: `FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> bash harness/puppeteer-connect/run.sh <PNG の保存先>`
+
+| 撮り方 | 結果 |
+| ------ | ---- |
+| `page.screenshot()`（表示範囲） | 成功（800×600） |
+| `page.screenshot({ fullPage: true })` | 成功（800×2000） |
+| `page.screenshot({ clip })` | 未対応。Puppeteer が `clip` と `captureBeyondViewport: true` を組で送り、`-32602`（`unsupported params`）で断る |
+| `elementHandle.screenshot()` | 未対応。`element.isConnected` が無く `Node is detached from document` で止まる |
+
+- `clip` は `captureBeyondViewport: false` を付けても撮れない（`window.visualViewport` が無い）
+- 要素の撮影は `scrollIntoView: false` を付けても撮れない（`getClientRects` が無い）
+- `fullPage: true` に `captureBeyondViewport: false` を付けると、エラーにならず表示範囲（800×600）だけの画像が返る
+
+`run.sh` が撮るのは上の 2 行。未対応の 2 行と補足は、同じ構成で手で 1 回ずつ走らせた結果。
