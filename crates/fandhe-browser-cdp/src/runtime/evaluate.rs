@@ -530,6 +530,8 @@ struct Located {
     generation: NavigationGeneration,
     doc: Arc<NavigationResult>,
     nav: Arc<NavigationState>,
+    /// 測るときに描画層へ渡す browser context（[`crate::target::TargetRegistry::render_context`]）。
+    context: Option<String>,
     /// 解決した評価コンテキスト。`contextId` 省略時はセッションの現在の文書の main world（無ければ作る。
     /// イベントは送らない。Chromium と同じく `Runtime.enable` なしでも評価できる。#1347）。
     view: ContextView,
@@ -538,7 +540,11 @@ struct Located {
 impl Located {
     /// このページの写しを測る口。
     fn layout(&self, state: &CdpState) -> IsolatedLayout {
-        IsolatedLayout::new(state.app_state(), Arc::clone(&self.nav))
+        IsolatedLayout::new(
+            state.app_state(),
+            Arc::clone(&self.nav),
+            self.context.clone(),
+        )
     }
 
     /// 測る API（`getBoundingClientRect`・`requestAnimationFrame` など）を足す world か。main world とページのスクリプトには
@@ -569,6 +575,10 @@ fn locate(
     context_id: Option<u64>,
 ) -> Result<Located, LocateError> {
     let nav = state.navigations().get(tid).ok_or(LocateError::Document)?;
+    let context = state
+        .registry()
+        .render_context(tid)
+        .map_err(|_| LocateError::Document)?;
     let _gate = crate::page::lock_gate(state.commit_gate());
     let before = nav.current_generation();
     let doc = nav.latest();
@@ -598,6 +608,7 @@ fn locate(
         doc,
         view,
         nav,
+        context,
     })
 }
 

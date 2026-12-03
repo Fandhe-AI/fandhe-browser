@@ -166,6 +166,8 @@ impl HostRenderer {
         capture: &FrozenCapture,
     ) -> Result<(std::sync::MutexGuard<'_, Inner>, LoadFrozenParams), RenderError> {
         let (mut inner, viewport) = self.lock_with_viewport()?;
+        // ロックのたびに既定へ戻るため、取った後に渡す。
+        inner.process.set_context(capture.context.clone());
         if capture
             .viewport
             .is_some_and(|v| v != (viewport.width(), viewport.height()))

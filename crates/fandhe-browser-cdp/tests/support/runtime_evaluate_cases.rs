@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fandhe_browser_cdp::test_support::RuntimeDispatcher;
-use fandhe_browser_cdp::{CdpState, SessionId, TargetId, TargetKind};
+use fandhe_browser_cdp::{BrowserContextId, CdpState, SessionId, TargetId, TargetKind};
 use fandhe_browser_core::render::{
     BoundingBox, DisabledRenderer, ElementRef, ElementVisibility, FrozenCapture, FrozenDom,
     FrozenElement, FrozenLayout, FrozenStyle, RenderError, Renderer, Screenshot, ScreenshotOptions,
@@ -147,9 +147,15 @@ impl Cdp {
 
     /// 新しいページターゲットとセッション（`Runtime.enable` 済み）。
     async fn page(&mut self) -> Page {
+        let default = self.st.registry().default_browser_context();
+        self.page_in(&default).await
+    }
+
+    /// [`Self::page`] を指定の browser context に作る。
+    async fn page_in(&mut self, context: &BrowserContextId) -> Page {
         let reg = self.st.registry();
         let tid = reg
-            .create_target(TargetKind::Page, "about:blank")
+            .create_target_in(context, TargetKind::Page, "about:blank")
             .expect("create target");
         let sid = reg.attach(&tid).expect("attach");
         let p = Page { tid, sid };
@@ -2055,11 +2061,11 @@ async fn sibling_combinator_selector(engine: &str) {
     );
 }
 
-/// 写しを測った文書の URL を記録する描画層。`size` は今の画面の大きさ、`fail` なら測定に失敗する。実測値は [`BOX_HTML`] のもの。
+/// 写しを測った文書の URL と browser context を記録する描画層。`size` は今の画面の大きさ、`fail` なら測定に失敗する。実測値は [`BOX_HTML`] のもの。
 struct FrameRenderer {
     size: Mutex<(u32, u32)>,
     fail: Mutex<bool>,
-    measured: Mutex<Vec<String>>,
+    measured: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl Renderer for FrameRenderer {
@@ -2080,7 +2086,7 @@ impl Renderer for FrameRenderer {
         self.measured
             .lock()
             .expect("measured")
-            .push(capture.url.clone());
+            .push((capture.url.clone(), capture.context.clone()));
         if *self.fail.lock().expect("fail") {
             return Err(RenderError::Unsupported);
         }
@@ -2258,6 +2264,17 @@ async fn element_boxes(engine: &str) {
         }
         assert_eq!(r.measured.lock().expect("measured").len(), measures);
     }
+
+    // `PROF-7`・TASK-116・MS-3: 別の browser context のページは、その context の値で測る。
+    let other = c.st.registry().create_browser_context().expect("context");
+    let p = c.page_in(&other).await;
+    c.navigate(&p).await;
+    let ctx = c.isolated(&p, "u").await;
+    let f = c.eval(&p, ctx, RECT, true).await;
+    assert_eq!(ro(&f)["value"], "10,20,100,50.5,block", "{f}");
+    let measured = r.measured.lock().expect("measured").clone();
+    let contexts: Vec<_> = measured.iter().map(|(_, c)| c.as_deref()).collect();
+    assert_eq!(contexts, [None, None, None, Some(other.as_str())]);
 }
 
 /// isolated world の `requestAnimationFrame`（`CDP-8`・`SEC-2`・`REPAIR-3`・#1790）: 1 コマごとに写しを測り直して呼ぶ。
@@ -2340,5 +2357,5 @@ async fn animation_frames(engine: &str) {
     c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
     let urls = r.measured.lock().expect("measured").clone();
     let own = format!("http://127.0.0.1:{}/", c.port);
-    assert_eq!(urls, vec![own; 17]);
+    assert_eq!(urls, vec![(own, None); 17]);
 }

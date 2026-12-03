@@ -720,11 +720,15 @@ struct RenderGate {
 struct LayoutKey {
     document: Weak<NavigationResult>,
     viewport: (u32, u32),
+    /// 測ったブラウザコンテキスト（`None` は既定。`PROF-7`）。
+    context: Option<String>,
 }
 
 impl LayoutKey {
     fn same(&self, other: &Self) -> bool {
-        self.document.ptr_eq(&other.document) && self.viewport == other.viewport
+        self.document.ptr_eq(&other.document)
+            && self.viewport == other.viewport
+            && self.context == other.context
     }
 }
 
@@ -908,9 +912,10 @@ impl RenderGate {
         nav: &NavigationState,
         area: FrozenArea,
         viewport: Option<(u32, u32)>,
+        context: Option<&str>,
     ) -> Result<CapturedScreenshot, RenderError> {
         let (screenshot, generation) =
-            self.with_frozen(nav, area, viewport, |renderer, capture, check| {
+            self.with_frozen(nav, area, viewport, context, |renderer, capture, check| {
                 renderer.capture_frozen_screenshot(capture, check)
             })?;
         Ok(CapturedScreenshot {
@@ -927,9 +932,10 @@ impl RenderGate {
     fn frozen_layout(
         &self,
         nav: &NavigationState,
+        context: Option<&str>,
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
-        let key = self.layout_key(nav)?;
+        let key = self.layout_key(nav, context)?;
         let remembered = || {
             let layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
             layout
@@ -955,12 +961,13 @@ impl RenderGate {
                     nav,
                     FrozenArea::Viewport,
                     Some(key.viewport),
+                    context,
                     |renderer, capture, check| renderer.measure_frozen(capture, check),
                 )?;
                 Arc::new(layout.at_viewport(key.viewport))
             }
         };
-        if !self.layout_key(nav)?.same(&key) {
+        if !self.layout_key(nav, context)?.same(&key) {
             return Err(RenderError::Stale);
         }
         *self.layout.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -970,7 +977,11 @@ impl RenderGate {
 
     /// いま測ってよい文書と画面の大きさ。測れない文書は撮影と同じエラーで、大きさが分からなければ
     /// [`RenderError::ViewportMismatch`] で断る。描画ゲートは待たない。
-    fn layout_key(&self, nav: &NavigationState) -> Result<LayoutKey, RenderError> {
+    fn layout_key(
+        &self,
+        nav: &NavigationState,
+        context: Option<&str>,
+    ) -> Result<LayoutKey, RenderError> {
         let document = nav.reserve(|generation, latest| frozen_source(nav, generation, latest))?;
         Ok(LayoutKey {
             document: Arc::downgrade(&document),
@@ -978,6 +989,7 @@ impl RenderGate {
                 .renderer
                 .viewport()
                 .ok_or(RenderError::ViewportMismatch)?,
+            context: context.map(str::to_owned),
         })
     }
 
@@ -988,6 +1000,7 @@ impl RenderGate {
         nav: &NavigationState,
         area: FrozenArea,
         viewport: Option<(u32, u32)>,
+        context: Option<&str>,
         f: impl FnOnce(
             &dyn Renderer,
             &FrozenCapture,
@@ -1012,7 +1025,8 @@ impl RenderGate {
                     // （検査で断ったときも、写しのページはホストが次の要求の前に閉じる）。
                     *loaded = None;
                     let capture = FrozenCapture::new(latest.url(), latest.html(), area)
-                        .with_viewport(viewport);
+                        .with_viewport(viewport)
+                        .with_context(context.map(str::to_owned));
                     f(renderer, &capture, &mut |dom| {
                         crate::frozen::compare(&tree_a, dom)
                     })
@@ -1438,20 +1452,23 @@ impl AppState {
         area: FrozenArea,
         viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
-        self.render.capture_frozen(&self.navigation, area, viewport)
+        self.render
+            .capture_frozen(&self.navigation, area, viewport, None)
     }
 
     /// [`Self::capture_frozen_screenshot`] と同じ撮影を、共有の状態ではなく `nav` の確定文書で行う
     /// （既定以外の browser context のページ。`PROF-7`・TASK-116・MS-3）。
     ///
-    /// 共有の状態の操作モードのページがホストに残っている間は、それを閉じずに [`RenderError::NotCapturable`] で断る。
+    /// - `context` は `nav` のブラウザコンテキスト（`None` は既定。[`FrozenCapture::context`]）
+    /// - 共有の状態の操作モードのページがホストに残っている間は、それを閉じずに [`RenderError::NotCapturable`] で断る
     pub fn capture_frozen_screenshot_of(
         &self,
         nav: &NavigationState,
         area: FrozenArea,
         viewport: Option<(u32, u32)>,
+        context: Option<&str>,
     ) -> Result<CapturedScreenshot, RenderError> {
-        self.render.capture_frozen(nav, area, viewport)
+        self.render.capture_frozen(nav, area, viewport, context)
     }
 
     /// 今の確定文書（静的モード）の写しを描いて、全要素の位置・大きさと見た目の値を測る（`CDP-8`・#1790。設計
@@ -1462,17 +1479,18 @@ impl AppState {
     /// - 同じ文書・同じ画面の大きさで測った値があれば、それを返す。`refresh` なら測り直す
     /// - 同期でブロックしうる（async の呼び出し元は `spawn_blocking` 等で呼ぶ）
     pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderError> {
-        self.frozen_layout_of(&self.navigation, refresh)
+        self.frozen_layout_of(&self.navigation, None, refresh)
     }
 
     /// [`Self::frozen_layout`] を `nav`（ブラウザコンテキストごとの状態）の文書に対して行う。その文書が無ければ
-    /// [`RenderError::PageNotLoaded`]（ほかの状態の文書は測らない）。
+    /// [`RenderError::PageNotLoaded`]（ほかの状態の文書は測らない）。`context` は [`Self::capture_frozen_screenshot_of`] と同じ。
     pub fn frozen_layout_of(
         &self,
         nav: &NavigationState,
+        context: Option<&str>,
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
-        self.render.frozen_layout(nav, refresh)
+        self.render.frozen_layout(nav, context, refresh)
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
@@ -1895,6 +1913,8 @@ mod tests {
         during_dom_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// 写しの撮影（TASK-135）で受けた `(url, full_page)`。
         frozen: Mutex<Vec<(String, FrozenArea)>>,
+        /// 写しの撮影と測定で受けたブラウザコンテキスト。
+        contexts: Mutex<Vec<Option<String>>>,
         /// 写しの撮影で画像を返した回数（検査を通った後だけ数える）。
         frozen_shots: std::sync::atomic::AtomicUsize,
         /// 次の写しの撮影で描画層が作った DOM（`None` は写しをそのまま木にしたもの）。
@@ -1922,6 +1942,7 @@ mod tests {
                 during_release: Mutex::new(None),
                 during_dom_snapshot: Mutex::new(None),
                 frozen: Mutex::new(Vec::new()),
+                contexts: Mutex::new(Vec::new()),
                 frozen_shots: Default::default(),
                 frozen_dom: Mutex::new(None),
                 frozen_error: Mutex::new(None),
@@ -1944,6 +1965,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((capture.url.clone(), capture.area));
+            self.contexts.lock().unwrap().push(capture.context.clone());
             let dom = self.frozen_dom.lock().unwrap().take().unwrap_or_else(|| {
                 FrozenDom::new(crate::frozen::inspect_copy(&capture.html).unwrap(), 0, 0)
             });
@@ -2219,7 +2241,7 @@ mod tests {
         let r = CountingRenderer::new();
         let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-of");
         let other = NavigationState::new();
-        let shot = || app.capture_frozen_screenshot_of(&other, FrozenArea::Viewport, None);
+        let shot = || app.capture_frozen_screenshot_of(&other, FrozenArea::Viewport, None, None);
         commit_static_page(&app, "<p>shared</p>");
         assert!(matches!(shot(), Err(RenderError::PageNotLoaded)));
 
@@ -2235,6 +2257,32 @@ mod tests {
         // 操作モードを抜けたら撮れる。
         commit_static_page(&app, "<p>shared</p>");
         shot().unwrap();
+    }
+
+    /// `PROF-7`・TASK-116・MS-3: 写しの撮影と測定は、ブラウザコンテキストの値を描画層へ渡す（既定は `None`）。同じ文書でも、
+    /// 別のコンテキストで測った値は使い回さない。
+    #[test]
+    fn prof_7_frozen_capture_and_layout_carry_the_browser_context() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-context");
+        commit_static_page(&app, "<p>shared</p>");
+        let other = NavigationState::new();
+        navigate(&other, "https://other.example/");
+        let shot = |c| app.capture_frozen_screenshot_of(&other, FrozenArea::Viewport, None, c);
+        let nth = |c| app.frozen_layout_of(&other, c, false).unwrap().rect(0);
+
+        app.capture_frozen_screenshot(FrozenArea::Viewport, None)
+            .unwrap();
+        shot(Some("a")).unwrap();
+        app.frozen_layout(false).unwrap();
+        let a = nth(Some("a"));
+        assert_eq!(nth(Some("a")), a, "remembered");
+        assert_ne!(nth(Some("b")), a);
+        let want = [None, Some("a"), None, Some("a"), Some("b")];
+        assert_eq!(
+            *r.contexts.lock().unwrap(),
+            want.map(|c| c.map(str::to_owned))
+        );
     }
 
     /// `CDP-8`・S-6: 描画層の DOM が写しの木と食い違う（欄が増えた・属性が違う）・別の文書や shadow root がある・`Stale`
@@ -2320,14 +2368,14 @@ mod tests {
 
         let other = NavigationState::new();
         assert!(matches!(
-            app.frozen_layout_of(&other, false),
+            app.frozen_layout_of(&other, None, false),
             Err(RenderError::PageNotLoaded)
         ));
         while other.begin_navigation().unwrap() != g {}
         other
             .commit_navigation(g, NavigationResult::new("https://d.example/", "<b>d</b>"))
             .unwrap();
-        let layout = app.frozen_layout_of(&other, false).unwrap();
+        let layout = app.frozen_layout_of(&other, None, false).unwrap();
         assert_eq!(layout.elements().last().unwrap().local_name, "b");
 
         assert_eq!(nth(false), 5.0);
@@ -2342,7 +2390,7 @@ mod tests {
         for nav in [app.navigation(), &other] {
             assert!(
                 matches!(
-                    app.frozen_layout_of(nav, true),
+                    app.frozen_layout_of(nav, None, true),
                     Err(RenderError::NotCapturable)
                 ),
                 "the interactive page is not closed"

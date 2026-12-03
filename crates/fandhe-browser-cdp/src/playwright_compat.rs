@@ -1319,17 +1319,22 @@ impl CommandHandler for PageCaptureScreenshot {
             let viewport = app.renderer().viewport().ok_or(CdpError::SERVER_ERROR)?;
             let area = screenshot_area(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
             let registry = ctx.state.registry();
-            let info = registry.target(&target).ok_or(CdpError::INVALID_PARAMS)?;
-            let own = if *info.browser_context_id() == registry.default_browser_context() {
-                None
-            } else {
-                let nav = ctx.state.navigations().get(&target);
-                Some(nav.ok_or(CdpError::NO_DOCUMENT)?)
+            let context = registry
+                .render_context(&target)
+                .map_err(|_| CdpError::INVALID_PARAMS)?;
+            let own = match context {
+                None => None,
+                Some(context) => {
+                    let nav = ctx.state.navigations().get(&target);
+                    Some((nav.ok_or(CdpError::NO_DOCUMENT)?, context))
+                }
             };
             // 照合した大きさを渡し、描画層が撮影に使う大きさと同じロックの中で比べさせる（違えば撮らない。
             // 別の接続の `Emulation.setDeviceMetricsOverride` が間に挟まっても `clip` と違う画像を返さない）。
             let shot = run_blocking(move || match &own {
-                Some(nav) => app.capture_frozen_screenshot_of(nav, area, Some(viewport)),
+                Some((nav, context)) => {
+                    app.capture_frozen_screenshot_of(nav, area, Some(viewport), Some(context))
+                }
                 None => app.capture_frozen_screenshot(area, Some(viewport)),
             })
             .await
@@ -5106,6 +5111,8 @@ mod tests {
             shot_html: std::sync::Mutex<Vec<String>>,
             /// 撮影の要求に載った、照合した大きさ。
             shot_viewports: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
+            /// 撮影の要求に載った browser context。
+            shot_contexts: std::sync::Mutex<Vec<Option<String>>>,
             script_shots: AtomicUsize,
             frozen_dom: std::sync::Mutex<Option<FrozenDom>>,
             frozen_error: std::sync::Mutex<Option<RenderError>>,
@@ -5119,6 +5126,7 @@ mod tests {
                     shots: std::sync::Mutex::new(Vec::new()),
                     shot_html: std::sync::Mutex::new(Vec::new()),
                     shot_viewports: std::sync::Mutex::new(Vec::new()),
+                    shot_contexts: std::sync::Mutex::new(Vec::new()),
                     script_shots: AtomicUsize::new(0),
                     frozen_dom: std::sync::Mutex::new(None),
                     frozen_error: std::sync::Mutex::new(None),
@@ -5142,6 +5150,8 @@ mod tests {
                 self.shots.lock().unwrap().push(capture.area);
                 self.shot_html.lock().unwrap().push(capture.html.clone());
                 self.shot_viewports.lock().unwrap().push(capture.viewport);
+                let context = capture.context.clone();
+                self.shot_contexts.lock().unwrap().push(context);
                 // HostRenderer と同じく、http・https 以外の URL は送る前に断る（到達先の検査。`RENDER-3`）。
                 if !capture.url.starts_with("http://") && !capture.url.starts_with("https://") {
                     return Err(RenderError::Internal("url rejected".to_owned()));
@@ -5486,6 +5496,8 @@ mod tests {
                 assert_eq!(frames[0]["result"], json!({"data": PNG_SIGNATURE_B64}));
             }
             assert_eq!(*r.shot_html.lock().unwrap(), ["<p>other</p>", "<p>a</p>"]);
+            let contexts = [Some(other.as_str().to_owned()), None];
+            assert_eq!(*r.shot_contexts.lock().unwrap(), contexts);
         }
 
         /// `CDP-8`・`SEC-2`（AGENTS.md「撮影の守りの範囲」）: core が断る文書（伏せる対象の欄・iframe）は描画層へ届かず、
