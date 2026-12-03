@@ -1,0 +1,4 @@
+# Cookie の値を debug ログに出すメソッドを禁止する（PROF-7・SEC-2）。
+disallowed-methods = [
+  { path = "cookie_store::CookieStore::store_response_cookies", reason = "logs cookie values", allow-invalid = true },
+]
