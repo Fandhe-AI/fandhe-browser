@@ -75,6 +75,7 @@ async function withTimeout(promise, ms) {
 }
 
 // real_host.html の要素と、撮れる大きさ。index は同じセレクタに当たる何番目か。
+// ページは行の高さを px で決まる値にしてある（書体で変わると位置が端数になり、撮れる大きさが 1px 増える）。
 export const ELEMENT_EXPECT = [
   { name: "element-target", selector: "#target", index: 0, width: 1088, height: 36 },
   { name: "element-header", selector: "header", index: 0, width: 1280, height: 400 },
