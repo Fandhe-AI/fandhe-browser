@@ -708,6 +708,35 @@ fn t_measure_frozen_order() {
     );
 }
 
+/// `PROF-7`・TASK-116・MS-3・#1811: 写しの撮影と測定は、そのコンテキストのホストで行う。値を渡さない描画は既定の
+/// コンテキストに戻る。
+#[cfg(unix)]
+fn t_frozen_context_restarts_host() {
+    let root = Root::new("b-frozen-context", "frozen");
+    let r = renderer(&root, base_timeouts(), false);
+    let capture = |context: Option<&str>| {
+        FrozenCapture::new(URL_A, FROZEN_HTML, VIEW).with_context(context.map(str::to_owned))
+    };
+    // どちらも、終わった時点のホストの起動の回数を返す。
+    let shot = |context| {
+        r.capture_frozen_screenshot(&capture(context), &mut |_| Ok(()))
+            .expect("shot");
+        count(&root.0, "spawns")
+    };
+    let measure = |context| {
+        r.measure_frozen(&capture(context), &mut |_| Ok(()))
+            .expect("layout");
+        count(&root.0, "spawns")
+    };
+    r.load(&PageRef::new(URL_A)).expect("load");
+    assert_eq!((shot(None), measure(None)), (1, 1));
+    assert_eq!((shot(Some("a")), measure(Some("a"))), (2, 2));
+    assert_eq!((measure(Some("b")), shot(Some("a"))), (3, 4));
+    r.load(&PageRef::new(URL_A)).expect("load");
+    assert_eq!(count(&root.0, "spawns"), 5);
+    assert_eq!(measure(None), 5);
+}
+
 /// M-3・M-5（`CDP-8`・#1790）: 旧ホスト・違う大きさ・表示範囲以外には何も送らない。検査で断ったら `measure_frozen` を
 /// 送らない。`inspect_dom` と合わない応答はホストを捨てる。
 #[cfg(unix)]
@@ -828,6 +857,10 @@ fn main() {
         ("frozen_failures", t_frozen_failures),
         ("measure_frozen_order", t_measure_frozen_order),
         ("measure_frozen_refusals", t_measure_frozen_refusals),
+        (
+            "frozen_context_restarts_host",
+            t_frozen_context_restarts_host,
+        ),
     ];
     run("basic_api", tests);
 }

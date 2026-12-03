@@ -194,7 +194,7 @@ fn isolated_layout_cases(engine: &str, rt: &tokio::runtime::Runtime) {
     let h = handle_with(engine, ScriptContextOptions::default());
     let key = |world| ScriptContextKey::new(nav.scope(), g, world);
     let isolated = |world, src: &str| {
-        let layout = IsolatedLayout::new(&app, Arc::clone(&nav));
+        let layout = IsolatedLayout::new(&app, Arc::clone(&nav), None);
         let opts = ScriptEvalOptions::default();
         rt.block_on(h.evaluate_isolated(key(world), Arc::clone(&doc), src, &opts, layout))
             .map(ScriptEvalOutput::into_value)

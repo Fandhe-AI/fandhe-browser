@@ -191,6 +191,9 @@ pub struct FrozenCapture {
     /// 確定してから比べ、違えば [`RenderError::ViewportMismatch`] で撮らない（cdp の `clip` の照合と撮影の間に、別の接続の
     /// `Emulation.setDeviceMetricsOverride` が大きさを変えた場合。TASK-135・`CDP-8`・`RENDER-8`）。`None` は比べない。
     pub viewport: Option<(u32, u32)>,
+    /// 写しがどのブラウザコンテキストのものか（`None` は既定）。描画実装は、これが前の描画と違えば
+    /// ホストを起動し直す（`PROF-7`・TASK-116・MS-3）。
+    pub context: Option<String>,
 }
 
 impl FrozenCapture {
@@ -201,6 +204,7 @@ impl FrozenCapture {
             html: html.into(),
             area,
             viewport: None,
+            context: None,
         }
     }
 
@@ -208,6 +212,13 @@ impl FrozenCapture {
     #[must_use]
     pub fn with_viewport(mut self, viewport: Option<(u32, u32)>) -> Self {
         self.viewport = viewport;
+        self
+    }
+
+    /// 写しのブラウザコンテキストを渡す（[`Self::context`]）。
+    #[must_use]
+    pub fn with_context(mut self, context: Option<String>) -> Self {
+        self.context = context;
         self
     }
 }
@@ -219,6 +230,7 @@ impl std::fmt::Debug for FrozenCapture {
             .field("html_bytes", &self.html.len())
             .field("area", &self.area)
             .field("viewport", &self.viewport)
+            .field("context", &self.context)
             .finish()
     }
 }
@@ -1622,7 +1634,7 @@ mod tests {
         // HTML は Debug に出さない。
         assert_eq!(
             format!("{capture:?}"),
-            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, area: Viewport, viewport: None }"#
+            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, area: Viewport, viewport: None, context: None }"#
         );
     }
 

@@ -1317,6 +1317,19 @@ impl TargetRegistry {
         Ok(Some(Arc::clone(&context.fetcher)))
     }
 
+    /// `target` を描くときに描画層へ渡す browser context の値。既定 context なら `None`（値を渡さない描画と同じ扱い）。
+    ///
+    /// 閉じたターゲットはエラーにし、既定 context として描かせない（`PROF-7`・TASK-116・MS-3）。
+    pub(crate) fn render_context(
+        &self,
+        target: &TargetId,
+    ) -> Result<Option<String>, CdpStateError> {
+        let t = self.lock();
+        let info = t.targets.get(target).ok_or(CdpStateError::UnknownTarget)?;
+        let id = &info.browser_context_id;
+        Ok((*id != t.default_context).then(|| id.as_str().to_owned()))
+    }
+
     /// context 単位のダウンロード設定を置き換える（存在確認と設定を 1 回のロックで行う）。
     pub(crate) fn set_context_download(
         &self,
@@ -1384,6 +1397,18 @@ mod tests {
         r.close_target(&a1).unwrap();
         let closed = r.context_fetcher(&a1).err();
         assert_eq!(closed, Some(CdpStateError::UnknownTarget));
+    }
+
+    /// `PROF-7`・TASK-116・MS-3: 描画層へ渡す値は既定 context だけ `None`。閉じたターゲットは既定として扱わない。
+    #[test]
+    fn prof_7_render_context_is_none_only_for_the_default_context() {
+        let r = TargetRegistry::new();
+        let own = r.create_browser_context().unwrap();
+        let t = r.create_target_in(&own, TargetKind::Page, "").unwrap();
+        assert_eq!(r.render_context(&page(&r)), Ok(None));
+        assert_eq!(r.render_context(&t), Ok(Some(own.as_str().to_owned())));
+        r.close_target(&t).unwrap();
+        assert_eq!(r.render_context(&t), Err(CdpStateError::UnknownTarget));
     }
 
     #[test]
