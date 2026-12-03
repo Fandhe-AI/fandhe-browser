@@ -902,6 +902,36 @@ Playwright の兄弟結合子（`h1 + p`・`h1 ~ p`）が、例外にならず�
 - **結果**: 表示範囲は 1280×720、ページ全体（`fullPage`）は 1280×2000 の PNG
 - **根拠**: PR #1832、[run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`xos-measure.yml` の `suite=playwright-screenshot`）
 
+## 撮影の命令の対応状況（#1792）
+
+`Page.captureScreenshot`・`Page.getLayoutMetrics` の受ける引数と応答（種別 B: 本体のコードの読解。`CDP-8`・`RENDER-8`・`RENDER-9`・TASK-135・MS-12）。
+Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応表](#撮影の対応表17901806)、撮る流れと断る文書は [cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md)。
+
+| 命令 | 受ける引数 | 応答 |
+| ---- | ---------- | ---- |
+| `Page.captureScreenshot` | `format: "png"`・`optimizeForSpeed: false`・`fromSurface: true`・`captureBeyondViewport`・`clip`（どれも省略可） | PNG の base64（`data`） |
+| `Page.getLayoutMetrics` | なし（`{}` だけ） | 位置 0・倍率 1 の定数。画面とページの大きさは返さない（`SEC-2`） |
+
+`Page.captureScreenshot` が撮る範囲:
+
+| `clip` | `captureBeyondViewport` | 撮る範囲 |
+| ------ | ----------------------- | -------- |
+| なし | `false`・省略 | 表示範囲 |
+| なし | `true` | ページ全体（Puppeteer の `fullPage`） |
+| 表示範囲に収まる、等倍・整数の範囲 | どちらでも | その範囲 |
+| `x`・`y` が 0、大きさが `null`、等倍 | `false`・省略 | ページ全体（Playwright の `fullPage`） |
+
+受けないとき（画像は返さない）:
+
+| 条件 | 応答 |
+| ---- | ---- |
+| Servo ホストが無い | `-32601` |
+| 上の表に無い引数・値（JPEG・WebP、表示範囲からはみ出す `clip` など） | `-32602`（`unsupported params`） |
+| ページを開いていない（`Page.captureScreenshot`） | `-32000`（`no document loaded`） |
+| 撮影を断った・失敗した（伏せる対象の入力欄がある文書、操作モードの文書、`about:blank` など） | `-32000`（`server error`。理由は分けない） |
+
+接続試験の `screenshot` 段階は [harness/playwright-connect/README.md](../../harness/playwright-connect/README.md)。
+
 ## 撮影の対応表（#1790・#1806）
 
 実 Servo ホストで撮った結果（種別 A。`CDP-8`・`RENDER-9`・TASK-135・MS-12）。2026-12-03、playwright-core 1.63.0・puppeteer-core 25.12.0。Mac は Playwright が main の `88bb43b1`、Puppeteer が main の `4c7756ca` に #1793 の試験を足したもの（`clip` は `f52632a3` に #1839 の直しを足したもの）。
