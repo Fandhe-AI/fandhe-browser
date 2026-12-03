@@ -27,8 +27,8 @@ pub(crate) struct MainFrameSnapshot {
 
 /// 初期 `about:blank` を確定済みの新規状態を作る（begin + clear）。
 /// `commit_initial_blank` と初期 `loaderId` の導出が同じ手順を共有し、値の食い違いを防ぐ。
-fn new_committed_blank_state() -> Option<NavigationState> {
-    let nav = NavigationState::new();
+fn new_committed_blank_state(context: Option<String>) -> Option<NavigationState> {
+    let nav = NavigationState::in_context(context);
     nav.begin_navigation()
         .and_then(|g| nav.clear_navigation(g))
         .ok()?;
@@ -37,7 +37,7 @@ fn new_committed_blank_state() -> Option<NavigationState> {
 
 /// 初期 `about:blank` 確定後の `loaderId`（まだ状態を持たない止めたターゲットの `Page.getFrameTree` 用）。
 fn initial_blank_loader_id() -> Option<String> {
-    let nav = new_committed_blank_state()?;
+    let nav = new_committed_blank_state(None)?;
     Some(format!("{:x}", nav.current_generation().get()))
 }
 
@@ -98,7 +98,8 @@ impl TargetNavigations {
     /// 閉じたターゲットの状態を破棄したうえで、`tid` の状態を返す（なければ作る）。
     ///
     /// `tid` がレジストリに無い場合は表へ挿入せず、表に載らない切り離された状態を返す
-    /// （セッション解決と挿入の間にターゲットが閉じられても、件数が生存ターゲット数を超えない）。
+    /// （セッション解決と挿入の間にターゲットが閉じられても、件数が生存ターゲット数を超えない）。その状態は
+    /// ブラウザコンテキストを持たず、描画層では描けない（`PROF-7`）。
     pub(crate) fn get_or_create(
         &self,
         registry: &TargetRegistry,
@@ -107,13 +108,12 @@ impl TargetNavigations {
         let (removed, state) = {
             let mut m = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let removed = Self::drain_closed(&mut m, registry);
-            let state = if registry.target(tid).is_none() {
-                Arc::new(NavigationState::new())
-            } else {
-                Arc::clone(
+            let state = match registry.render_context(tid) {
+                Err(_) => Arc::new(NavigationState::new()),
+                Ok(context) => Arc::clone(
                     m.entry(tid.clone())
-                        .or_insert_with(|| Arc::new(NavigationState::new())),
-                )
+                        .or_insert_with(|| Arc::new(NavigationState::in_context(context))),
+                ),
             };
             (removed, state)
         };
@@ -130,16 +130,15 @@ impl TargetNavigations {
         let (removed, committed) = {
             let mut m = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let removed = Self::drain_closed(&mut m, registry);
-            let committed = if registry.target(tid).is_none() || m.contains_key(tid) {
-                false
-            } else {
-                match new_committed_blank_state() {
+            let committed = match registry.render_context(tid) {
+                Ok(context) if !m.contains_key(tid) => match new_committed_blank_state(context) {
                     Some(nav) => {
                         m.insert(tid.clone(), Arc::new(nav));
                         true
                     }
                     None => false,
-                }
+                },
+                _ => false,
             };
             (removed, committed)
         };

@@ -26,7 +26,6 @@ type Measured = Result<Arc<FrozenLayout>, RenderError>;
 pub struct IsolatedLayout {
     app: Weak<AppState>,
     nav: Arc<NavigationState>,
-    context: Option<String>,
 }
 
 impl std::fmt::Debug for IsolatedLayout {
@@ -36,12 +35,11 @@ impl std::fmt::Debug for IsolatedLayout {
 }
 
 impl IsolatedLayout {
-    /// `nav` はそのターゲットのナビゲーション状態、`context` はそのブラウザコンテキスト（`None` は既定。`PROF-7`）。
-    pub fn new(app: &Arc<AppState>, nav: Arc<NavigationState>, context: Option<String>) -> Self {
+    /// `nav` はそのターゲットのナビゲーション状態（[`NavigationState::in_context`] で作ったもの。`PROF-7`）。
+    pub fn new(app: &Arc<AppState>, nav: Arc<NavigationState>) -> Self {
         Self {
             app: Arc::downgrade(app),
             nav,
-            context,
         }
     }
 
@@ -53,7 +51,7 @@ impl IsolatedLayout {
     /// - そのほかは [`AppState::frozen_layout_of`] と同じ
     pub fn measure(&self, document: &Arc<NavigationResult>, refresh: bool) -> Measured {
         let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
-        let layout = app.frozen_layout_of(&self.nav, self.context.as_deref(), refresh)?;
+        let layout = app.frozen_layout_of(&self.nav, refresh)?;
         // 確定文書は前の値に戻らないため、後で見れば足りる。
         match self.nav.latest() {
             Some(latest) if Arc::ptr_eq(&latest, document) => Ok(layout),
@@ -286,7 +284,7 @@ mod tests {
                 Arc::new(Profile::open(&dir).unwrap()),
                 Arc::clone(&fake) as Arc<dyn Renderer>,
             ));
-            let nav = Arc::new(NavigationState::new());
+            let nav = Arc::new(NavigationState::in_context(None));
             commit(&nav, html);
             let document = nav.latest().unwrap();
             let bridge = DomBridge::new(DomBridgeLimits::default());
@@ -297,7 +295,7 @@ mod tests {
                         .document,
                 )
                 .unwrap();
-            let source = IsolatedLayout::new(&app, Arc::clone(&nav), None);
+            let source = IsolatedLayout::new(&app, Arc::clone(&nav));
             Self {
                 host: LayoutHost::new(source, bridge, document, LAYOUT_WAIT),
                 fake,
@@ -377,7 +375,7 @@ mod tests {
             let mut page = Page::new(&format!("one-{remembered}"), "<p>a</p>");
             if remembered {
                 *page.fake.viewport.lock().unwrap() = Some(set);
-                page.app.frozen_layout_of(&page.nav, None, false).unwrap();
+                page.app.frozen_layout_of(&page.nav, false).unwrap();
                 *page.fake.viewport.lock().unwrap() = Some(DEFAULT_VIEWPORT);
             }
             // 1 回目の読みだけが既定の大きさ。測る前に読み直す実装は、ここで `set` の値を返す。
