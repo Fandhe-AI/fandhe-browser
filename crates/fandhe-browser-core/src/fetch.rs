@@ -29,7 +29,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Url};
 
 use crate::blocking::run_blocking;
-use crate::cookie_jar::{CookieJar, Saving};
+use crate::cookie_jar::{CookieJar, SaveFailureHook, Saving};
 use crate::error::{Error, Result};
 use crate::observability::{OperationKind, OperationRecorder, RecorderHandle};
 
@@ -748,6 +748,13 @@ impl Fetcher {
             cookies,
             options,
         })
+    }
+
+    /// Cookie の保存に失敗したときに `hook` を呼ぶ（`PROF-7`・TASK-116・MS-3）。失敗が続く間は最初の 1 回だけ。
+    pub(crate) fn on_cookie_save_failure(&self, hook: Arc<SaveFailureHook>) {
+        if let Some(session) = &self.cookies {
+            session.jar().on_save_failure(hook);
+        }
     }
 
     /// Cookie をプロファイルに保存できたかを確かめ、失敗していれば保存し直す（`PROF-7`・TASK-116・MS-3）。

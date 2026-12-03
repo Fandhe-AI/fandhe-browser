@@ -20,7 +20,7 @@
 //! 接続上限・read timeout・body 上限は core の `Server` 既定値（DoS 安全側）のまま使い、ここでは緩めない。
 
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -233,9 +233,18 @@ pub(crate) fn open_app_state_with(
     if source != RootSource::Explicit {
         return Ok(Arc::new(app));
     }
-    app.with_profile_cookies(FetchOptions::default())
+    app.with_profile_cookies(FetchOptions::default(), warn_cookies_not_saved)
         .map(Arc::new)
         .map_err(StartupError::Cookies)
+}
+
+/// Cookie を保存できなかったことを stderr へ出す（`PROF-7`・TASK-116・MS-3）。値・サイト・パスは出さない。
+fn warn_cookies_not_saved() {
+    // `eprintln!` は stderr が閉じていると panic し、サーバーごと止まる。
+    let _ = writeln!(
+        io::stderr(),
+        "warning: failed to save cookies to the profile; will retry on the next page load"
+    );
 }
 
 /// 起動時の設定 `config` から [`open_app_state_with`] の引数を組み立てて開く（本番の起動経路。`run` から呼ばれる）。

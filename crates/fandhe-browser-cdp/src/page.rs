@@ -2095,11 +2095,43 @@ mod tests {
         }
 
         /// プロファイルの Cookie を使う状態。
-        fn state_with_profile_cookies(dir: &TempDir) -> Arc<CdpState> {
+        fn state_with_profile_cookies(
+            dir: &TempDir,
+            on_save_failure: impl Fn() + Send + Sync + 'static,
+        ) -> Arc<CdpState> {
             let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
             let options = FetchOptions::new().with_allow_private_network_access(true);
-            let app = AppState::with_disabled_renderer(profile).with_profile_cookies(options);
+            let app = AppState::with_disabled_renderer(profile)
+                .with_profile_cookies(options, on_save_failure);
             Arc::new(CdpState::new(Arc::new(app.expect("cookies"))))
+        }
+
+        /// `PROF-7`・TASK-116・MS-3: Cookie を保存できなくてもページは開け、失敗は 1 回だけ伝わる。
+        /// 直れば、次のページを開いたときに保存し直す。
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn prof_7_cookie_save_failure_is_notified_and_retried() {
+            let dir = TempDir::new();
+            let (notified, notices) = std::sync::mpsc::channel();
+            let st = state_with_profile_cookies(&dir, move || notified.send(()).expect("send"));
+            let (d, base) = (cookie_dispatcher(), serve_cookie_echo());
+            let default = st.registry().default_browser_context();
+            let file = dir.0.join("cookies").join("cookies.toml");
+            std::fs::remove_file(&file).expect("remove");
+            std::os::unix::fs::symlink(dir.0.join("outside"), &file).expect("symlink");
+
+            open_in(&d, &st, &default, &format!("{base}/remember")).await;
+            assert_eq!(open_in(&d, &st, &default, &base).await, "keep=dummy");
+            let saved = st.app_state().profile_fetcher().unwrap().save_cookies();
+            saved.await.expect_err("link is rejected");
+            std::fs::remove_file(&file).expect("remove link");
+            assert_eq!(open_in(&d, &st, &default, &base).await, "keep=dummy");
+
+            // 書くスレッドが終わると通知先が閉じ、数え終わる。
+            drop(st);
+            assert_eq!(notices.iter().count(), 1);
+            let saved = std::fs::read_to_string(&file).expect("saved");
+            assert!(saved.contains("keep=dummy"), "{saved}");
         }
 
         /// `PROF-7`・TASK-116・MS-3: プロファイルの Cookie は既定の browser context だけで使う。有効にしなければ、どこにも付かない。
@@ -2108,7 +2140,7 @@ mod tests {
             let (on, off) = (TempDir::new(), TempDir::new());
             for (st, d, want, other_want) in [
                 (
-                    state_with_profile_cookies(&on),
+                    state_with_profile_cookies(&on, || {}),
                     cookie_dispatcher(),
                     "sid=dummy",
                     "keep=dummy",
@@ -2142,7 +2174,7 @@ mod tests {
                 ("/remember", "-"),
                 ("/home", if cfg!(windows) { "-" } else { "keep=dummy" }),
             ] {
-                let st = state_with_profile_cookies(&dir);
+                let st = state_with_profile_cookies(&dir, || {});
                 let url = format!("{base}{path}");
                 let req = json!({"id": 1, "method": "Page.navigate", "params": {"url": url}});
                 let f = frames(allowed_dispatcher().dispatch(&st, &req.to_string()).await);

@@ -1316,10 +1316,18 @@ impl AppState {
     /// 共有プロファイルの Cookie を保存・送出する取得器を作る（既定は無し。`PROF-7`・TASK-116・MS-3）。
     ///
     /// - 前提: `options` の宛先の検査と上限は、ほかの browser context の取得器と揃える
+    /// - `on_save_failure`: Cookie を保存できなかったときに呼ぶ。取得は失敗にせず、次の読み込みで保存し直す。
+    ///   失敗が続く間は最初の 1 回だけ
     /// - エラー: 保存済みの Cookie を開けない・読めないときは [`Error::Io`](crate::Error::Io)
-    pub fn with_profile_cookies(mut self, options: FetchOptions) -> crate::Result<Self> {
+    pub fn with_profile_cookies(
+        mut self,
+        options: FetchOptions,
+        on_save_failure: impl Fn() + Send + Sync + 'static,
+    ) -> crate::Result<Self> {
         let options = options.with_session_cookies(true);
-        self.profile_fetcher = Some(Fetcher::with_profile(options, Arc::clone(&self.profile))?);
+        let fetcher = Fetcher::with_profile(options, Arc::clone(&self.profile))?;
+        fetcher.on_cookie_save_failure(Arc::new(on_save_failure));
+        self.profile_fetcher = Some(fetcher);
         Ok(self)
     }
 
