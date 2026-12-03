@@ -15,13 +15,14 @@
 //! async API（[`Fetcher::get`]）のみを提供し、`reqwest::blocking` は使わない（tokio ランタイム内から呼ぶと panic するため。CDP サーバー（TASK-41）は tokio 前提）。
 //! # 範囲外（将来仕様。REPAIR-3: 実装済みを装わない。いずれも対応 TASK・MS は未割当）
 //! - `file:` の取得。DNS リバインディング対策の強化（TOCTOU: [`SafeResolver`] は解決の都度検証するが、解決と TCP 接続確立の間に別 IP へ切り替わる極端な race までは保証しない）。
-//! - Cookie のプロファイルへの保存（ビヘイビア `PROF-7`・`TASK-116`・`MS-3`。メモリ上では [`FetchOptions::with_session_cookies`] で覚える）・文字コード判定（`CORE-5` (7)・`TASK-25`・`MS-3`。本文は常にバイト列で返す）。
+//! - 文字コード判定（`CORE-5` (7)・`TASK-25`・`MS-3`。本文は常にバイト列で返す）。
 //! - gzip 等の展開・HTTP/2・プロキシ設定（挙動の決定性を優先し、`no_proxy()` で環境変数のプロキシ設定を無視する）。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use fandhe_browser_profile::Profile;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{COOKIE, LOCATION};
 use reqwest::redirect::Policy;
@@ -118,7 +119,7 @@ impl FetchOptions {
 
     /// [`Fetcher::get`] が Cookie を覚えて返すかを設定する（既定 `false`。`PROF-7`・`CORE-5` (8)）。
     ///
-    /// Cookie は `Fetcher` ごとにメモリ上へ持つ。別のプロファイル・ブラウザコンテキストと
+    /// Cookie は `Fetcher` ごとにメモリ上へ持つ（プロファイルへの保存は [`Fetcher::with_profile`]）。別のプロファイル・ブラウザコンテキストと
     /// 同じ `Fetcher` を共有すると Cookie も共有されるため、共有する `Fetcher` では有効にしない。
     /// `get` 以外の取得（スクリプト・ページ内取得・module）では送らず、覚えない。
     /// 有効にすると、リダイレクト先の要求に `Referer` を付けない。
@@ -705,6 +706,24 @@ impl Fetcher {
     ///   決定性のため。プロキシ対応自体は将来仕様。対応 TASK・MS 未定・
     ///   spec 側で未割当）
     pub fn new(options: FetchOptions) -> Result<Self> {
+        Self::build(options, CookieJar::default())
+    }
+
+    /// [`Fetcher::new`] に加え、期限のある Cookie を `profile` に保存し、保存済みのものを読み込む
+    /// （`PROF-7`・TASK-116・MS-3）。[`FetchOptions::with_session_cookies`] が偽なら何も保存しない。
+    ///
+    /// 同じプロファイルには 1 つだけ作る（2 つ作ると、保存した Cookie を互いに上書きする）。
+    /// 使い捨てのブラウザコンテキストには使わない。保存先を開けない・読めないときは [`Error::Io`]。
+    pub fn with_profile(options: FetchOptions, profile: Arc<Profile>) -> Result<Self> {
+        let jar = if options.session_cookies {
+            CookieJar::open(profile)?
+        } else {
+            CookieJar::default()
+        };
+        Self::build(options, jar)
+    }
+
+    fn build(options: FetchOptions, jar: CookieJar) -> Result<Self> {
         ensure_crypto_provider_installed();
         options.validate()?;
 
@@ -713,7 +732,7 @@ impl Fetcher {
         let cookies = if options.session_cookies {
             Some(CookieSession {
                 client: build_client(&options, Policy::none())?,
-                jar: Mutex::default(),
+                jar: Mutex::new(jar),
             })
         } else {
             None
