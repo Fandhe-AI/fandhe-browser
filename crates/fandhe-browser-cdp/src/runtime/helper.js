@@ -10,6 +10,7 @@
 // awaitPromise: Promise の結果は「待機スロット」に記録し、Rust 側が別の評価で checkpoint（microtask の
 // drain）→ settle（スロットの読み出しと削除）を呼んで決着させる。反応ジョブは JS の呼び出しフレームが
 // 残っている間は走らないため、1 回の評価の中では待たない。
+// requestAnimationFrame（isolated world だけ）: コールバックを貯め、Rust 側が写しを測り直してから frame を呼ぶ。
 (function (cfgText) {
   "use strict";
   var G = globalThis;
@@ -35,6 +36,7 @@
   var objToString = Object.prototype.toString;
   var isArray = Array.isArray;
   var ErrorCtor = Error;
+  var TypeErrorCtor = TypeError;
   var NodeCtor = typeof Node === "function" ? Node : null;
   var StringCtor = String;
   var strSlice = String.prototype.slice;
@@ -53,6 +55,8 @@
   var maxDescriptionLength = cfg.maxDescriptionLength;
   var maxUnserializableLength = cfg.maxUnserializableLength;
   var maxAwaiting = cfg.maxAwaiting;
+  // 0 なら requestAnimationFrame・cancelAnimationFrame を定義しない。
+  var maxFrameCallbacks = cfg.maxFrameCallbacks;
   var MAX_HANDLE = 9007199254740991;
 
   var handles = new MapCtor();
@@ -614,7 +618,56 @@
     }
   }
 
+  var frames = new MapCtor();
+  var frameCount = 0;
+  var firstFrame = 1;
+  var nextFrame = 1;
+  var perf = G.performance;
+  var perfNow = perf && perf.now;
+
+  function requestFrame(callback) {
+    if (typeof callback !== "function") throw new TypeErrorCtor("callback is not a function");
+    if (frameCount >= maxFrameCallbacks) throw new ErrorCtor("too many animation frame callbacks");
+    var n = nextFrame;
+    nextFrame = n + 1;
+    frameCount = frameCount + 1;
+    apply(mapSet, frames, [n, callback]);
+    return n;
+  }
+
+  // 登録を取り消し、そのコールバックを返す（無ければ undefined）。
+  function takeFrame(n) {
+    var callback = apply(mapGet, frames, [n]);
+    if (apply(mapDelete, frames, [n]) === true) frameCount = frameCount - 1;
+    return callback;
+  }
+
+  // 1 コマ進める。このコマの中で登録された分は次のコマへ回す。
+  function frame(text) {
+    try {
+      var p = jsonParse(text);
+      if (p.epoch !== epoch) return RESET;
+      var now = apply(perfNow, perf, []);
+      var end = nextFrame;
+      for (var n = firstFrame; n < end; n++) {
+        var callback = takeFrame(n);
+        if (callback === undefined) continue;
+        try {
+          apply(callback, undefined, [now]);
+        } catch (e) {
+          // 1 つの例外で、同じコマのほかのコールバックを止めない。
+        }
+      }
+      firstFrame = end;
+      return '{"kind":"checkpointed"}';
+    } catch (e) {
+      return INTERNAL_ERROR;
+    }
+  }
+
   // スロットを読んで必ず削除し、決着していれば封筒にする（未決着は notSettled）。
+  // 未決着でコマ待ちのコールバックがあれば、削除せずに framePending。stopFrames ならコールバックを捨てて終える
+  // （frameError があればその文言の例外にする）。
   function settle(text) {
     evalStart = nextHandle;
     try {
@@ -622,8 +675,17 @@
       if (p.epoch !== epoch) return RESET;
       if (apply(mapHas, slots, [p.slot]) !== true) return INTERNAL_ERROR;
       var rec = apply(mapGet, slots, [p.slot]);
+      if (rec.state === 0 && frameCount > 0 && p.stopFrames !== true) return '{"kind":"framePending"}';
       dropSlotNow(p.slot);
-      if (rec.state === 0) return '{"kind":"notSettled"}';
+      if (rec.state === 0) {
+        if (p.stopFrames === true) {
+          frames = new MapCtor();
+          frameCount = 0;
+          firstFrame = nextFrame;
+        }
+        if (p.frameError === null) return '{"kind":"notSettled"}';
+        return commit(render(new ErrorCtor(p.frameError), true, false));
+      }
       return commit(render(rec.value, rec.state === 2, p.returnByValue));
     } catch (e) {
       return failure(e);
@@ -689,6 +751,7 @@
     nodeOrder: nodeOrder,
     adoptNode: adoptNode,
     checkpoint: checkpoint,
+    frame: frame,
     settle: settle,
     dropSlot: dropSlot
   });
@@ -698,5 +761,13 @@
     configurable: false,
     enumerable: false
   });
+  if (maxFrameCallbacks > 0) {
+    G.requestAnimationFrame = function requestAnimationFrame(callback) {
+      return requestFrame(callback);
+    };
+    G.cancelAnimationFrame = function cancelAnimationFrame(handle) {
+      takeFrame(handle);
+    };
+  }
   return '{"kind":"installed","epoch":' + StringCtor(epoch) + "}";
 })
