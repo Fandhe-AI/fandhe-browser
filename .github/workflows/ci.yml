@@ -390,9 +390,11 @@ jobs:
           restore-keys: rust-${{ runner.os }}-test-v6-${{ steps.toolchain.outputs.cachekey }}-
       - name: "cargo clippy（workspace・--all-features・-D warnings）"
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      # real_host は test = false で --all-targets から外れる。コンパイル崩れを PR で検出する（実行はしない）
-      - name: "cargo clippy（real_host・コンパイル確認のみ）"
-        run: cargo clippy -p fandhe-browser-render --test real_host --all-features -- -D warnings
+      # real_host・cdp_real_host は test = false で --all-targets から外れる。コンパイル崩れを PR で検出する（実行はしない）
+      - name: "cargo clippy（real_host・cdp_real_host・コンパイル確認のみ）"
+        run: >-
+          cargo clippy -p fandhe-browser-render -p fandhe-browser-cli --test real_host --test cdp_real_host
+          --all-features --features fandhe-browser-cdp/test-support -- -D warnings
       # cargo test は rust-test-ubuntu-engines と 2 ジョブで分ける（オーナー判断 2026-11-30。
       # .claude/rules/github-actions.md「必須チェックとジョブ名」の例外 3）。どちらも先に既定の
       # `--no-run` で全 target をビルドし（example のビルド確認を含む）、担当の target だけを実行する。
@@ -1457,6 +1459,20 @@ jobs:
             echo "error: real_host ran ${passed:-0} tests (expected >= 4)" >&2
             exit 1
           fi
+      # CDP の要求から実ホストまでの通し（PROF-7・#1811）。JS エンジンは使わないため、既定 feature（V8）を外してビルドする。
+      - name: "[cdp-real-host] clippy と実ホスト結合テスト"
+        if: ${{ !cancelled() }}
+        env:
+          FANDHE_BROWSER_RENDER_HOST: ${{ github.workspace }}/servo-host/target/debug/fandhe-browser-servo-host
+        run: |
+          set -euo pipefail
+          args=(-p fandhe-browser-cli --locked --no-default-features
+            --features fandhe-browser-cdp/test-support --test cdp_real_host)
+          cargo clippy "${args[@]}" -- -D warnings
+          log="$RUNNER_TEMP/cdp_real_host.log"
+          cargo test "${args[@]}" 2>&1 | tee "$log"
+          # 0 件実行で通さない（fail-closed）
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
       - name: "[render-isolation] 自己テスト（合成データによる Servo 系検出の証跡確認）"
         if: ${{ !cancelled() }}
         run: bash scripts/check-render-isolation.sh --self-test
