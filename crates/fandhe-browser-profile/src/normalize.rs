@@ -1,26 +1,20 @@
-//! ファイル名・キー名の正規化と大文字小文字衝突の検出（`XOS-9`、TASK-62（62.1）・#208）。
+//! ファイル名・キー名の正規化と大文字小文字衝突の検出（`XOS-9`、TASK-62（62.1））。
 //!
-//! macOS（APFS）と Windows（NTFS）は既定で大文字小文字を区別せず、Linux（ext4）は
-//! 区別する。`Foo` と `foo` を別の名前として作ると OS によって同一実体になったり
-//! 別々になったりし、データの上書き・混線や 3 OS 間の挙動差を招く。そのため
-//! キー・ファイル名は常に [`normalize_name`] で小文字へ正規化し、大文字小文字だけが
-//! 異なる入力は [`NameRegistry`] がエラーとして検出する（OS の既定挙動に頼らない）。
-//!
-//! Cookie・Storage 等の実データ操作（TASK-51 以降）が、キー名をパスへ組み込む前に
-//! 通す入口として使う想定。
+//! macOS（APFS）と Windows（NTFS）は既定で大文字小文字を区別せず、Linux（ext4）は区別するため、`Foo` と `foo` を別名で作ると
+//! OS により同一実体になり、データの上書き・混線や 3 OS 間の挙動差を招く。キー・ファイル名は常に [`normalize_name`] で
+//! 小文字へ正規化し、大文字小文字だけが異なる入力は [`NameRegistry`] がエラーとして検出する（OS の既定挙動に頼らない）。
+//! Cookie・Storage 等の実データ操作（TASK-51 以降）が、キー名をパスへ組み込む前に通す入口として使う想定。
 //!
 //! ## ASCII 限定の理由（fail-closed。REPAIR-3）
 //!
-//! APFS は Unicode 正規化（NFC/NFD）の違いも区別せず、NTFS は独自の大文字化表で
-//! 比較する。std の `str::to_lowercase` はどちらとも一致せず、外部クレートなしでは
-//! 「衝突を検出したように見えて漏れる」実装になる。そのため非 ASCII・非 UTF-8 は
-//! 拒否する。ドメイン名は IDN でも punycode（ASCII）で扱う前提。
+//! APFS は Unicode 正規化（NFC/NFD）の違いも区別せず、NTFS は独自の大文字化表で比較する。std の `str::to_lowercase` は
+//! どちらとも一致せず、外部クレートなしでは衝突を検出したように見えて漏れるため、非 ASCII・非 UTF-8 は拒否する
+//! （ドメイン名は IDN でも punycode で扱う前提）。
 //!
 //! ## スタブについて
 //!
-//! 非 ASCII 名の明示的エンコード（PoC-12 の代替案。percent-encoding 等）、
-//! `Profile::create_file_in`・`ProfileStore` への組み込み、レジストリの永続化と
-//! ディスク上の既存ファイルとの照合は未実装（`XOS-9` の将来仕様）。
+//! 非 ASCII 名の明示的エンコード（PoC-12 の代替案。percent-encoding 等）、`Profile::create_file_in`・`ProfileStore` への
+//! 組み込み、レジストリの永続化とディスク上の既存ファイルとの照合は未実装（`XOS-9` の将来仕様）。
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

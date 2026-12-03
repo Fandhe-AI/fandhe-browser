@@ -1,34 +1,23 @@
-//! Windows 長パス対応（`XOS-8`）が `LongPathsEnabled` レジストリ設定に依存しない
-//! ことの結合テスト（TASK-61（61.2）・#206、MS-3）。
+//! Windows 長パス対応（`XOS-8`）が `LongPathsEnabled` レジストリ設定に依存しないことの結合テスト（TASK-61（61.2）、MS-3）。
 //!
-//! `to_long_path`（TASK-61（61.1）・#205）と、それを `open_or_create` が呼ぶ経路を
-//! 公開 API だけで確認する。`src/store.rs` の単体テストは変換規則の純関数テストと
-//! 往復 1 件に留まるため、本ファイルは境界長（MAX_PATH 前後）・複数のファイル操作・
-//! store API を 3 OS で固定する。
+//! `to_long_path`（TASK-61（61.1））と、それを `open_or_create` が呼ぶ経路を公開 API だけで確認する。`src/store.rs` の単体テストは
+//! 変換規則の純関数テストと往復 1 件に留まるため、本ファイルは境界長（MAX_PATH 前後）・複数のファイル操作・store API を 3 OS で固定する。
 //!
 //! # 「LongPathsEnabled 無効と同じ条件」の定義
 //!
-//! レジストリの切り替えは管理者権限を要するグローバル操作のため、テストでは行わない
-//! （`windows-sys` 等の依存追加・`unsafe` も使わない）。Microsoft の
-//! "Maximum Path Length Limitation" によると、`\\?\` なしで長パスを使うには
-//! レジストリ `LongPathsEnabled` と、アプリケーションマニフェストの `longPathAware` の
-//! 両方が必要である。`cargo test` のテストバイナリには `longPathAware` マニフェストが
-//! ないため、ランナーのレジストリ値がどうであれ「無効と同じ」状態で動く。その状態で、
-//! 最初から `\\?\` 付きの `to_long_path` の出力だけを使って 260 文字超のパスを
-//! 操作できることを確認する。
+//! レジストリの切り替えは管理者権限を要するグローバル操作のためテストでは行わない（`windows-sys` 等の依存追加・`unsafe` も使わない）。
+//! Microsoft の "Maximum Path Length Limitation" によると、`\\?\` なしで長パスを使うにはレジストリ `LongPathsEnabled` と
+//! アプリケーションマニフェストの `longPathAware` の両方が必要で、`cargo test` のテストバイナリには `longPathAware` マニフェストがないため、
+//! ランナーのレジストリ値によらず「無効と同じ」状態で動く。その状態で、最初から `\\?\` 付きの `to_long_path` の出力だけで
+//! 260 文字超のパスを操作できることを確認する。
 //!
 //! # 限界
 //!
-//! 「プレフィックスなしだと失敗する」対照実験は `std::fs` では観測できない（std が
-//! 長い絶対パスを内部で verbatim 化するため）。本テストは std の暗黙変換に頼らず
-//! 成立することだけを示し、それ以上は主張しない。レジストリ切替の E2E と
-//! `longPathAware` マニフェスト比較は TASK-63（実機測定）の範囲。
-//!
-//! Windows では `Profile::open` が `%LOCALAPPDATA%` 配下のルートに限り成功する
-//! （Issue #928。`XOS-7`・`XOS-10`）。`TEMP` は通常その配下のため、260 文字超のルートの
-//! `open_or_create` が長パスで成功し `profile.lock` と 4 サブディレクトリが作られることを
-//! 確認する。配下外が `Unsupported` になる契約は `src/profile.rs`・`src/store.rs` の
-//! `#[cfg(windows)]` テストが担う。
+//! 「プレフィックスなしだと失敗する」対照実験は `std::fs` では観測できない（std が長い絶対パスを内部で verbatim 化するため）。
+//! 本テストは std の暗黙変換に頼らず成立することだけを示す。レジストリ切替の E2E と `longPathAware` マニフェスト比較は TASK-63（実機測定）の範囲。
+//! Windows では `Profile::open` が `%LOCALAPPDATA%` 配下のルートに限り成功し（`XOS-7`・`XOS-10`）、`TEMP` は通常その配下のため、
+//! 260 文字超のルートの `open_or_create` が長パスで成功し `profile.lock` と 4 サブディレクトリが作られることを確認する。
+//! 配下外が `Unsupported` になる契約は `src/profile.rs`・`src/store.rs` の `#[cfg(windows)]` テストが担う。
 
 use fandhe_browser_profile::{ExplicitStore, LongPathKind, ProfileStore, to_long_path};
 use std::path::{Path, PathBuf};

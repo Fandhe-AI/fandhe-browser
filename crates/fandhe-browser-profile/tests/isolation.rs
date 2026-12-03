@@ -1,54 +1,22 @@
-//! `PROF-2`（TASK-51（51.1）・#181）が要求する「異なるルートで開いた 2 つの
-//! `Profile` に並行書き込みしても、プロファイル間のデータ漏洩が 0 件」の
-//! 入力パターンと fixture を定義するモジュール。
+//! `PROF-2`（TASK-51（51.1・51.2））の「異なるルートで開いた 2 つの `Profile` に並行書き込みしても漏洩 0 件」の入力パターンと fixture。
 //!
-//! ## 本ファイルの責務（51.1・#181 と 51.2・#182）
+//! - 51.1: 入力パターン表（[`all_cases`]。12 ケース、`P2-01`〜`P2-12`）、fixture（[`TempDir`]・[`open_profile_pair`]・[`snapshot`]）、
+//!   漏洩判定（[`Leak`]・[`find_leaks`]）と、それらの妥当性を確認するメタテスト。
+//! - 51.2: [`run_case`] が [`fandhe_browser_profile::Profile::create_file_in`] 経由でパターンを適用し（`P2-12` は `Barrier` 同期の
+//!   別スレッドで各 200 回）、`prof_2_all_cases_have_zero_leaks` が全ケースで漏洩 0 件・最終状態の完全一致・共通パスの内容差異を
+//!   アサートする。`prof_2_on_disk_contamination_is_detected` は実 FS 上の陰性対照。
 //!
-//! - 51.1: 入力パターン表（[`all_cases`]。12 ケース、`P2-01`〜`P2-12`）、
-//!   fixture（[`TempDir`]・[`open_profile_pair`]・[`snapshot`]）、漏洩判定
-//!   （[`Leak`]・[`find_leaks`]）と、それらの妥当性を確認するメタテスト
-//! - 51.2: [`run_case`] が [`fandhe_browser_profile::Profile::create_file_in`]
-//!   経由でパターンを適用し（`P2-12` は `Barrier` 同期の別スレッドで各 200 回）、
-//!   `prof_2_all_cases_have_zero_leaks` が全ケースで漏洩 0 件・最終状態の
-//!   完全一致・共通パスの内容差異をアサートする。
-//!   `prof_2_on_disk_contamination_is_detected` は実 FS 上の陰性対照
+//! 「漏洩」（[`find_leaks`]）は、スナップショットで (a) いずれかのファイル内容に相手アカウントのマーカー文字列が部分一致で現れる（`foreign_markers`）、
+//! (b) 相手アカウントだけが書くはずの名前のファイルが存在する（`foreign_only_paths`。例: `P2-08` で B 側に A のファイル）のどちらかが 1 件でもあること。
+//! 判定できない場合（読み込み失敗等）は panic し 0 件に丸めない（fail-closed。`coding-rust.md`）。
 //!
-//! ## 「漏洩」の定義（[`find_leaks`] が判定する範囲）
+//! `create_file_in` は `TRUNC` を付けない（`RDWR | CREATE | NOFOLLOW | CLOEXEC | NONBLOCK`。Windows は `FILE_OPEN_IF`）ため、
+//! `P2-09`（上書き）を適用する [`write_entry`] は 2 回目の書き込み前に `File::set_len(0)` を呼ぶ（でないと 1 回目の内容が末尾に残る）。
 //!
-//! あるプロファイルのスナップショット（[`snapshot`]）について、以下のいずれかが
-//! 1 件でもあれば漏洩とする。
-//!
-//! - (a) いずれかのファイル内容に、相手アカウントのマーカー文字列が部分一致で
-//!   現れる（`foreign_markers`）
-//! - (b) 相手アカウントだけが書くはずの名前のファイルが存在する
-//!   （`foreign_only_paths`。例: `P2-08` で B 側に A のファイルが現れる）
-//!
-//! 判定できない場合（読み込み失敗等）は panic し、0 件に丸めない
-//! （fail-closed。`coding-rust.md`）。
-//!
-//! ## `create_file_in` が `TRUNC` しないことと上書き手順（[`write_entry`] の根拠）
-//!
-//! [`fandhe_browser_profile::Profile::create_file_in`] は
-//! `RDWR | CREATE | NOFOLLOW | CLOEXEC | NONBLOCK`（Windows は `FILE_OPEN_IF`）で開き、`TRUNC` を
-//! 付けない。`P2-09`（上書き）を適用する [`write_entry`] は、2 回目の書き込み前に
-//! `File::set_len(0)` を呼んでから `write_all` する必要がある。そうしないと
-//! 1 回目の内容が末尾に残り、「最終状態 = 最後に書いた値」という
-//! `all_cases()` の期待（`steps_a` の末尾要素が最終状態）と食い違う。
-//!
-//! ## Windows での実行と限界（Issue #954）
-//!
-//! 本ファイルは unix・Windows の両方で実行する（`XOS-10`）。
-//!
-//! - テストのルートは [`fandhe_browser_profile::test_base_dir`] を基点にする。Windows では既知フォルダ
-//!   （`FOLDERID_LocalAppData`）配下で、`TMPDIR`・`TEMP` は効かない
-//! - 書き込みは `tests/support/mod.rs` の `open_data_file` を使い、unix・Windows とも製品の
-//!   `Profile::create_file_in` を通る（Windows は保持するデータ種別ディレクトリのハンドル相対。
-//!   Issue #1313）。Windows の `create_file_in` は既存ファイルのハードリンク数・所有者・DACL を検証する
-//!   （unix は所有者・ハードリンク数）。その検証の細部は本テストの範囲外
-//! - Windows 専用に、DACL の継承（`prof_2_prof_6_windows_roots_have_protected_dacl_and_data_inherits_it`）
-//!   とルートのハンドル保持（`prof_2_windows_open_profile_root_cannot_be_swapped`）を検証する。
-//!   unix のパーミッションビット・`openat` 系ハンドルに相当する検証である
-//! - 二重 open の拒否は全 OS で検証する
+//! unix・Windows の両方で実行する（`XOS-10`）。ルートは [`fandhe_browser_profile::test_base_dir`] を基点にし（Windows は既知フォルダ配下で
+//! `TMPDIR`・`TEMP` は効かない）、書き込みは `tests/support/mod.rs` の `open_data_file` 経由で製品の `Profile::create_file_in` を通る。
+//! Windows 専用に DACL の継承（`prof_2_prof_6_windows_roots_have_protected_dacl_and_data_inherits_it`）とルートのハンドル保持
+//! （`prof_2_windows_open_profile_root_cannot_be_swapped`）を検証する。二重 open の拒否は全 OS で検証する。
 
 mod support;
 
@@ -539,27 +507,17 @@ fn open_profile_pair(tmp: &TempDir) -> (Profile, Profile) {
 /// ため文字列で持つ。[`ISOLATION_LAYOUT`] と同じ理由）。
 const ROOT_LOCK_FILE_NAME: &str = "profile.lock";
 
-/// `root` 配下を走査し、相対パスと内容の組を集める。
+/// `root` 配下を走査し、相対パスと内容の組を集める。想定外は panic する（fail-closed。0 件に丸めて見逃さない）。
 ///
-/// - ルート直下は `ROOT_LOCK_FILE_NAME`（`profile.lock`）と
-///   [`ISOLATION_LAYOUT`] が定める 4 データディレクトリだけが存在してよい。
-///   それ以外のエントリ（相手アカウントのデータが誤った場所に書かれた
-///   ものを含む）が見つかったら panic する（fail-closed。相手のデータが
-///   データディレクトリの外に漏れているケースを走査対象外にして見逃さない）。
-/// - 4 データディレクトリはいずれも欠落を許さない。`Profile::open` は
-///   常にこの 4 つを作る契約であり、欠落は「空のスナップショット」ではなく
-///   異常（テスト環境か本体側の想定外の状態）として panic する（fail-closed。
-///   欠落を 0 件に丸めると漏洩判定側が「両者とも空だから漏洩なし」と
-///   誤認しうる）。
-/// - 各データディレクトリ自身が symlink の場合も panic する
-///   （[`collect_regular_files`] の symlink 拒否は子エントリにしか
-///   適用されないため、走査開始ディレクトリはここで別途
-///   `symlink_metadata` により検証する）。
-///
-/// symlink・通常ファイル/ディレクトリ以外のエントリを見つけたら panic する
-/// （fail-closed。`Profile` が symlink を作らない契約である以上、見つかった
-/// 場合はテスト環境か本体側の想定外の状態であり、0 件に丸めて見逃さない）。
-/// 読み込むファイルサイズは [`MAX_PAYLOAD_LEN`] を上限として検証する。
+/// - ルート直下は `ROOT_LOCK_FILE_NAME`（`profile.lock`）と [`ISOLATION_LAYOUT`] が定める 4 データディレクトリだけが存在してよい。
+///   それ以外のエントリ（相手アカウントのデータが誤った場所に書かれたものを含む）は、データディレクトリの外へ漏れた相手のデータを
+///   走査対象外にして見逃さないよう panic する。
+/// - 4 データディレクトリはいずれも欠落を許さない（`Profile::open` は常にこの 4 つを作る契約。欠落を空として扱うと漏洩判定が
+///   「両者とも空だから漏洩なし」と誤認しうる）。
+/// - 各データディレクトリ自身が symlink の場合も panic する（[`collect_regular_files`] の symlink 拒否は子エントリにしか効かないため、
+///   走査開始ディレクトリは `symlink_metadata` で別途検証する）。
+/// - symlink・通常ファイル/ディレクトリ以外のエントリも panic する（`Profile` は symlink を作らない契約）。
+///   読み込むファイルサイズは [`MAX_PAYLOAD_LEN`] を上限として検証する。
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let known_dir_names: std::collections::BTreeSet<&str> =
         ISOLATION_LAYOUT.iter().map(|&(_, name)| name).collect();
@@ -702,7 +660,7 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// `PROF-2`・TASK-51（51.1）・#181: 受入条件（10 ケース以上の入力パターンが
+/// `PROF-2`・TASK-51（51.1）: 受入条件（10 ケース以上の入力パターンが
 /// 定義されていること）そのものを固定する。
 #[test]
 fn prof_2_case_table_defines_at_least_10_cases() {
@@ -1100,7 +1058,7 @@ fn run_case(case: &IsolationCase) -> CaseReport {
     }
 }
 
-/// `PROF-2`・TASK-51（51.2）・#182: 全ケースで漏洩 0 件、最終状態が期待と完全
+/// `PROF-2`・TASK-51（51.2）: 全ケースで漏洩 0 件、最終状態が期待と完全
 /// 一致、共通パスの内容がアカウント間で異なることを確認する（受入基準の本体）。
 #[test]
 fn prof_2_all_cases_have_zero_leaks() {
@@ -1180,7 +1138,7 @@ fn prof_2_on_disk_contamination_is_detected() {
         ]
     );
 }
-/// `PROF-1`・`PROF-2`・Issue #954（全 OS）: ロックはプロファイル単位で、同じルートの
+/// `PROF-1`・`PROF-2`（全 OS）: ロックはプロファイル単位で、同じルートの
 /// 二重 open は `Locked` で拒否し、兄弟ルートの open は妨げない。drop 後は再 open できる。
 #[test]
 fn prof_1_prof_2_lock_is_per_profile_and_rejects_double_open() {
@@ -1259,7 +1217,7 @@ fn read_acl(path: &Path) -> (bool, Vec<(String, bool, String)>, String) {
     )
 }
 
-/// `PROF-2`・`PROF-6`・`XOS-8`・Issue #954（Windows）: 親が Everyone に緩く開いていても、
+/// `PROF-2`・`PROF-6`・`XOS-8`（Windows）: 親が Everyone に緩く開いていても、
 /// 新規ルートは継承を切った DACL（SYSTEM・Administrators・本人のみ）になり、
 /// その配下に書いたデータファイルへ同じ範囲が継承される。unix のパーミッションビットに
 /// 相当する検証で、src の単体テスト `prof1_prof6_new_root_has_protected_dacl_under_permissive_parent`
@@ -1268,7 +1226,7 @@ fn read_acl(path: &Path) -> (bool, Vec<(String, bool, String)>, String) {
 #[test]
 fn prof_2_prof_6_windows_roots_have_protected_dacl_and_data_inherits_it() {
     // 既存の中間ディレクトリ（TempDir）は許可リストで検証されるため、Everyone は付与しない
-    // （緩い基準の下の新規作成は src の単体テスト、緩い既存中間の拒否は下のテストが担う。#1098）。
+    // （緩い基準の下の新規作成は src の単体テスト、緩い既存中間の拒否は下のテストが担う）。
     let tmp = TempDir::new();
     let (profile_a, profile_b) = open_profile_pair(&tmp);
     let e = entry(DataKind::Cookies, "example.com", marker("a", "dacl"));
@@ -1308,7 +1266,7 @@ fn prof_2_prof_6_windows_roots_have_protected_dacl_and_data_inherits_it() {
     }
 }
 
-/// `PROF-1`・`PROF-6`・`XOS-10`・Issue #1098（Windows）: Everyone に許可を与えた既存の中間
+/// `PROF-1`・`PROF-6`・`XOS-10`（Windows）: Everyone に許可を与えた既存の中間
 /// ディレクトリを経由するルートは `InvalidLayout` で拒否され、ルートは作られない。
 #[cfg(windows)]
 #[test]
@@ -1335,7 +1293,7 @@ fn prof_6_windows_open_rejects_existing_intermediate_granting_everyone() {
     );
 }
 
-/// `PROF-2`・Issue #954（Windows）: open 中のプロファイルのルートはハンドルが保持され、
+/// `PROF-2`（Windows）: open 中のプロファイルのルートはハンドルが保持され、
 /// 別のパスへ差し替えられない（unix の `root_fd` 保持に相当）。両方を drop した後は
 /// 同じ rename が成功する（陽性対照。直前の失敗がハンドル保持によるものだと示す）。
 #[cfg(windows)]

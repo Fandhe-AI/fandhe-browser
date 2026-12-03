@@ -1,110 +1,23 @@
-//! Windows 向け: プロファイルルートが `%LOCALAPPDATA%` 配下かを判定し、
-//! ルート・`profile.lock`・データ種別ディレクトリを作る補助モジュール。
+//! Windows 向け: プロファイルルートが `%LOCALAPPDATA%` 配下かを判定し、ルート・`profile.lock`・データ種別ディレクトリを作る補助。
 //!
-//! `profile.rs` の `Profile::open`（Windows 分岐）から呼ばれる。ルートまでの各要素・
-//! `profile.lock`・データ種別ディレクトリの作成と open は、親のハンドルを起点に 1 要素の名前
-//! だけを渡す NT API（`win32` モジュール。Issue #949・#950）で行い、パス文字列を再解決しない。
-//! 次の方針で境界を守る。
+//! `Profile::open`（Windows 分岐）から呼ばれる。各要素の作成・open は親のハンドルを起点に 1 要素の名前だけを渡す NT API
+//! （`win32`）で行い、パス文字列を再解決しない（`PROF-1`・`PROF-4`・`PROF-6`・`XOS-7`・`XOS-10`）。
 //!
-//! - 作成前（[`plan_root`]）: ルートの絶対パスから、存在する最も深い祖先を `canonicalize`
-//!   （短縮名・大文字小文字・`\\?\` 表記・symlink／ジャンクションを実体に解決）し、まだ存在しない
-//!   残りの要素を足した「期待する実体パス」が、同じく `canonicalize` した
-//!   `%LOCALAPPDATA%`（既知フォルダ `FOLDERID_LocalAppData`。下記）の**厳密な配下**であることをコンポーネント単位で確認する
-//!   （文字列の前方一致ではない。`...\Local` と `...\LocalEvil` を取り違えない）。
-//!   基準ディレクトリ自体も、実体が `...\AppData\Local` で終わり UNC でないことを要求する。
-//! - 基準ディレクトリ: 環境変数 `LOCALAPPDATA` ではなく、既知フォルダ API
-//!   （`win32::known_local_app_data`。Issue #951）で取得した値を使う。プロセスの環境ブロックを
-//!   書き換えて基準を共有場所へ向けられない。
-//! - 経路の固定（[`pin_root`]）: 基準ディレクトリだけはパスで開き（`canonicalize` 済み・再解析
-//!   ポイントの検査あり）、ルートまでの各要素は親のハンドル相対で作成・open する
-//!   （`FILE_OPEN_IF` で作成と open が原子的）。各ハンドルは `FILE_SHARE_DELETE` なしで保持され、
-//!   保持している間、その要素の**改名・削除**は共有違反で失敗する。再解析ポイントは
-//!   `FILE_OPEN_REPARSE_POINT` でリンク自体を開き、属性で検出して `InvalidLayout` にする。
-//!   固定した後に `canonicalize` の結果も事後に再確認する（検出専用の [`verify_created_root`]）。
-//! - 固定後: `profile.lock`（[`open_lock_file`]）・データ種別ディレクトリ（[`ensure_data_dirs`]）・
-//!   データファイル（[`open_data_file`]）も
-//!   ルートのハンドル相対で作成・open する。ロックは常にルートの実体の `profile.lock` に取られる。
-//!   `profile.lock` は `FILE_SHARE_DELETE` なしで開き、ロックの生存中は改名・削除による別実体への
-//!   差し替えを防ぐ。ルートのハンドルは `Profile` が生存中保持し、途中の要素のハンドルは `open` の
-//!   終了時に閉じる。検出時に、それまでに作ったディレクトリ・ファイルは削除しない（削除先が
-//!   差し替え後の実体だと境界外を消しかねないため。unix 側も途中で作ったディレクトリを戻さない
-//!   方針に揃える）。
+//! - 作成前（[`plan_root`]）: 存在する最も深い祖先を `canonicalize` し、残りを足した実体が `canonicalize` 済み `%LOCALAPPDATA%` の厳密な配下
+//!   （コンポーネント単位）か確認する。基準は環境変数でなく既知フォルダ API（`win32::known_local_app_data`）の値で、`...\AppData\Local` 終わり・非 UNC。
+//! - 固定（[`pin_root`]）: 基準だけパスで開き、各要素は親のハンドル相対（`FILE_OPEN_IF`）。ハンドルは `FILE_SHARE_DELETE` なしで保持し、
+//!   改名・削除は共有違反で失敗する。再解析ポイントは `FILE_OPEN_REPARSE_POINT` で検出して `InvalidLayout`、事後に [`verify_created_root`] で再確認する。
+//! - 固定後: `profile.lock`（[`open_lock_file`]）・データ種別ディレクトリ（[`ensure_data_dirs`]）・データファイル（[`open_data_file`]）もルート相対。
+//!   ルートのハンドルは `Profile` が保持する。検出時に作成済みの要素は消さない（差し替え後の実体を消しかねないため）。
+//! - アクセス制限: 新規ルート・中間ディレクトリは保護付き DACL（本人・SYSTEM・Administrators のみ）を作成時に付けて読み戻す。既存は書き換えず
+//!   [`check_existing_root_security`] で所有者・DACL を検証し、許可外は `InvalidLayout`（締め直さない。unix との差は `win32::verify_existing_root_security`）。
 //!
-//! アクセス制限: Windows で新規に作るルートと中間ディレクトリには、作成時に保護付き DACL（親からの継承を切り、
-//! 本人・SYSTEM・Administrators だけを許可。配下へは継承）を `win32::open_or_create_protected_dir_at`
-//! が渡し、作成直後に読み戻して検証する。失敗すれば `open` は失敗する（Issue #952）。
-//! Administrators と SYSTEM は読める。`profile.lock`・データ種別ディレクトリはルートの DACL を
-//! 継承する。中間ディレクトリにも同じ DACL を付ける（Issue #1098）。既存のルート・中間ディレクトリは ACL を書き換えず、ハンドルから読んだ
-//! 所有者と DACL を [`check_existing_root_security`] で検証し、本人・SYSTEM・Administrators の外に権限が
-//! 出ていれば `InvalidLayout` で拒否する（締め直さない。unix の `open` との差と理由は
-//! `win32::verify_existing_root_security`。`profile.lock` もデータ種別ディレクトリも作る前に
-//! 拒否する。Issue #953）。対応するビヘイビアは `PROF-1`・`PROF-4`・`PROF-6`・`XOS-7`・`XOS-10`
-//! （Issue #928、#813、#950、#952）。
+//! 攻撃者像は同じユーザー権限の別プロセス（同一ユーザーからの読み取りは防がない）。守るのは `open` 前から存在する細工（ジャンクション・symlink・
+//! 不正名・配下外指定）、固定中の要素の差し替え、`open` 途中の空ディレクトリの再解析ポイント化（子は親ハンドルの実体の下にだけでき、ロックもルート実体に取られる）。
 //!
-//! ## 前提とする攻撃者像
-//!
-//! 同じユーザー権限で動く別プロセス。ただしその攻撃者は `%LOCALAPPDATA%` 配下を元々
-//! 読み書きできるため、本モジュールが守るのは「別ユーザー・配下外への書き込み」のうち、
-//! 次の範囲に限る。同一ユーザーからの読み取りは防がない。
-//!
-//! - 守れる: `open` の前から存在する、または競合なしで置かれた細工（既存のジャンクション・
-//!   symlink、不正な名前、配下外の指定）。`plan_root` と、開く時点の属性検査で拒否する。
-//!   固定中の要素・`profile.lock` の改名・削除による別実体への差し替え。
-//!   同じユーザーの別プロセスが `open` の途中で空のディレクトリを再解析ポイント化する競合
-//!   （設定して戻す場合を含む）: 子は親のハンドルの実体の下にだけでき、ロックもルートの実体の
-//!   `profile.lock` に取られるため、配下外への作成と `PROF-1` の二重 open の拒否の破れは起きない
-//!   （親のファイルオブジェクトを起点にした open は親の再解析ポイントを評価しない、という
-//!   理解に基づく。パスとハンドルを食い違わせる模擬テストで確認し、実機の FSCTL では未検証）。
-//!
-//! ## 限界（`REPAIR-3`。実装済みを装わない）
-//!
-//! - 起点は既知フォルダ API で取得した実体で、パスで開く（`canonicalize` 済み・再解析ポイントの
-//!   検査あり）。それより上の祖先は保持しない（子のハンドルが開いている間は祖先の改名も失敗すると
-//!   期待しているが、未確認〔Windows で要確認〕）。
-//! - 固定後に要素が再解析ポイント化された場合、作成はハンドル相対で配下に留まる。
-//!   [`verify_created_root`] の `canonicalize` が食い違いを検出すると `InvalidLayout` になり、
-//!   作ったものは配下に残る。実機の FSCTL では未検証。
-//! - 作成直後で空のデータ種別ディレクトリは再解析ポイント化され得る。書き込み
-//!   （`Profile::create_file_in`。Issue #1313）は、確認後も保持するデータ種別ディレクトリの
-//!   ハンドルを親にした相対 open のため、配下外への書き込みにならない。
-//! - `open` の成功後に保持するのはルートと 4 つのデータ種別ディレクトリのハンドル
-//!   （[`DataDirHandles`]）。いずれも DELETE を共有しないため、`Profile` の生存中は改名・削除できない。
-//! - `create_file_in`（[`open_data_file`]）は開いたハンドルでハードリンク数 1・所有者・DACL を
-//!   検証する（許可リストはルートと同じ。締め直さず拒否する。Issue #1313）。`profile.lock` は検査しない。
-//! - 既存の要素にも名前の検査（`validate_single_component`）がかかる。Win32 で通常は作れない
-//!   名前（予約名・末尾の `.` 等）の既存要素は `InvalidComponent` で拒否される（fail-closed）。
-//! - 入力パスの中に `%LOCALAPPDATA%` の内側へ向くジャンクションがある場合は、`plan_root` が
-//!   実体に解決した（正規化後の）パスを開く（拒否はしない。unix は途中の symlink を
-//!   すべて拒否するので差がある）。固定の段階で見つかる再解析ポイントは拒否する。
-//!   `Local` 配下に OneDrive 等の再解析ポイントがある環境では、それを通る経路は拒否される。
-//! - 保護付き DACL を付けるのは新規に作るルートと中間ディレクトリで（Issue #1098）、所有者は
-//!   設定しない（昇格トークンでは既定の所有者が Administrators になるため、既存の検証は
-//!   `TokenOwner` も許可する）。既存の中間ディレクトリはルートと同じ許可リストで検証し、外れれば
-//!   `InvalidLayout`（ACL は書き換えず、配下は作らない）。基準ディレクトリ（既知フォルダ）自体と
-//!   その祖先の ACL は検証しないため、最初の中間ディレクトリの名前は基準の ACL の範囲で列挙され
-//!   得る。検証は `open` 時点のみで、その後に同じユーザーが ACL を変えることは防がない。新規に
-//!   保護付きで作った中間ディレクトリの継承可能な ACE は、その配下に後で置かれる別のデータにも
-//!   継承される。既存の中間ディレクトリの兄弟エントリの ACL は検証しない。許可リスト方式のため、
-//!   本人・SYSTEM・Administrators 以外の ACE（CREATOR OWNER 等）を持つ既存の中間ディレクトリ
-//!   （環境によっては `%LOCALAPPDATA%\Temp` 等）を経由するルートは拒否される（fail-closed）。
-//!   所有者が別の実ユーザーの中間ディレクトリの拒否は特権が要るため実機テストを置かず、純粋関数
-//!   （`check_existing_root_security`・`reason_for_role`）のテストで担保する。
-//! - 既存ルートの検証（#953）が見るのはルート自体の所有者と DACL だけで、ルート配下の既存の子
-//!   （`profile.lock`・データ種別ディレクトリ）に明示的に付けられた ACE は検証しない。保護なしの
-//!   ルート（第 1 段階で作られたもの）は、親の継承可能な ACE が後で変わると影響を受ける。
-//!   許可リスト方式のため、CREATOR OWNER などの特殊 SID や、本人・SYSTEM・Administrators 以外の
-//!   継承 ACE（AppContainer の SID 等）を持つ環境では拒否される（fail-closed）。所有者が別の
-//!   実ユーザーのルートの拒否は純粋関数のテストで担保し、実機テストは特権が要るため置かない。
-//! - 既知フォルダの値の出所はレジストリ（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\
-//!   User Shell Folders`）で、同じユーザーは書き換えられる。同じユーザーによる付け替えは防げない
-//!   （Issue #947 で受容した攻撃者像の範囲）。本変更で得られるのは、プロセスの環境ブロック
-//!   （`LOCALAPPDATA`）から基準が導かれないことに限る。取得した値にも、ローカルドライブ・
-//!   `AppData\Local` で終わる形・ドライブルート拒否の検証をかけ続ける。`USERPROFILE` の
-//!   展開の扱いは `tests/known_folder_base.rs` のシナリオ (c) で観測し固定する。
-//! - `profile.lock` の所有者・ハードリンク数は検査しない（unix との差）。
-//!
-//! 判定ロジックは `std::fs` と `std::path` だけで書いてあり、Linux・macOS でも
-//! コンパイル・テストできる（Windows 形式のパス固有の挙動は `cfg(windows)` のテストが担う）。
+//! - 限界（`REPAIR-3`。実装済みを装わない）: 実機の FSCTL では未検証。起点より上の祖先は保持しない。ルート配下の既存の子の ACE と基準の ACL は検証せず、検証は `open` 時点のみ。
+//!   許可外の ACE（CREATOR OWNER 等）を持つ既存の中間ディレクトリ・ルートは拒否する（fail-closed）。`create_file_in` は開いたハンドルでハードリンク数 1・所有者・DACL を検証する（`profile.lock` は検査しない）。
+//!   既知フォルダの値はレジストリ由来で同じユーザーの付け替えは防げず、入力パス内のジャンクションは実体に解決して開く（unix は途中 symlink を拒否）。
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -269,8 +182,8 @@ impl RootPlan {
 /// 基準ディレクトリの候補を検証し、`canonicalize` した実体パスを返す。
 ///
 /// 本番では `win32::known_local_app_data()`（既知フォルダ API）の値だけが渡り、環境変数は
-/// 渡さない（Issue #951）。テストだけが偽の基準を渡す。
-/// 継承 ACL の実測（#813）は既定の `C:\Users\<user>\AppData\Local` で行われたため、
+/// 渡さない。テストだけが偽の基準を渡す。
+/// 継承 ACL の実測は既定の `C:\Users\<user>\AppData\Local` で行われたため、
 /// 実体が UNC（フォルダリダイレクト・マップドドライブの先）や、末尾が
 /// `AppData\Local` でない場所（`C:\ProgramData` など）は認めない。緩める場合は
 /// 第 2 段階（既知フォルダ API で取得した値の検証）で扱う。
@@ -552,25 +465,25 @@ fn open_or_create_child_dir(
 pub(crate) const REASON_EXISTING_ROOT_OWNER: &str = "existing profile root is owned by a principal other than the current user, SYSTEM or Administrators";
 /// 既存ルートの DACL が許可した主体の外へ権限を与えている場合の拒否理由（SID は含めない）。
 pub(crate) const REASON_EXISTING_ROOT_DACL: &str = "existing profile root grants access to principals other than the current user, SYSTEM and Administrators (or has a null DACL or an unsupported ACE)";
-/// 既存データファイルのハードリンク数が 1 でない場合の拒否理由（`win32` が使う。Issue #1313・PROF-1）。
+/// 既存データファイルのハードリンク数が 1 でない場合の拒否理由（`win32` が使う。PROF-1）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const REASON_DATA_FILE_LINKS: &str = "existing data file has more than one hard link (it may alias a file outside the profile); refusing to open it";
-/// 既存データファイルの所有者が許可した主体でない場合の拒否理由（SID は含めない。Issue #1313）。
+/// 既存データファイルの所有者が許可した主体でない場合の拒否理由（SID は含めない）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const REASON_DATA_FILE_OWNER: &str = "existing data file is owned by a principal other than the current user, SYSTEM or Administrators";
-/// 既存データファイルの DACL が許可した主体の外へ権限を与えている場合の拒否理由（Issue #1313）。
+/// 既存データファイルの DACL が許可した主体の外へ権限を与えている場合の拒否理由。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const REASON_DATA_FILE_DACL: &str = "existing data file grants access to principals other than the current user, SYSTEM and Administrators (or has a null DACL or an unsupported ACE)";
-/// 既存の中間ディレクトリの所有者が許可した主体でない場合の拒否理由（SID は含めない。Issue #1098）。
+/// 既存の中間ディレクトリの所有者が許可した主体でない場合の拒否理由（SID は含めない）。
 pub(crate) const REASON_EXISTING_INTERMEDIATE_OWNER: &str = "existing intermediate directory of the profile root is owned by a principal other than the current user, SYSTEM or Administrators";
-/// 既存の中間ディレクトリの DACL が許可した主体の外へ権限を与えている場合の拒否理由（Issue #1098）。
+/// 既存の中間ディレクトリの DACL が許可した主体の外へ権限を与えている場合の拒否理由。
 pub(crate) const REASON_EXISTING_INTERMEDIATE_DACL: &str = "existing intermediate directory of the profile root grants access to principals other than the current user, SYSTEM and Administrators (or has a null DACL or an unsupported ACE)";
 /// 新規作成したルートの DACL が期待と異なる場合の拒否理由（`win32.rs` が使う。Windows 以外では未使用）。
 pub(crate) const REASON_BAD_DACL: &str = "newly created profile root does not have the expected protected DACL (owner, SYSTEM and Administrators only, no inherited entries)";
-/// 新規作成した中間ディレクトリの DACL が期待と異なる場合の拒否理由（Issue #1098）。
+/// 新規作成した中間ディレクトリの DACL が期待と異なる場合の拒否理由。
 pub(crate) const REASON_BAD_DACL_INTERMEDIATE: &str = "newly created intermediate directory of the profile root does not have the expected protected DACL (owner, SYSTEM and Administrators only, no inherited entries)";
 
-/// 保護付き DACL の対象ディレクトリの役割（Issue #1098）。判定・DACL は同じで、拒否理由の
+/// 保護付き DACL の対象ディレクトリの役割。判定・DACL は同じで、拒否理由の
 /// 文言だけが異なる（中間ディレクトリの拒否に "profile root" と書くと誤解を招くため）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProtectedDirRole {
@@ -583,7 +496,7 @@ pub(crate) enum ProtectedDirRole {
 /// ルート向けの拒否理由 `root_reason` を、`role` に応じた理由へ写像する純粋関数。
 /// `win32::open_or_create_protected_dir_at` が検証エラーの `reason` に適用する。
 /// 役割に依存しない理由（再解析ポイント・非ディレクトリ等）はそのまま返す。
-/// `PROF-1`・`PROF-6`（Issue #1098）。
+/// `PROF-1`・`PROF-6`。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn reason_for_role(role: ProtectedDirRole, root_reason: &'static str) -> &'static str {
     if role == ProtectedDirRole::Root {
@@ -604,8 +517,7 @@ const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
 /// `ACCESS_DENIED_ACE_TYPE`。
 const ACE_TYPE_ACCESS_DENIED: u8 = 1;
 
-/// 既存ルートの所有者と DACL が許可した主体の内側に収まるかを判定する純粋関数（Issue #953。
-/// `PROF-1`・`PROF-6`）。
+/// 既存ルートの所有者と DACL が許可した主体の内側に収まるかを判定する純粋関数（`PROF-1`・`PROF-6`）。
 ///
 /// `win32::verify_existing_root_security` が、ルートのハンドルから読んだ所有者 SID・ACE 一覧
 /// （`(ACE 種別, SID 文字列)`）と許可する SID の一覧 `allowed` を渡す。Windows 型に依存せず
@@ -615,7 +527,7 @@ const ACE_TYPE_ACCESS_DENIED: u8 = 1;
 /// - ACCESS_ALLOWED の ACE は、アクセスマスク・継承フラグ（継承専用を含む。配下へ継承される
 ///   ため）にかかわらず SID が `allowed` に無ければ [`REASON_EXISTING_ROOT_DACL`]
 /// - ACCESS_DENIED は許可を狭めるだけなので通す。それ以外の ACE 種別は拒否する
-/// - 保護付き（継承を切った）かは問わない。第 1 段階（#928）の継承 ACL のルートを通すため
+/// - 保護付き（継承を切った）かは問わない。第 1 段階の継承 ACL のルートを通すため
 /// - ACE が 0 件でも他者に許可しないので通す
 ///
 /// 戻り値の `&'static str` は `ProfileError::InvalidLayout.reason` にそのまま入る。将来、専用の
@@ -642,7 +554,7 @@ pub(crate) fn check_existing_root_security(
 
 /// `pin_root` の中間ディレクトリ・ルート用の継ぎ目。Windows は
 /// `win32::open_or_create_protected_dir_at`（新規作成時に保護付き DACL を付けて検証し、既存は
-/// 所有者と DACL を検証する。Issue #952・#953・#1098）、非 Windows は
+/// 所有者と DACL を検証する）、非 Windows は
 /// [`open_or_create_child_dir`] に委ねる（骨格。挙動は同じ）。
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn open_or_create_protected_dir(
@@ -713,11 +625,9 @@ fn open_or_create_child_file(
 
 /// `LOCALAPPDATA` からルートまでを 1 要素ずつ親のハンドル相対で作成・open し（既にあれば開く）、
 /// 各ディレクトリのハンドルを保持して経路を固定する。中間ディレクトリとルートは新規作成時に
-/// 保護付き DACL を付け、既存なら所有者と DACL を検証する（[`open_or_create_protected_dir`]。
-/// Issue #952・#953・#1098）。上から順に処理するため、中間で拒否されればそれより下は作られない。
+/// 保護付き DACL を付け、既存なら所有者と DACL を検証する（[`open_or_create_protected_dir`]）。上から順に処理するため、中間で拒否されればそれより下は作られない。
 ///
-/// 起点の `LOCALAPPDATA` だけはパスで開く（`canonicalize` 済み・再解析ポイント検査あり。
-/// 既知フォルダ API は #951 まで未対応）。以降は親ハンドル相対の作成・open により、
+/// 起点の `LOCALAPPDATA` だけはパスで開く（`canonicalize` 済み・再解析ポイント検査あり）。以降は親ハンドル相対の作成・open により、
 /// 作成と open が原子的（Windows は `FILE_OPEN_IF`）で、パスの再解決による配下外への作成は
 /// 起きない。並行して同じルートを開く別プロセスがあってもそのまま開ける。各ハンドルは
 /// 再解析ポイントでないディレクトリであることを開く時点で確認する。固定後に
@@ -866,7 +776,7 @@ pub(crate) fn open_data_file(
 ) -> Result<File, ProfileError> {
     #[cfg(windows)]
     {
-        // 開いたハンドルでハードリンク数・所有者・DACL を検証してから返す（Issue #1313）。
+        // 開いたハンドルでハードリンク数・所有者・DACL を検証してから返す。
         crate::win32::open_or_create_data_file_at(dir, name)
             .map_err(|err| with_full_path(err, dir_path))
     }
@@ -1550,7 +1460,7 @@ mod tests {
         }
     }
 
-    // ---- 既存ルートの所有者・DACL 判定（Issue #953。純粋関数なので Linux でも動く） ----
+    // ---- 既存ルートの所有者・DACL 判定（純粋関数なので Linux でも動く） ----
 
     const ME: &str = "S-1-5-21-1-2-3-1000";
     const OTHER: &str = "S-1-5-21-1-2-3-1001";
@@ -1562,7 +1472,7 @@ mod tests {
         check_existing_root_security(owner, aces, &ALLOWED)
     }
 
-    /// Issue #1098: 中間ディレクトリ用の理由への写像。役割に依存しない理由は不変。
+    /// 中間ディレクトリ用の理由への写像。役割に依存しない理由は不変。
     #[test]
     fn prof1_prof6_reason_for_role_maps_root_reasons_to_intermediate() {
         use ProtectedDirRole::{Intermediate, Root};

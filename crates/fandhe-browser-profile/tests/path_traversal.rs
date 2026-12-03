@@ -1,33 +1,22 @@
-//! `PROF-4`（TASK-53（53.1）・#187・MS-3）の公開 API 結合テスト。
+//! `PROF-4`（TASK-53（53.1）、MS-3）の公開 API 結合テスト。
 //!
-//! パストラバーサルを狙う入力を `fandhe_browser_profile` の公開 API
-//! （`sanitize_component`・`assert_within_root`・`Profile::create_file_in`）へ
-//! 渡し、二重防御（1 層目 = コンポーネント検証、2 層目 = ルート配下の字句検証）
-//! ですべて拒否され、プロファイルルート外への書き込みが 0 件であることを確かめる。
-//!
-//! ## `src/profile.rs` のユニットテストとの分担
-//!
-//! あちらは実装詳細寄りの `prof_4_*`。本ファイルは公開 API のみを使い、
-//! 全 `DataKind` を対象にし、着地しうる場所の名前集合を完全一致で比べる。
+//! パストラバーサルを狙う入力を公開 API（`sanitize_component`・`assert_within_root`・`Profile::create_file_in`）へ渡し、二重防御
+//! （1 層目 = コンポーネント検証、2 層目 = ルート配下の字句検証）ですべて拒否され、プロファイルルート外への書き込みが 0 件であることを確かめる。
+//! `src/profile.rs` のユニットテスト（実装詳細寄りの `prof_4_*`）と違い、公開 API のみを使い、全 `DataKind` を対象に、
+//! 着地しうる場所の名前集合を完全一致で比べる。削除機能（`PROF-5`、TASK-53.2）は本ファイルでは扱わない。
 //!
 //! ## ケース ID
 //!
-//! - `P4-01`〜`P4-13`: 字句パターン（`traversal_cases`）。PoC-7 の 9 入力は
-//!   `..` が重複しており異なる文字列は 8 種のため、5 種を加えて 13 種にしている
-//! - `P4-14`・`P4-15`: ファイルシステム層のケース（既存ファイルへの symlink・
-//!   dangling symlink）。名前自体は正当で 1 層目を通過し、`openat` の
-//!   `NOFOLLOW` が `InvalidLayout` で拒否する
+//! - `P4-01`〜`P4-13`: 字句パターン（`traversal_cases`）。PoC-7 の 9 入力は `..` が重複して異なる文字列が 8 種のため、5 種を加えて 13 種にしている。
+//! - `P4-14`・`P4-15`: ファイルシステム層のケース（既存ファイルへの symlink・dangling symlink）。名前自体は正当で 1 層目を通過し、
+//!   `openat` の `NOFOLLOW` が `InvalidLayout` で拒否する。
 //!
 //! ## cfg 方針
 //!
-//! 字句検証と、全データ種別での `create_file_in` の拒否テストは 3 OS で実行する（XOS 系。
-//! Windows の `Profile::open` は `%LOCALAPPDATA%` 配下のみ成功するため、基点は
-//! `fandhe_browser_profile::test_base_dir`）。symlink の P4-14・P4-15 は Windows では作成に
-//! 特権が要るため `#[cfg(unix)]` のままにする。Windows の再解析ポイント（ジャンクション）相当は
-//! `src/profile.rs` の単体テスト（`prof4_xos10_windows_create_file_in_rejects_junction_...`）が担う。
+//! 字句検証と全データ種別での `create_file_in` の拒否テストは 3 OS で実行する（XOS 系。Windows の `Profile::open` は `%LOCALAPPDATA%` 配下のみ
+//! 成功するため基点は `fandhe_browser_profile::test_base_dir`）。symlink の P4-14・P4-15 は Windows では作成に特権が要るため `#[cfg(unix)]` のままにする
+//! （Windows の再解析ポイント相当は `src/profile.rs` の単体テスト `prof4_xos10_windows_create_file_in_rejects_junction_...` が担う）。
 //! そのため兄弟ファイルと違いファイル全体には `#![cfg(unix)]` を置かない。
-//!
-//! 削除機能（`PROF-5`）は #188（TASK-53.2）の範囲であり、本ファイルでは扱わない。
 
 use fandhe_browser_profile::{ProfileError, assert_within_root, sanitize_component};
 use std::collections::BTreeSet;

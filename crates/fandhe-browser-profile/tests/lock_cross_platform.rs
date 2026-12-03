@@ -1,39 +1,22 @@
-//! プロセス間の advisory lock 競合検出を 3 OS（Linux・macOS・Windows）の
-//! CI 上で確認する結合テスト（ビヘイビア `PROF-1`、TASK-54（54.3）・#193）。
+//! プロセス間の advisory lock 競合検出を 3 OS（Linux・macOS・Windows）の CI 上で確認する結合テスト（ビヘイビア `PROF-1`、TASK-54（54.3））。
 //!
-//! `src/lock.rs` の単体テストは同一プロセス内で 2 つの `File` ハンドルを
-//! 使う検証にとどまり、**別プロセス**からの `flock`/`LockFileEx` 競合は
-//! 未確認だった（親 Issue #189 が TASK-54 の範囲を縮小した後の残り）。本
-//! ファイルはそれを埋める。
+//! `src/lock.rs` の単体テストは同一プロセス内で 2 つの `File` ハンドルを使う検証にとどまり、**別プロセス**からの `flock`/`LockFileEx`
+//! 競合は未確認だったため、本ファイルで確認する。
 //!
 //! ## Windows で `Profile::open` を使わない理由
 //!
-//! `Profile::open` は Windows では `%LOCALAPPDATA%` 配下のルートに限り成功する
-//! （Issue #928。`XOS-7`・`XOS-10`）が、本ファイルの Windows 側は別プロセスからの
-//! `Profile::open` 経由のロック競合を確認しない（`Profile::open` 経由の 3 OS 化は
-//! 本 Issue の範囲外。子プロセスが `LOCALAPPDATA` 配下のルートを用意する前提が要る）。
-//! また `lock::try_acquire`/`LOCK_FILE_NAME` は `pub(crate)` であり、crate 境界の変更は
-//! 本 Issue の範囲外（結合テストから直接呼べない）。
-//! そのため、3 OS 共通の確認は std の `File::try_lock`（`lock.rs` が実際に
-//! 使っているのと同じ API）を直接使う形で行い、`Profile::open` を経由した
-//! 確認は Unix 限定のケースに分離する。
+//! `Profile::open` は Windows では `%LOCALAPPDATA%` 配下のルートに限り成功する（`XOS-7`・`XOS-10`）。本ファイルの Windows 側は
+//! `Profile::open` 経由の競合確認をしない（子プロセスが `LOCALAPPDATA` 配下のルートを用意する前提が要る）。また
+//! `lock::try_acquire`/`LOCK_FILE_NAME` は `pub(crate)` で結合テストから呼べない。そのため 3 OS 共通の確認は std の `File::try_lock`
+//! （`lock.rs` と同じ API）を直接使い、`Profile::open` 経由の確認は Unix 限定のケースに分離する。
 //!
 //! ## 子プロセスの起動方式
 //!
-//! 親プロセス（このテストバイナリ自身）が [`std::env::current_exe`] を
-//! `Command` で再実行し、環境変数でロックファイルのパスとモードを渡す。
-//! 子として実行されたときのエントリポイントは [`lock_child_entry`] で、
-//! 対応する環境変数が無い通常の `cargo test` 実行時は何もせず成功する。
-//! `Command` は Unix では CLOEXEC 付き、Windows では継承不可のハンドルで
-//! 子を作るため、子プロセスは親のロックハンドルを一切引き継がず、必ず
-//! 自分で新たに開いたハンドルでロックを試す（このテストが確認したい
-//! 「別プロセスからの競合検出」の前提）。
-//!
-//! 結果は stdout ではなく終了コードで返す（libtest 自体の出力と混ざらない
-//! ようにするため）。`10` は取得成功、`11` は競合検出、`12` はその他の
-//! エラー、`13` は環境変数の値が不正、を意味する。`TryLockError::Error`
-//! （その他のエラー）を成功扱いにはしない（security.md「偽装・回避機能の
-//! 禁止」: 未実装・失敗を成功に丸めない）。
+//! 親（このテストバイナリ自身）が [`std::env::current_exe`] を `Command` で再実行し、環境変数でロックファイルのパスとモードを渡す。
+//! 子のエントリポイントは [`lock_child_entry`] で、環境変数が無い通常の `cargo test` では何もせず成功する。`Command` は Unix では
+//! CLOEXEC 付き、Windows では継承不可のハンドルで子を作るため、子は親のロックハンドルを引き継がず自分で開いたハンドルでロックを試す
+//! （「別プロセスからの競合検出」の前提）。結果は libtest の出力と混ざらないよう終了コードで返す（`10` 取得成功・`11` 競合検出・
+//! `12` その他のエラー・`13` 環境変数の値が不正）。`TryLockError::Error` は成功扱いにしない（security.md「偽装・回避機能の禁止」）。
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -199,7 +182,7 @@ fn open_rw(path: &Path) -> File {
         .expect("ロックファイルを開く")
 }
 
-/// PROF-1（TASK-54（54.3）・#193）: 親プロセスがロックを保持している間、
+/// PROF-1（TASK-54（54.3））: 親プロセスがロックを保持している間、
 /// 別プロセス（子）が同じロックファイルへ `try_lock` すると即座に競合
 /// （`WouldBlock`）として検出される。親がロックを解放（drop）した後は、
 /// 子が取得できる。3 OS 共通（cfg で絞らない）。
@@ -232,7 +215,7 @@ fn prof_1_cross_process_lock_conflict_is_detected() {
     );
 }
 
-/// PROF-1（TASK-54（54.3）・#193）: 陰性対照。親がロックを持たない状態で
+/// PROF-1（TASK-54（54.3））: 陰性対照。親がロックを持たない状態で
 /// 子プロセスを起動すると取得に成功する。これにより、ケース 1 の競合
 /// 検出（`EXIT_CONFLICT`）がパスの受け渡し不備等で空振りしていないことを
 /// 確かめる。3 OS 共通。
@@ -249,7 +232,7 @@ fn prof_1_cross_process_lock_acquire_without_holder_succeeds() {
     );
 }
 
-/// PROF-1（TASK-54（54.3）・#193）: `Profile::open` 経由でも、別プロセスが
+/// PROF-1（TASK-54（54.3））: `Profile::open` 経由でも、別プロセスが
 /// 既にロックを保持していれば `ProfileError::Locked` を返す。crate 自体が
 /// プロセス間の二重 open を拒否することの確認（Unix 限定。Windows の
 /// `Profile::open` 経由のプロセス間確認は、`%LOCALAPPDATA%` 配下のルートを子プロセスへ
