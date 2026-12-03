@@ -1,28 +1,16 @@
-//! `Profile::open`・`Profile::create_file_in` の公開 API を通した受入基準
-//! 確認（TASK-50（50.1）・#176、TASK-50（50.4）・#179、ビヘイビア `PROF-1`、MS-3）。
+//! `Profile::open`・`Profile::create_file_in` の公開 API を通した受入基準確認（TASK-50（50.1）・TASK-50（50.4）、ビヘイビア `PROF-1`、MS-3）。
 //!
-//! `PROF-1` は「ルートの `cookies/`・`storage/`・`cache/`・`history/` の
-//! 4 サブディレクトリ構成、Linux/macOS ではパーミッション 700、Cookie・
-//! ストレージ・キャッシュ・履歴はそれぞれ対応するサブディレクトリの配下に
-//! 隔離する」ことを定める。本ファイルはそれを公開 API だけを使って固定する：
+//! `PROF-1` は「ルートの `cookies/`・`storage/`・`cache/`・`history/` の 4 サブディレクトリ構成、Linux/macOS ではパーミッション 700、
+//! Cookie・ストレージ・キャッシュ・履歴はそれぞれ対応するサブディレクトリの配下に隔離する」ことを定める。本ファイルは公開 API だけでそれを固定する。
 //!
-//! - パーミッション（受入基準 A）: 新規作成時・既存の緩いディレクトリからの
-//!   締め直し・ファイル作成後・再 open 後のいずれでもルートと 4 サブ
-//!   ディレクトリが厳密に `0o700` であることを確認する
-//! - データ隔離（受入基準 B）: 各データ種別への書き込みが対応する
-//!   サブディレクトリの配下にだけ置かれ、他の kind のファイル・内容が
-//!   混ざらないことを、ディレクトリツリーの集合一致で確認する
+//! - パーミッション（受入基準 A）: 新規作成時・既存の緩いディレクトリからの締め直し・ファイル作成後・再 open 後のいずれでも、
+//!   ルートと 4 サブディレクトリが厳密に `0o700` であることを確認する。
+//! - データ隔離（受入基準 B）: 各データ種別への書き込みが対応するサブディレクトリの配下にだけ置かれ、他の kind のファイル・内容が
+//!   混ざらないことを、ディレクトリツリーの集合一致で確認する。
 //!
-//! 異なるプロファイル間でのデータ漏洩確認は `PROF-2`・TASK-51 の範囲
-//! （入力パターン・fixture は `tests/isolation.rs`〔TASK-51.1・#181〕で
-//! 定義済み、実際の書き込みと漏洩 0 件のアサートは TASK-51.2・#182 が
-//! 担う）であり、本ファイルでは扱わない。
-//!
-//! Windows では `Profile::open` は `%LOCALAPPDATA%` 配下のルートに限り成功し、
-//! それ以外は `ProfileError::Unsupported` を返す（Issue #928。`XOS-7`・`XOS-10`）。
-//! 本ファイルの受入テストはパーミッション 700 を検証する内容のため Unix 専用とし、
-//! Windows 側の契約は `src/profile.rs`・`src/store.rs` の `#[cfg(windows)]`
-//! テストで確認する。
+//! プロファイル間のデータ漏洩確認は `PROF-2`・TASK-51 の範囲（入力パターン・fixture は `tests/isolation.rs`〔TASK-51.1〕、書き込みと漏洩 0 件のアサートは TASK-51.2）で、本ファイルでは扱わない。
+//! Windows では `Profile::open` は `%LOCALAPPDATA%` 配下のルートに限り成功し、それ以外は `ProfileError::Unsupported`（`XOS-7`・`XOS-10`）。
+//! 本ファイルはパーミッション 700 を検証するため Unix 専用で、Windows 側の契約は `src/profile.rs`・`src/store.rs` の `#[cfg(windows)]` テストで確認する。
 
 #![cfg(unix)]
 
@@ -41,8 +29,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// 発生源とし、実測（`profile.create_file_in`・`profile.data_dir`）とだけ
 /// 突き合わせる。こうしないと、期待値・実測値の両方を `kind.dir_name()`
 /// 経由で生成することになり、例えば `Cookies` と `Storage` の対応が
-/// 入れ替わっても両者が揃って入れ替わるため検出できない
-/// （codex review 指摘 P1 対応。#501 スレッド PRRT_kwDOUov33c6mYIOz）。
+/// 入れ替わっても両者が揃って入れ替わるため検出できない。
 /// `DataKind` は `#[non_exhaustive]` のためテスト crate から網羅 `match` は
 /// 書けず、固定テーブルで代替する。
 const PROF_1_LAYOUT: &[(DataKind, &str)] = &[
@@ -63,8 +50,7 @@ impl TempDir {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         // `std::env::temp_dir()` を `canonicalize` した基点から組み立てる。
         // macOS では `/var` が `/private/var` への OS 標準 symlink であり、
-        // 正規化しないと `Profile::open` の厳格な symlink 検証（PR #437
-        // レビュー指摘）が「意図しない既存の symlink」として弾いてしまう。
+        // 正規化しないと `Profile::open` の厳格な symlink 検証が「意図しない既存の symlink」として弾いてしまう。
         let base = std::env::temp_dir()
             .canonicalize()
             .unwrap_or_else(|_| std::env::temp_dir());
@@ -190,7 +176,7 @@ fn prof_1_reopen_after_drop_succeeds() {
     }
 }
 
-/// 受入基準 1（PROF-1、TASK-50（50.3）・#178）: 同じルートへ二重に `open`
+/// 受入基準 1（PROF-1、TASK-50（50.3））: 同じルートへ二重に `open`
 /// すると、公開 API だけを通して `ProfileError::Locked` が返る。
 #[test]
 fn prof_1_double_open_same_root_returns_locked_error() {
@@ -204,7 +190,7 @@ fn prof_1_double_open_same_root_returns_locked_error() {
     drop(first);
 }
 
-/// PROF-1（TASK-50（50.3）・#178）: ルートが異なれば同時に `open` できる
+/// PROF-1（TASK-50（50.3））: ルートが異なれば同時に `open` できる
 /// （`profile.lock` はルートごとに独立している）。
 #[test]
 fn prof_1_open_different_roots_concurrently_succeeds() {
@@ -220,7 +206,7 @@ fn prof_1_open_different_roots_concurrently_succeeds() {
 }
 
 // ---------------------------------------------------------------------
-// 受入基準 A（PROF-1、TASK-50（50.4）・#179）: ルートと 4 サブディレクトリの
+// 受入基準 A（PROF-1、TASK-50（50.4））: ルートと 4 サブディレクトリの
 // パーミッションが厳密に 0o700 であること。
 // ---------------------------------------------------------------------
 
@@ -318,7 +304,7 @@ fn prof_1_mode_0700_is_kept_after_file_creation_and_reopen() {
 }
 
 // ---------------------------------------------------------------------
-// 受入基準 B（PROF-1、TASK-50（50.4）・#179）: 各データ種別への書き込みが
+// 受入基準 B（PROF-1、TASK-50（50.4））: 各データ種別への書き込みが
 // 対応するサブディレクトリの配下にだけ置かれること。
 // ---------------------------------------------------------------------
 
@@ -339,8 +325,7 @@ fn prof_1_each_data_kind_is_written_only_under_its_subdirectory() {
 
     // `PROF_1_LAYOUT`（`kind.dir_name()` を呼ばない固定テーブル）だけを
     // 期待値の発生源とする。`DataKind::ALL` の集合と一致することも確認し、
-    // 将来 `ALL` にバリアントが追加・削除されてもテーブルとの乖離を検出する
-    // （codex review 指摘 P1・P2 対応。#501 スレッド PRRT_kwDOUov33c6mYIOz）。
+    // 将来 `ALL` にバリアントが追加・削除されてもテーブルとの乖離を検出する。
     // `DataKind` は `Ord` を実装しないため `HashSet`（`Eq + Hash` のみ要求）
     // で集合比較する。
     let layout_kinds: std::collections::HashSet<DataKind> =
@@ -399,7 +384,7 @@ fn prof_1_each_data_kind_is_written_only_under_its_subdirectory() {
     // 同じ固定テーブルから生成しているため、実装側の `dir_name()` が別名を
     // 返すようになった場合はここで検出できる。またファイルの集合比較だけ
     // では、4 サブディレクトリの外に作られた「空の」余分なディレクトリを
-    // 検出できない（codex review 指摘 P1 対応。この比較はディレクトリ名の
+    // 検出できない（この比較はディレクトリ名の
     // みを対象とし、個々のファイル配置の妥当性は上記 `expected`/`actual`
     // の比較で確認する）。
     let actual_dir_names: BTreeSet<String> = std::fs::read_dir(&root)
@@ -435,7 +420,7 @@ fn prof_1_each_data_kind_is_written_only_under_its_subdirectory() {
         // 読み取り先はテーブルの固定パス（`root.join(dir_name)`）から
         // 直接組み立てる。`profile.data_dir(kind)` 経由にすると、書き込み
         // 側と同じ（入れ替わり得る）関数を読み取り側にも使うことになり、
-        // 対応入替を再び見逃してしまう（codex review 指摘 P1 対応）。
+        // 対応入替を再び見逃してしまう。
         let path = root.join(dir_name).join(name);
         let content =
             std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?} の読み込みが失敗した: {e}"));
@@ -466,8 +451,7 @@ fn prof_1_data_dir_listing_contains_only_its_own_files() {
     // ファイル名・読み取り先はいずれも `PROF_1_LAYOUT` の固定文字列から
     // 独立に組み立てる。`kind.dir_name()`／`profile.data_dir(kind)` の
     // どちらも使わないことで、実装側の対応入替（例: Cookies⇔Storage）を
-    // 検出できるようにする（codex review 指摘 P1 対応。#501 スレッド
-    // PRRT_kwDOUov33c6mYIOz）。
+    // 検出できるようにする。
     for &(kind, dir_name) in PROF_1_LAYOUT {
         let file_name = format!("{dir_name}-only.bin");
         profile

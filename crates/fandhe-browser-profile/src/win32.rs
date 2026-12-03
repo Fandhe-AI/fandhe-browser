@@ -1,40 +1,23 @@
-//! Windows 限定: 親ディレクトリのハンドルと 1 要素の名前だけで、子のディレクトリ・ファイルを
-//! 作成・open する関数と、Win32 / NT 呼び出しを置く唯一のモジュール。
+//! Windows 限定: 親ディレクトリのハンドルと 1 要素の名前だけで子のディレクトリ・ファイルを作成・open する関数と、
+//! Win32 / NT 呼び出しを置く唯一のモジュール。
 //!
-//! unix の `openat` + `O_NOFOLLOW` に相当する。Win32 の `CreateFileW` には親ハンドル相対の
-//! 指定がないため、NT API の `NtCreateFile`（`OBJECT_ATTRIBUTES.RootDirectory` に親の
-//! ハンドル、`ObjectName` に 1 要素の名前）を使う。API にパス文字列を渡さないので、
-//! 親のパスが開いた後にジャンクションへ差し替えられても子は親の実体の下にだけできる。
-//! 子が再解析ポイントなら `FILE_OPEN_REPARSE_POINT` でリンク自体を開き、属性で拒否する。
+//! unix の `openat` + `O_NOFOLLOW` に相当する。`CreateFileW` には親ハンドル相対の指定がないため、NT API の `NtCreateFile`
+//! （`OBJECT_ATTRIBUTES.RootDirectory` に親のハンドル、`ObjectName` に 1 要素の名前）を使う。パス文字列を渡さないので、
+//! 親のパスが開いた後にジャンクションへ差し替えられても子は親の実体の下にだけできる。子が再解析ポイントなら
+//! `FILE_OPEN_REPARSE_POINT` でリンク自体を開き、属性で拒否する。
 //!
-//! ## 文脈
+//! - 呼び出し元: `local_root.rs` の継ぎ目（`open_or_create_child_dir`・`open_or_create_child_file`）。`Profile::open`（Windows）の
+//!   ルートまでの各要素・`profile.lock`・データ種別ディレクトリの作成と open、`Profile::create_file_in` のデータファイルの open
+//!   （`local_root::open_data_file` 経由の `open_or_create_file_at`）はすべて本モジュールを通る。基準ディレクトリは
+//!   既知フォルダ API（[`known_local_app_data`]。`local_root.rs`・`store.rs` が呼ぶ）で取得する。
+//! - DACL: 通常の子の `SecurityDescriptor` は null（親から継承）。ルートと中間ディレクトリだけ [`open_or_create_protected_dir_at`] が
+//!   保護付き DACL（本人・SYSTEM・Administrators のみ）を渡し、新規作成時は作成直後に読み戻して検証する。既存ルートは所有者と DACL を読んで検証する。
+//! - `unsafe`: `windows-sys` の直接依存と `unsafe` は本モジュールに限り他へ置かない。ビヘイビアは `PROF-1`・`PROF-4`・`XOS-10`（TASK-63 の前提・MS-5）。
 //!
-//! 呼び出し元は `local_root.rs` の継ぎ目（`open_or_create_child_dir`・`open_or_create_child_file`）
-//! で、`Profile::open`（Windows）のルートまでの各要素・`profile.lock`・データ種別ディレクトリの
-//! 作成と open はすべて本モジュール経由（Issue #950）。`Profile::create_file_in`（Windows）の
-//! データファイルの open も `local_root::open_data_file` を介して本モジュールの
-//! `open_or_create_file_at` を使う（Issue #1313）。既知フォルダ API による基準ディレクトリの
-//! 取得（[`known_local_app_data`]。Issue #951）も本モジュールにあり、`local_root.rs`・`store.rs` が
-//! 呼ぶ。DACL（#952・#953）の `unsafe` も本モジュールに置く。既存ルートを開く場合は所有者と DACL を
-//! ハンドルから読んで検証する（#953）。通常の子の `SecurityDescriptor` は
-//! null（親から継承）で、プロファイルのルートと中間ディレクトリ（#1098）だけ [`open_or_create_protected_dir_at`] が作成時に
-//! 保護付き DACL（本人・SYSTEM・Administrators のみ。Administrators と SYSTEM は読める）を渡し、
-//! 新規作成時は作成直後に読み戻して検証する（Issue #952）。
-//!
-//! ## 承認
-//!
-//! `windows-sys` の直接依存と、`unsafe` を profile crate のこのモジュールに限ることは、
-//! Issue #947 のオーナー判断（2026-10-12）による。この範囲を超える `unsafe` を他へ置かない。
-//! 対応するビヘイビアは `PROF-1`・`PROF-4`・`XOS-10`（TASK-63 の前提・MS-5）。
-//!
-//! ## 限界（`REPAIR-3`）
-//!
-//! 保持中の空の親へ実際に `FSCTL_SET_REPARSE_POINT` を発行して競合を再現するテストは
-//! 置いていない（`DeviceIoControl` 用の追加の `unsafe` と feature が要り、Issue #947 の決定の
-//! 範囲外のため #950 でも追加しない）。代わりに、パスとハンドルを食い違わせる模擬テスト
-//! （`local_root.rs`・`profile.rs`）で「作成がハンドルの実体の下にだけ行われる」ことを確かめる。
-//! 親ハンドル相対の open は親のファイルオブジェクトを起点にするため、親の再解析ポイントは
-//! 評価されない、という理解に基づく。実機の FSCTL では未検証。
+//! 限界（`REPAIR-3`）: 保持中の空の親へ `FSCTL_SET_REPARSE_POINT` を発行して競合を再現するテストは置かない（`DeviceIoControl` 用の
+//! 追加の `unsafe` と feature が要るため）。代わりにパスとハンドルを食い違わせる模擬テスト（`local_root.rs`・`profile.rs`）で
+//! 「作成がハンドルの実体の下にだけ行われる」ことを確かめる。親ハンドル相対の open は親のファイルオブジェクトを起点にするため親の
+//! 再解析ポイントは評価されない、という理解に基づく。実機の FSCTL では未検証。
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
@@ -179,7 +162,7 @@ pub(crate) fn open_or_create_file_at(
 }
 
 /// データファイル `name` を [`open_or_create_file_at`] で開き、開いたハンドルで検証して返す
-/// （`Profile::create_file_in`〔Windows〕用。Issue #1313・`PROF-1`・`PROF-6`）。
+/// （`Profile::create_file_in`〔Windows〕用。`PROF-1`・`PROF-6`）。
 ///
 /// 検証（満たさなければ `InvalidLayout`。ファイルは返さない・削除もしない）:
 /// - ハードリンク数が 1（データディレクトリの外の実体への別名を拒否する）
@@ -326,7 +309,7 @@ fn ntstatus_to_error(status: i32) -> std::io::Error {
     std::io::Error::from_raw_os_error(code as i32)
 }
 
-// ---- DACL（Issue #952） ----
+// ---- DACL ----
 
 /// `ACCESS_ALLOWED_ACE_TYPE`（`Win32_System_SystemServices` の feature を増やさないためローカルに定義）。
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
@@ -364,7 +347,7 @@ fn last_os_error() -> ProfileError {
     ProfileError::Io(std::io::Error::last_os_error())
 }
 
-/// 既存ルート検証（#953）の読み取り失敗を、既存ルート向けの理由で `InvalidLayout` にする。
+/// 既存ルート検証の読み取り失敗を、既存ルート向けの理由で `InvalidLayout` にする。
 fn existing_root_err(reason: &'static str) -> ProfileError {
     ProfileError::InvalidLayout {
         path: PathBuf::new(),
@@ -410,7 +393,7 @@ fn current_user_sid_string() -> Result<String, ProfileError> {
 /// 現在のプロセスのトークンの `TokenUser` と `TokenOwner` の SID 文字列 `(user, owner)` を返す。
 ///
 /// 昇格トークンでは新規オブジェクトの既定の所有者（`TokenOwner`）が Administrators になるため、
-/// 既存ルートの所有者検証（#953）は両方を許可する。
+/// 既存ルートの所有者検証は両方を許可する。
 fn current_token_sids() -> Result<(String, String), ProfileError> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `GetCurrentProcess` は擬似ハンドルを返す。`token` は有効な出力先。
@@ -537,7 +520,7 @@ pub(crate) struct DaclSummary {
 /// `file` のハンドルから DACL を読み戻して要約する（`READ_CONTROL`。`FILE_GENERIC_READ` に含む）。
 ///
 /// DACL が無い（null）場合は全員に許可なので `InvalidLayout`。新規ルートの検証と、
-/// 既存ルートの検証（#953。[`read_owner_and_dacl`] 経由）から使う。
+/// 既存ルートの検証（[`read_owner_and_dacl`] 経由）から使う。
 ///
 /// 返す要約は SID・種別・継承フラグ・protected のみで、アクセスマスクの妥当性と本人 ACE の
 /// 存在は判定しない。既存ルートの判定（`local_root::check_existing_root_security`）は、
@@ -549,7 +532,7 @@ pub(crate) fn read_dacl(file: &File) -> Result<DaclSummary, ProfileError> {
 /// `file` のハンドルから所有者 SID（文字列）と DACL を 1 回の呼び出しで読む。
 ///
 /// `want_owner` が偽なら所有者は読まず `None`。真で所有者 SID が取れない（null）場合は
-/// `InvalidLayout`（fail-closed）。既存ルートの検証（#953）が使う。
+/// `InvalidLayout`（fail-closed）。既存ルートの検証が使う。
 fn read_owner_and_dacl(
     file: &File,
     want_owner: bool,
@@ -585,7 +568,7 @@ fn read_owner_and_dacl(
     }
     // `dacl` は `sd` の内部を指すため、`_sd` が生きている間だけ使う。
     let _sd = LocalMem(sd);
-    // 既存ルート検証（`want_owner`）では、構造上の失敗を既存ルート向けの理由で返す（#953）。
+    // 既存ルート検証（`want_owner`）では、構造上の失敗を既存ルート向けの理由で返す。
     let dacl_err = || {
         if want_owner {
             existing_root_err(crate::local_root::REASON_EXISTING_ROOT_DACL)
@@ -677,7 +660,7 @@ fn read_owner_and_dacl(
 /// 検証失敗時も作成済みディレクトリは削除しない（モジュールの方針）。再実行は
 /// `ChildDisposition::Opened` となり、新規用ではなく既存ルート用の検証を受ける。SD は作成時にアトミックに付くため
 /// 実害は読み戻しの一時エラー程度で、再実行時の既存ルートの検証は
-/// [`verify_existing_root_security`] が行う（#953）。
+/// [`verify_existing_root_security`] が行う。
 fn verify_protected_dacl(file: &File, user_sid: &str) -> Result<(), ProfileError> {
     let summary = read_dacl(file)?;
     let expected = |sid: &str| sid == user_sid || sid == SID_SYSTEM || sid == SID_ADMINISTRATORS;
@@ -698,7 +681,7 @@ fn verify_protected_dacl_for_test(file: &File) -> Result<(), ProfileError> {
 }
 
 /// 親 `parent` の直下にプロファイルのルートまたは中間ディレクトリ `name`（`role`）を、保護付き
-/// DACL で作成する。既にあれば開く（Issue #1098 で中間ディレクトリにも適用）。
+/// DACL で作成する。既にあれば開く（ルートと中間ディレクトリに適用する）。
 ///
 /// 新規作成のときだけ、`NtCreateFile` に [`ProtectedSd`] を渡して作成と DACL の付与を原子的に
 /// 行う（緩い継承 ACL のままのディレクトリが存在する瞬間が無く、パスも再解決しない）。許可する
@@ -706,8 +689,7 @@ fn verify_protected_dacl_for_test(file: &File) -> Result<(), ProfileError> {
 /// ハンドルから DACL を読み戻して検証し、満たさなければ `Err`（作ったディレクトリは削除しない。
 /// モジュールの方針）。既存のルートを開いた場合は ACL を書き換えず、ハンドルから所有者と DACL を
 /// 読んで [`verify_existing_root_security`] で検証し、許可した主体の外に権限が出ていれば
-/// `InvalidLayout`（Issue #953。拒否する理由は同関数）。ビヘイビアは `PROF-1`・`PROF-6`
-/// （Issue #952・#953）。
+/// `InvalidLayout`（拒否する理由は同関数）。ビヘイビアは `PROF-1`・`PROF-6`。
 pub(crate) fn open_or_create_protected_dir_at(
     parent: &File,
     name: &OsStr,
@@ -735,7 +717,7 @@ pub(crate) fn open_or_create_protected_dir_at(
     Ok(child)
 }
 
-/// 既存ルートの所有者と DACL を、ルートのハンドルから読んで検証する（Issue #953）。
+/// 既存ルートの所有者と DACL を、ルートのハンドルから読んで検証する。
 ///
 /// 許可する主体は、現在のトークンの `TokenUser`・`TokenOwner`、SYSTEM、Administrators。
 /// 判定そのものは `local_root::check_existing_root_security`（純粋関数。Linux でもテスト）。
@@ -768,7 +750,7 @@ fn verify_existing_root_security(file: &File) -> Result<(), ProfileError> {
     )
 }
 
-// ---- 既知フォルダ API（Issue #951） ----
+// ---- 既知フォルダ API ----
 
 /// 既知フォルダを取得できなかった場合の拒否理由（パスは含めない）。
 const REASON_KNOWN_FOLDER_UNAVAILABLE: &str = "the Local AppData known folder (FOLDERID_LocalAppData) could not be resolved; refusing to use an unverified base directory (XOS-7, XOS-10)";
@@ -794,7 +776,7 @@ impl Drop for CoTaskMemString {
 ///
 /// `Profile::open`（`profile.rs`）の基準ディレクトリと、既定ルート（`store.rs` の
 /// `OsDefaultStore`。`XOS-7`）の起点に使う。環境変数 `LOCALAPPDATA` は見ない。プロセスの
-/// 環境ブロックを書き換えて基準を共有場所へ向けることを防ぐため（Issue #951・`PROF-6`・
+/// 環境ブロックを書き換えて基準を共有場所へ向けることを防ぐため（`PROF-6`・
 /// `XOS-10`）。ただし値の出所はレジストリ（`User Shell Folders`）で、同じユーザーは
 /// 書き換えられる（`local_root.rs` の「限界」）。取得できない場合は
 /// [`ProfileError::Unsupported`]（fail-closed。パスはエラーに含めない）。
@@ -1132,7 +1114,7 @@ mod tests {
         assert!(out.status.success(), "icacls failed: {out:?}");
     }
 
-    /// Issue #953: 親から Everyone の許可を継承した既存ルートは、ACL を書き換えずに拒否する。
+    /// 親から Everyone の許可を継承した既存ルートは、ACL を書き換えずに拒否する。
     #[test]
     fn prof1_prof6_existing_root_with_inherited_everyone_is_rejected() {
         let t = TempDir::new();
@@ -1160,7 +1142,7 @@ mod tests {
         );
     }
 
-    /// Issue #953: 継承でなく既存ルート自体に明示した Everyone の許可も拒否する。
+    /// 継承でなく既存ルート自体に明示した Everyone の許可も拒否する。
     #[test]
     fn prof1_prof6_existing_root_with_explicit_everyone_is_rejected() {
         let t = TempDir::new();
@@ -1182,7 +1164,7 @@ mod tests {
         );
     }
 
-    /// Issue #953: 本人・SYSTEM・Administrators だけを継承する親の下の既存ルート
+    /// 本人・SYSTEM・Administrators だけを継承する親の下の既存ルート
     /// （第 1 段階の継承 ACL のルート）は開ける。TEMP の ACL に頼らないよう親の ACL を固定する。
     #[test]
     fn prof1_prof6_existing_root_with_default_inherited_acl_is_opened() {
@@ -1211,7 +1193,7 @@ mod tests {
         assert_eq!(root.disposition, ChildDisposition::Opened);
     }
 
-    /// Issue #953（回帰）: 自分が作ったルート（保護付き DACL・昇格時は所有者が Administrators）を
+    /// 回帰: 自分が作ったルート（保護付き DACL・昇格時は所有者が Administrators）を
     /// 再び開くと通る。
     #[test]
     fn prof1_prof6_root_created_by_us_can_be_reopened() {
@@ -1254,7 +1236,7 @@ mod tests {
         Some(lad.as_os_str().to_os_string())
     }
 
-    /// Issue #1098: 緩い基準の下で新規に作った中間ディレクトリとルートは、すべて保護付き DACL になる。
+    /// 緩い基準の下で新規に作った中間ディレクトリとルートは、すべて保護付き DACL になる。
     #[test]
     fn prof1_prof6_new_intermediates_get_protected_dacl_under_permissive_base() {
         let t = TempDir::new();
@@ -1290,7 +1272,7 @@ mod tests {
         }
     }
 
-    /// Issue #1098: 明示的に Everyone を許可した既存の中間ディレクトリは拒否し、配下を作らず、
+    /// 明示的に Everyone を許可した既存の中間ディレクトリは拒否し、配下を作らず、
     /// ACL も書き換えない。
     #[test]
     fn prof1_prof6_existing_intermediate_with_explicit_everyone_is_rejected() {
@@ -1316,7 +1298,7 @@ mod tests {
         assert!(dacl.aces.iter().any(|a| a.sid == SID_EVERYONE), "{dacl:?}");
     }
 
-    /// Issue #1098: 基準から Everyone を継承した既存の中間ディレクトリも拒否する。
+    /// 基準から Everyone を継承した既存の中間ディレクトリも拒否する。
     #[test]
     fn prof1_prof6_existing_intermediate_with_inherited_everyone_is_rejected() {
         let t = TempDir::new();
@@ -1338,7 +1320,7 @@ mod tests {
         assert_eq!(entry_count(&mid), 0);
     }
 
-    /// Issue #1098（陽性対照）: 本人・SYSTEM・Administrators だけを継承する既存の中間ディレクトリは
+    /// 陽性対照: 本人・SYSTEM・Administrators だけを継承する既存の中間ディレクトリは
     /// 開け、ACL は書き換えない。
     #[test]
     fn prof1_prof6_existing_intermediate_with_default_acl_is_opened() {
@@ -1369,7 +1351,7 @@ mod tests {
         assert!(!after.protected, "{after:?}");
     }
 
-    /// Issue #1098: 役割が `Intermediate` のとき、拒否理由が中間ディレクトリ用に写像される。
+    /// 役割が `Intermediate` のとき、拒否理由が中間ディレクトリ用に写像される。
     #[test]
     fn prof1_prof6_intermediate_role_maps_rejection_reason() {
         let t = TempDir::new();

@@ -1,12 +1,9 @@
-//! ホストの `--version` を egress 隔離の下で 1 回だけ実行する（`RENDER-3`・`SEC-2`・`REPAIR-4`・
-//! TASK-38・#1553。設計 `docs/design/servo-host-design.md` §2.6）。
+//! ホストの `--version` を egress 隔離の下で 1 回だけ実行する（`RENDER-3`・`SEC-2`・`REPAIR-4`・TASK-38。設計 `docs/design/servo-host-design.md` §2.6）。
 //!
-//! cli の版の検査（`render_host/version.rs`・#1540）が呼ぶ。以前は解決したホストを素の `Command` で
-//! 隔離の外に実行していたため、`required` でも差し替えられたバイナリが隔離の前に利用者の権限で走り得た。
-//! 本モジュールは [`super::HostProcess`] と同じ判定（probe -> `decide`）と同じ包み方
-//! （`isolation::linux_version_argv`・`macos_version_argv`。引数の組み立ては `isolation` だけが持つ）で
-//! 包む。プロキシは起動せず、到達できる送信先を持たせない（Linux は `--unshare-net` のまま中継も UDS も
-//! 渡さない。macOS はすべての送信を拒否する Seatbelt）。
+//! cli の版の検査（`render_host/version.rs`）が呼ぶ。解決したホストを素の `Command` で隔離の外に実行すると、`required` でも差し替えられた
+//! バイナリが隔離の前に利用者の権限で走り得るため、[`super::HostProcess`] と同じ判定（probe -> `decide`）と同じ包み方
+//! （`isolation::linux_version_argv`・`macos_version_argv`。引数の組み立ては `isolation` だけが持つ）で包む。プロキシは起動せず、
+//! 到達できる送信先を持たせない（Linux は `--unshare-net` のまま中継も UDS も渡さない。macOS はすべての送信を拒否する Seatbelt）。
 //!
 //! # モードごとの挙動
 //!
@@ -16,14 +13,11 @@
 //!
 //! # 子プロセスの扱い
 //!
-//! cwd・`HOME`・`TMPDIR` は [`super::HostProcess`] と同じ専用 WorkDir（0700・終了時に削除）で、環境変数は
-//! `env_clear` のうえ許可リストだけ。利用者の cwd は継承しない。時間・出力の上限は fail-closed。
-//!
-//! bwrap 下では `--die-with-parent` と pid 名前空間により、直接の子を kill すると ns 内の全プロセス
-//! （孫を含む）が落ちる（`isolation` のモジュール doc の bwrap 0.11.1 の実測）。隔離なしの経路と
-//! macOS（sandbox-exec はホストへ exec する）では直接の子だけを止める。孫が残り得るが、時間上限と
-//! fail-closed は保つ（既知の制約）。bwrap の `--die-with-parent` は親**スレッド**の終了で発火するため、
-//! spawn と待機は呼び出しスレッド上で同期的に行う（別スレッドで spawn しない）。
+//! cwd・`HOME`・`TMPDIR` は [`super::HostProcess`] と同じ専用 WorkDir（0700・終了時に削除）で、環境変数は `env_clear` のうえ許可リストだけ。
+//! 利用者の cwd は継承しない。時間・出力の上限は fail-closed。bwrap 下では `--die-with-parent` と pid 名前空間により、直接の子を kill すると
+//! ns 内の全プロセス（孫を含む）が落ちる（`isolation` のモジュール doc の bwrap 0.11.1 の実測）。隔離なしの経路と macOS（sandbox-exec は
+//! ホストへ exec する）では直接の子だけを止める。孫が残り得るが、時間上限と fail-closed は保つ（既知の制約）。bwrap の `--die-with-parent` は
+//! 親**スレッド**の終了で発火するため、spawn と待機は呼び出しスレッド上で同期的に行う（別スレッドで spawn しない）。
 
 use std::ffi::OsString;
 use std::fmt;
@@ -238,7 +232,7 @@ fn run_host_version_at(
 }
 
 /// bwrap の tmpfs に上限を付けられないとき、`HostProcess` と同じ理由で警告を 1 回通知する
-/// （「黙って緩めない」。RENDER-3・#1498・#1502。版の検査は呼び出しごとに 1 回しか走らない）。
+/// （「黙って緩めない」。RENDER-3。版の検査は呼び出しごとに 1 回しか走らない）。
 fn warn_tmpfs_unlimited(sandbox: &Sandbox, warning: &IsolationWarning) {
     let Sandbox::Bwrap { hidden, .. } = sandbox else {
         return;
@@ -375,7 +369,7 @@ mod tests {
             .with_isolation_warning(Arc::new(|_| {}))
     }
 
-    /// RENDER-3（#1553）: 存在しないパスは `SpawnFailed`（3 OS 共通の実プロセス経路）。
+    /// RENDER-3: 存在しないパスは `SpawnFailed`（3 OS 共通の実プロセス経路）。
     #[test]
     fn render3_version_run_missing_binary_is_spawn_failed() {
         let missing = std::env::temp_dir().join("fandhe-no-such-host-1553");
@@ -387,7 +381,7 @@ mod tests {
         );
     }
 
-    /// RENDER-3（#1553）: `required` で隔離できないときはホストを実行しない。
+    /// RENDER-3: `required` で隔離できないときはホストを実行しない。
     #[test]
     fn render3_version_run_required_unavailable_never_spawns_host() {
         let tmp = std::env::temp_dir().join(format!("fandhe-vr-req-{}", std::process::id()));
@@ -407,7 +401,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// RENDER-3（#1553・#1502）: bwrap の tmpfs 上限なしは理由ごとに警告し、上限ありと macOS は黙る。
+    /// RENDER-3: bwrap の tmpfs 上限なしは理由ごとに警告し、上限ありと macOS は黙る。
     #[test]
     fn render3_version_run_tmpfs_unlimited_warns_by_reason() {
         use std::path::PathBuf;
@@ -499,7 +493,7 @@ mod tests {
 
         const T: Duration = Duration::from_secs(5);
 
-        /// RENDER-3（#1553）: `best-effort` で隔離できないときは警告を 1 回通知し、隔離なしで実行する。
+        /// RENDER-3: `best-effort` で隔離できないときは警告を 1 回通知し、隔離なしで実行する。
         #[test]
         fn render3_version_run_best_effort_unavailable_warns_once_and_runs_unisolated() {
             let d = Dir::new("warn");
@@ -615,7 +609,7 @@ mod tests {
             );
         }
 
-        /// RENDER-3（#1553・P3）: cwd は `temp_root` 配下の専用 WorkDir で、利用者の cwd ではない。
+        /// RENDER-3: cwd は `temp_root` 配下の専用 WorkDir で、利用者の cwd ではない。
         /// 実行後に WorkDir は消える。
         #[test]
         fn render3_version_run_cwd_is_dedicated_workdir() {
@@ -643,7 +637,7 @@ mod tests {
             assert!(!cwd.exists(), "WorkDir must be removed after the run");
         }
 
-        /// RENDER-3・SEC-2（#1553）: 実 bwrap の下で版の検査が別 netns で走る（送信先を持たない）。
+        /// RENDER-3・SEC-2: 実 bwrap の下で版の検査が別 netns で走る（送信先を持たない）。
         /// bwrap が使えない環境ではその理由を確かめる（CI では必ず使える）。
         #[cfg(target_os = "linux")]
         #[test]
@@ -687,7 +681,7 @@ mod tests {
             )
         }
 
-        /// RENDER-3・SEC-2（#1556）: 実 sandbox-exec（Seatbelt）の下で版の検査が通り、外向きの接続
+        /// RENDER-3・SEC-2: 実 sandbox-exec（Seatbelt）の下で版の検査が通り、外向きの接続
         /// （loopback を含む）が拒否される。listener に接続が届かないことも確かめる。
         /// sandbox-exec が使えない環境ではその理由を確かめる（CI では必ず使える）。
         #[cfg(target_os = "macos")]
@@ -729,7 +723,7 @@ mod tests {
             }
         }
 
-        /// RENDER-3・SEC-2（#1556）: 陽性対照。同じ偽ホストを隔離なしで走らせると `nc` が成功し、
+        /// RENDER-3・SEC-2: 陽性対照。同じ偽ホストを隔離なしで走らせると `nc` が成功し、
         /// listener に接続が届く（`nc` が存在し、拒否の検証が空振りでないことの証明）。
         #[cfg(target_os = "macos")]
         #[test]

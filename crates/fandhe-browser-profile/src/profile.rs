@@ -1,83 +1,30 @@
 //! プロファイルルート（ユーザーデータディレクトリ）の骨格を担うモジュール。
 //!
-//! `fandhe-browser-cli`（TASK-41）が `Profile::open(root)` を呼んで
-//! プロファイルを開き、そこから構築した `AppState`（core `state.rs`・
-//! TASK-41.1）を `fandhe-browser-cdp`・`fandhe-browser-ai` 側のサーバーへ
-//! 渡す設計を目指す（ビヘイビア `PROF-1`・`PROF-6`、TASK-50（50.1）、
-//! MS-3「基盤層・JS エンジン・プロファイル・OS 差異吸収層」）。
+//! `fandhe-browser-cli`（TASK-41）が `Profile::open(root)` で開き、構築した `AppState`（core `state.rs`・TASK-41.1）を cdp / ai の
+//! サーバーへ渡す設計を目指す（`PROF-1`・`PROF-6`、TASK-50（50.1）、MS-3「基盤層・JS エンジン・プロファイル・OS 差異吸収層」）。
+//! 責務はルートと 4 つのデータ種別サブディレクトリ（[`DataKind`]）の作成、パストラバーサル防止（[`sanitize_component`]・
+//! [`assert_within_root`]。`PROF-4`、TASK-50（50.2））、プロファイル削除（[`Profile::delete`]。`PROF-5`、TASK-53（53.2））に限る（REPAIR-3）。
 //!
-//! 本モジュールの責務はルートディレクトリと、データ種別ごとに分離した
-//! 4 つのサブディレクトリ（[`DataKind`] の 4 種）の作成、および
-//! パストラバーサル防止（[`sanitize_component`]・[`assert_within_root`]。
-//! `PROF-4`、TASK-50（50.2）・#177）、およびプロファイル削除
-//! （[`Profile::delete`]。`PROF-5`、TASK-53（53.2）・#188）に限る。以下は後続タスクが本モジュールへ
-//! 差し込む契約であり、本モジュールは実装済みを装わない（REPAIR-3・
-//! code-comment-style.md）。
-//!
-//! - Windows のアクセス制限（`XOS-7`〜`XOS-10`）は第 1 段階（Issue #928）として、
-//!   ルートが `%LOCALAPPDATA%` 配下のときだけ `Profile::open` が成功する
-//!   （[`crate::local_root`]）。新規に作るルートには作成時に保護付き DACL（本人・SYSTEM・
-//!   Administrators のみ。Administrators と SYSTEM は読める）を付けて読み戻し検証し、失敗すれば
-//!   `open` も失敗する（Issue #952）。既存ルートは ACL を書き換えず、ハンドルから読んだ所有者と DACL を検証し、本人・SYSTEM・
-//!   Administrators の外に権限が出ていれば `InvalidLayout` で拒否する（Issue #953）。
-//!   配下外のルートは `Err(ProfileError::Unsupported)` を返してディレクトリを作らず、
-//!   機密データを書き込む偽装成功を避ける（security.md「偽装・回避機能の禁止」）。
-//!   ACL を明示設定して任意のパスを許可する第 2 段階は未実装（後続・未判断）。
-//!   ルートまでの各要素・`profile.lock`・データ種別ディレクトリの作成と open は、親の
-//!   ハンドルを起点にした NT API（`win32` モジュール。Issue #950）で行い、パスの再解決で
-//!   配下外に作られる経路は無い。作成前は `canonicalize` による判定で守る。ハンドル
-//!   （`root_fd`・`data_dir_fd`）は unix でも crate 内部の実装詳細で公開しない（#839）。
-//!   Windows の書き込みは、保持するデータ種別ディレクトリのハンドルを親にした
-//!   `Profile::create_file_in`（`local_root::open_data_file` 経由。Issue #1313）で行う。
-//!   Windows のハンドル基準の走査（`Profile::delete`）は無い（REPAIR-3）
-//!
-//! 並行アクセス時のデータ分離はデータディレクトリ分離（`PROF-6`）自体で成立し、
-//! `PROF-2`（`tests/isolation.rs`）・`PROF-3`（`tests/concurrent_isolation.rs`。
-//! TASK-51・TASK-52）が 3 OS で確認する（書き込みは 3 OS とも製品の
-//! `Profile::create_file_in` 経由。Windows は #1313）。
-//!
-//! `Profile::open` はルート直下の `profile.lock` に advisory lock を取ることで
-//! 同一プロファイルへの二重 open を拒否する（`PROF-1`、TASK-50（50.3）・#178。
-//! ロック処理本体は本モジュールから分離した [`crate::lock`] を参照。#175 の
-//! 決定により `fs2` 等の追加依存は使わず、std の `File::try_lock` のみで
-//! 実装する）。
-//!
-//! [`assert_within_root`] は字句判定のみで、`canonicalize`・`exists` 等で
-//! ファイルシステムに対して再解決しない（[`assert_within_root`] の doc
-//! 参照）。境界検証は「コンポーネント単位の拒否（[`sanitize_component`]）＋
-//! 字句判定（[`assert_within_root`]）」と「symlink に対するハンドル基準の
-//! `openat`（`open_or_create_child_dir`・[`Profile::create_file_in`]）」の
-//! 二層で成り立つ。本モジュールは unix ではこのハンドル基準の作成により、
-//! ファイルシステムのルートから `root` に至るまでの各パス要素が symlink
-//! でないことを検証する。この検証により、呼び出し元は `root` に至る経路上に
-//! symlink を含まない実体パスを渡す必要がある（macOS の `/var`・一部
-//! Linux ディストリビューションの `/home` のような OS 標準 symlink を経由
-//! する場合は事前に `canonicalize` する運用を要する。字句判定を採用した
-//! ため今後も残る制約である）。
-//!
-//! `Profile::root`・`Profile::data_dir` が返す `Path` は表示・ログ用に限る
-//! （PR #437 P1 レビュー指摘: `open` で検証した実体とは無関係にパス文字列を
-//! 再解決してしまうと、`open` から `data_dir` 呼び出しまでの間にルートや
-//! サブディレクトリが symlink へ差し替えられた場合、検証済みの実体とは
-//! 別の場所を指してしまう。相対パスを渡した場合は作業ディレクトリの変更
-//! でも参照先が変わり得る）。境界判定やファイル操作は、crate 内で保持する
-//! 検証済みハンドル（`root_fd`・`data_dir_fd`。unix 限定の `pub(crate)`）を
-//! 起点に `openat` 系 API で行う。上位 crate（Cookie・Storage 等の実データ
-//! 操作を担う後続タスク）はハンドルに直接触れず、`Profile::create_file_in`
-//! 系の API を使う（#839・TASK-4 P-2・XOS 系）。`create_file_in` は unix と Windows で
-//! 実装済み（それ以外の OS は `Unsupported`）。Windows の `open` は、`canonicalize` による事前判定に加え、
-//! ルートまでの各ディレクトリと `profile.lock` を `FILE_SHARE_DELETE` なしで開いて保持し
-//! （`Profile` はルート・4 つのデータ種別ディレクトリのハンドルと `profile.lock` のハンドルを
-//! 生存中持つ）、改名・削除による別実体への差し替えを防ぐ。`create_file_in` は保持する
-//! データ種別ディレクトリのハンドルを親にして開く。Windows では開いたハンドルで
-//! ハードリンク数 1・所有者・DACL を検証する（Issue #1313。残る限界は `local_root.rs` のモジュール doc「限界」）。
+//! - 二重 open: ルート直下の `profile.lock` の advisory lock で拒否する（`PROF-1`、TASK-50（50.3）。本体は [`crate::lock`]。std の `File::try_lock`）。
+//! - 並行時の分離: データディレクトリ分離（`PROF-6`）自体で成立し、`PROF-2`・`PROF-3`（TASK-51・TASK-52）が 3 OS で確認する。
+//! - 境界検証は二層: コンポーネント単位の拒否＋字句判定（`canonicalize`・`exists` を使わない）と、ハンドル基準の `openat`
+//!   （`open_or_create_child_dir`・[`Profile::create_file_in`]）。unix は root までの各要素が symlink でないことを検証するため、
+//!   呼び出し元は経路上に symlink を含まない実体パスを渡す（macOS の `/var` 等は事前に `canonicalize`）。
+//! - `Profile::root`・`Profile::data_dir` の `Path` は表示・ログ用に限る: パス文字列の再解決は `open` 後の symlink 差し替えで
+//!   検証済みの実体と別の場所を指し得る。境界判定・ファイル操作は crate 内の検証済みハンドル（`root_fd`・`data_dir_fd`。unix 限定の
+//!   `pub(crate)`）を起点にし、上位 crate は `Profile::create_file_in` 系を使う（TASK-4 P-2・XOS 系）。
+//! - Windows（`XOS-7`〜`XOS-10`、第 1 段階）: ルートが `%LOCALAPPDATA%` 配下のときだけ `open` が成功する（[`crate::local_root`]）。
+//!   新規ルートは保護付き DACL を付けて読み戻し検証、既存ルートは所有者・DACL を検証し許可外は `InvalidLayout`。配下外は
+//!   `Err(ProfileError::Unsupported)` でディレクトリを作らず偽装成功を避ける（security.md「偽装・回避機能の禁止」）。
+//!   ルート・データ種別ディレクトリ・`profile.lock` は `FILE_SHARE_DELETE` なしで保持し改名・削除による差し替えを防ぐ。`create_file_in` は
+//!   保持するデータ種別ディレクトリを親に開き、ハードリンク数 1・所有者・DACL を検証する。ACL 明示設定の第 2 段階とハンドル基準の走査は未実装。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 // unix ではディレクトリハンドル（fd）基準の openat/mkdirat/fchmod を使い、
-// パス文字列の再解決に伴う TOCTOU（symlink 差し替え競合。PR #437 レビュー
-// 指摘）を解消する（ユーザー承認済み・2026-09-26。dependency-policy.md）。
+// パス文字列の再解決に伴う TOCTOU（symlink 差し替え競合）を解消する
+// （ユーザー承認済み。dependency-policy.md）。
 // `Component` は unix 限定の走査でのみ使うため、Windows ビルドで
 // unused import（`-D warnings`）にならないよう unix 限定にする。
 // `AsFd`/`BorrowedFd`/`OwnedFd` は std のものをそのまま使う（rustix は
@@ -89,7 +36,7 @@ use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-// `sanitize_component`・`assert_within_root`（PROF-4、TASK-50（50.2）・#177）は
+// `sanitize_component`・`assert_within_root`（PROF-4、TASK-50（50.2））は
 // 純粋なパス処理で unix 限定ではないため、Windows でも使う。cfg で unix に
 // 限定すると Windows ビルドで未使用（`-D warnings`）になる。
 use std::path::Component;
@@ -104,9 +51,9 @@ use crate::lock::LOCK_FILE_NAME;
 /// `fandhe-browser-core::error::Error` と同様、自前で `Display`・
 /// `std::error::Error`・`From<io::Error>` を実装する（`thiserror` 等の
 /// 外部依存は追加しない。dependency-policy.md）。`#[non_exhaustive]` により、
-/// `assert_within_root`（#177）・ロック（#178）が新規バリアントを追加しても
+/// `assert_within_root`・ロックが新規バリアントを追加しても
 /// 非破壊にする（REPAIR-4）。`InvalidComponent`・`OutsideRoot`（`PROF-4`、
-/// TASK-50（50.2）・#177）・`Locked`（`PROF-1`、TASK-50（50.3）・#178）は
+/// TASK-50（50.2））・`Locked`（`PROF-1`、TASK-50（50.3））は
 /// 本バージョンで追加済み。
 #[derive(Debug)]
 #[non_exhaustive]
@@ -122,7 +69,7 @@ pub enum ProfileError {
     /// `openat`/`mkdirat` に `OFlags::NOFOLLOW` を指定するため、判定時点と
     /// 作成・検証時点の間でパスが symlink へ差し替えられても、ハンドルは
     /// 既に確定した実体を指したままで別の実体へすり替わらない
-    /// （PR #437 レビュー指摘: ディレクトリハンドル基準の作成）。
+    /// （ディレクトリハンドル基準の作成）。
     InvalidLayout {
         /// 想定外のレイアウトを検出したパス。
         path: PathBuf,
@@ -133,10 +80,10 @@ pub enum ProfileError {
     /// 現在のプラットフォームではプロファイルの隔離を安全に実施できないため、
     /// あえてプロファイルを作成せず `open` を失敗させる場合に返す。
     ///
-    /// Windows は新規ルートと中間ディレクトリに保護付き DACL を付け（Issue #952・#1098）、既存の
-    /// ルート・中間ディレクトリは所有者と DACL を検証して拒否する（Issue #953・#1098。
-    /// `XOS-7`〜`XOS-10`）。本人・Administrators・SYSTEM に限られる
-    /// `%LOCALAPPDATA%` 配下のルートだけを許可し（Issue #928）、それ以外のルートでは
+    /// Windows は新規ルートと中間ディレクトリに保護付き DACL を付け、既存の
+    /// ルート・中間ディレクトリは所有者と DACL を検証して拒否する
+    /// （`XOS-7`〜`XOS-10`）。本人・Administrators・SYSTEM に限られる
+    /// `%LOCALAPPDATA%` 配下のルートだけを許可し、それ以外のルートでは
     /// 何もせず成功を返すと Cookie・Storage 等の機密データが他ユーザーから読める
     /// 場所に置かれ得るため、`open` 自体を拒否する。「未実装の機能で成功を一律に
     /// 返すフォールバックを禁止する」方針（security.md・REPAIR-3）による。
@@ -148,14 +95,14 @@ pub enum ProfileError {
     },
     /// 別の `Profile`（同一プロセスの別インスタンス、または別プロセス）が
     /// 既に `profile.lock` を保持しているため `open` を拒否する場合に返す
-    /// （`PROF-1`、TASK-50（50.3）・#178。ロック取得の詳細は [`crate::lock`]
+    /// （`PROF-1`、TASK-50（50.3）。ロック取得の詳細は [`crate::lock`]
     /// を参照）。
     Locked {
         /// ロックを取得しようとしたパス（`root/profile.lock`）。
         path: PathBuf,
     },
     /// [`sanitize_component`] がパスコンポーネントとして不正と判定した入力を
-    /// 拒否する場合に返す（`PROF-4`、TASK-50（50.2）・#177）。
+    /// 拒否する場合に返す（`PROF-4`、TASK-50（50.2））。
     ///
     /// 生の入力（untrusted なドメイン名・キー名）はフィールドに保持しない。
     /// エラー値をそのままログ・レスポンスへ流用しても、攻撃者が与えた
@@ -166,7 +113,7 @@ pub enum ProfileError {
         reason: &'static str,
     },
     /// [`assert_within_root`] が、組み立てたパスがプロファイルルート配下に
-    /// 収まらないと判定した場合に返す（`PROF-4`、TASK-50（50.2）・#177）。
+    /// 収まらないと判定した場合に返す（`PROF-4`、TASK-50（50.2））。
     ///
     /// `root`・`candidate` は呼び出し元が構築した表示用のパスであり、
     /// ファイルシステムに対して検証済みの実体ではない（[`assert_within_root`]
@@ -178,7 +125,7 @@ pub enum ProfileError {
         candidate: PathBuf,
     },
     /// OS 慣習の既定プロファイルルートを解決できない場合に返す
-    /// （`XOS-7`、TASK-60（60.3）・#202。`store::OsDefaultStore` が返す）。
+    /// （`XOS-7`、TASK-60（60.3）。`store::OsDefaultStore` が返す）。
     ///
     /// 必要な環境変数（`HOME` 等。Windows は既知フォルダ `FOLDERID_LocalAppData` を取得できない場合）が未設定・空・相対パス・
     /// `..` 含みの場合や、既定値が定義されていないプラットフォームで使う。
@@ -190,7 +137,7 @@ pub enum ProfileError {
         reason: &'static str,
     },
     /// 大文字小文字だけが異なる名前が既に登録されている場合に返す
-    /// （`XOS-9`、TASK-62（62.1）・#208。`normalize::NameRegistry::insert` が返す）。
+    /// （`XOS-9`、TASK-62（62.1）。`normalize::NameRegistry::insert` が返す）。
     ///
     /// 生の入力はフィールドへコピーしない（`InvalidComponent` と同じ理由）。
     NameCollision {
@@ -198,7 +145,7 @@ pub enum ProfileError {
         reason: &'static str,
     },
     /// `normalize::NameRegistry` が登録件数の上限に達した場合に返す
-    /// （`XOS-9`、TASK-62（62.1）・#208。無制限確保による DoS の防止）。
+    /// （`XOS-9`、TASK-62（62.1）。無制限確保による DoS の防止）。
     RegistryFull {
         /// 登録できる件数の上限。
         limit: usize,
@@ -273,7 +220,7 @@ impl From<std::io::Error> for ProfileError {
 
 /// プロファイル配下でデータ種別ごとに分離するディレクトリの種類。
 ///
-/// `Profile::open` の作成ループと、境界検証を行う後続タスク（#177・#179）
+/// `Profile::open` の作成ループと、境界検証を行う後続タスク
 /// のテストの両方が [`DataKind::ALL`] を介してこの一覧を共有する想定。
 /// `#[non_exhaustive]` により、将来のデータ種別追加を非破壊にする
 /// （REPAIR-4）。
@@ -292,12 +239,12 @@ pub enum DataKind {
 
 impl DataKind {
     /// 全データ種別を列挙する（`Profile::open` の作成ループ、`data_dir` の
-    /// テスト、#179 の隔離テストが共有する一覧）。
+    /// テスト の隔離テストが共有する一覧）。
     ///
     /// スライスで公開する（固定長配列 `[DataKind; N]` にしない）。`N` は
     /// 公開シグネチャの一部になるため、配列のままだと将来バリアントを
     /// 追加した際に呼び出し元の型が変わり、`#[non_exhaustive]`（REPAIR-4）が
-    /// 意図する非破壊性と矛盾する（PR #437 レビュー指摘を反映）。
+    /// 意図する非破壊性と矛盾する。
     pub const ALL: &'static [DataKind] = &[
         DataKind::Cookies,
         DataKind::Storage,
@@ -317,7 +264,7 @@ impl DataKind {
 }
 
 /// [`sanitize_component`] を通過した、単一のパスコンポーネントであることが
-/// 保証された値（`PROF-4`、TASK-50（50.2）・#177）。
+/// 保証された値（`PROF-4`、TASK-50（50.2））。
 ///
 /// フィールドを非公開にし、`sanitize_component` を経由しないと構築できない
 /// ようにすることで「検証済みであること」を型で表す（REPAIR-4・coding-rust.md
@@ -338,7 +285,7 @@ impl<'a> SafeComponent<'a> {
     ///
     /// `normalize::NormalizedName::as_safe_component` が、`sanitize_component`
     /// 通過後に ASCII 小文字化しただけの文字列（区切り文字を生まず長さも不変）
-    /// を再検証なしで渡すために使う（`XOS-9`、TASK-62（62.1）・#208）。
+    /// を再検証なしで渡すために使う（`XOS-9`、TASK-62（62.1））。
     /// 前提: `raw` は `sanitize_component` を通過する値であること。
     pub(crate) fn from_validated(raw: &'a std::ffi::OsStr) -> Self {
         debug_assert!(sanitize_component(raw).is_ok());
@@ -359,7 +306,7 @@ impl AsRef<Path> for SafeComponent<'_> {
 }
 
 /// プロファイル配下でファイル・ディレクトリ名として使う 1 要素を検証する
-/// （`PROF-4`、TASK-50（50.2）・#177）。
+/// （`PROF-4`、TASK-50（50.2））。
 ///
 /// `Profile::create_file_in` から、Cookie・Storage 等の実データ操作を担う
 /// 後続タスク（TASK-51 以降）まで共有する入口。ドメイン名・キー名のような
@@ -428,33 +375,23 @@ pub fn sanitize_component(raw: &std::ffi::OsStr) -> Result<SafeComponent<'_>, Pr
     Ok(SafeComponent(raw))
 }
 
-/// `candidate` がプロファイルルート `root` の配下にあることを字句的に検証
-/// する（`PROF-4`、TASK-50（50.2）・#177）。
+/// `candidate` がプロファイルルート `root` の配下にあることを字句的に検証する（`PROF-4`、TASK-50（50.2））。
 ///
-/// **字句判定のみであり、ファイルシステム上の実体は再検証しない**
-/// （`canonicalize`・`exists`・`metadata` を一切呼ばない。REPAIR-3:
-/// 実装済みを装わない）。PoC-7（`docs/spec/03-poc/profile-isolation/
-/// profile-proto`）は `canonicalize()`/`exists()` で解決してから比較する
-/// 実装だったが、本 crate は `root()`/`data_dir()` を表示専用とし、実際の
-/// 操作は `root_fd`/`data_dir_fd` を起点にした `openat` + `NOFOLLOW`
-/// （[`open_or_create_child_dir`]・[`Profile::create_file_in`]）で行う契約
-/// （PR #437 レビュー指摘の TOCTOU 解消）のため、ここでパス文字列を
-/// ファイルシステムに対して解決し直すとその契約が崩れる。symlink に対する
-/// 防御はハンドル基準の `openat` 層が担い、本関数は「組み立てたパス文字列が
-/// `..` 等でルート外を指していないか」だけを見る。
+/// **字句判定のみで、ファイルシステム上の実体は再検証しない**（`canonicalize`・`exists`・`metadata` を呼ばない。REPAIR-3）。
+/// PoC-7（`docs/spec/03-poc/profile-isolation/profile-proto`）は `canonicalize()`/`exists()` で解決してから比較したが、
+/// 本 crate は `root()`/`data_dir()` を表示専用とし、実操作は `root_fd`/`data_dir_fd` 起点の `openat` + `NOFOLLOW`
+/// （[`open_or_create_child_dir`]・[`Profile::create_file_in`]）で行う契約（TOCTOU 回避）のため、ここでパス文字列を
+/// 解決し直すと契約が崩れる。symlink への防御はハンドル基準の層が担い、本関数は組み立てたパスが `..` 等でルート外を
+/// 指していないかだけを見る。
 ///
 /// 判定手順:
-/// 1. `candidate.strip_prefix(root)` が失敗すれば `Err`（`/tmp/prof` と
-///    `/tmp/prof2/x` のような兄弟プレフィクスは一致しない）
+/// 1. `candidate.strip_prefix(root)` が失敗すれば `Err`（`/tmp/prof` と `/tmp/prof2/x` のような兄弟プレフィクスは一致しない）
 /// 2. 残りのパスが空なら `Err`（ルート自身は書き込み先として認めない）
-/// 3. 残りのコンポーネントがすべて `Component::Normal` でなければ `Err`
-///    （`ParentDir`・`RootDir`・`Prefix`・先頭の `CurDir` を拒否する。
-///    シンボリックリンクが絡むと `..` の字句的な解決は意味が曖昧になるため、
-///    `ParentDir` を解決して許容する方式は採らない）
+/// 3. 残りのコンポーネントがすべて `Component::Normal` でなければ `Err`（`ParentDir`・`RootDir`・`Prefix`・先頭の `CurDir` を拒否。
+///    symlink が絡むと `..` の字句的な解決は曖昧になるため、`ParentDir` を解決して許容しない）
 ///
-/// 大文字小文字を区別しない OS（Windows・macOS 既定）では、大文字小文字だけが
-/// 異なるパスを「ルート外」と判定し得る（拒否側に倒れるため安全側の制約。
-/// coding-rust.md「クロスプラットフォーム」）。
+/// 大文字小文字を区別しない OS（Windows・macOS 既定）では、大文字小文字だけが異なるパスを「ルート外」と判定し得る
+/// （拒否側に倒れる安全側の制約。coding-rust.md「クロスプラットフォーム」）。
 pub fn assert_within_root(root: &Path, candidate: &Path) -> Result<(), ProfileError> {
     let outside_root = || ProfileError::OutsideRoot {
         root: root.to_path_buf(),
@@ -498,7 +435,7 @@ struct DataDirFds {
 /// （`root_fd`・`data_fds`）を保持し、`Drop` まで生存させる。ハンドルを
 /// 保持せずパスだけを保存すると、`open` から後続のファイル操作までの間に
 /// ルートやサブディレクトリが symlink へ差し替えられた場合、パスの再解決が
-/// 検証済みの実体とは別の場所を指してしまう（PR #437 P1 レビュー指摘）。
+/// 検証済みの実体とは別の場所を指してしまう。
 /// `Clone`/`Copy` は derive しない（`Debug` のみ導出する。fd の二重所有を
 /// 防ぐため）。プロセス内にグローバル状態を持たず、値として受け渡しする
 /// 設計（TASK-50・PoC-7 の設計を踏襲）。`OwnedFd` は `Send`/`Sync` のため、
@@ -519,7 +456,7 @@ pub struct Profile {
     // フィールドは宣言順に drop されるため、ロックは他のハンドルより後、
     // 最後に解放される。一度も読まないため `_` を付けて dead_code を避ける
     // （`ProfileLock` は `Drop` でアンロックする副作用のためだけに保持する。
-    // PROF-1、TASK-50（50.3）・#178）。
+    // PROF-1、TASK-50（50.3））。
     #[cfg(any(unix, windows))]
     _lock: lock::ProfileLock,
     /// Windows 限定: 検証済みの 4 つのデータ種別ディレクトリのハンドル（削除・改名を共有しない）。
@@ -535,80 +472,33 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// `root` にプロファイルを開く。存在しなければルートと 4 つの
-    /// データ種別ディレクトリ（[`DataKind::ALL`]）を作成し、Unix では
-    /// それぞれのパーミッションを `0o700` に設定する（`PROF-1`・`PROF-6`）。
+    /// `root` にプロファイルを開く。存在しなければルートと 4 つのデータ種別ディレクトリ（[`DataKind::ALL`]）を作り、
+    /// Unix ではそれぞれ `0o700` にする（`PROF-1`・`PROF-6`）。既存のルート・サブディレクトリも `0o700` へ締め直すため、
+    /// 呼び出し元は正しいルートを渡す（`root` の妥当性検証は範囲外。[`assert_within_root`]（`PROF-4`）は配下パスの境界だけを見る）。
+    /// ルート直下の `profile.lock`（`0o600`）に advisory lock（std `File::try_lock`）を取り二重 open を拒否する
+    /// （`PROF-1`、TASK-50（50.3）。[`crate::lock`] 参照）。drop 後もファイルは残す（理由は同モジュール doc）。
     ///
-    /// 既存のルート・サブディレクトリを渡した場合も Unix ではパーミッションを
-    /// `0o700` へ締め直す副作用がある（`PROF-1` が要求する挙動）。例えば
-    /// ホームディレクトリを誤って `root` に指定すると、そのディレクトリの
-    /// モードが変わる点に注意（呼び出し元が正しいプロファイルルートを
-    /// 渡す前提。`root` 自体の妥当性検証は本関数の範囲外であり、
-    /// [`assert_within_root`]（`PROF-4`・#177）はここで検証済みの `root` を
-    /// 基点に、その配下で組み立てたパスがルート外を指していないかを
-    /// 検証する役割を担う）。
-    ///
-    /// ルート直下の `profile.lock` に advisory lock（std `File::try_lock`）を
-    /// 取ることで、同一プロファイルへの二重 open を拒否する（`PROF-1`、
-    /// TASK-50（50.3）・#178。ロック取得の詳細は [`crate::lock`] を参照）。
-    /// 副作用として `root/profile.lock`（モード `0o600`）を作成し、`Profile`
-    /// を drop した後もこのファイル自体は残り続ける（unlink しない理由は
-    /// [`crate::lock`] のモジュール doc を参照）。
-    ///
-    /// Windows ではパーミッション 700 の代わりに、新規に作るルート・中間ディレクトリへ保護付き DACL（親からの
-    /// 継承を切り、本人・SYSTEM・Administrators のみ許可。配下へ継承）を作成時に付け、作成直後に
-    /// 読み戻して検証する（失敗すれば `open` も失敗。Issue #952）。Administrators と SYSTEM は
-    /// 読める。ルートが `%LOCALAPPDATA%` の厳密な配下にあるときだけ許可し（新規ルートも
-    /// 既存ルートも通る。Issue #928。`PROF-1`・`PROF-6`・`XOS-7`・`XOS-10`）、既存ルートは
-    /// ACL を書き換えず、所有者と DACL を検証して許可外の権限があれば [`ProfileError::InvalidLayout`]
-    /// で拒否する（締め直す unix の `open` と異なり拒否する。理由は `win32::verify_existing_root_security`。
-    /// `profile.lock` もデータ種別ディレクトリも作る前に拒否する。Issue #953）。
-    /// `%LOCALAPPDATA%` とルートの間の中間ディレクトリにも同じ保護付き DACL を付け（新規）、既存は
-    /// ルートと同じ許可リストで検証して拒否する（Issue #1098。基準ディレクトリ自体の ACL は検証しない）。
-    /// `%LOCALAPPDATA%` 自体、配下外、基準（既知フォルダ `FOLDERID_LocalAppData`。環境変数
-    /// `LOCALAPPDATA` は見ない。Issue #951）を取得できない・UNC・
-    /// `...\AppData\Local` で終わらない場合、不正な名前（予約デバイス名・`:` 等）は何も作らず
-    /// [`ProfileError::Unsupported`] を返す。判定は `canonicalize` 後のパスをコンポーネント
-    /// 単位で比べ（8.3 短縮名・大文字小文字・`\\?\` 表記・`..`・symlink・ジャンクションを
-    /// 正規化または拒否）、`%LOCALAPPDATA%` からルートまでの経路を 1 要素ずつ
-    /// `FILE_SHARE_DELETE` なしで開いてハンドルを保持し（無ければ作る）、`profile.lock` も同様に
-    /// 保持して、改名・削除による差し替えを防ぐ。`Profile` はルートのハンドルと `profile.lock`
-    /// を生存中持つ。ACL を明示設定して任意のパスを許可する第 2 段階は未実装（後続・未判断）。
-    ///
-    /// Windows の作成・open は、ルートまでの各要素・`profile.lock`・データ種別ディレクトリを
-    /// 親のハンドル相対（Issue #950）で行い、作成の途中の再解析ポイント化でも配下外に作らず、
-    /// ロックはルートの実体の `profile.lock` に取る。Windows の限界（起点の基準ディレクトリは
-    /// パスで開くこと、実機の FSCTL では未検証であること、内側へ向くジャンクションを許可する
-    /// こと、既存ディレクトリの ACL を確認しないこと（新規ルートは検証する）、`profile.lock` の所有者・ハードリンク数を
-    /// 検査しないこと等）は `local_root.rs` のモジュール doc「限界」を参照。
+    /// Windows: ルートは `%LOCALAPPDATA%`（既知フォルダ。環境変数は見ない）の厳密な配下に限り（`PROF-1`・`PROF-6`・`XOS-7`・`XOS-10`）、
+    /// 新規ルート・中間ディレクトリへ保護付き DACL（本人・SYSTEM・Administrators のみ）を付けて読み戻し検証する。既存は ACL を書き換えず、
+    /// 所有者・DACL を検証して許可外は [`ProfileError::InvalidLayout`] で拒否する（何も作る前。理由は `win32::verify_existing_root_security`）。
+    /// 配下外・基準の取得失敗・UNC・不正な名前（予約デバイス名・`:` 等）は何も作らず [`ProfileError::Unsupported`]。経路は 1 要素ずつ
+    /// `FILE_SHARE_DELETE` なしで開いて（`profile.lock` も）保持し、改名・削除による差し替えを防ぐ（限界は `local_root.rs` の「限界」）。
     ///
     /// # エラー
     ///
-    /// - ディレクトリの作成・パーミッション設定で入出力エラーが起きた場合
-    ///   [`ProfileError::Io`]（unix では途中の祖先ディレクトリに読み取り
-    ///   権限がない場合も `openat` が `EACCES` を返し、ここに含まれる）
-    /// - ファイルシステムのルートから `root`（またはサブディレクトリ）に
-    ///   至るまでのいずれかのパス要素（既存・新規作成のいずれも）が
-    ///   symlink、またはディレクトリ以外として存在する場合
-    ///   [`ProfileError::InvalidLayout`]（symlink 先のパーミッションを
-    ///   変更しないよう、chmod より前に検査する）
-    /// - 既に別の `Profile` が同じルートの `profile.lock` を保持している場合
-    ///   [`ProfileError::Locked`]（この場合データ種別ディレクトリは一切
-    ///   作成・変更しない）
-    ///   （祖先またはルート自身が symlink のために拒否した場合、理由は実体パスの
-    ///   指定を促す固定文言になる。`PROF-1`・`PROF-4`・#1089）
-    /// - Windows で `%LOCALAPPDATA%` 配下でないルート（既知フォルダの取得失敗・
-    ///   判定不能を含む）、およびその他のプラットフォームでは [`ProfileError::Unsupported`]
-    ///   （何も作成しない）
-    /// - Windows で作成後の再確認が差し替え（ジャンクション等）を検出した場合
-    ///   [`ProfileError::InvalidLayout`]（それまでに作ったディレクトリ・ファイルは消さない）
+    /// - [`ProfileError::Io`] — ディレクトリの作成・パーミッション設定の入出力エラー（unix では途中の祖先に読み取り権限がなく `openat` が `EACCES` の場合も含む）
+    /// - [`ProfileError::InvalidLayout`] — `root`（またはサブディレクトリ）に至るパス要素が symlink またはディレクトリ以外（既存・新規とも。
+    ///   symlink 先を chmod しないよう chmod より前に検査する。祖先・ルート自身が symlink の場合の理由は実体パスの指定を促す固定文言。`PROF-1`・`PROF-4`）
+    /// - [`ProfileError::Locked`] — 別の `Profile` が同じルートの `profile.lock` を保持している（データ種別ディレクトリは一切作成・変更しない）
+    /// - [`ProfileError::Unsupported`] — Windows で `%LOCALAPPDATA%` 配下でないルート（既知フォルダの取得失敗・判定不能を含む）、その他のプラットフォーム（何も作成しない）
+    /// - [`ProfileError::InvalidLayout`] — Windows で作成後の再確認が差し替え（ジャンクション等）を検出した場合（それまでに作ったものは消さない）
     pub fn open(root: impl AsRef<Path>) -> Result<Profile, ProfileError> {
         Self::open_impl(root.as_ref(), false)
     }
 
     /// [`Profile::open`] と同じだが、既存のルートディレクトリが他者と共有される形
     /// （unix で group/other にアクセス権がある、または sticky 等が立っている。`0755`・`/tmp` 等）の場合は `fchmod(0700)` の
-    /// 前に [`ProfileError::InvalidLayout`] で拒否する（`PROF-1`・TASK-60（60.4）・#203）。
+    /// 前に [`ProfileError::InvalidLayout`] で拒否する（`PROF-1`・TASK-60（60.4））。
     ///
     /// 判定は実際に開いたルートのハンドル（fd）に対する `fstat` で行い、パス検査と
     /// `fchmod` の間の差し替え（TOCTOU）を避ける。新規作成したディレクトリは
@@ -616,7 +506,7 @@ impl Profile {
     /// `open_or_create` から呼ばれる。
     ///
     /// Windows では [`Profile::open`] と `open_rejecting_shared_root` のどちらも、既存ルートの
-    /// 所有者と DACL が許可外なら拒否する（Issue #953。`PROF-1`・`XOS-10`）。unix の `open` は
+    /// 所有者と DACL が許可外なら拒否する（`PROF-1`・`XOS-10`）。unix の `open` は
     /// 締め直すが Windows は両方拒否で、差の理由は `win32::verify_existing_root_security`。
     pub(crate) fn open_rejecting_shared_root(root: &Path) -> Result<Profile, ProfileError> {
         Self::open_impl(root, true)
@@ -625,13 +515,11 @@ impl Profile {
     fn open_impl(root: &Path, reject_shared_root: bool) -> Result<Profile, ProfileError> {
         #[cfg(windows)]
         {
-            // Windows は新規ルートにだけ保護付き DACL を付けて検証し（Issue #952）、
-            // `%LOCALAPPDATA%` 配下のルートに限って開く（Issue #928。`PROF-1`・`PROF-6`・
-            // `XOS-7`・`XOS-10`）。既存ルートの所有者・DACL の検証（Issue #953）は
+            // Windows は新規ルートにだけ保護付き DACL を付けて検証し、
+            // `%LOCALAPPDATA%` 配下のルートに限って開く（`PROF-1`・`PROF-6`・`XOS-7`・`XOS-10`）。既存ルートの所有者・DACL の検証は
             // `reject_shared_root` にかかわらず常に行う（締め直さず拒否するため区別が無い）。
             let _ = reject_shared_root;
-            // 基準ディレクトリは既知フォルダ API で決め、環境変数 `LOCALAPPDATA` は見ない
-            // （Issue #951）。
+            // 基準ディレクトリは既知フォルダ API で決め、環境変数 `LOCALAPPDATA` は見ない。
             Self::open_under_known_local_app_data(root)
         }
 
@@ -650,15 +538,14 @@ impl Profile {
             // `Path::components()` を経由して再構築し、末尾区切り文字（例:
             // "root/"）を除去する。以降の走査は `PathBuf` の各 component を
             // 順に辿るため、この正規化は表示・比較用のパスを整えるだけで、
-            // 境界検証そのものは下記のハンドル基準の走査が担う
-            // （PR #437 Bugbot 指摘）。
+            // 境界検証そのものは下記のハンドル基準の走査が担う。
             let root: PathBuf = root.components().collect();
 
             // 相対パスを渡された場合、ここで一度だけ `std::env::current_dir`
             // 基準の絶対パスへ変換して `Profile` に保存する。変換しないまま
             // 保存すると、`open` 呼び出し後にプロセスの作業ディレクトリが
             // 変わった際、`root()`/`data_dir()` が返すパスの意味も変わって
-            // しまう（PR #437 P1 レビュー指摘）。`std::path::absolute` は
+            // しまう。`std::path::absolute` は
             // シンボリックリンクを解決せず、絶対パスはそのまま返す
             // （相対パスのみ `current_dir()` を前置する）ため、直後に行う
             // ハンドル基準の走査（`open_dir_all_verified`）の結果と矛盾しない。
@@ -669,7 +556,7 @@ impl Profile {
             // `create_dir_all` のようにパス全体を一括でカーネルへ渡さず、
             // 前段で得たハンドルを次段の `openat`/`mkdirat` の起点として
             // 使うため、判定と作成・chmod の間でパス文字列を再解決する
-            // window が生じない（PR #437 レビュー指摘の TOCTOU 解消）。
+            // window が生じない。
             let root_fd = open_dir_all_verified(&root)?;
             if reject_shared_root {
                 reject_shared_dir_fd(&root_fd, &root)?;
@@ -727,7 +614,7 @@ impl Profile {
     /// Windows 向けの本番の入口。基準ディレクトリを既知フォルダ API
     /// （`FOLDERID_LocalAppData`。[`crate::win32::known_local_app_data`]）で取得して
     /// [`Profile::open_with_base`] へ渡す。基準を引数で受けないため、本番の経路から環境変数や
-    /// 呼び出し側の値で基準を変えられない（Issue #951）。取得できなければ
+    /// 呼び出し側の値で基準を変えられない。取得できなければ
     /// [`ProfileError::Unsupported`]（何も作らない）。
     #[cfg(windows)]
     fn open_under_known_local_app_data(root: &Path) -> Result<Profile, ProfileError> {
@@ -736,7 +623,7 @@ impl Profile {
     }
 
     /// テスト専用の入口。偽の基準を差し込んで [`Profile::open_with_base`] を呼ぶ。
-    /// 本番の経路は基準を引数で受けない（Issue #951・`cfg(test)` に限る）。
+    /// 本番の経路は基準を引数で受けない（`cfg(test)` に限る）。
     #[cfg(all(windows, test))]
     pub(crate) fn open_under_local_app_data(
         root: &Path,
@@ -755,7 +642,7 @@ impl Profile {
     /// どおりであることを `canonicalize` で事後に再確認する、③ ルートのハンドル相対で
     /// `profile.lock` を開いてロックを取る、④ ルートのハンドル相対で 4 つのデータ種別
     /// ディレクトリを作る。②〜④ はパスを再解決して作成しない（`local_root.rs` の「限界」）。
-    /// 新規ルートには保護付き DACL を付けて検証する。既存ルートは所有者と DACL を検証して拒否する（#953。`PROF-1`・`PROF-6`・`XOS-7`・`XOS-10`・Issue #952）。
+    /// 新規ルートには保護付き DACL を付けて検証する。既存ルートは所有者と DACL を検証して拒否する（`PROF-1`・`PROF-6`・`XOS-7`・`XOS-10`）。
     #[cfg(windows)]
     fn open_with_base(
         root: &Path,
@@ -796,10 +683,9 @@ impl Profile {
     /// プロファイルルートのパスを返す（表示・ログ用）。
     ///
     /// このパスを再度 `open`/`symlink_metadata` 等で解決すると、`open` 時に
-    /// 検証した実体と異なるものを指す可能性がある（PR #437 P1 レビュー指摘。
-    /// モジュール doc 参照）。crate 外のファイル操作には
+    /// 検証した実体と異なるものを指す可能性がある（モジュール doc 参照）。crate 外のファイル操作には
     /// [`Profile::create_file_in`]（unix・Windows）を使う（crate 内では検証済みの `root_fd` を
-    /// 起点にする。#839）。
+    /// 起点にする）。
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -808,10 +694,9 @@ impl Profile {
     /// （表示・ログ用）。
     ///
     /// パスの生成のみを行い、存在確認はしない。このパスを再度解決する
-    /// ファイル操作は行わないこと（[`Profile::root`] と同じ理由。PR #437 P1
-    /// レビュー指摘）。crate 外のファイル操作には
+    /// ファイル操作は行わないこと（[`Profile::root`] と同じ理由）。crate 外のファイル操作には
     /// [`Profile::create_file_in`]（unix・Windows）を使う（crate 内では `data_dir_fd` を起点に
-    /// する。#839）。
+    /// する）。
     pub fn data_dir(&self, kind: DataKind) -> PathBuf {
         self.root.join(kind.dir_name())
     }
@@ -822,11 +707,10 @@ impl Profile {
     /// crate 内部の実装詳細（`pub(crate)`）。`create_file_in`・
     /// `open_verified_regular_file` 等の crate 内のハンドル基準の操作が
     /// `openat`/`unlinkat` 系 API の `dirfd` として使い、[`Profile::root`] が
-    /// 返すパスを再解決せずに境界内へアクセスするためのもの（PR #437 P1
-    /// レビュー指摘）。上位 crate は `Profile::create_file_in` 系の API を使う。
+    /// 返すパスを再解決せずに境界内へアクセスするためのもの。上位 crate は `Profile::create_file_in` 系の API を使う。
     /// 生の `dirfd` を公開すると unix 限定の型が上位 crate に漏れて Windows で
     /// ビルドできないコードが書けてしまうため、可視性を絞った
-    /// （#839・TASK-4 P-2・XOS 系）。
+    /// （TASK-4 P-2・XOS 系）。
     #[cfg(unix)]
     pub(crate) fn root_fd(&self) -> BorrowedFd<'_> {
         self.root_fd.as_fd()
@@ -836,7 +720,7 @@ impl Profile {
     /// 返す。
     ///
     /// `root_fd` と同様に crate 内部の実装詳細（`pub(crate)`）で、crate 内の
-    /// ハンドル基準の操作が `openat` 系 API の `dirfd` として使う（#839）。
+    /// ハンドル基準の操作が `openat` 系 API の `dirfd` として使う。
     #[cfg(unix)]
     pub(crate) fn data_dir_fd(&self, kind: DataKind) -> BorrowedFd<'_> {
         match kind {
@@ -859,75 +743,26 @@ impl Profile {
         }
     }
 
-    /// 指定データ種別ディレクトリ直下に `name` という名前の
-    /// ファイルを作成（既存なら開く）する最小のヘルパー。
+    /// 指定データ種別ディレクトリ直下に `name` のファイルを作成（既存なら開く）する最小のヘルパー。
     ///
-    /// crate 内で保持する `data_dir_fd` のハンドルを起点に `openat` するため、
-    /// `open` から本呼び出しまでの間にディレクトリが symlink へ差し替え
-    /// られていてもリンク先へは作成しない（PR #437 P1 レビュー指摘）。
-    /// `OFlags::NOFOLLOW` により、`name` の位置に symlink が存在する場合も
-    /// リンク先を辿らず [`ProfileError::InvalidLayout`] で拒否する
-    /// （`ELOOP`）。ディレクトリ（`EISDIR`）や、対象が非ディレクトリを
-    /// 経由しようとした場合（`ENOTDIR`）も同様に拒否する（PR #437 再レビュー
-    /// Cursor Low 指摘: `O_RDWR` でディレクトリを開くと `EISDIR` になり、
-    /// 以前は `InvalidLayout` ではなく `Io` に分類されていた）。
-    ///
-    /// `name` は [`sanitize_component`] を通過した単一の要素であることを
-    /// 要求する（`..`・`a/b` 等は [`ProfileError::InvalidComponent`] で拒否し、
-    /// `dir_fd` を起点にした名前解決であってもパストラバーサルを許さない。
-    /// security.md「プロファイル境界」）。組み立てた表示用パスはさらに
-    /// [`assert_within_root`] でプロファイルルート配下に収まることを再確認
-    /// する（コンポーネント単位の拒否に続く二重防御。PROF-4・#177）。
-    ///
-    /// `openat` には `OFlags::NONBLOCK` を付ける。`name` の位置に FIFO が
-    /// あると、`NONBLOCK` なしでは相手側が読み書きのため open するまで
-    /// `openat` 自体がブロックし得るため（PR #437 再レビュー Codex P1
-    /// 指摘）。`NONBLOCK` を付けると FIFO の open 自体は（相手側の有無に
-    /// 関わらず）即座に成功する（`ENXIO` にはならない）ため、成功した
-    /// ハンドルを直後の `fstat` で検査する「成功 → 検査 → 拒否」の流れになる。
-    /// 通常ファイルでなければ（FIFO・デバイス・ソケット等）そのハンドルを
-    /// 閉じて [`ProfileError::InvalidLayout`] で拒否する。
-    ///
-    /// 通常ファイルであることを確認した後、以下も併せて検証し、いずれかに
-    /// 該当すれば拒否する（PR #437 再レビュー Codex P0 指摘: 既存ファイルを
-    /// 無条件に信用して書き込むとプロファイル分離が成立しない）。
-    ///
-    /// - 所有者 uid が `root_fd`（`open` で検証済みのプロファイル
-    ///   ルート）の所有者と異なる（`geteuid` は rustix の `process` feature が
-    ///   要り依存を増やすため使わず、検証済みルートの所有者との比較で代替
-    ///   する）
-    /// - ハードリンク数（`st_nlink`）が 1 でない（境界外の実体を指す
-    ///   ハードリンク経由で、書き込みが別の場所へも及ぶことを防ぐ）
-    ///
-    /// 検証を通過した通常ファイルのみ、`fchmod` でパーミッションを `0o600`
-    /// へ締め直す（既存ファイルが他ユーザーから読める権限のまま Cookie 等を
-    /// 書き込む事故を防ぐ）。最後に `NONBLOCK` を解除する（通常ファイルの
-    /// I/O には本来影響しないが、呼び出し元が `fcntl` でフラグを確認した
-    /// 際に驚かせないよう、明示的に元へ戻す）。
-    ///
-    /// 戻り値の `File` は独立したハンドルであり、`Profile`（延いては
-    /// `root_fd`/`data_dir_fd`）を drop した後も有効なまま使い続けられる
-    /// （逆に、`Profile` を drop すると `root_fd`/`data_fds` のディレクトリ
-    /// ハンドルは閉じるが、既に返した `File` には影響しない）。
+    /// - 前提: `name` は [`sanitize_component`] を通る単一要素（`..`・`a/b` 等は [`ProfileError::InvalidComponent`]。security.md「プロファイル境界」）。
+    ///   組み立てた表示用パスも [`assert_within_root`] で再確認する（二重防御。PROF-4）。
+    /// - 起点: crate 内の `data_dir_fd` を起点に `openat` するため、`open` 後にディレクトリが symlink へ差し替えられてもリンク先へは作らない。
+    ///   `NOFOLLOW` により `name` 位置の symlink（`ELOOP`）・ディレクトリ（`EISDIR`）・非ディレクトリ経由（`ENOTDIR`）は [`ProfileError::InvalidLayout`]。
+    /// - FIFO: `NONBLOCK` を付ける（なしだと相手側が open するまで `openat` 自体がブロックし得る）。open は即成功するため、直後の `fstat` で
+    ///   通常ファイルでなければハンドルを閉じて `InvalidLayout`。
+    /// - 既存ファイル: 所有者 uid が `root_fd` の所有者と異なる（`geteuid` は依存が増えるため検証済みルートとの比較で代替）、またはハードリンク数
+    ///   （`st_nlink`）が 1 でない（境界外の実体への書き込みを防ぐ）場合は拒否し、通過したものだけ `fchmod` で `0o600` へ締め直す。最後に `NONBLOCK` を解除する。
+    /// - 戻り値: 独立した `File`。`Profile` を drop した後も有効。
     ///
     /// # Windows
+    /// 保持するデータ種別ディレクトリのハンドルを親に、NT API（`win32::open_or_create_file_at`。`local_root::open_data_file` 経由）で開く。
     ///
-    /// 保持するデータ種別ディレクトリのハンドルを親に、NT API（`win32::open_or_create_file_at`。
-    /// `local_root::open_data_file` 経由。Issue #1313）で開く。unix との対応は次のとおり。
-    ///
-    /// - 名前の位置のリンク: `FILE_OPEN_REPARSE_POINT` でリンク自体を開き、属性を見て
-    ///   `InvalidLayout`（ジャンクション・symlink を辿らない）
-    /// - 名前の位置のディレクトリ: `InvalidLayout`
-    /// - 切り詰め: `FILE_OPEN_IF`（既存ファイルを切り詰めない）
-    /// - 名前: 上記の検査に加え `validate_single_component` が予約デバイス名・末尾の `.` と空白・
-    ///   `:`（ストリーム）・制御文字を `InvalidComponent` で拒否する（unix より厳しい）
-    /// - 大文字小文字: 区別しない（`SID` と `sid` は同じファイル。衝突の扱いは `normalize.rs` の担当）
-    /// - ハードリンク数: 開いたハンドルで 1 でなければ `InvalidLayout`（Issue #1313）
-    /// - 所有者・DACL: 開いたハンドルで検証し、本人・SYSTEM・Administrators の外なら `InvalidLayout`
-    ///   （ACL は書き換えず拒否する。新規作成分はルートの保護付き DACL を継承する）。
-    ///   unix の 0600 への締め直しとは異なる
-    ///
-    /// Windows・unix 以外の OS では [`ProfileError::Unsupported`] を返す（成功を装わない）。
+    /// - 名前の位置のリンク・ディレクトリ: `FILE_OPEN_REPARSE_POINT` でリンク自体を開き、属性を見て `InvalidLayout`。切り詰めない（`FILE_OPEN_IF`）。
+    /// - 名前: `validate_single_component` が予約デバイス名・末尾の `.` と空白・`:`（ストリーム）・制御文字を `InvalidComponent` で拒否（unix より厳しい）。
+    ///   大文字小文字は区別しない（衝突の扱いは `normalize.rs`）。
+    /// - ハードリンク数・所有者・DACL: 開いたハンドルで検証し、リンク数 1 でない・本人・SYSTEM・Administrators の外なら `InvalidLayout`（締め直さず拒否）。
+    /// - 他の OS: [`ProfileError::Unsupported`] を返す（成功を装わない）。
     pub fn create_file_in(
         &self,
         kind: DataKind,
@@ -946,7 +781,7 @@ impl Profile {
         #[cfg(unix)]
         {
             // 実体の検証・パーミッション締め直しは `open_verified_regular_file`
-            // （#178 で切り出し。ロックファイルの作成と共有する）に委譲する。
+            // （ロックファイルの作成と共有する）に委譲する。
             // 所有者比較の基準は常に検証済みのプロファイルルート（`root_fd`）。
             open_verified_regular_file(self.data_dir_fd(kind), self.root_fd(), name, display_path)
         }
@@ -972,7 +807,7 @@ impl Profile {
 
     /// プロファイルを削除する。ロックを解放したうえで、ルートディレクトリごと
     /// 全データ（Cookie・ストレージ・キャッシュ・履歴）を消す（`PROF-5`、
-    /// TASK-53（53.2）・#188、MS-3）。値を消費するため、削除後にハンドルを
+    /// TASK-53（53.2）、MS-3）。値を消費するため、削除後にハンドルを
     /// 使うことはできない。
     ///
     /// unix では検証済みの `root_fd` を起点に `openat`/`unlinkat` で
@@ -1300,7 +1135,7 @@ impl Profile {
 /// 環境（その他の unix・非対応 FS。`EINVAL` / `ENOSYS` / `ENOTSUP`）では
 /// 確認後 rename へフォールバックせずそのままエラーを返す。フォールバックは
 /// 確認と rename の間に別プロセスが同名の空ディレクトリを作ると置換して
-/// しまうため（PR #582 P0）。呼び出し側は [`is_atomic_rename_unsupported`] で
+/// しまうため。呼び出し側は [`is_atomic_rename_unsupported`] で
 /// 判定して fail-closed（[`ProfileError::Unsupported`]）にする（`PROF-5`）。
 #[cfg(unix)]
 fn rename_noreplace(
@@ -1680,7 +1515,7 @@ fn entry_on_root_mount(
                     return Ok(false);
                 }
                 // ID が揃わなければ bind mount を識別できないため fail-closed
-                // （[`same_mount`] と同じ方針。PR #582 P1）。
+                // （[`same_mount`] と同じ方針）。
                 if sx.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0
                     && let Some(root_id) = root_mount.mnt_id
                 {
@@ -1764,7 +1599,7 @@ fn validate_tree_for_delete(
         if !is_dir {
             // ファイル・symlink 等のマウントポイント（Linux の bind mount 等）は
             // `unlinkat` が `EBUSY` で失敗し、先に走査した他のエントリだけが
-            // 消える。開かずに `statx` / `fstatat` で事前に検出する（PR #582 P1）。
+            // 消える。開かずに `statx` / `fstatat` で事前に検出する。
             if !entry_on_root_mount(dir_fd, name, root_mount)? {
                 return Err(ProfileError::InvalidLayout {
                     path: child_path,
@@ -1786,49 +1621,19 @@ fn validate_tree_for_delete(
     Ok(())
 }
 
-/// `dir_fd` 配下に `name` という名前の通常ファイルを作成（既存なら開く）し、
-/// 実体を検証したうえでパーミッション `0o600` に締め直す。
+/// `dir_fd` 配下に `name` の通常ファイルを作成（既存なら開く）し、実体を検証したうえでパーミッション `0o600` に締め直す。
 ///
-/// [`Profile::create_file_in`]（データ種別ディレクトリ配下のファイル作成）と
-/// [`Profile::open`]（`profile.lock` の作成。#178・TASK-50（50.3））が共有する
-/// ハンドル基準の作成経路。`dir_fd` はこの関数の呼び出し元が既に検証済みの
-/// ディレクトリハンドルであることを前提とし、`owner_fd` はそのファイルの
-/// 所有者が一致すべき基準（通常は [`Profile::root_fd`]、または `profile.lock`
-/// 自身のように `dir_fd` と同じ）を渡す。
+/// [`Profile::create_file_in`]（データ種別ディレクトリ配下のファイル作成）と [`Profile::open`]（`profile.lock` の作成。TASK-50（50.3））が
+/// 共有するハンドル基準の作成経路。
 ///
-/// `OFlags::NOFOLLOW` により、`name` の位置に symlink が存在する場合は
-/// リンク先を辿らず [`ProfileError::InvalidLayout`] で拒否する（`ELOOP`）。
-/// ディレクトリ（`EISDIR`）や、対象が非ディレクトリを経由しようとした場合
-/// （`ENOTDIR`）も同様に拒否する（PR #437 再レビュー Cursor Low 指摘: `O_RDWR`
-/// でディレクトリを開くと `EISDIR` になり、以前は `InvalidLayout` ではなく
-/// `Io` に分類されていた）。
-///
-/// `openat` には `OFlags::NONBLOCK` を付ける。`name` の位置に FIFO があると、
-/// `NONBLOCK` なしでは相手側が読み書きのため open するまで `openat` 自体が
-/// ブロックし得るため（PR #437 再レビュー Codex P1 指摘）。`NONBLOCK` を
-/// 付けると FIFO の open 自体は（相手側の有無に関わらず）即座に成功する
-/// （`ENXIO` にはならない）ため、成功したハンドルを直後の `fstat` で検査する
-/// 「成功 → 検査 → 拒否」の流れになる。通常ファイルでなければ（FIFO・デバイス・
-/// ソケット等）そのハンドルを閉じて [`ProfileError::InvalidLayout`] で拒否する。
-///
-/// 通常ファイルであることを確認した後、以下も併せて検証し、いずれかに
-/// 該当すれば拒否する（PR #437 再レビュー Codex P0 指摘: 既存ファイルを
-/// 無条件に信用して書き込むとプロファイル分離が成立しない）。
-///
-/// - 所有者 uid が `owner_fd` の所有者と異なる（`geteuid` は rustix の
-///   `process` feature が要り依存を増やすため使わず、検証済みハンドルの
-///   所有者との比較で代替する）
-/// - ハードリンク数（`st_nlink`）が 1 でない（境界外の実体を指すハードリンク
-///   経由で、書き込みが別の場所へも及ぶことを防ぐ）
-///
-/// 検証を通過した通常ファイルのみ、`fchmod` でパーミッションを `0o600` へ
-/// 締め直す（既存ファイルが他ユーザーから読める権限のまま Cookie・ロック
-/// ファイル等を書き込む事故を防ぐ）。最後に `NONBLOCK` を解除する（通常
-/// ファイルの I/O には本来影響しないが、呼び出し元が `fcntl` でフラグを
-/// 確認した際に驚かせないよう、明示的に元へ戻す）。
-///
-/// 戻り値の `File` は独立したハンドルであり、`dir_fd`/`owner_fd` の元になった
-/// 値（`Profile`）を drop した後も有効なまま使い続けられる。
+/// - 前提: `dir_fd` は呼び出し元が検証済みのディレクトリハンドル。`owner_fd` はファイルの所有者が一致すべき基準
+///   （通常は [`Profile::root_fd`]、`profile.lock` なら `dir_fd` と同じ）。
+/// - 拒否（[`ProfileError::InvalidLayout`]）: `NOFOLLOW` により `name` 位置の symlink（`ELOOP`）・ディレクトリ（`EISDIR`）・
+///   非ディレクトリ経由（`ENOTDIR`）。`NONBLOCK` で open するため FIFO でもブロックせず、直後の `fstat` で通常ファイルでなければ
+///   ハンドルを閉じて拒否する。所有者 uid が `owner_fd` と異なる場合（`geteuid` は rustix の `process` feature が要り依存が増えるため代替）と、
+///   ハードリンク数（`st_nlink`）が 1 でない場合（境界外の実体への書き込みを防ぐ）。
+/// - 通過後: `fchmod` で `0o600` へ締め直し（既存ファイルが他ユーザーから読める権限のまま書き込む事故を防ぐ）、`NONBLOCK` を解除する。
+/// - 戻り値: 独立した `File`。元の `Profile` を drop した後も有効。
 #[cfg(unix)]
 fn open_verified_regular_file(
     dir_fd: BorrowedFd<'_>,
@@ -1919,8 +1724,7 @@ fn classify_dir_open_error(path: &Path, err: Errno) -> ProfileError {
 /// [`Profile::create_file_in`] 用の `Errno` 分類。`classify_dir_open_error`
 /// と異なり `Errno::ISDIR` も扱う。`create_file_in` は `OFlags::RDWR` で
 /// 開くため、対象がディレクトリだと `ENOTDIR` ではなく `EISDIR` が返る
-/// （PR #437 再レビュー Cursor Low 指摘: 以前は `EISDIR` を分類しておらず
-/// `ProfileError::Io` になっていた）。
+/// （`ProfileError::Io` ではなく `InvalidLayout` に分類する）。
 #[cfg(unix)]
 fn classify_file_open_error(path: &Path, err: Errno) -> ProfileError {
     match err {
@@ -1949,7 +1753,7 @@ fn classify_file_open_error(path: &Path, err: Errno) -> ProfileError {
 /// `OFlags::NOFOLLOW` により `ELOOP` で拒否され、そのリンク先を作成・確認
 /// することはない。判定（存在確認）から作成、作成後の確認までが同一の
 /// `openat` 呼び出しに閉じるため、パス文字列を再解決する呼び出し間の
-/// TOCTOU（PR #437 レビュー指摘）が生じない。
+/// TOCTOU が生じない。
 ///
 /// `display_path` はエラー時に返す `Path`（呼び出し元が組み立てた表示用の
 /// 累積パス）。実際の名前解決には使わない。
@@ -1979,7 +1783,7 @@ fn open_or_create_child_dir(
 
 /// 祖先走査（[`open_dir_all_verified`]）で symlink が原因の拒否になったときに
 /// 表示する理由（パスを含まない固定文言）。CLI の `--profile-dir` が表示して
-/// 利用者に実体パスの指定を促す（`PROF-1`・`PROF-4`・`CLI-1`・#1089）。
+/// 利用者に実体パスの指定を促す（`PROF-1`・`PROF-4`・`CLI-1`）。
 #[cfg(unix)]
 pub(crate) const SYMLINK_COMPONENT_REASON: &str = "a path component is a symlink; specify the real path without symlinks (on macOS, /tmp and /var are symlinks: use /private/tmp or /private/var)";
 
@@ -1991,7 +1795,7 @@ pub(crate) const SYMLINK_COMPONENT_REASON: &str = "a path component is a symlink
 /// `fstatat(AT_SYMLINK_NOFOLLOW)` で種別だけ確かめる。拒否は直前の `openat` で
 /// 確定済みで、`statat` との間に差し替えられても変わるのは文言だけであり、
 /// 境界の判定・作成・パス再解決は行わない。判定不能なら元のエラーを返す
-/// （fail-closed。`PROF-1`・`PROF-4`・#1089）。
+/// （fail-closed。`PROF-1`・`PROF-4`）。
 #[cfg(unix)]
 fn refine_symlink_rejection(
     parent: &OwnedFd,
@@ -2018,8 +1822,8 @@ fn refine_symlink_rejection(
 /// （`std::fs::create_dir_all` の安全な代替）。
 ///
 /// `create_dir_all` はパス全体を一括でカーネルへ渡すため、途中の親要素が
-/// symlink でもカーネル側でたどってしまう（PR #437 レビュー指摘: 親パスの
-/// symlink を経由した境界外への書き込み）。本関数は前段で得たディレクトリ
+/// symlink でもカーネル側でたどってしまい、親パスの
+/// symlink を経由した境界外への書き込みになり得る。本関数は前段で得たディレクトリ
 /// ハンドルを次段の `open_or_create_child_dir` の起点として使い回すため、
 /// 各要素の判定・作成・確認がすべて直前に確定したハンドルを基準に行われ、
 /// パスの文字列表現を再解決する window が生じない。
@@ -2087,12 +1891,11 @@ fn open_dir_all_verified(path: &Path) -> Result<OwnedFd, ProfileError> {
 /// `OFlags::NOFOLLOW` 付きの `openat` で取得した、symlink ではないことを
 /// 確認済みのハンドルである。`fchmod` はそのハンドルに対して直接作用する
 /// ため、パス文字列を再解決する chmod（`std::fs::set_permissions`）と異なり、
-/// 呼び出しの直前に対象を symlink へ差し替える TOCTOU が原理的に生じない
-/// （PR #437 レビュー指摘）。
+/// 呼び出しの直前に対象を symlink へ差し替える TOCTOU が原理的に生じない。
 ///
 /// Windows は POSIX パーミッションを持たないため本関数は unix 限定で、Windows の
 /// `Profile::open` は新規ルートに保護付き DACL を付ける（`%LOCALAPPDATA%` 配下のみ許可。
-/// `XOS-7`〜`XOS-10`・Issue #928）。coding-rust.md「クロスプラットフォーム」で
+/// `XOS-7`〜`XOS-10`）。coding-rust.md「クロスプラットフォーム」で
 /// OS 固有処理を `cfg(target_os = ...)` に局所化する方針に従う。
 /// ハンドル `fd` のディレクトリが他者にアクセス可能な形（group/other の権限ビット・
 /// setuid/sticky のいずれかが立っている。継承され得る setgid は除く）なら拒否する。
@@ -2145,7 +1948,7 @@ mod tests {
             // macOS では `std::env::temp_dir()` が `/var/...`（`/var` は
             // `/private/var` への OS 標準 symlink）を返すため、正規化せずに
             // 使うと `open_dir_all_verified` の厳格な symlink 検証
-            // （PR #437 レビュー指摘: 途中要素の symlink を無条件に信用しない）
+            // （途中要素の symlink を無条件に信用しない）
             // に「意図しない既存の symlink」として弾かれてしまう。テスト用
             // 一時ディレクトリの基点をあらかじめ正規化しておくことで、
             // 本番コードの検証を緩めずにこの環境依存差異を吸収する。
@@ -2202,7 +2005,7 @@ mod tests {
         let err = Profile::open(&root).expect_err("root がファイルなら失敗する");
         // `open_dir_all_verified` は `openat(..., OFlags::DIRECTORY, ...)` で
         // 開こうとするため、通常ファイルとの衝突は `ENOTDIR` として
-        // `InvalidLayout`（非ディレクトリ）に分類される（PR #437 レビュー対応）。
+        // `InvalidLayout`（非ディレクトリ）に分類される。
         assert!(matches!(
             err,
             ProfileError::InvalidLayout { path, .. } if path == root
@@ -2264,9 +2067,8 @@ mod tests {
     /// symlink でも `Err(InvalidLayout)` になり、symlink 先には何も作られない。
     /// `mkdirat` はリンク先の存在有無に関わらず `OFlags::NOFOLLOW` により
     /// symlink 自体を対象として `ELOOP` を返すため、ハンドル基準の作成が
-    /// リンク先を辿って作成していないことを直接確認する（PR #437 P0 指摘の
-    /// 回帰テスト: 判定と作成の間で symlink へ差し替えられてもリンク先へは
-    /// 書き込まれないこと）。
+    /// リンク先を辿って作成していないことを直接確認する（判定と作成の間で
+    /// symlink へ差し替えられてもリンク先へは書き込まれないこと）。
     #[cfg(unix)]
     #[test]
     fn prof_1_open_fails_when_subdir_is_a_dangling_symlink() {
@@ -2302,8 +2104,7 @@ mod tests {
     /// PROF-1（Unix 固有）: 既存のルート・サブディレクトリが `0o755` で
     /// 作られていても、`open` はディレクトリハンドル基準の `fchmod` により
     /// すべて `0o700` へ締め直す。パス基準の chmod ではなくハンドル基準の
-    /// `fchmod` が実際に効いていることを、既存ディレクトリの再 open で確認する
-    /// （PR #437 P0 指摘の回帰テスト）。
+    /// `fchmod` が実際に効いていることを、既存ディレクトリの再 open で確認する。
     #[cfg(unix)]
     #[test]
     fn prof_1_open_rechmods_preexisting_dirs_to_0700() {
@@ -2378,8 +2179,7 @@ mod tests {
     }
 
     /// PROF-1（Unix 固有）: `root` に末尾区切り文字を付けても、`root` が
-    /// symlink であることの検出をすり抜けない（PR #437 Bugbot 指摘の
-    /// 回帰テスト）。`open_dir_all_verified` は `Path::components()` を
+    /// symlink であることの検出をすり抜けない。`open_dir_all_verified` は `Path::components()` を
     /// 1 要素ずつ辿って `openat` するため、末尾に `/` が付いていても
     /// component の集合は変わらず、検査が無効化されることはない。
     #[cfg(unix)]
@@ -2464,8 +2264,8 @@ mod tests {
 
     /// PROF-1（Unix 固有）: `root` の親（祖先）が外部ディレクトリへの
     /// symlink だと `Err(InvalidLayout)` になり、`root` 自体は作成されない
-    /// （PR #437 レビュー指摘の本丸: 「親パスの symlink を経由してプロファイル
-    /// 境界外へ書き込める」の回帰テスト。`prof_1_open_fails_when_root_is_a_symlink`
+    /// （「親パスの symlink を経由してプロファイル
+    /// 境界外へ書き込める」ことの回帰テスト。`prof_1_open_fails_when_root_is_a_symlink`
     /// は `root` 自体が symlink のケースを検証するが、こちらは `root` の
     /// *親* が symlink で、`root` 自体はまだ存在しないケースを検証する）。
     #[cfg(unix)]
@@ -2498,7 +2298,7 @@ mod tests {
 
     /// PROF-1（Unix 固有）: `Profile` は `Send`・`Sync`（`OwnedFd` フィールドが
     /// 両方を満たすことの回帰テスト。core の `core_1_error_is_send_sync_static`
-    /// と同型。PR #437 P1 レビュー指摘: ハンドルを追加してもこの性質を壊さない
+    /// と同型。ハンドルを追加してもこの性質を壊さない
     /// ことを機械的に確認する）。
     #[test]
     fn prof_1_profile_is_send_and_sync() {
@@ -2510,8 +2310,7 @@ mod tests {
     /// `create_file_in` はハンドル基準で判定した実ディレクトリ側へファイルを
     /// 作成する。`data_dir` が返すパス（パス再解決の起点）を辿ると symlink 先へ
     /// 書き込んでしまうところ、`root_fd`/`data_dir_fd` を起点にした
-    /// `create_file_in` はそれを回避することを確認する（PR #437 P1 レビュー
-    /// 指摘の本丸）。
+    /// `create_file_in` はそれを回避することを確認する。
     #[cfg(unix)]
     #[test]
     fn prof_1_create_file_in_uses_handle_not_re_resolved_path_after_root_is_replaced() {
@@ -2618,8 +2417,7 @@ mod tests {
 
     /// PROF-1（Unix 固有）: 既存ファイルが `0o644`（他ユーザーから読める
     /// 権限）で存在していても、`create_file_in` はハードリンク・所有者の
-    /// 検証を通過した通常ファイルであれば `0o600` へ締め直す（PR #437
-    /// 再レビュー Codex P0 指摘: 既存ファイルの権限を無条件に信用しない）。
+    /// 検証を通過した通常ファイルであれば `0o600` へ締め直す（既存ファイルの権限を無条件に信用しない）。
     #[cfg(unix)]
     #[test]
     fn prof_1_create_file_in_rechmods_preexisting_file_to_0600() {
@@ -2642,8 +2440,7 @@ mod tests {
     }
 
     /// PROF-1（Unix 固有）: `name` の位置に FIFO があると `create_file_in` は
-    /// ブロックせずに `InvalidLayout` で拒否する（PR #437 再レビュー Codex P1
-    /// 指摘: `OFlags::NONBLOCK` を付けない場合、相手側が open するまで
+    /// ブロックせずに `InvalidLayout` で拒否する（`OFlags::NONBLOCK` を付けない場合、相手側が open するまで
     /// `openat` 自体がブロックし得る）。`mkfifo` コマンドを使うのは
     /// `rustix::fs::mkfifoat` が macOS では利用できない（`cfg(not(apple))`）
     /// ため、3 OS のテストで共通に使えるようにするため。
@@ -2672,9 +2469,8 @@ mod tests {
     }
 
     /// PROF-1（Unix 固有）: `name` の位置がディレクトリだと `create_file_in`
-    /// は `InvalidLayout` で拒否する（PR #437 再レビュー Cursor Low 指摘:
-    /// `O_RDWR` でディレクトリを開くと `EISDIR` になり、以前は
-    /// `ProfileError::Io` に分類されて `InvalidLayout` にならなかった）。
+    /// は `InvalidLayout` で拒否する（`O_RDWR` でディレクトリを開くと
+    /// `EISDIR` になるが、`Io` ではなく `InvalidLayout` に分類する）。
     #[cfg(unix)]
     #[test]
     fn prof_1_create_file_in_fails_when_name_is_a_directory() {
@@ -2694,9 +2490,8 @@ mod tests {
     }
 
     /// PROF-1（Unix 固有）: `name` の位置がハードリンク（`st_nlink != 1`）だと
-    /// `create_file_in` は `InvalidLayout` で拒否する（PR #437 再レビュー
-    /// Codex P0 指摘: ハードリンク経由で境界外の実体へ書き込ませる攻撃を
-    /// 防ぐ）。
+    /// `create_file_in` は `InvalidLayout` で拒否する（ハードリンク経由で境界外の実体へ
+    /// 書き込ませる攻撃を防ぐ）。
     #[cfg(unix)]
     #[test]
     fn prof_1_create_file_in_fails_on_hard_linked_file() {
@@ -2732,7 +2527,7 @@ mod tests {
 
     /// PROF-1（Unix 固有）: 相対パスで `open` しても、`root()` は絶対パスを
     /// 返す（作業ディレクトリが後から変わっても `root`/`data_dir` の意味が
-    /// 変わらないようにするため。PR #437 P1 レビュー指摘）。
+    /// 変わらないようにするため）。
     ///
     /// `std::env::set_current_dir` はプロセス全体に効き、他の（並行実行される）
     /// テストと干渉して flaky になり得るため使わない。代わりに現在の作業
@@ -2762,7 +2557,7 @@ mod tests {
 
     /// PROF-1（Unix 固有）: 既に開いている `Profile` があるルートへ再度
     /// `open` すると `ProfileError::Locked { path }` になり、`path` は
-    /// `root/profile.lock` と一致する（TASK-50（50.3）・#178 の受入基準 1）。
+    /// `root/profile.lock` と一致する（TASK-50（50.3） の受入基準 1）。
     #[cfg(unix)]
     #[test]
     fn prof_1_open_twice_same_root_fails_with_locked() {
@@ -2868,7 +2663,7 @@ mod tests {
         drop(first);
     }
 
-    // ---- Windows: `%LOCALAPPDATA%` 配下のルートのみ許可（Issue #928。PROF-1・PROF-6・XOS-7・XOS-10） ----
+    // ---- Windows: `%LOCALAPPDATA%` 配下のルートのみ許可（PROF-1・PROF-6・XOS-7・XOS-10） ----
 
     /// 実環境の既知フォルダ `FOLDERID_LocalAppData`（テストの前提。取得できなければ失敗させる）。
     #[cfg(windows)]
@@ -3406,7 +3201,7 @@ mod tests {
         );
     }
 
-    /// PROF-1（Windows、Issue #1313）: データディレクトリの外のファイルへのハードリンクは
+    /// PROF-1（Windows）: データディレクトリの外のファイルへのハードリンクは
     /// `InvalidLayout` で拒否され、外側のファイルは変更されない。
     #[cfg(windows)]
     #[test]
@@ -3428,7 +3223,7 @@ mod tests {
         assert_eq!(std::fs::read(&outside).unwrap(), b"secret");
     }
 
-    /// PROF-1・PROF-6（Windows、Issue #1313）: Everyone に読み取りを許可した既存データファイルは
+    /// PROF-1・PROF-6（Windows）: Everyone に読み取りを許可した既存データファイルは
     /// `InvalidLayout` で拒否される（ACL は書き換えない）。
     #[cfg(windows)]
     #[test]
@@ -3456,7 +3251,7 @@ mod tests {
         );
     }
 
-    /// PROF-1・PROF-6・XOS-10（Windows、Issue #953）: Everyone に許可を与えた既存ルートは
+    /// PROF-1・PROF-6・XOS-10（Windows）: Everyone に許可を与えた既存ルートは
     /// `InvalidLayout` で拒否され、`path` にはルートのフルパスが入り、`profile.lock` も
     /// データ種別ディレクトリも作られない。
     #[cfg(windows)]
@@ -3499,7 +3294,7 @@ mod tests {
         );
     }
 
-    /// `PROF-4`・#1089: 祖先の symlink は実体パスを案内する理由で拒否し、何も作らない。
+    /// `PROF-4`: 祖先の symlink は実体パスを案内する理由で拒否し、何も作らない。
     #[cfg(unix)]
     #[test]
     fn prof_4_open_rejects_symlink_ancestor_with_real_path_hint() {
@@ -3519,7 +3314,7 @@ mod tests {
         assert!(!tmp.path().join("real").join("p").exists());
     }
 
-    /// `PROF-4`・#1089: ルート自身が symlink でも同じ理由で拒否する。
+    /// `PROF-4`: ルート自身が symlink でも同じ理由で拒否する。
     #[cfg(unix)]
     #[test]
     fn prof_4_open_rejects_symlink_root_with_real_path_hint() {
@@ -3540,7 +3335,7 @@ mod tests {
         );
     }
 
-    /// `PROF-4`・#1089: 通常ファイルが途中にある場合は従来の理由のまま（誤分類しない）。
+    /// `PROF-4`: 通常ファイルが途中にある場合は従来の理由のまま（誤分類しない）。
     #[cfg(unix)]
     #[test]
     fn prof_4_open_regular_file_component_keeps_not_a_directory_reason() {
@@ -3558,7 +3353,7 @@ mod tests {
         }
     }
 
-    /// `PROF-4`・#1089（macOS）: `/tmp` は `/private/tmp` への symlink のため案内付きで拒否する。
+    /// `PROF-4`（macOS）: `/tmp` は `/private/tmp` への symlink のため案内付きで拒否する。
     #[cfg(target_os = "macos")]
     #[test]
     fn prof_4_macos_tmp_path_is_rejected_with_real_path_hint() {
@@ -3738,7 +3533,7 @@ mod tests {
         );
     }
 
-    /// `PROF-5`（PR #582 P0）: 原子的 rename が使えない errno のみを
+    /// `PROF-5`: 原子的 rename が使えない errno のみを
     /// Unsupported 扱いにし、EXIST 等の通常エラーは含めない。
     #[cfg(unix)]
     #[test]
@@ -3801,7 +3596,7 @@ mod tests {
         Profile::open(&root).expect("reopen after failed delete");
     }
 
-    /// `PROF-5`（PR #582 P0）: `open` 後にルートが別の親ディレクトリへ同名で
+    /// `PROF-5`: `open` 後にルートが別の親ディレクトリへ同名で
     /// 移動された場合、移動先で再帰削除を進めず拒否し、データを消さない。
     #[cfg(unix)]
     #[test]
@@ -3832,7 +3627,7 @@ mod tests {
         );
     }
 
-    /// `PROF-5`（PR #582 P1）: 検証で拒否される場合は、先に処理され得る
+    /// `PROF-5`: 検証で拒否される場合は、先に処理され得る
     /// 他のエントリ（Cookie 等）も含め何も消さない。
     #[cfg(unix)]
     #[test]
@@ -3854,7 +3649,7 @@ mod tests {
         assert!(root.join("profile.lock").exists());
     }
 
-    /// `PROF-5`（PR #582 P1）: 同一マウント上の通常ファイル・symlink は
+    /// `PROF-5`: 同一マウント上の通常ファイル・symlink は
     /// マウントポイントとみなさない（別マウントの検出は特権が要るため
     /// 単体テストでは同一マウント側のみ確認する）。
     #[cfg(unix)]

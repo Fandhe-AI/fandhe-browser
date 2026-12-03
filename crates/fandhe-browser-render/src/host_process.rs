@@ -1,88 +1,23 @@
-//! レンダリングホスト（Servo ホスト）の子プロセス管理（RENDER-3・RENDER-4・PLUG-1。
-//! TASK-38・#994・設計 `docs/design/servo-host-design.md` §2.4・§2.6・§2.7）。
+//! レンダリングホスト（Servo ホスト）の子プロセス管理（RENDER-3・RENDER-4・PLUG-1。TASK-38。設計 `docs/design/servo-host-design.md` §2.4・§2.6・§2.7）。
 //!
-//! [`HostProcess`] はプロファイル 1 つにつき 1 つ作り、最初の描画要求で遅延起動する
-//! （static・プールは置かない。PROF 境界）。後続の `HostRenderer`（#235）が core の
-//! `Renderer` として本型を包み、cli（#236）が設定 `render.host_path` を
-//! [`resolve_host_binary_from_process`] へ渡す。偽ホストを使う結合テストは
-//! `tests/host_process.rs`（HostProcess 層）・`tests/basic_api.rs`（Renderer 層。TASK-38.8a）。
+//! [`HostProcess`] はプロファイル 1 つにつき 1 つ作り（static・プールなし。PROF 境界）、最初の描画要求で遅延起動する。`HostRenderer` が core の `Renderer` として本型を包む。
+//! cli が設定 `render.host_path` を [`resolve_host_binary_from_process`] へ渡す。`HostProcessError` から `RenderError` への写像は `host_renderer`。結合テストは `tests/host_process.rs`・`tests/basic_api.rs`（TASK-38.8a）。
 //!
-//! # 方針
-//!
-//! - シェルを介さず固定の引数 [`HOST_ARGS`] で起動し、`env_clear` のうえ許可リスト
-//!   （[`env`] の定数）だけを渡す。作業ディレクトリは専用の一時ディレクトリ。
-//! - クラッシュ・タイムアウト・プロトコル違反・RSS 超過は失敗として返し、成功を装わない。
-//!   ホストは破棄し（タイムアウト時は遅れて届くフレームで同期がずれないよう kill）、
-//!   次の呼び出しで再起動する。60 秒内に 3 回失敗したらサーキットブレーカーが作動する。
-//! - ホスト起動世代とナビゲーション世代を保持し、どちらかが変われば再ロードしてから描画する。
-//!
-//! # `RenderError` との対応（写像は `host_renderer` で実装済み。#235）
-//!
-//! | [`HostProcessError`] | core の `RenderError` |
-//! | -------------------- | --------------------- |
-//! | `Disabled`・`InvalidHostBinary` | `RenderingDisabled` |
-//! | `ExitedBeforeHello` | `HostExitedBeforeHello` |
-//! | `SpawnFailed`・`WorkDirFailed`・`Crashed`・`ResourceLimitExceeded`・`CircuitOpen`・`EgressIsolationUnavailable` | `HostUnavailable` |
-//! | `Timeout` | `Timeout` |
-//! | `ProtocolMismatch`・`ProtocolViolation` | `ProtocolMismatch` |
-//! | `Host`（`not_loaded`） | `PageNotLoaded` |
-//! | `Host`（`not_found`） | `ElementNotFound` |
-//! | `Host`（`timeout`） | `Timeout` |
-//! | `Host`（その他）・`InvalidRequest` | `Internal` |
-//!
-//! # egress 隔離（RENDER-3・SEC-2・XOS-1。#1436）
-//!
-//! 起動時に OS のサンドボックスで包み、ホストの通信を本体側の許可リスト付き CONNECT プロキシ
-//! （[`crate::egress_proxy`]）に限る。実装と制約は [`isolation`] モジュールの doc を参照
-//! （Linux: bwrap・macOS: sandbox-exec・Windows: 起動不可）。設定 `[rendering] egress_isolation`
-//! の値は [`HostProcessConfig::egress_isolation`] で受ける。`best-effort`（既定）は隔離できなければ
-//! 警告（コールバック未設定なら stderr に 1 行）して隔離なしで起動し（unix のみ）、`required` は
-//! [`HostProcessError::EgressIsolationUnavailable`] で起動しない。WebSocket は隔離の有無によらず使えない（ホスト側の読み込み検査が拒否する）。隔離できないときも unix では本体側のプロキシを
-//! loopback TCP で起動し、ホストへ `--egress-proxy-port` を渡して http(s) の送信先を許可リストに限る
-//! （サブリソースが内部アドレスへ直接つながらない。起動できなければ失敗。fail-closed）。
-//! 隔離なしでも、既定（`allow_private_network_access=false`）ではループバック・プライベート宛を拒否する。
-//! WebSocket はプロキシを通らず、別途ホスト側で扱う。
-//!
-//! Windows には本体側のプロキシが無く、送信先を許可リストに限れない。そのため `best-effort` でも
-//! 隔離なしの起動は拒否し（[`HostProcessError::EgressIsolationUnavailable`]）、Windows では撮影できない
-//! （RENDER-3・SEC-2）。Windows 向けのプロキシは後続で作る。cli の版の検査（`--version`）も同じ判定・同じ包み方で、
-//! プロキシなし・送信先なしで実行する（[`run_host_version`]・#1553）。ページを読み込まないため、Windows でも
-//! 隔離なしで実行する（`best-effort` のとき）。
-//!
-//! # 操作モード（TASK-123・RENDER-10・RENDER-11。設計 `docs/design/servo-host-design.md` §14）
-//!
-//! [`HostProcessConfig::with_interactive`] でホストを `--stdio --interactive` で起動し、
-//! [`HostProcess::call_interactive`] で `dom_snapshot`・`act`・`wait` を送る。
-//!
-//! - 起動の条件: 実際の隔離状態が `Isolated` で、`allow_private_network_access = false` のときだけ。
-//!   満たさない・ホストの `hello` が操作モードのメソッドを載せないときは
-//!   [`HostProcessError::InteractiveUnavailable`]（隔離なしへ黙って落とさない。確定条件 7）
-//! - 読み直さない: ページを読み込んだホストが破棄・再起動されたら [`HostProcessError::SessionLost`]。
-//!   `call_interactive` も `call_on_page` もホストを起動せず、ページを読み直さない（確定条件 3・`AISNAP-21`）。
-//!   新しい `load` で戻る
-//! - 時間切れでの破棄: `dom_snapshot`（30 s）・`act`（10 s）・`wait`（要求の `timeout_ms`）に 5 s を足した期限で
-//!   待ち、過ぎたらホストを破棄して `SessionLost`（`timeout` は返さない）。ホストが `dom_snapshot`・`act` に
-//!   `timeout` を返したときも破棄する。`wait` の `timeout` はホストを保ったまま返す（`AISNAP-18`）
-//! - 応答の `page` の照合: `act`・`wait` の成功の応答の `page` が要求と別のセッション・要求より古い文書番号なら、
-//!   ホストを破棄して `SessionLost`（ページを確かめられないホストへ後続の要求を送らない。#1663）。いまは `wait` を送らない
-//!   （`call_interactive` が送る前に `MethodUnsupported` で断る）ため、効くのは `act` だけ。`wait` の照合は送信を再開した
-//!   とき（`load_complete` を入れるとき。#1653）の契約（#1700）
-//! - 応答フレームの上限: `dom_snapshot` は 12 MiB（ホストの申告との小さい方）、`act`・`wait` は 1 MiB
-//!
-//! # 描画の大きさ（RENDER-8・TASK-133・MS-12）
-//!
-//! [`HostProcess::set_viewport`] は値を覚えるだけ。起動のたびに `hello` の後・`load` の前に送り（既定の大きさと、
-//! `set_viewport` を載せない旧ホストには送らない）、描画した後に変わったら静的モードはホストを止めて起動し直す。
-//! 操作モードのページは起動し直さず [`HostProcessError::ViewportMismatch`]（core の `InvalidState`）。
-//!
-//! core の `Renderer` から操作モードを呼ぶ入口と、`RenderError` の対応する variant は TASK-124 で足す。
-//!
-//! # 未実装・暫定
-//!
-//! - Windows の RSS 監視と Job Object は未実装（新規 `unsafe` と `windows-sys` が要るため承認事項。
-//!   REPAIR-3）。プローブが無い OS では監視しない。
-//! - [`DEFAULT_RSS_LIMIT_BYTES`]・[`BREAKER_COOLDOWN`]・[`HostTimeouts::load_grace`] は暫定値
-//!   （Servo の実測は TASK-82）。
+//! - 方針: シェルを介さず固定の引数 [`HOST_ARGS`] で起動し、`env_clear` のうえ許可リスト（[`env`]）だけを渡す。cwd は専用の一時ディレクトリ。クラッシュ・タイムアウト・
+//!   プロトコル違反・RSS 超過は失敗として返し成功を装わない。ホストは破棄し（タイムアウト時は遅れて届くフレームで同期がずれないよう kill）次の呼び出しで再起動する。
+//!   60 秒内に 3 回失敗するとサーキットブレーカーが作動する。起動世代とナビゲーション世代が変われば再ロードしてから描画する。
+//! - egress 隔離（RENDER-3・SEC-2・XOS-1）: OS のサンドボックス（Linux: bwrap・macOS: sandbox-exec。詳細は [`isolation`]）で包み、通信を許可リスト付き CONNECT プロキシ
+//!   （[`crate::egress_proxy`]）に限る。`best-effort`（既定）は隔離できなければ警告して隔離なしで起動し（unix のみ。本体側プロキシを loopback TCP で起動して送信先を許可リストに限り、
+//!   起動できなければ失敗）、`required` は [`HostProcessError::EgressIsolationUnavailable`]。Windows は本体側プロキシが無く `best-effort` でも隔離なしを拒否する。
+//!   `--version`（[`run_host_version`]）も同じ判定・包み方。WebSocket は隔離の有無によらず使えない。設定 `[rendering] egress_isolation` は [`HostProcessConfig::egress_isolation`]。
+//! - 操作モード（TASK-123・RENDER-10・RENDER-11。設計 §14）: [`HostProcessConfig::with_interactive`] で `--stdio --interactive` 起動し、[`HostProcess::call_interactive`] で
+//!   `dom_snapshot`・`act`・`wait` を送る。隔離状態が `Isolated` かつ `allow_private_network_access = false` のときだけ起動でき、満たさない・`hello` が操作モードのメソッドを載せないときは
+//!   [`HostProcessError::InteractiveUnavailable`]（隔離なしへ黙って落とさない）。ホストが破棄・再起動されたら [`HostProcessError::SessionLost`] で、ページを読み直さない（`AISNAP-21`）。
+//!   期限（`dom_snapshot` 30 s・`act` 10 s・`wait` は `timeout_ms`。いずれも 5 s を足す）を過ぎたらホストを破棄して `SessionLost`（`wait` の `timeout` だけはホストを保って返す。`AISNAP-18`）。
+//!   `act`・`wait` の応答の `page` が要求と別セッション・古い文書番号なら破棄して `SessionLost`（いま `wait` は送らないため効くのは `act`）。応答フレームの上限は `dom_snapshot` 12 MiB・`act`/`wait` 1 MiB。
+//! - 描画の大きさ（RENDER-8・TASK-133・MS-12）: [`HostProcess::set_viewport`] は値を覚えるだけで起動のたびに `hello` 後・`load` 前に送り、描画後に変わると静的モードは起動し直し、操作モードは [`HostProcessError::ViewportMismatch`]。
+//! - 未実装・暫定: Windows の RSS 監視と Job Object（新規 `unsafe` と `windows-sys` が要る承認事項。REPAIR-3）、core の `Renderer` から操作モードを呼ぶ入口（TASK-124）。
+//!   [`DEFAULT_RSS_LIMIT_BYTES`]・[`BREAKER_COOLDOWN`]・[`HostTimeouts::load_grace`] は暫定値（Servo の実測は TASK-82）。
 
 mod breaker;
 mod env;
@@ -140,7 +75,7 @@ use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
 use isolation::{Plan, Sandbox};
 use rss::{PidSource, RssMonitor};
-/// 診断・テスト用の再公開（`real_host` の `EGRESS-PROCTREE` 記録が使う。RENDER-3・#1460・#1466）。
+/// 診断・テスト用の再公開（`real_host` の `EGRESS-PROCTREE` 記録が使う。RENDER-3）。
 ///
 /// 別 crate の結合テストからは `cfg(test)` の項目が見えず、feature の追加もしないため、`doc(hidden)`
 /// の再公開が唯一の経路になる。公開するのは pid だけを受ける入口で、任意パスを読む関数は出さない。
@@ -149,7 +84,7 @@ pub use rss::{ProcTreeError, WrappedProcTree, walk_wrapped_proc_tree_live};
 use stderr_tail::StderrTail;
 use workdir::WorkDir;
 
-/// ホストへ渡す固定の起動引数。stdio サーバーモードに入る契約（#993 が合わせる）。
+/// ホストへ渡す固定の起動引数。stdio サーバーモードに入る契約。
 pub const HOST_ARGS: &[&str] = &["--stdio"];
 /// 子プロセスの RSS 上限の既定値（2 GiB。暫定。Servo の実測は TASK-82）。
 pub const DEFAULT_RSS_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -188,7 +123,7 @@ pub enum TimeoutPhase {
     DomSnapshot,
     /// `act`（操作モード）。
     Act,
-    /// `wait`（操作モード）。いまは使わない（`wait` は送らない。#1653）。
+    /// `wait`（操作モード）。いまは使わない（`wait` は送らない）。
     Wait,
     /// `shutdown`。
     Shutdown,
@@ -223,7 +158,7 @@ pub enum HostProcessError {
     /// `hello` を返した後にホストが終了した・パイプが壊れた。
     Crashed,
     /// `hello` を受け取る前にホストの stdout が閉じた・切り詰められた・読めなかった
-    /// （RENDER-3・TASK-38・#1539）。引数検査での即終了など、CLI とホストの版の不一致が
+    /// （RENDER-3・TASK-38）。引数検査での即終了など、CLI とホストの版の不一致が
     /// 典型だが、版以外の原因（隔離の失敗等）でも同じ分類になる。終了コードは見ない。
     /// ブレーカーには `Crashed` と同じく数える。
     ExitedBeforeHello,
@@ -239,7 +174,7 @@ pub enum HostProcessError {
     Host(HostError),
     /// `call_on_page` に `Load`・`Shutdown` が渡された、または要求を符号化できなかった。
     InvalidRequest,
-    /// `egress_isolation = required` だが隔離できないため起動しなかった（RENDER-3・#1436）。
+    /// `egress_isolation = required` だが隔離できないため起動しなかった（RENDER-3）。
     /// 理由は `Debug` で取れる。環境の問題でありホストの失敗ではないため、ブレーカーには数えない
     /// （数えると `CircuitOpen` に化けて理由が見えなくなる）。
     EgressIsolationUnavailable(EgressIsolationUnavailable),
@@ -251,7 +186,7 @@ pub enum HostProcessError {
     /// 自動で読み直さない（`AISNAP-21`・TASK-121 の確定条件 3）。新しい `load` まで続く。
     SessionLost,
     /// ホストが `hello` の `capabilities` に載せないメソッド、または `wait` を、操作モードのページへ送ろうとした（送らない。
-    /// ホストは保つ。TASK-129・MS-11・#1653）。静的・操作モードとも、`screenshot.full_page` を載せないホストへの
+    /// ホストは保つ。TASK-129・MS-11）。静的・操作モードとも、`screenshot.full_page` を載せないホストへの
     /// 全ページの撮影も同じ（RENDER-9・TASK-134）。
     MethodUnsupported,
     /// 操作モードのページがある間に、違う描画の大きさで要求した（送らない。ホストもページも保つ。RENDER-8・TASK-133）。
@@ -456,7 +391,7 @@ pub struct HostProcessConfig {
     pub rss_limit_bytes: u64,
     /// RSS のプローブ間隔。
     pub rss_poll_interval: Duration,
-    /// egress 隔離の要求水準（既定 `best-effort`。`RENDER-3`・#1436）。
+    /// egress 隔離の要求水準（既定 `best-effort`。`RENDER-3`）。
     pub egress_isolation: EgressIsolationMode,
     /// 内部アドレス宛てをプロキシが許すか（既定 false）。`HostRenderer` が自身の
     /// `allow_private_network_access` と同じ値を書き込み、`load` の URL 検査と食い違わないようにする。
@@ -466,7 +401,7 @@ pub struct HostProcessConfig {
     /// 操作モード（既定 false。[`HostProcessConfig::with_interactive`]）。
     pub interactive: bool,
     isolation_warning: IsolationWarning,
-    /// テスト用: `isolation_probe` の代わりに使うサンドボックス（本番ビルドには現れない。#1498）。
+    /// テスト用: `isolation_probe` の代わりに使うサンドボックス（本番ビルドには現れない）。
     #[cfg(test)]
     injected_sandbox: Option<Sandbox>,
     /// テスト用: 隔離なしのプロキシ起動を失敗させる（unix のみ。Windows は起動自体を拒否する）。
@@ -475,8 +410,8 @@ pub struct HostProcessConfig {
 }
 
 /// 隔離まわりの警告（隔離なしに落ちた・tmpfs に上限を付けられない）を通知する。コールバックがあれば
-/// それだけを呼び、無ければ `out`（本番は stderr）に `warning: <文言>` を 1 行書く（RENDER-3・#1451・
-/// #1502）。書き込みの失敗は無視する。render は `tracing` に依存しないため stderr を既定にしている。
+/// それだけを呼び、無ければ `out`（本番は stderr）に `warning: <文言>` を 1 行書く（RENDER-3）。書き込みの失敗は無視する。
+/// render は `tracing` に依存しないため stderr を既定にしている。
 fn report_isolation_warning(
     warning: &IsolationWarning,
     event: EgressIsolationWarning,
@@ -491,7 +426,7 @@ fn report_isolation_warning(
 }
 
 /// 隔離まわりの警告の通知先。コールバックがあればそれだけを呼び、無ければ stderr に 1 行出す
-/// （RENDER-3・#1451・#1502。黙って隔離なしや上限なしで動く方が危険なため）。抑止したい利用側は
+/// （RENDER-3。黙って隔離なしや上限なしで動く方が危険なため）。抑止したい利用側は
 /// 何もしないコールバックを渡す。cli は `eprintln!` するコールバックを渡す。
 #[derive(Clone, Default)]
 struct IsolationWarning(Option<Arc<dyn Fn(EgressIsolationWarning) + Send + Sync>>);
@@ -662,7 +597,7 @@ pub struct HostProcess {
     stderr_tail: Arc<Mutex<StderrTail>>,
     /// 隔離なしの警告を出したか（HostProcess ごとに 1 回）。
     isolation_warned: bool,
-    /// tmpfs の容量上限が無いことの警告を出したか（HostProcess ごとに 1 回。#1498）。
+    /// tmpfs の容量上限が無いことの警告を出したか（HostProcess ごとに 1 回）。
     tmpfs_limit_warned: bool,
 }
 
@@ -887,7 +822,7 @@ impl HostProcess {
     ///
     /// 再ロードが起きたときだけ `on_reload` が呼ばれ、`Err` なら描画要求を送らずその
     /// エラーを返す（クラッシュ後の再ロードでリダイレクト先が変わっても、呼び出し側が
-    /// `final_url` を再検査できるようにする。SSRF 緩和。#235）。
+    /// `final_url` を再検査できるようにする。SSRF 緩和）。
     pub fn call_on_page_checked(
         &mut self,
         page: &LoadParams,
@@ -963,7 +898,7 @@ impl HostProcess {
         self.exchange(&request, wait, phase)
     }
 
-    /// 本体の写しをスクリプトなしで描いて撮る（静的モード。TASK-135・`CDP-8`・#1625。設計
+    /// 本体の写しをスクリプトなしで描いて撮る（静的モード。TASK-135・`CDP-8`。設計
     /// `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 5〜9）。
     ///
     /// `load_frozen` → `inspect_dom` → `check` → `screenshot { doc_seq }` を続けて送り、間に他の要求を挟まない
@@ -1070,8 +1005,8 @@ impl HostProcess {
     /// `SessionLost` にする（`timeout` は返さない。`AISNAP-17`）。ホストが `dom_snapshot`・`act` に
     /// `timeout` を返したときも同じく破棄する。読み取りだけの描画要求の `timeout` は、ホストが応答できているため破棄しない。
     /// `act`・`wait` の成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）ときも、ページを
-    /// 確かめられないホストへ後続の要求を送らないよう破棄して `SessionLost` にする（#1663）。`wait` は上のとおり送らないため、
-    /// いま照合が効くのは `act` だけ（`wait` の照合は送信を再開したときの契約。#1700）。
+    /// 確かめられないホストへ後続の要求を送らないよう破棄して `SessionLost` にする。`wait` は上のとおり送らないため、
+    /// いま照合が効くのは `act` だけ（`wait` の照合は送信を再開したときの契約）。
     pub fn call_interactive(&mut self, request: Request) -> Result<MethodResult, HostProcessError> {
         if !self.config.interactive {
             return Err(HostProcessError::NotInteractive);
@@ -1094,7 +1029,7 @@ impl HostProcess {
             return Err(HostProcessError::ViewportMismatch);
         }
         // `wait` と `hello` に載せないメソッドは送らない。生存の確認の後、要求の上限の検査（`exchange`）より先に断り、
-        // 未対応と引数の誤りを分ける（TASK-129・MS-11・#1653）。
+        // 未対応と引数の誤りを分ける（TASK-129・MS-11）。
         if method == Method::Wait || !self.advertises(method) || !self.advertises_features(&request)
         {
             return Err(HostProcessError::MethodUnsupported);
@@ -1148,14 +1083,14 @@ impl HostProcess {
         Err(HostProcessError::SessionLost)
     }
 
-    /// 操作モードのホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・MS-11・#1638。`HostRenderer` が呼ぶ）。
+    /// 操作モードのホストを止める（TASK-130・`AISNAP-16`・MS-11。`HostRenderer` が呼ぶ）。
     /// `shutdown` の猶予を待たずに落とす（捨てるページのホストで、呼び出し元の navigate を待たせない。
     /// 待つのは RSS の監視の進行中の測定 1 回分〔macOS は最大 500 ms〕・kill・wait・stderr の回収〔最大 500 ms〕・
     /// 作業ディレクトリの削除だけ）。kill の前に子が終わっていた（自然に終わった、または RSS の上限超過で監視が
     /// 落とした）なら、`ensure_running` が見つけた場合と同じく失敗としてサーキットブレーカーに 1 回だけ数える。
     pub fn stop(&mut self) {
         // 判定は子の lock の中で、監視の終了を待った後の kill の直前に行う（`teardown`）。監視の終了を待つ間に
-        // 子が終わっても取りこぼさない（TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。
+        // 子が終わっても取りこぼさない（TASK-130・RENDER-4・MS-11）。
         let reaped = self.teardown();
         self.loaded = None;
         if reaped.exited || reaped.exceeded {
@@ -1348,7 +1283,7 @@ impl HostProcess {
         // bwrap は pid 名前空間を持つため、ラッパーを kill すれば ns 内のホストも落ちる
         // （`isolation` のモジュール doc。RENDER-3）。
         // 監視の破棄は進行中の測定の終了を待ち、監視の kill は子の lock を取るため、lock を取る前に破棄する（逆だと
-        // デッドロックする）。その後で読む印は、測定の途中で止めた分も含めて確定している（TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。
+        // デッドロックする）。その後で読む印は、測定の途中で止めた分も含めて確定している（TASK-130・RENDER-4・MS-11）。
         drop(r.monitor.take());
         let reaped = reap(&r.child, &r.exceeded);
         // 子を wait した後で親スレッドを終わらせる（PDEATHSIG は親スレッドの終了で発火するため）。
@@ -1432,7 +1367,7 @@ impl HostProcess {
             return Ok((plan, None));
         }
         // 親を隠せない（WorkDirParentNotHideable）などもここで `decide` を通り、`required` は拒否、
-        // `best-effort` は警告つきで隔離なしになる（#1492）。
+        // `best-effort` は警告つきで隔離なしになる。
         let Plan::Isolated(Sandbox::Bwrap { hidden, .. }) = &plan else {
             return Ok((plan, None));
         };
@@ -1557,8 +1492,8 @@ impl HostProcess {
                     return Err(self.fail_spawn());
                 }
                 // WorkDir（rw）と、隠れる場所にあるホストの実行ファイル（ro）だけを tmpfs の後に戻す。
-                // UDS が WorkDir の外なら隠れて届かないので起動失敗にする（#1485）。
-                // 親の tmpfs（兄弟 WorkDir の UDS を隠す。#1492）も同じ引数列に含める。
+                // UDS が WorkDir の外なら隠れて届かないので起動失敗にする。
+                // 親の tmpfs（兄弟 WorkDir の UDS を隠す）も同じ引数列に含める。
                 match isolation::linux_argv(
                     bwrap,
                     hidden,
@@ -1604,7 +1539,7 @@ impl HostProcess {
         }
         // 隔離（bwrap）時は tmpfs で隠れた後に戻るのは正規化済みの WorkDir だけなので、cwd と
         // 子の環境変数（HOME・TMPDIR・XDG_*）もそのパスから作る。temp_root が symlink 経由でも
-        // 子の指し先が消えない（#1485）。
+        // 子の指し先が消えない。
         let (child_root, child_home, child_tmp) =
             child_paths(socket_dir.as_ref().map(|sd| sd.dir.as_path()), &workdir);
         let mut launch = self.build_command(plan, socket_dir)?;
@@ -1777,7 +1712,7 @@ impl HostProcess {
             }
         };
         // `hello` 前の終了は `hello` 後の `Crashed` と区別する。`classify_read` は `roundtrip` と
-        // 共用のため、ここ（ハンドシェイク）だけで変換する（#1539）。
+        // 共用のため、ここ（ハンドシェイク）だけで変換する。
         let outcome = outcome.map_err(|e| match e {
             HostProcessError::Crashed => HostProcessError::ExitedBeforeHello,
             other => other,
@@ -1828,14 +1763,14 @@ fn insert_interactive_flag(args: &mut Vec<OsString>) {
 }
 
 /// `running` へ未登録のまま起動が失敗したときの後始末（`teardown` と同じ手段）。bwrap 配下でも
-/// pid 名前空間のため、ラッパーを kill・wait すれば ns 内のホストも落ちる（RENDER-3・#1436）。
+/// pid 名前空間のため、ラッパーを kill・wait すれば ns 内のホストも落ちる（RENDER-3）。
 fn reap_unregistered(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
 /// 子の cwd・`HOME`・`TMPDIR` の元になるパスを返す。`canonical_root`（隔離時の正規化済み
-/// WorkDir）があればそれを、なければ WorkDir のパスをそのまま使う（RENDER-3・#1485）。
+/// WorkDir）があればそれを、なければ WorkDir のパスをそのまま使う（RENDER-3）。
 fn child_paths(canonical_root: Option<&Path>, workdir: &WorkDir) -> (PathBuf, PathBuf, PathBuf) {
     match canonical_root {
         Some(root) => (root.to_path_buf(), root.join("home"), root.join("tmp")),
@@ -1854,7 +1789,7 @@ struct Reaped {
 
 /// 子の lock の中で、RSS の監視の上限超過の印と子の終了を見てから kill・wait する（[`HostProcess::teardown`] が使う）。
 /// 呼ぶ前に監視を破棄して終了を待つため、印はもう変わらず、lock の中なので見た後に kill するまで他から落とされない
-/// （TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638）。lock が poison でも kill を飛ばさない。
+/// （TASK-130・RENDER-4・MS-11）。lock が poison でも kill を飛ばさない。
 fn reap(child: &Mutex<Child>, exceeded: &AtomicBool) -> Reaped {
     let mut c = child.lock().unwrap_or_else(PoisonError::into_inner);
     let reaped = Reaped {
@@ -1921,7 +1856,7 @@ mod tests {
         Some(u64::MAX)
     }
 
-    /// TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638: 測定の途中で監視を破棄すると、破棄は測定が終わるまで戻らず、戻った時点で上限超過の印が
+    /// TASK-130・RENDER-4・MS-11: 測定の途中で監視を破棄すると、破棄は測定が終わるまで戻らず、戻った時点で上限超過の印が
     /// 立っている。teardown と同じく子の lock を取る前に破棄するので、監視の kill が lock を取れてデッドロックしない。
     #[test]
     fn render4_dropping_the_monitor_mid_probe_keeps_the_result() {
@@ -1944,7 +1879,7 @@ mod tests {
         }
         let (tx, rx) = mpsc::channel();
         // 破棄が監視スレッドの終了待ちに入ることを、待ちと一体の合図で受けてからプローブを再開する。待ちを外すと
-        // 合図が届かず落ち、待っていれば戻った時点で印が立っている。時間で「戻らない」を判定しない（#1650・#1680）。
+        // 合図が届かず落ち、待っていれば戻った時点で印が立っている。時間で「戻らない」を判定しない。
         let (join_tx, join_rx) = mpsc::channel();
         monitor.notify_join_to(join_tx);
         let flag = Arc::clone(&exceeded);
@@ -1963,7 +1898,7 @@ mod tests {
         assert!(reap(&child, &exceeded).exceeded);
     }
 
-    /// TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638: 本番のプローブ（macOS は `ps` の最大 500 ms）でも、破棄が止まらずに戻り（期限は負荷時の
+    /// TASK-130・RENDER-4・MS-11: 本番のプローブ（macOS は `ps` の最大 500 ms）でも、破棄が止まらずに戻り（期限は負荷時の
     /// 起動の遅れを見込んだ上限）、止めた後の読み取り失敗で印を立てない。
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -1994,7 +1929,7 @@ mod tests {
         );
     }
 
-    /// TASK-130 の指摘 S-1・RENDER-4・MS-11・#1638: kill の前に自然に終わっていた子は、上限超過の印が無くても終わっていたと見る（止める側が
+    /// TASK-130・RENDER-4・MS-11: kill の前に自然に終わっていた子は、上限超過の印が無くても終わっていたと見る（止める側が
     /// 監視の終了を待つ間に子が終わっても、失敗に数えられる）。
     #[test]
     fn render4_reap_sees_the_child_that_exited_before_kill() {
@@ -2025,7 +1960,7 @@ mod tests {
         );
     }
 
-    /// RENDER-3（#1485）: temp_root が symlink 経由でも、隔離時の子の cwd・HOME・TMPDIR は
+    /// RENDER-3: temp_root が symlink 経由でも、隔離時の子の cwd・HOME・TMPDIR は
     /// tmpfs の後に戻す正規化済み WorkDir の中を指す。
     #[cfg(unix)]
     #[test]
@@ -2054,7 +1989,7 @@ mod tests {
         assert_eq!(cwd2, workdir.path());
     }
 
-    /// RENDER-3（#1451）: コールバックが無いときは stderr に `warning: ` つきの 1 行を出す。
+    /// RENDER-3: コールバックが無いときは stderr に `warning: ` つきの 1 行を出す。
     #[test]
     fn render3_unisolated_warning_defaults_to_stderr_line() {
         let mut out: Vec<u8> = Vec::new();
@@ -2069,7 +2004,7 @@ mod tests {
         );
     }
 
-    /// RENDER-3（#1451）: コールバックがあればそれだけを呼び、出力先には書かない（二重出力しない）。
+    /// RENDER-3: コールバックがあればそれだけを呼び、出力先には書かない（二重出力しない）。
     #[test]
     fn render3_unisolated_warning_uses_callback_only() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2090,7 +2025,7 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    /// RENDER-3・SEC-2（#1444・#1450・#1458）: `spawn` が使うのと**同じ部品**（`WorkDir::create` →
+    /// RENDER-3・SEC-2: `spawn` が使うのと**同じ部品**（`WorkDir::create` →
     /// `isolation::socket_dir_for` → `EgressProxy::start(UnixSocketIn)` → `isolation::linux_argv`）を
     /// 直接呼び、UDS ディレクトリが自プロセスが排他的に作った 0700・非 symlink・自 uid 所有で、
     /// ソケットは 0600、ホストへ渡す引数の末尾が `--egress-relay-uds <ソケット>` であることを固定する。
@@ -2409,7 +2344,7 @@ mod tests {
         ));
     }
 
-    /// RENDER-3・#1498・#1502: コールバックが無いとき、tmpfs の上限なしの警告は理由ごとの固定文言を
+    /// RENDER-3: コールバックが無いとき、tmpfs の上限なしの警告は理由ごとの固定文言を
     /// 1 行（`warning: ` つき）で書く。
     #[test]
     fn render3_tmpfs_unlimited_warning_is_one_fixed_line() {
@@ -2433,7 +2368,7 @@ mod tests {
         }
     }
 
-    /// RENDER-3・#1502: 上限なしの警告もコールバックだけを通り、出力先には書かれない。
+    /// RENDER-3: 上限なしの警告もコールバックだけを通り、出力先には書かれない。
     #[test]
     fn render3_tmpfs_unlimited_warning_goes_through_callback() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2641,7 +2576,7 @@ mod tests {
         assert!(!no_parent, "fake bwrap must receive the parent tmpfs");
     }
 
-    /// RENDER-3・SEC-2（#1498・P2-2）: bwrap が起動後に失敗（mount 失敗の想定）しても、`best-effort`
+    /// RENDER-3・SEC-2: bwrap が起動後に失敗（mount 失敗の想定）しても、`best-effort`
     /// でも `required` でも隔離なしの直接起動に降格せず、失敗として数えて遮断器が開く。
     #[cfg(target_os = "linux")]
     #[test]
@@ -2658,7 +2593,7 @@ mod tests {
         }
     }
 
-    /// RENDER-3・SEC-2（#1498・P2-2）: bwrap のパスが無い（起動できない）場合は `SpawnFailed` で、
+    /// RENDER-3・SEC-2: bwrap のパスが無い（起動できない）場合は `SpawnFailed` で、
     /// 隔離なしには落ちない。
     #[cfg(target_os = "linux")]
     #[test]
@@ -2673,7 +2608,7 @@ mod tests {
         }
     }
 
-    /// RENDER-3・SEC-2（#1498・P2-2）: WorkDir の親の tmpfs（`--tmpfs <親>`）だけが実行時に失敗しても、
+    /// RENDER-3・SEC-2: WorkDir の親の tmpfs（`--tmpfs <親>`）だけが実行時に失敗しても、
     /// 降格せず失敗として数える（親はプローブに含まれないため実起動で初めて失敗しうる）。偽 bwrap は
     /// 親の tmpfs が引数にあるときだけ失敗し、無ければ印（`noparent`）を残して区別する。
     #[cfg(target_os = "linux")]
@@ -2690,7 +2625,7 @@ mod tests {
         }
     }
 
-    /// `AISNAP-18`・TASK-129（#1663）: `wait` の応答の `page` は、要求と同じセッションで文書番号が要求以上のときだけ合う
+    /// `AISNAP-18`・TASK-129: `wait` の応答の `page` は、要求と同じセッションで文書番号が要求以上のときだけ合う
     /// （別のセッション・要求より古い文書番号は不一致。遷移で上がるのは合う）。
     #[test]
     fn response_page_matches_wait() {

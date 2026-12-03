@@ -1,38 +1,23 @@
-//! 並行アクセステスト（`PROF-3`・TASK-52（52.1・52.2）・#184・#185、MS-3）。
+//! 並行アクセステスト（`PROF-3`・TASK-52（52.1・52.2）、MS-3）。
 //!
-//! `PROF-3` は「5 つの `Profile` インスタンスを `Barrier` で同時に開始させ、
-//! それぞれ 100 回ずつ並行に書き込んだとき、データ混線 0 件・競合による
-//! panic/クラッシュ 0 件であること」を定める（PoC-7
-//! `test_five_profiles_concurrent_no_crash_no_mixup` が土台）。
+//! `PROF-3` は「5 つの `Profile` インスタンスを `Barrier` で同時に開始させ、それぞれ 100 回ずつ並行に書き込んだとき、
+//! データ混線 0 件・競合による panic/クラッシュ 0 件であること」を定める（PoC-7 `test_five_profiles_concurrent_no_crash_no_mixup` が土台）。
 //!
-//! - 52.1（#184）: ハーネス機構（複数プロファイルの生成・`Barrier` による
-//!   同時開始・書き込みループ・結果の構造化収集・panic の捕捉）。
-//! - 52.2（#185）: ハーネス実行後にディスクを読み戻して混線 0 件を確認する
-//!   検出器（`find_mixups`）と、panic・open 失敗・書き込み失敗を数える
-//!   集計器（`summarize_failures`）、およびそれらが実際に異常を検出できる
-//!   ことを示す陰性対照テスト。
+//! - 52.1: ハーネス機構（複数プロファイルの生成・`Barrier` による同時開始・書き込みループ・結果の構造化収集・panic の捕捉）。
+//! - 52.2: 読み戻して混線 0 件を確認する検出器（`find_mixups`）、panic・open 失敗・書き込み失敗を数える集計器（`summarize_failures`）、
+//!   それらが実際に異常を検出できることを示す陰性対照テスト。
 //!
-//! 「混線」は次のいずれかとする。ディスクを真とし、期待値はレポートでなく
-//! 定数から独立に導出する。
-//! - 内容が期待ペイロードと一致しない（`ContentMismatch`）
-//! - 内容に他プロファイルのマーカー `profile-{k}:` が含まれる（`ForeignMarker`）
+//! 「混線」はディスクを真とし、期待値はレポートでなく定数から独立に導出する。次のいずれかを混線とする。
+//!
+//! - 内容が期待ペイロードと不一致（`ContentMismatch`）、他プロファイルのマーカー `profile-{k}:` を含む（`ForeignMarker`）
 //! - 想定外のエントリがある／想定エントリが欠けている
-//! - 通常ファイルでない（symlink 等）・読み込みに失敗した
-//!   （0 件へ丸めず fail-closed にする）
+//! - 通常ファイルでない（symlink 等）・読み込みに失敗した（0 件へ丸めず fail-closed）
 //!
-//! プロセス全体の abort・segfault はテストバイナリごと落ちて CI が fail する
-//! ため、ここでは thread 単位の panic・open 失敗・書き込み失敗を数える。
-//! 別プロセスからの同時アクセスは対象外（`PROF-6` の将来拡張）。
-//!
-//! 本体（`src/`）は変更しない。新規外部依存も追加しない
-//! （dependency-policy.md）。
-//!
-//! unix・Windows の両方で実行する（Issue #954・`XOS-10`）。Windows ではテストのルートを
-//! 既知フォルダ配下（[`fandhe_browser_profile::test_base_dir`]）に置き、書き込みは
-//! `tests/support/mod.rs` の `open_data_file`（unix・Windows とも製品の
-//! `Profile::create_file_in`。Windows 版は #1313）を使う。
-//! `prof_3_dangling_symlink_is_reported_as_missing` は unix のみ（Windows に対応が無い理由は
-//! そのテストの doc 参照）。
+//! プロセス全体の abort・segfault はテストバイナリごと落ちて CI が fail するため、ここでは thread 単位の panic・open 失敗・書き込み失敗を数える。
+//! 別プロセスからの同時アクセスは対象外（`PROF-6` の将来拡張）。本体（`src/`）と依存は変えない（dependency-policy.md）。
+//! unix・Windows の両方で実行する（`XOS-10`）。Windows ではルートを既知フォルダ配下（[`fandhe_browser_profile::test_base_dir`]）に置き、
+//! 書き込みは `tests/support/mod.rs` の `open_data_file`（製品の `Profile::create_file_in`）を使う。
+//! `prof_3_dangling_symlink_is_reported_as_missing` は unix のみ（Windows に対応が無い理由はそのテストの doc 参照）。
 
 mod support;
 
@@ -70,8 +55,7 @@ impl TempDir {
     fn new() -> Self {
         let n = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         // macOS の `/var` -> `/private/var` のような OS 標準 symlink を
-        // 経由すると `Profile::open` の厳格な symlink 検証（PR #437
-        // レビュー指摘）に弾かれるため、基点を事前に正規化する
+        // 経由すると `Profile::open` の厳格な symlink 検証に弾かれるため、基点を事前に正規化する
         // （`tests/profile_open.rs` と同じ理由）。
         let base = fandhe_browser_profile::test_base_dir();
         let path = base.join(format!(
@@ -104,7 +88,7 @@ struct HarnessConfig {
 
 /// 1 ワーカー（1 プロファイル）の実行結果（`PROF-3`・TASK-52（52.1））。
 ///
-/// 52.2（#185）の検出器・集計器が読み戻す情報の発生源。
+/// 52.2の検出器・集計器が読み戻す情報の発生源。
 struct WorkerReport {
     index: usize,
     /// このワーカーが開いたプロファイルのルート（表示・52.2 の読み戻し用）。
@@ -119,8 +103,7 @@ struct WorkerReport {
     last_payloads: Vec<(DataKind, String)>,
     /// 各書き込みの直後に行った混線検査（`check_after_write`）の指摘。
     /// 最終状態だけを見る `find_mixups` では、途中の混線が後続の正しい
-    /// 書き込みで上書きされて消えるため、書き込みごとに記録して残す
-    /// （PROF-3・#185 レビュー指摘）。
+    /// 書き込みで上書きされて消えるため、書き込みごとに記録して残す（PROF-3）。
     intermediate_mixups: Vec<String>,
 }
 
@@ -154,48 +137,24 @@ fn validate_config(config: &HarnessConfig) {
     );
 }
 
-/// `base` 配下に `config.profiles` 個のプロファイルを作り、`Barrier` で
-/// 同時に開始させて、それぞれ `config.writes_per_profile` 回ずつ並行に
-/// 書き込む（`PROF-3`・TASK-52（52.1））。
+/// `base` 配下に `config.profiles` 個のプロファイルを作り、`Barrier` で同時に開始させて、それぞれ
+/// `config.writes_per_profile` 回ずつ並行に書き込む（`PROF-3`・TASK-52（52.1））。
 ///
 /// 処理の流れ（不変条件を含む）:
-/// 1. `std::thread::scope` の中で `config.profiles` 本のワーカーを spawn
-///    する。`Barrier::new(config.profiles)` はスコープ内で参照を共有する
-///    （`Arc` は不要）。
-/// 2. 各ワーカー `i` は `base.join("profile-{i}")` に `Profile::open` する。
-///    **open の成否・panic の有無に関わらず `barrier.wait()` をちょうど 1 回
-///    呼ぶ**。open が失敗（`Err`）したワーカーが wait せずに return すると、
-///    残りのワーカーが永久にブロックする（libtest にはテスト単位の
-///    タイムアウトがないため、ここが deadlock の最大の危険箇所になる）。
-///    `Profile::open` は `Result` を返し panic しない契約
-///    （coding-rust.md「ライブラリコードでは `Result` を返し、panic
-///    させない」）だが、ハーネスはその契約破りを検出対象そのものとして
-///    扱う（PROF-3 は「競合による panic/クラッシュ 0 件」を要求するため、
-///    `open` 側の契約違反もハーネスが `Panicked` として報告できなければ
-///    ならない）。そのため `Profile::open` の呼び出しは
-///    `std::panic::catch_unwind` で包み、panic した場合も
-///    `barrier.wait()` を必ず経由してから `Panicked` を返す
-///    （#184 レビュー指摘。この `catch_unwind` はハーネス〔テストコード〕
-///    による panic 捕捉であり、release ビルドで `panic = "abort"` になる
-///    ライブラリコード〔`src/`〕には適用しない。coding-rust.md の
-///    「release は `panic = "abort"` 前提のため `catch_unwind` に頼らない」
-///    はライブラリコードの話で、本ファイルは test プロファイル〔unwind〕
-///    でのみビルドされるため矛盾しない）。open が失敗（`Err`）したワーカーは
-///    wait の後で `OpenFailed` を返す。
-/// 3. 書き込みは `DataKind::ALL` を順に巡回しながら `writes_per_profile` 回
-///    行う。1 回の書き込みは
-///    `create_file_in` → `set_len(0)`（過去の内容の残留を防ぐ。
-///    `create_file_in` は `RDWR|CREATE` で開くため切り詰めない） →
-///    `seek(Start(0))` → `write_all` の順に行う。52.2 が読み戻すのは
-///    同一プロセス内（同じページキャッシュ）のため `sync_data` によるディスク
-///    同期は不要と判断し、行わない（3 OS CI・特に macOS での所要時間を
-///    抑えるため。#184 レビュー指摘）。失敗しても打ち切らず
-///    `write_errors` に記録し、件数を正確に数える。
-/// 4. 全ハンドルを `join()` する。パニックは伝播させず `Panicked` として記録
-///    する。テストは dev/test プロファイル（unwind）でビルドされるため、
-///    `[profile.release]` の `panic = "abort"` はここには効かない。スレッドの
-///    join 結果で panic を観測しているだけで `catch_unwind` は使わない
-///    （coding-rust.md と矛盾しない）。
+/// 1. `std::thread::scope` の中で `config.profiles` 本のワーカーを spawn する（`Barrier` はスコープ内で参照共有）。
+/// 2. 各ワーカー `i` は `base.join("profile-{i}")` に `Profile::open` する。**open の成否・panic の有無に関わらず
+///    `barrier.wait()` をちょうど 1 回呼ぶ**（open 失敗のワーカーが wait せず return すると残りが永久にブロックし、
+///    libtest にテスト単位のタイムアウトがないため deadlock になる）。`Profile::open` は panic しない契約だが、
+///    `PROF-3` は「競合による panic/クラッシュ 0 件」を要求するため契約違反も `Panicked` として報告できるよう、
+///    呼び出しを `std::panic::catch_unwind` で包み、panic でも `barrier.wait()` を経てから `Panicked` を返す。
+///    これはテストコードによる捕捉で、release で `panic = "abort"` になるライブラリコード（`src/`）には適用しない
+///    （本ファイルは unwind のテストプロファイルでのみビルドされるため coding-rust.md と矛盾しない）。
+///    open が失敗したワーカーは wait の後で `OpenFailed` を返す。
+/// 3. 書き込みは `DataKind::ALL` を順に巡回して `writes_per_profile` 回行う。1 回は `create_file_in` → `set_len(0)`
+///    （`create_file_in` は `RDWR|CREATE` で切り詰めないため、過去の内容の残留を防ぐ） → `seek(Start(0))` → `write_all`。
+///    52.2 は同一プロセス内（同じページキャッシュ）で読み戻すため、3 OS CI の所要時間を抑えるべく `sync_data` は行わない。
+///    失敗しても打ち切らず `write_errors` に記録して件数を正確に数える。
+/// 4. 全ハンドルを `join()` し、panic は伝播させず `Panicked` として記録する（join 結果で観測するだけで `catch_unwind` は使わない）。
 /// 5. 戻り値は `index` の昇順に並べて返す。
 fn run_concurrent_writes(base: &Path, config: &HarnessConfig) -> Vec<WorkerOutcome> {
     validate_config(config);
@@ -213,7 +172,7 @@ fn run_concurrent_writes(base: &Path, config: &HarnessConfig) -> Vec<WorkerOutco
                     // `Profile::open` の panic（契約違反）を捕捉する。
                     // 捕捉せずに panic させると、このワーカーは
                     // `barrier.wait()` へ到達できず、残りのワーカーが
-                    // 永久にブロックする（#184 レビュー指摘）。
+                    // 永久にブロックする。
                     let open_result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             Profile::open(&root)
@@ -259,7 +218,7 @@ fn run_concurrent_writes(base: &Path, config: &HarnessConfig) -> Vec<WorkerOutco
                         };
                         let payload = format!("profile-{index}:write-{j:04}\n");
                         // 書き込みは全ワーカー間で直列化しない（PROF-3 は並行書き込み
-                        // 時の混線検出を要求する。#580 レビュー指摘）。切り詰めを伴わない
+                        // 時の混線検出を要求する）。切り詰めを伴わない
                         // 固定長の 1 回書き込みにして、読み取り側が空・途中内容を観測する
                         // 窓を作らない。
                         let write_result = write_in_place(&profile, kind, payload.as_bytes());
@@ -350,7 +309,7 @@ fn write_in_place(profile: &Profile, kind: DataKind, payload: &[u8]) -> Result<(
     Ok(())
 }
 
-/// 書き込み直後の混線検査（`PROF-3`・#185）。全プロファイル・全 `DataKind` の
+/// 書き込み直後の混線検査（`PROF-3`）。全プロファイル・全 `DataKind` の
 /// `<kind>/concurrent.dat` を 1 回の観測で調べる（書いた `kind` だけでなく
 /// 他の種別も見るのは、種別を取り違えた誤書き込みが後続の正しい書き込みで
 /// 上書きされて消えるのを防ぐため）。
@@ -493,7 +452,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 // 混線確認は下の 52.2 のテスト（`prof_3_five_concurrent_profiles_*`）が行う。
 // ---------------------------------------------------------------------
 
-/// `PROF-3`・TASK-52（52.1）・#184: `PROFILE_COUNT` 個のプロファイルを
+/// `PROF-3`・TASK-52（52.1）: `PROFILE_COUNT` 個のプロファイルを
 /// `WRITES_PER_PROFILE` 回ずつ並行に書き込ませると、5 件すべてが
 /// `Completed` で返り、書き込み試行・成功回数、記録されたペイロードが
 /// 期待どおりであること。
@@ -584,7 +543,7 @@ fn last_write_index_for_kind(kind_index: usize, kind_count: usize) -> usize {
     }
 }
 
-/// `PROF-3`・TASK-52（52.1）・#184: 最低並行数（5）を超える設定でも
+/// `PROF-3`・TASK-52（52.1）: 最低並行数（5）を超える設定でも
 /// ハーネスが動作すること（「5 以上」を満たすことの確認）。実行時間を
 /// 抑えるため書き込み回数は小さい値にする。
 #[test]
@@ -617,7 +576,7 @@ fn prof_3_harness_supports_more_than_minimum_concurrency() {
     }
 }
 
-/// `PROF-3`・TASK-52（52.1）・#184: `MIN_CONCURRENCY`（5）を下回る並行数は
+/// `PROF-3`・TASK-52（52.1）: `MIN_CONCURRENCY`（5）を下回る並行数は
 /// ハーネスの前提条件違反として拒否する。テストヘルパーの誤用（テスト
 /// コード自身の不変条件違反であり外部入力ではない）とみなし、`Result` で
 /// 呼び出し元に判断を委ねるより安全側（より厳密な方）である `panic!` で
@@ -636,7 +595,7 @@ fn prof_3_harness_rejects_concurrency_below_minimum() {
     let _ = run_concurrent_writes(tmp.path(), &config);
 }
 
-/// `PROF-3`・TASK-52（52.1）・#184: `Profile::open` に失敗したワーカーが
+/// `PROF-3`・TASK-52（52.1）: `Profile::open` に失敗したワーカーが
 /// `barrier.wait()` を経て `OpenFailed` を返し、他のワーカーを deadlock
 /// させずに `Completed` として完走させられること。§T2 のドキュメント
 /// コメントが「deadlock の最大の危険箇所」と明記する経路（open 失敗後の
@@ -705,7 +664,7 @@ fn prof_3_harness_open_failure_does_not_deadlock_other_workers() {
     }
 }
 // ---------------------------------------------------------------------
-// 52.2: ディスク読み戻しによる混線検出・クラッシュ集計（`PROF-3`・#185）。
+// 52.2: ディスク読み戻しによる混線検出・クラッシュ集計（`PROF-3`）。
 // ---------------------------------------------------------------------
 
 /// 混線の種別。全フィールドは `Display` で読む。
@@ -974,7 +933,7 @@ fn run_round(base: &Path) -> (Vec<WorkerOutcome>, Vec<Mixup>) {
     (outcomes, mixups)
 }
 
-/// `PROF-3`・TASK-52（52.2）・#185: 5 プロファイル × 100 回の並行書き込みで
+/// `PROF-3`・TASK-52（52.2）: 5 プロファイル × 100 回の並行書き込みで
 /// panic・open 失敗・書き込み失敗が 0 件、かつディスク上の混線が 0 件で
 /// あること。競合の検出機会を増やすため複数ラウンド繰り返す。
 #[test]
@@ -1022,7 +981,7 @@ fn prof_3_five_concurrent_profiles_have_zero_mixups_and_zero_crashes() {
     }
 }
 
-/// `PROF-3`・#185（陰性対照）: 他プロファイルのペイロードがディスクに
+/// `PROF-3`（陰性対照）: 他プロファイルのペイロードがディスクに
 /// 混入した場合に `find_mixups` が検出すること。
 #[test]
 fn prof_3_on_disk_mixup_is_detected() {
@@ -1059,7 +1018,7 @@ fn prof_3_on_disk_mixup_is_detected() {
     );
 }
 
-/// `PROF-3`・#185（陰性対照）: 想定外のエントリを配置検査が 1 件だけ検出する。
+/// `PROF-3`（陰性対照）: 想定外のエントリを配置検査が 1 件だけ検出する。
 #[test]
 fn prof_3_unexpected_entry_is_detected() {
     let tmp = TempDir::new();
@@ -1080,13 +1039,13 @@ fn prof_3_unexpected_entry_is_detected() {
     );
 }
 
-/// `PROF-3`・#185（陰性対照）: 壊れた symlink を欠損（`MissingEntry`）として
+/// `PROF-3`（陰性対照）: 壊れた symlink を欠損（`MissingEntry`）として
 /// 1 件だけ報告し、`NotRegularFile` とは区別する。
 ///
 /// unix のみ。Windows に対応が無い理由: ファイル symlink の作成には
 /// `SeCreateSymbolicLinkPrivilege` か開発者モードが要り CI ランナーで保証されず、
 /// ジャンクションはディレクトリ用の再解析ポイントで「リンク先の無いファイル symlink」を
-/// 模擬できない（Issue #954）。
+/// 模擬できない。
 #[cfg(unix)]
 #[test]
 fn prof_3_dangling_symlink_is_reported_as_missing() {
@@ -1114,7 +1073,7 @@ fn prof_3_dangling_symlink_is_reported_as_missing() {
     );
 }
 
-/// `PROF-3`・#185（陰性対照）: 集計器が panic・open 失敗を数えること。
+/// `PROF-3`（陰性対照）: 集計器が panic・open 失敗を数えること。
 /// 本体テストの「0 件」が空虚でないことを示す。
 #[test]
 fn prof_3_crash_summary_counts_panicked_and_open_failed() {
@@ -1149,7 +1108,7 @@ fn prof_3_crash_summary_counts_panicked_and_open_failed() {
     assert_eq!(summary.short_writes.len(), 0);
 }
 
-/// `PROF-3`・#185（陰性対照）: 書き込み直後検査が、後で上書きされて最終状態には
+/// `PROF-3`（陰性対照）: 書き込み直後検査が、後で上書きされて最終状態には
 /// 残らない途中の混線（他プロファイルへの誤書き込み・自ファイルの内容不一致）を
 /// 検出すること。
 #[test]
@@ -1186,7 +1145,7 @@ fn prof_3_intermediate_mixup_is_detected_even_if_overwritten_later() {
     );
 }
 
-/// `PROF-3`・#185（陰性対照）: 自プロファイルのファイルが読めない場合は
+/// `PROF-3`（陰性対照）: 自プロファイルのファイルが読めない場合は
 /// 未作成の他プロファイルと違い違反として記録されること。
 #[test]
 fn prof_3_own_file_read_failure_is_reported() {
@@ -1209,7 +1168,7 @@ fn prof_3_own_file_read_failure_is_reported() {
     assert!(found[0].contains("failed to read"), "{found:?}");
 }
 
-/// `PROF-3`・#185（陰性対照）: 他プロファイルのファイルに、他プロファイルの
+/// `PROF-3`（陰性対照）: 他プロファイルのファイルに、他プロファイルの
 /// マーカーを含まない壊れた内容があっても指摘されること。
 /// 空・所有者の正規ペイロードは許容される。
 #[test]
@@ -1254,7 +1213,7 @@ fn prof_3_corrupted_other_profile_content_is_detected() {
     }
 }
 
-/// `PROF-3`・#185・#580 レビュー指摘: `write_all` の途中状態（作成直後の
+/// `PROF-3`: `write_all` の途中状態（作成直後の
 /// プレフィックス、旧内容との混在）は 1 回の観測で正常と判定され、計画外の
 /// 内容は待たずに混線と判定されること（読み直しで異常を取り消さない）。
 #[test]
@@ -1301,7 +1260,7 @@ fn prof_3_in_flight_states_are_accepted_and_foreign_states_are_rejected() {
     }
 }
 
-/// `PROF-3`・#185・#580 レビュー指摘: 書き込み直後検査が、書いた種別以外の
+/// `PROF-3`: 書き込み直後検査が、書いた種別以外の
 /// ファイルへの誤書き込み（種別の取り違え）も、後で正しく上書きされる前に
 /// 検出すること。
 #[test]

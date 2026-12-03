@@ -1,26 +1,20 @@
-//! Windows 限定: 基準ディレクトリが環境変数 `LOCALAPPDATA` ではなく既知フォルダ API
-//! （`FOLDERID_LocalAppData`）で決まることの結合テスト（Issue #951。ビヘイビア `PROF-6`・
-//! `XOS-7`・`XOS-10`、TASK-63 の前提・MS-5）。
+//! Windows 限定: 基準ディレクトリが環境変数 `LOCALAPPDATA` ではなく既知フォルダ API（`FOLDERID_LocalAppData`）で決まることの
+//! 結合テスト（ビヘイビア `PROF-6`・`XOS-7`・`XOS-10`、TASK-63 の前提・MS-5）。
 //!
-//! 親の環境は変えず（edition 2024 の `set_var` は `unsafe` で、並列の他テストへ漏れるため）、
-//! 自分自身（`current_exe()`）を子プロセスとして再実行し、環境変数は `Command::env` /
-//! `env_remove` で子にだけ渡す（`lock_cross_platform.rs` と同じ方式）。結果は終了コードで返し、
+//! 親の環境は変えず（edition 2024 の `set_var` は `unsafe` で並列の他テストへ漏れるため）、自分自身（`current_exe()`）を子プロセスとして
+//! 再実行し、環境変数は `Command::env` / `env_remove` で子にだけ渡す（`lock_cross_platform.rs` と同じ方式）。結果は終了コードで返し、
 //! 想定外のエラーを成功扱いにしない。公開 API（`Profile::open`・`OsDefaultStore`）だけを使う。
 //!
 //! ## シナリオ
 //!
-//! - (a) `LOCALAPPDATA` を、実在し末尾が `AppData\Local` の偽の場所へ向ける。変更前のコードなら
-//!   受理していた条件のため、変更の有無を判別できる。`Profile::open` は `Unsupported`、偽の場所には
-//!   何も作られず、既定ルートも偽の場所の配下にならない。
+//! - (a) `LOCALAPPDATA` を、実在し末尾が `AppData\Local` の偽の場所へ向ける。`Profile::open` は `Unsupported`、偽の場所には何も作られず、
+//!   既定ルートも偽の場所の配下にならない（環境変数基準なら受理していた条件のため、既知フォルダ基準かを判別できる）。
 //! - (b) `LOCALAPPDATA` を外す。既知フォルダ配下（`TEMP`）のルートで `Profile::open` が成功する。
-//! - (c) `USERPROFILE` を偽の場所へ向ける観測。レジストリの値は `%USERPROFILE%\AppData\Local`
-//!   （REG_EXPAND_SZ）で、`SHGetKnownFolderPath` がプロセスの環境で展開するかは一次情報で
-//!   確定していない。観測結果（基準が動いたか）は標準エラーへ出し、CI の記録に残す
-//!   （`REPAIR-3`: 未確定の挙動を断定しない）。観測は 3 値（基準が動かない・動いた・既知フォルダ
-//!   が解決不能で fail-closed）のいずれかであることだけを要求し、想定外のエラーは失敗にする。
-//!   展開先 `%USERPROFILE%\AppData\Local` が存在しないと、`KF_FLAG_DEFAULT` の
-//!   `SHGetKnownFolderPath` は検証に失敗し `resolve_root` が `DefaultRootUnavailable` になる
-//!   （main の CI で観測。run 39009500988）。これは偽の場所へ書かない側の結果で正当。
+//! - (c) `USERPROFILE` を偽の場所へ向ける観測。レジストリの値は `%USERPROFILE%\AppData\Local`（REG_EXPAND_SZ）で、
+//!   `SHGetKnownFolderPath` がプロセスの環境で展開するかは一次情報で確定していない。観測結果（基準が動いたか）は標準エラーへ出して
+//!   CI の記録に残し（`REPAIR-3`: 未確定の挙動を断定しない）、3 値（動かない・動いた・既知フォルダが解決不能で fail-closed）のいずれかで
+//!   あることだけを要求し、想定外のエラーは失敗にする。展開先が存在しないと `KF_FLAG_DEFAULT` の `SHGetKnownFolderPath` は検証に失敗し
+//!   `resolve_root` が `DefaultRootUnavailable` になるが、偽の場所へ書かない側の結果で正当。
 
 #![cfg(windows)]
 

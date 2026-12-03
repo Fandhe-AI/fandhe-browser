@@ -1,27 +1,23 @@
-//! Servo ホストの egress 用 CONNECT プロキシ（許可リスト付き。RENDER-3・SEC-2・TASK-38・#1434）。
+//! Servo ホストの egress 用 CONNECT プロキシ（許可リスト付き。RENDER-3・SEC-2・TASK-38）。
 //!
-//! 設計 `docs/design/servo-host-egress-isolation.md` の方式 B では、OS 隔離が「プロキシ以外へ
-//! 出られない」ことを担い、宛先 IP の判定（SSRF・DNS リバインディング対策。security.md
-//! 「SSRF」）は本プロキシが接続時に担う。Servo 0.7.0 は proxy pref を設定すると http・https
-//! とも CONNECT でプロキシへ接続するため、扱うのは `CONNECT host:port HTTP/1.1` だけ。
+//! 設計 `docs/design/servo-host-egress-isolation.md` の方式 B では、OS 隔離が「プロキシ以外へ出られない」ことを担い、宛先 IP の判定
+//! （SSRF・DNS リバインディング対策。security.md「SSRF」）は本プロキシが接続時に担う。Servo 0.7.0 は proxy pref を設定すると
+//! http・https とも CONNECT でプロキシへ接続するため、扱うのは `CONNECT host:port HTTP/1.1` だけ。
 //!
-//! - 宛先の名前解決はプロキシ自身が行い、解決した**全** IP を core の
-//!   [`fandhe_browser_core::is_disallowed_address`]（CORE-1）で検査する。1 つでも拒否対象なら
-//!   403 で閉じ、検査済みの `SocketAddr` にそのまま接続する（名前を引き直さない）
-//! - `allow_private_network_access`（意味は core の `FetchOptions` と同じ。既定 false）が true の
-//!   ときだけ内部アドレスを許す。ポートは制限しない
+//! - 宛先の名前解決はプロキシ自身が行い、解決した**全** IP を core の [`fandhe_browser_core::is_disallowed_address`]（CORE-1）で検査する。
+//!   1 つでも拒否対象なら 403 で閉じ、検査済みの `SocketAddr` にそのまま接続する（名前を引き直さない）
+//! - `allow_private_network_access`（意味は core の `FetchOptions` と同じ。既定 false）が true のときだけ内部アドレスを許す。ポートは制限しない
 //! - 確立後のバイト列は改変せず双方向に転送する。ヘッダの付加・書き換えはしない（SEC-2）
-//! - 待ち受けは Linux では UDS、macOS では `127.0.0.1:0` の TCP を呼び出し側が選ぶ
-//!   （[`EgressEndpoint::platform_default`]）。Windows は未対応（[`EgressProxyError::UnsupportedPlatform`]）
+//! - 待ち受けは Linux では UDS、macOS では `127.0.0.1:0` の TCP を呼び出し側が選ぶ（[`EgressEndpoint::platform_default`]）。
+//!   Windows は未対応（[`EgressProxyError::UnsupportedPlatform`]）
 //! - 依存追加・`unsafe` なし。std のスレッドと同期 IO で実装し、スレッド数は同時接続数の枠で有界
 //!
 //! # 範囲外（スタブではなく別 issue。RENDER-3・TASK-38）
 //!
-//! `HostProcess` への組み込み（WorkDir 配下へのソケット配置・netns 内の中継・servo-host の proxy
-//! pref 注入）、bwrap / Seatbelt、Windows の隔離は本モジュールの範囲外。macOS の TCP 待ち受けは
-//! 同一マシンの全ユーザー・全プロセスから届く（認証なし）ため、Seatbelt 側で絞る前提。認証は置かない（loopback / UDS
-//! のみ。設計 §2）。絞り込みが効かない場合の枠の占有（可用性のみ。SSRF ではない）は残余リスクで、
-//! 実測は #1437 が担当する（#1450。[`EgressEndpoint::LoopbackTcp`] の doc 参照）。
+//! `HostProcess` への組み込み（WorkDir 配下へのソケット配置・netns 内の中継・servo-host の proxy pref 注入）、bwrap / Seatbelt、
+//! Windows の隔離は本モジュールの範囲外。macOS の TCP 待ち受けは同一マシンの全ユーザー・全プロセスから届く（認証なし）ため、
+//! Seatbelt 側で絞る前提。認証は置かない（loopback / UDS のみ。設計 §2）。絞り込みが効かない場合の枠の占有（可用性のみ。SSRF ではない）は
+//! 残余リスク（[`EgressEndpoint::LoopbackTcp`] の doc 参照）。
 
 use std::fmt;
 use std::io;
@@ -48,7 +44,7 @@ pub const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 /// ハンドシェイク中とトンネル確立後で枠を分けない。servo-host 側の中継
 /// （`servo-host/src/relay.rs`）は CONNECT の内容を解釈せず両者を区別できないため、別枠にすると
 /// 中継の上限を本体と揃えられなくなる。アイドルのトンネルが枠を握り続ける時間は
-/// [`IDLE_TIMEOUT`] で有界（#1444）。値は変えない。
+/// [`IDLE_TIMEOUT`] で有界。値は変えない。
 ///
 /// 1 接続あたり最大 2 スレッド（ハンドラと逆方向の pump）に加え、上流への接続試行と名前解決
 /// （後者は [`MAX_RESOLVER_THREADS`] 本まで）のスレッドが要る。枠を超えた接続は accept スレッド
@@ -62,14 +58,14 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// getaddrinfo は中断できず、`connect_timeout` で待ちを打ち切った後もスレッドは戻るまで残る。
 /// 残存数がこの値に達している間は新しい名前の解決を始めず、502 を返す（`resolve_failed` に
 /// 数える。期限切れと区別するには呼び出し回数と応答時間を見る）。IP リテラルの宛先は
-/// この枠を使わない。servo-host の中継の `MAX_DIAL_THREADS` が同じ考え方（#1444）。
+/// この枠を使わない。servo-host の中継の `MAX_DIAL_THREADS` が同じ考え方。
 pub const MAX_RESOLVER_THREADS: usize = 32;
 /// 名前解決の待ち時間と、上流への TCP 接続全体の時間（それぞれこの値まで。複数アドレスを
 /// 試す場合も接続は合計でこの値まで）。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// トンネル確立後の無通信（双方向とも）の上限。片方向だけ流れ続ける長いダウンロードは切らない。
 ///
-/// 根拠（#1444）: Servo 0.7.0 の HTTP クライアント（servo-net の `create_http_client`）は
+/// 根拠: Servo 0.7.0 の HTTP クライアント（servo-net の `create_http_client`）は
 /// hyper-util の既定のプール設定を使い、アイドルの接続を約 90 秒で自分から閉じる。この値は
 /// プールを経由しない長い接続（WebSocket 等）向けの安全網で、Servo 側より長い。
 /// `servo-host/src/relay.rs` の `IDLE_TIMEOUT` に同値を複製している。変えるときは両方を同時に変える。
@@ -184,7 +180,7 @@ pub struct EgressProxyConfig {
     ///
     /// 注意: true にすると宛先の IP 検査が全 IP で通る。[`EgressEndpoint::LoopbackTcp`]
     /// （認証なし・同一ホストの他プロセスからも届く）と組み合わせると、ローカルの内部ネットワーク
-    /// 向けの開放プロキシになり得る。本番の既定は false のまま使うこと（#1444）。
+    /// 向けの開放プロキシになり得る。本番の既定は false のまま使うこと。
     pub allow_private_network_access: bool,
     /// 上限値。
     pub limits: EgressProxyLimits,
@@ -230,7 +226,7 @@ pub enum EgressEndpoint {
     /// 所有者がこのプロセスの uid であること。ソケット名は固定の `egress-proxy.sock`
     /// （外部文字列をパスに入れない）。ソケットは 0600。
     ///
-    /// 呼び出し側の契約（#1444・#1450）: 自プロセスが排他的に作った 0700 のディレクトリを渡す
+    /// 呼び出し側の契約: 自プロセスが排他的に作った 0700 のディレクトリを渡す
     /// （祖先は他ユーザーが書けない、または sticky ビット付き。既定の `temp_root` は `/tmp`）。
     /// 検査から bind までの間にディレクトリを差し替えて元に戻す競合は `openat` 系なしでは
     /// 閉じきれないため、この契約を前提に受け入れている。bind の前後で (dev, ino, uid, mode) を
@@ -241,14 +237,14 @@ pub enum EgressEndpoint {
     /// `127.0.0.1:0` の TCP（macOS 向け。loopback 以外へは bind しない）。
     ///
     /// 認証が無く、同一ホストの他ユーザーを含む全プロセスからも届く。宛先は許可リスト内に限られる
-    /// ので SSRF にはならないが、本体の送信元 IP の踏み台になりうる（#1451）。[`EgressProxyConfig::allow_private_network_access`]
+    /// ので SSRF にはならないが、本体の送信元 IP の踏み台になりうる。[`EgressProxyConfig::allow_private_network_access`]
     /// を true にするとローカル向けの開放プロキシになり得る（既定は false）。macOS では
-    /// Seatbelt 側で届く先を絞る前提（#1444）。
+    /// Seatbelt 側で届く先を絞る前提。
     ///
-    /// 残余リスク（#1450）: 絞り込みが効かない場合、同じホストの任意のプロセスが許可リスト内の
+    /// 残余リスク: 絞り込みが効かない場合、同じホストの任意のプロセスが許可リスト内の
     /// 宛先へ CONNECT してアイドルのまま保持し、`MAX_CONCURRENT_CONNECTIONS`（128）の枠を
     /// `IDLE_TIMEOUT`（300 秒）ずつ占有できる。可用性の問題で SSRF ではない（宛先の検査は
-    /// このプロキシのまま）。絞り込みが効いていることの実測は #1437 が担当する（RENDER-3・SEC-2）。
+    /// このプロキシのまま。RENDER-3・SEC-2）。
     LoopbackTcp,
 }
 

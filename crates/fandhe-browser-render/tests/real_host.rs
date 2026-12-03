@@ -1,31 +1,23 @@
 //! 本物の Servo ホストバイナリと `HostRenderer`（core `Renderer` 実装）を繋ぐ結合テスト
-//! （RENDER-3・RENDER-4・SEC-2。TASK-38.8b・#998。設計 `docs/design/servo-host-design.md` §7・§8.1）。
+//! （RENDER-3・RENDER-4・SEC-2。TASK-38.8b。設計 `docs/design/servo-host-design.md` §7・§8.1）。
 //!
-//! 偽ホストを使う `basic_api.rs`（#237）と対になり、ループバックの固定 HTML を配信して
-//! load・screenshot・visibility・bounding_box、load タイムアウト、不許可 URL の拒否を実 Servo で確認する。
-//! ホストバイナリが要るため `Cargo.toml` で `test = false`（既定の `cargo test` から外す）とし、
-//! `servo-host-ubuntu` が次のコマンドで明示実行する。
+//! 偽ホストを使う `basic_api.rs` と対になり、ループバックの固定 HTML を配信して load・screenshot・visibility・bounding_box、
+//! load タイムアウト、不許可 URL の拒否を実 Servo で確認する。ホストバイナリが要るため `Cargo.toml` で `test = false`
+//! （既定の `cargo test` から外す）とし、`servo-host-ubuntu` が次のコマンドで明示実行する。
 //! `FANDHE_BROWSER_RENDER_HOST=<絶対パス> cargo test -p fandhe-browser-render --test real_host -- --test-threads=1`
+//! 環境変数が未設定・不正なら skip せず panic する（fail-closed。通ったように見せない）。外部入力の経路ではないため `unwrap` / `expect` / `panic!` を使う。
 //!
-//! 環境変数が未設定・不正なら skip せず panic する（fail-closed。通ったように見せない）。
+//! # egress 隔離の実ホスト検証（RENDER-3・SEC-2・TASK-38）
 //!
-//! # egress 隔離の実ホスト検証（RENDER-3・SEC-2・TASK-38・#1437）
+//! `render3_egress_*` の 3 本は、`FANDHE_BROWSER_RENDER_EGRESS_ISOLATION=required` のときだけ実ホストを bwrap（Linux）・sandbox-exec（macOS）で
+//! 隔離して検証する。隔離できない環境では `Required` の起動が `EgressIsolationUnavailable` で失敗し、テストも落ちる（pass にしない）。
+//! 未設定のときは隔離なしの既存実行を壊さないよう、`Required` が隔離不能の環境で起動を拒否することだけを確かめて終わる。他の値は panic する。
+//! 手動の実測は xos-measure の suite `egress-host`。使うのは loopback のテストサーバーだけで、外部ネットワークには出ない。
 //!
-//! `render3_egress_*` の 3 本は、`FANDHE_BROWSER_RENDER_EGRESS_ISOLATION=required` のときだけ
-//! 実ホストを bwrap（Linux）・sandbox-exec（macOS）で隔離して検証する。隔離できない環境では
-//! `Required` の起動が `EgressIsolationUnavailable` で失敗し、テストも落ちる（pass にしない）。
-//! 未設定のときは隔離なしの既存実行を壊さないよう、`Required` が隔離不能の環境で起動を拒否する
-//! ことだけを確かめて終わる。他の値は panic する。手動の実測は xos-measure の suite `egress-host`。
-//! 使うのは loopback のテストサーバーだけで、外部ネットワークには出ない。
-//!
-//! Linux（bwrap）では、隔離下の読み込み後にプロセスツリー（ラッパー -> ns 内 pid 1 -> ホスト ->
-//! 子孫）を辿り、`EGRESS-PROCTREE` 接頭辞の 1 行を 3 本のテストが 1 行ずつ（計 3 行）出す
-//! （rss 監視の pid 解決の前提の実測。#1460）。ns 内 pid 1 の子が 1 件でなければテストは失敗する。
-//! 走査が失敗した・pid が未解決のときは、成功行と別の `EGRESS-PROCTREE-FAIL` 接頭辞の行を出してから落ちる
-//! （成功行の件数判定を崩さない。#1466）。
-//! `status`: core の `PageLoad` は `final_url` しか持たず、Servo 0.7.0 のホストも返さないため、
-//! `HostProcess` 層で `status() == None` を確認する（作り出さない。REPAIR-3）。
-//! 外部入力の経路ではないため `unwrap` / `expect` / `panic!` を使う。
+//! Linux（bwrap）では、隔離下の読み込み後にプロセスツリー（ラッパー -> ns 内 pid 1 -> ホスト -> 子孫）を辿り、`EGRESS-PROCTREE` 接頭辞の
+//! 1 行を 3 本のテストが 1 行ずつ（計 3 行）出す（rss 監視の pid 解決の前提の実測）。ns 内 pid 1 の子が 1 件でなければ失敗する。
+//! 走査失敗・pid 未解決のときは、成功行の件数判定を崩さないよう別の `EGRESS-PROCTREE-FAIL` 接頭辞の行を出してから落ちる。
+//! `status`: core の `PageLoad` は `final_url` しか持たず Servo 0.7.0 のホストも返さないため、`HostProcess` 層で `status() == None` を確認する（REPAIR-3）。
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -80,7 +72,7 @@ fn host_config(timeouts: HostTimeouts) -> HostProcessConfig {
         .with_isolation_probe(IsolationProbe::Unavailable(
             EgressIsolationUnavailable::SandboxToolNotFound,
         ))
-        // 既定の stderr 警告（RENDER-3・#1451）は CI ログのノイズになるため捨てる。
+        // 既定の stderr 警告（RENDER-3）は CI ログのノイズになるため捨てる。
         .with_isolation_warning(std::sync::Arc::new(|_| {}))
 }
 
@@ -121,7 +113,7 @@ struct Server {
 }
 
 /// `/ws` のページ。ページ内から loopback の別ポートへ WebSocket を張り、失敗（error・close・例外）の
-/// 印だけを要素の出現で示す。open の印は出さない（リスナーはハンドシェイクしないため判定に使えない。#1458）。
+/// 印だけを要素の出現で示す。open の印は出さない（リスナーはハンドシェイクしないため判定に使えない）。
 fn ws_page(ws_port: u16) -> String {
     format!(
         "<html><body><script>\
@@ -261,7 +253,7 @@ impl Drop for CountingListener {
     }
 }
 
-/// 接続拒否になるループバックのポート番号を返す（`RENDER-3`・`RENDER-4`・`REPAIR-5`・Issue #1153）。
+/// 接続拒否になるループバックのポート番号を返す（`RENDER-3`・`RENDER-4`・`REPAIR-5`）。
 /// `:0` で取って閉じる方式は再割り当てや自己接続で接続が成立しうるため、
 /// エフェメラル範囲の外のポートを使う。
 fn closed_port() -> u16 {
@@ -293,10 +285,10 @@ fn ephemeral_port_range() -> (u32, u32) {
     }
 }
 
-/// 正本は `crates/fandhe-browser-mcp/tests/common/mod.rs`（#1159）。servo-host（別 workspace）と
+/// 正本は `crates/fandhe-browser-mcp/tests/common/mod.rs`。servo-host（別 workspace）と
 /// render の real_host.rs にコピーを置くため、変更時は 3 つを同期する。
 ///
-/// エフェメラル範囲の外から loopback の空きポートを 1 つ bind して返す（Issue #843・#1153）。
+/// エフェメラル範囲の外から loopback の空きポートを 1 つ bind して返す。
 ///
 /// `:0` で取ったポートを閉じて「接続拒否」を再現する方式では、閉じた直後に同じプロセス内の
 /// 別テストの `:0` bind へ同じポートが再割り当てされ、接続が成立して `HostError::Io` になる
@@ -639,7 +631,7 @@ fn render3_real_host_roundtrip() {
         let b = r.bounding_box(&sel(s)).expect(s);
         assert_eq!((b.x, b.y, b.width, b.height), exp, "{s}");
     }
-    // 要素の撮影（RENDER-9・TASK-134・#1624）: HostRenderer から境界ボックスの大きさで撮れ、誤りを分けて返す。
+    // 要素の撮影（RENDER-9・TASK-134）: HostRenderer から境界ボックスの大きさで撮れ、誤りを分けて返す。
     // 切り出しの画素・下へはみ出す要素はホスト側の `render9_element_screenshot_clips_and_restores` が見る。
     let element = |s: &str| ScreenshotOptions::new().with_selector(s);
     let shot = r.capture_screenshot(&element("#abs")).expect("element");
@@ -669,7 +661,7 @@ const FROZEN_BODY: &str = "<!doctype html><html lang=\"ja\"><head><meta charset=
 <script>document.getElementById('top').style.background='#0f0'</script>\
 </body></html>";
 
-/// `CDP-8`・TASK-135（#1625）: core の木 A（`frozen::check_copy`）が、実 Servo の `inspect_dom` が写しから作る DOM と
+/// `CDP-8`・TASK-135: core の木 A（`frozen::check_copy`）が、実 Servo の `inspect_dom` が写しから作る DOM と
 /// 同じ形になり、比較を通って撮れる。木 A の形（属性の修飾名・名前空間・`noscript` の中身）がホストとずれると、どの撮影も
 /// `NotCapturable` になり CI では気づけないため、ここで固める。画素は写しのまま（スクリプトが走っていない赤）で、
 /// 主フレームの文書の要求はサーバーへ届かない（差し替え）。
@@ -853,7 +845,7 @@ fn render3_unisolated_launch_routes_through_proxy() {
     assert!(sub.accepted() >= 1, "control: subresource not requested");
 }
 
-/// 隔離検証を明示する環境変数（値は `required` のみ。RENDER-3・#1437）。
+/// 隔離検証を明示する環境変数（値は `required` のみ。RENDER-3）。
 const EGRESS_ENV: &str = "FANDHE_BROWSER_RENDER_EGRESS_ISOLATION";
 
 /// 隔離検証を明示されたか。未設定は false、`required` は true、それ以外は panic（fail-closed）。
@@ -923,14 +915,14 @@ fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
     cond()
 }
 
-/// 記録に失敗したときの 1 行（RENDER-3・#1466）。接頭辞を `EGRESS-PROCTREE-FAIL` に分け、
+/// 記録に失敗したときの 1 行（RENDER-3）。接頭辞を `EGRESS-PROCTREE-FAIL` に分け、
 /// xos-measure の `grep -c 'EGRESS-PROCTREE '`（成功行 3 件の判定）に数えられないようにする。
 /// 失敗行は別の件数（期待値 0）として数える。`reason` は固定の識別子だけを渡す。
 fn proctree_fail_line(test: &str, reason: &str) -> String {
     format!("EGRESS-PROCTREE-FAIL test={test} backend=Bwrap reason={reason}")
 }
 
-/// RENDER-3（#1466）: 失敗行は成功行の接頭辞（末尾の空白つき）に一致しない。
+/// RENDER-3: 失敗行は成功行の接頭辞（末尾の空白つき）に一致しない。
 /// 名前に `render3_egress_` を含めない（xos-measure のフィルタが拾って passed 件数が変わるため）。
 #[test]
 fn render3_proctree_fail_line_is_distinct_prefix() {
@@ -942,7 +934,7 @@ fn render3_proctree_fail_line_is_distinct_prefix() {
     assert!(!line.starts_with("EGRESS-PROCTREE "));
 }
 
-/// 隔離下のホストのプロセスツリーを記録し、rss 監視の pid 解決の前提を確かめる（RENDER-3・RENDER-4・#1460）。
+/// 隔離下のホストのプロセスツリーを記録し、rss 監視の pid 解決の前提を確かめる（RENDER-3・RENDER-4）。
 ///
 /// Linux（bwrap）だけ。macOS の sandbox-exec は exec するのでラッパーも ns 内 pid 1 も無い。
 /// `EGRESS-PROCTREE` 行を assert より先に出し、失敗時にも記録を残す。合否は「ns 内 pid 1 の子が
@@ -953,7 +945,7 @@ fn record_proc_tree(p: &HostProcess, test: &str) {
         return;
     }
     let wrapper = p.pid().expect("wrapper pid");
-    // 監視が pid を解決できず wrapper を kill する前に、先にツリーを走査して記録する（#1460）。
+    // 監視が pid を解決できず wrapper を kill する前に、先にツリーを走査して記録する。
     let tree = walk_wrapped_proc_tree_live(wrapper).unwrap_or_else(|e| {
         println!("{}", proctree_fail_line(test, "walk_failed"));
         panic!("proc tree walk failed: {e:?}")
@@ -1009,7 +1001,7 @@ fn render3_egress_required_loads_loopback_via_proxy() {
 /// RENDER-3・SEC-2: 内部アドレスを許可しないと、プロキシが拒否して読み込みが失敗する。
 ///
 /// 失敗の原因が許可リスト（`allow_private_network_access`）であることを、同じテスト内の対照で
-/// 示す（#1458）。拒否側の後に、**同じ `Server`** へ `required_host(true)` で同じ URL を読み、
+/// 示す。拒否側の後に、**同じ `Server`** へ `required_host(true)` で同じ URL を読み、
 /// 成功して接続が届くことを確かめる。2 回で違うのは `allow_private_network_access` だけなので、
 /// 隔離まわりの別の不具合なら対照の側も落ちる。プロキシの拒否件数（`denied_address`）は、失敗した
 /// load がホストごとプロキシを破棄するため取り出せない（本番コードは変えない）。エラー種別は

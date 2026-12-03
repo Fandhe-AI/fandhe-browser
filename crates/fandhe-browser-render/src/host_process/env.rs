@@ -1,25 +1,22 @@
-//! 子プロセスへ渡す環境変数の許可リスト（設計 §2.6。SEC-2・PROF。TASK-38・#994）。
+//! 子プロセスへ渡す環境変数の許可リスト（設計 §2.6。SEC-2・PROF。TASK-38）。
 //!
 //! [`apply`] が `Command::env_clear()` の後に呼ばれ、次の 2 種類だけを設定する。
 //!
-//! - 強制設定 ([`FORCED_ENV_NAMES`]): 実ホーム・実プロファイルを漏らさないよう、専用
-//!   一時ディレクトリ配下を指す変数。
+//! - 強制設定 ([`FORCED_ENV_NAMES`]): 実ホーム・実プロファイルを漏らさないよう、専用一時ディレクトリ配下を指す変数。
 //! - 引き継ぎ ([`PASSTHROUGH_ENV_NAMES`]): 親に値がある場合だけ渡す変数。
 //!
-//! 渡さない変数と理由: `PATH`（子は PATH 探索をしない）、`LANG`・`LC_*`・`TZ`・`*_PROXY`
-//! （識別面。SEC-2）、`LD_*`・`DYLD_*`（ライブラリ注入経路）、`RUST_*`。
+//! 渡さない変数と理由: `PATH`（子は PATH 探索をしない）、`LANG`・`LC_*`・`TZ`・`*_PROXY`（識別面。SEC-2）、`LD_*`・`DYLD_*`
+//! （ライブラリ注入経路）、`RUST_*`。
 //!
-//! 実機確認の状態（**すべて暫定。設計 §2.6「未検証」を解消するのは実ホームが揃う #237b**）:
+//! 実機確認の状態（**すべて暫定。設計 §2.6「未検証」は実ホームが揃うまで解消しない**。HOME を一時ディレクトリにした場合の fontconfig キャッシュ再生成コストも未確認）:
 //!
 //! | 項目 | OS | 状態 |
 //! | ---- | -- | ---- |
 //! | `HOME`・`TMPDIR`・`XDG_*` を workdir 配下へ | Linux | 未確認（Servo ホストでの起動は未試験） |
 //! | `FONTCONFIG_FILE`・`FONTCONFIG_PATH` の引き継ぎ | Linux | 未確認 |
 //! | `HOME`・`TMPDIR` を workdir 配下へ | macOS | 未確認 |
-//! | `TMP`・`TEMP` を workdir 配下へ | Windows | SYSTEM では効かない（`temp_dir()` が SystemTemp を返す。既知の制約。`workdir.rs` 参照・#1565） |
+//! | `TMP`・`TEMP` を workdir 配下へ | Windows | SYSTEM では効かない（`temp_dir()` が SystemTemp を返す既知の制約。`workdir.rs` 参照） |
 //! | `SystemRoot` の引き継ぎ | Windows | js 子プロセスでは実績あり。Servo ホストでは未確認 |
-//!
-//! HOME を一時ディレクトリにした場合の fontconfig キャッシュ再生成コストも未確認。
 
 use std::path::Path;
 use std::process::Command;

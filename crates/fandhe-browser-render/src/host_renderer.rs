@@ -1,48 +1,22 @@
-//! core の [`Renderer`] を Servo ホスト（別プロセス）越しに実装する `HostRenderer`
-//! （RENDER-1・RENDER-3・PLUG-1・SEC-2。TASK-38（38.6）・#235・設計
-//! `docs/design/servo-host-design.md` §2.2・§2.4・§2.5・§2.7・§3.1・§3.3）。
+//! core の [`Renderer`] を Servo ホスト（別プロセス）越しに実装する `HostRenderer`（RENDER-1・RENDER-3・PLUG-1・SEC-2。TASK-38（38.6）。
+//! 設計 `docs/design/servo-host-design.md` §2.2・§2.4・§2.5・§2.7・§3.1・§3.3）。
 //!
-//! `dyn Renderer` 越しの結合テストは `tests/basic_api.rs`（偽ホスト。TASK-38.8a・#237）。
-//! cdp・ai は `AppState` 経由の `dyn Renderer` でしか描画に触れない。本型は [`HostProcess`]
-//! （子プロセス管理）を包み、ホストのメソッドを次のように対応させる。cli への注入は #236。
-//!
-//! | [`Renderer`] | ホストのメソッド |
-//! | ------------ | ---------------- |
-//! | `load` | `load` |
-//! | `capture_screenshot` | `screenshot` |
-//! | `element_visibility` | `visibility` |
-//! | `bounding_box` | `bounding_box` |
-//! | `load_interactive` | 操作モードのホスト（`--interactive`）の `load` |
-//! | `dom_snapshot` | 操作モードのホストの `dom_snapshot` |
-//! | `act` | 操作モードのホストの `act`（TASK-128） |
-//!
-//! 操作モード（TASK-127・`AISNAP-16`・設計 §14.1）は、静的モードとは別の [`HostProcess`]
-//! （[`HostProcessConfig::with_interactive`]）で扱う。同時に動かすホストは 1 つにする（片方を読み込むときに
-//! もう片方を止める。RSS の上限をホスト 2 つ分にしない）。隔離が成立しない・内部アドレスを許す設定では、
-//! `HostProcess` が [`RenderError::InteractiveUnavailable`] を返し、静的モードへ落とさない。
+//! cdp・ai は `AppState` 経由の `dyn Renderer` でしか描画に触れない。本型は [`HostProcess`]（子プロセス管理）を包み、`load`・`capture_screenshot`・
+//! `element_visibility`・`bounding_box` をホストの `load`・`screenshot`・`visibility`・`bounding_box` に、`load_interactive`・`dom_snapshot`・`act` を操作モードのホストの
+//! 同名メソッドに対応させる（`act` は TASK-128）。結合テストは `tests/basic_api.rs`（偽ホスト。TASK-38.8a）。操作モード（TASK-127・`AISNAP-16`・設計 §14.1）は静的モードとは別の
+//! [`HostProcess`]（[`HostProcessConfig::with_interactive`]）で扱い、同時に動かすホストは 1 つ（片方を読み込むときにもう片方を止める。RSS の上限をホスト 2 つ分にしない）。
+//! 隔離が成立しない・内部アドレスを許す設定では [`RenderError::InteractiveUnavailable`] を返し、静的モードへ落とさない。
 //!
 //! # 方針
 //!
-//! - ホストの応答は untrusted。フレーム長・画像寸法は codec・protocol が確保前に検証済みで、
-//!   本モジュールは base64 の出力サイズ（確保前）と PNG シグネチャを追加で検査する。期待と違う
-//!   結果 variant・不正な画像は [`RenderError::ProtocolMismatch`] にし、成功を装わない。
-//! - `load` の送信前に URL の到達先を core の [`check_network_target_url`] で検査する
-//!   （scheme・IP リテラル・`localhost`）。ホストが返した `final_url`（クラッシュ後の再ロード分を含む）も同じ検査を通し、userinfo を含む
-//!   URL は拒否する。
-//!   これは Servo 内部のリダイレクトやサブリソース取得の部分的な緩和にすぎず、DNS 名が
-//!   プライベート IP に解決される場合・DNS リバインディングは防げない（設計 §2.5・§13 の
-//!   オーナー判断待ち）。
-//! - 失敗した `load` のあとは「現在のページ」を捨てる。以降の描画系は
-//!   [`RenderError::PageNotLoaded`] になり、前ページの描画を返さない（fail-closed）。
-//! - ホストの起動世代の管理とクラッシュ後の再ロードは [`HostProcess::call_on_page`] が担う。
-//!   本型は追跡せず、ナビゲーション世代だけを持つ。
-//! - UA・ヘッダ・ビューポート等の識別面を変える設定は持たない（SEC-2）。
-//!
-//! # 未実装・暫定
-//!
-//! - URL 拒否専用の `RenderError` variant は無い（core の公開 API 変更になるため）。拒否は
-//!   [`RenderError::Internal`] の固定文言で表す（URL・アドレスは含めない）。
-//! - 描画系の同時 in-flight は 1（`Mutex` を呼び出しの間だけ持つ。設計 §2.4）。
+//! - ホストの応答は untrusted。フレーム長・画像寸法は codec・protocol が確保前に検証済みで、本モジュールは base64 の出力サイズ（確保前）と PNG シグネチャを追加で検査する。
+//!   期待と違う結果 variant・不正な画像は [`RenderError::ProtocolMismatch`] にし、成功を装わない。
+//! - `load` の送信前に URL の到達先を core の [`check_network_target_url`] で検査する（scheme・IP リテラル・`localhost`）。ホストが返した `final_url`（クラッシュ後の再ロード分を含む）も
+//!   同じ検査を通し、userinfo を含む URL は拒否する。Servo 内部のリダイレクトやサブリソース取得の部分的な緩和にすぎず、DNS 名がプライベート IP に解決される場合・DNS リバインディングは防げない（設計 §2.5・§13 のオーナー判断待ち）。
+//! - 失敗した `load` のあとは「現在のページ」を捨て、以降の描画系は [`RenderError::PageNotLoaded`]（前ページの描画を返さない。fail-closed）。
+//! - ホストの起動世代の管理とクラッシュ後の再ロードは [`HostProcess::call_on_page`] が担い、本型はナビゲーション世代だけを持つ。UA・ヘッダ・ビューポート等の識別面を変える設定は持たない（SEC-2）。
+//! - 未実装・暫定: URL 拒否専用の `RenderError` variant は無く（core の公開 API 変更になるため）、拒否は [`RenderError::Internal`] の固定文言（URL・アドレスは含めない）。
+//!   描画系の同時 in-flight は 1（`Mutex` を呼び出しの間だけ持つ。設計 §2.4）。
 
 mod base64;
 
@@ -117,7 +91,7 @@ struct Inner {
 
 /// core の [`Renderer`] を Servo ホスト越しに実装する（プロファイルごとに 1 つ作る）。
 ///
-/// 遅延起動で、`new` ではホストを起動しない。cli（#236）が `AppState` へ注入する。
+/// 遅延起動で、`new` ではホストを起動しない。cliが `AppState` へ注入する。
 pub struct HostRenderer {
     inner: Mutex<Inner>,
     /// 求められている描画の大きさ（上位 32 ビットが幅・下位が高さ。検証済み）。cdp の非同期のハンドラが描画中の
@@ -130,7 +104,7 @@ pub struct HostRenderer {
 impl HostRenderer {
     /// 操作モードのホストの子の PID・ホスト本体の PID（RSS 監視が未解決なら `None`）・作業ディレクトリ（動いて
     /// いなければ `None`）。結合テストが、止めた後に子とホスト本体が終わり作業ディレクトリが消えることを確かめる
-    /// ための入口（TASK-130 の指摘 S-1・#1638・#1648）。Linux の egress 隔離下では子は `bwrap` で、ホスト本体は
+    /// ための入口（TASK-130）。Linux の egress 隔離下では子は `bwrap` で、ホスト本体は
     /// 名前空間の中にいるため 2 つの PID は異なる。
     #[doc(hidden)]
     pub fn interactive_host_for_tests(&self) -> Option<(u32, Option<u32>, std::path::PathBuf)> {
@@ -298,7 +272,7 @@ fn map_host_error(err: HostProcessError) -> RenderError {
             HostErrorKind::Timeout => RenderError::Timeout,
             HostErrorKind::InvalidState => RenderError::InvalidState,
             HostErrorKind::TooLarge => RenderError::TooLarge,
-            // 操作モードの `load`・`dom_snapshot` では、`navigator.webdriver` の確認の失敗（SEC-5・#1609）。
+            // 操作モードの `load`・`dom_snapshot` では、`navigator.webdriver` の確認の失敗（SEC-5）。
             HostErrorKind::Unsupported => RenderError::Unsupported,
             // 操作モードの `act`（TASK-128・設計 §14.7）。
             HostErrorKind::Stale => RenderError::Stale,
@@ -311,7 +285,7 @@ fn map_host_error(err: HostProcessError) -> RenderError {
         HostProcessError::NotInteractive => RenderError::NotInteractive,
         HostProcessError::InteractiveUnavailable(_) => RenderError::InteractiveUnavailable,
         HostProcessError::SessionLost => RenderError::SessionLost,
-        // `wait` を申告しないホスト（いまの実ホスト。#1653）。`call_interactive` が生存の確認の後、上限の検査より先に断る。
+        // `wait` を申告しないホスト（いまの実ホスト）。`call_interactive` が生存の確認の後、上限の検査より先に断る。
         HostProcessError::MethodUnsupported => RenderError::Unsupported,
         // 操作モードのページがある間に大きさが変わった（RENDER-8・TASK-133）。
         HostProcessError::ViewportMismatch => RenderError::ViewportMismatch,
@@ -392,7 +366,7 @@ impl Renderer for HostRenderer {
         decode_png(&shot)
     }
 
-    /// 写しをスクリプトなしで描いて撮る（TASK-135・`CDP-8`・#1625。設計 `cdp-screenshot-frozen-render.md`
+    /// 写しをスクリプトなしで描いて撮る（TASK-135・`CDP-8`。設計 `cdp-screenshot-frozen-render.md`
     /// 「撮る流れ」の 5〜9）。`load_frozen` から撮影までを 1 つのロックの中で続け、間に他の描画系の要求を挟ませない。
     ///
     /// `check` はホストが作った DOM の並び（`inspect_dom`）を受け、`Err` なら撮らずにそれを返す（木 A との比較は core。
@@ -478,7 +452,7 @@ impl Renderer for HostRenderer {
         Some((v.width(), v.height()))
     }
 
-    /// 操作モードの Servo ホストを止める（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。core の描画ゲートが、確定結果が操作モードで
+    /// 操作モードの Servo ホストを止める（TASK-130・`AISNAP-16`・`AISNAP-20`・MS-11）。core の描画ゲートが、確定結果が操作モードで
     /// なくなったときに呼ぶ。止めた後の操作モードの要求は `NotInteractive`。
     fn release_interactive(&self) {
         // poison 時は状態が不整合でありうるが、止める向きの操作なので回復して行う。
@@ -489,7 +463,7 @@ impl Renderer for HostRenderer {
         inner.interactive_loaded = false;
         // 同期に止める（猶予を待たずに落とし、待つのは後始末の時間だけ。止める要求の前に落ちていたらブレーカーに数える）。
         // 呼び出し元の core の描画ゲートは、ゲートを持ったまま呼ぶ（次のホストの起動は回収の後）。CDP の navigate から
-        // 届いた停止は、ゲートが別のスレッドで行い、CDP のハンドラを待たせない（#1649）。
+        // 届いた停止は、ゲートが別のスレッドで行い、CDP のハンドラを待たせない。
         inner.interactive.stop();
     }
 
@@ -564,7 +538,7 @@ impl Renderer for HostRenderer {
         }
         // 送る前に断った要求（符号化した後の要求フレームの上限〔64 KiB〕超え等）は呼び出し側の入力の問題で、
         // ホストの状態は変わらない。`select` の値に制御文字が多いと件数・長さの上限の内でも超えうるため、
-        // `invalid_params` で返す（設計 §14.6・`AISNAP-17`・TASK-128・MS-11・#1632）。
+        // `invalid_params` で返す（設計 §14.6・`AISNAP-17`・TASK-128・MS-11）。
         let result = inner
             .interactive
             .call_interactive(Request::Act(params))
@@ -655,7 +629,7 @@ mod tests {
         );
     }
 
-    /// `AISNAP-17`・TASK-128・MS-11・#1632: core が検査する `fill`・`select`・`press` の上限は protocol の上限と同じ。
+    /// `AISNAP-17`・TASK-128・MS-11: core が検査する `fill`・`select`・`press` の上限は protocol の上限と同じ。
     #[test]
     fn aisnap17_act_action_limits_match_protocol() {
         use crate::protocol as p;
@@ -676,7 +650,7 @@ mod tests {
         );
     }
 
-    /// `AISNAP-17`・TASK-128・MS-11・#1632: `select`・`press` はプロトコルの同じ操作へ写す。
+    /// `AISNAP-17`・TASK-128・MS-11: `select`・`press` はプロトコルの同じ操作へ写す。
     #[test]
     fn aisnap17_act_params_maps_select_and_press() {
         let params = |action: ActAction| {

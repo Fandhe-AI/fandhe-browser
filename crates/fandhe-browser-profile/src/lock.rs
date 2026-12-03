@@ -1,33 +1,18 @@
 //! プロファイルルートの二重 open を防ぐ advisory lock を担うモジュール。
 //!
-//! `profile.rs` の `Profile::open`（unix・Windows）から呼ばれ、プロファイルルート
-//! 直下の `profile.lock`（[`LOCK_FILE_NAME`]）に対して排他ロックを取る
-//! （ビヘイビア `PROF-1`、TASK-50（50.3）・#178）。
-//!
-//! 新規依存は追加せず、std の `File::try_lock`/`File::unlock`
-//! （Rust 1.89 で安定化。unix は `flock(LOCK_EX|LOCK_NB)`、Windows は
-//! `LockFileEx` を使う）だけで実装する。`fs2`/`fs4`/`fd-lock` は導入しない
-//! （#175・#190 の決定）。std の実装が既に 3 OS をカバーするため、本モジュール
-//! は `cfg(unix)` 等の分岐を持たず、そのまま 3 OS でコンパイル・テストできる
-//! （TASK-54 が求めていたクロスプラットフォーム置換は、この std 実装により
-//! 不要になった）。
+//! `profile.rs` の `Profile::open`（unix・Windows）から呼ばれ、プロファイルルート直下の `profile.lock`
+//! （[`LOCK_FILE_NAME`]）に排他ロックを取る（ビヘイビア `PROF-1`、TASK-50（50.3）。TASK-54 が想定したクロスプラットフォーム置換は std 実装で不要）。
+//! 新規依存は足さず、std の `File::try_lock`/`File::unlock`（Rust 1.89 で安定化。unix は `flock(LOCK_EX|LOCK_NB)`、
+//! Windows は `LockFileEx`）だけで実装する。`fs2`/`fs4`/`fd-lock` は導入しない。`cfg(unix)` 等の分岐を持たず 3 OS でそのままテストできる。
 //!
 //! ## advisory lock の限界
 //!
-//! `flock`/`LockFileEx` は協調的なプロセス同士の二重 open を防ぐための
-//! 仕組みであり、ロックを無視して直接読み書きする敵対的なプロセスを防ぐ
-//! ものではない（security.md「偽装・回避機能の禁止」が求める範囲外。敵対的な
-//! アクセスからの隔離は `profile.rs` が設定する `0o700`/`0o600` パーミッション
-//! が担う）。また POSIX の advisory lock は "per open file description"
-//! （fd 単位ではなくファイルディスクリプタの元になった open 呼び出し単位）の
-//! 意味論を持つため、同一プロセス内でも別の `File::open` 呼び出しで得た
-//! ハンドルは互いに競合する。NFS 等、一部のネットワークファイルシステムでは
-//! ロックが保証されないことにも注意する。
-//!
-//! ロックファイル自体は `ProfileLock` の drop 時に unlink しない。unlink
-//! すると、別プロセスが旧 inode のハンドルでロックを保持したまま、新しい
-//! プロセスが新規作成した別 inode に対してロックを取得できてしまい、
-//! 二重 open の検出という目的そのものが壊れるため。
+//! - 協調的なプロセス同士の二重 open を防ぐ仕組みで、ロックを無視して直接読み書きする敵対的なプロセスは防がない
+//!   （security.md「偽装・回避機能の禁止」の範囲外。敵対的なアクセスからの隔離は `profile.rs` の `0o700`/`0o600` が担う）。
+//! - POSIX の advisory lock は "per open file description" 単位のため、同一プロセス内でも別の `File::open` で得た
+//!   ハンドルは互いに競合する。NFS 等の一部のネットワークファイルシステムではロックが保証されない。
+//! - ロックファイル自体は `ProfileLock` の drop 時に unlink しない。unlink すると、別プロセスが旧 inode のハンドルで
+//!   ロックを保持したまま、新しいプロセスが新規作成した別 inode にロックを取得でき、二重 open の検出が壊れるため。
 
 use std::fs::{File, TryLockError};
 use std::path::Path;

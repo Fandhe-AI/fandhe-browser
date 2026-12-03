@@ -1,40 +1,22 @@
 //! プロファイル保存先の解決・作成・削除を OS 差異ごと隠す抽象層。
 //!
-//! `fandhe-browser-cli`（TASK-41 で追加予定）が [`ProfileStore`] 越しに
-//! [`Profile`] を得る設計を目指す（`XOS-7`、TASK-60（60.2）、MS-3）。保存先の
-//! 慣習（Linux の XDG・macOS の Application Support・Windows の AppData）、
-//! パス長、大文字小文字、ロックといった OS 差異をこのトレイトの背後へ閉じ込める。
+//! `fandhe-browser-cli`（TASK-41 で追加予定）が [`ProfileStore`] 越しに [`Profile`] を得る設計を目指す（`XOS-7`、TASK-60（60.2）、MS-3）。
+//! 保存先の慣習（Linux の XDG・macOS の Application Support・Windows の AppData）、パス長、大文字小文字、ロックといった
+//! OS 差異をこのトレイトの背後へ閉じ込める。
 //!
 //! ## 実装者が守る契約
-//!
-//! - [`ProfileStore::resolve_root`] は絶対パスを返す。相対パスは
-//!   [`ProfileStore::open_or_create`] が [`ProfileError::InvalidLayout`] で拒否する
-//! - ルート経路上の symlink の検証は [`Profile::open`] がハンドル基準で行う
-//!   （`PROF-1`・`PROF-4`）。macOS の `/var` のような OS 標準の symlink を含む
-//!   パス（Linux の `/home` 等も含む）は、[`Profile::open`] の doc と同様に事前の
-//!   `canonicalize` が必要（[`OsDefaultStore`] は OS 標準の基点ディレクトリ
-//!   （`$HOME` 等）だけを実体パスへ解決し、アプリ用の固定サフィックスは解決しない）
+//! - [`ProfileStore::resolve_root`] は絶対パスを返す。相対パスは [`ProfileStore::open_or_create`] が [`ProfileError::InvalidLayout`] で拒否する。
+//! - ルート経路上の symlink の検証は [`Profile::open`] がハンドル基準で行う（`PROF-1`・`PROF-4`）。macOS の `/var`・Linux の `/home` 等の
+//!   OS 標準 symlink を含むパスは事前に `canonicalize` が要る（[`OsDefaultStore`] は `$HOME` 等の基点だけ実体へ解決し、固定サフィックスは解決しない）。
 //!
 //! ## スタブについて（`code-comment-style.md`・REPAIR-3）
-//!
-//! 具象型は OS 既定パス解決の [`OsDefaultStore`]・明示指定の [`ExplicitStore`]・
-//! 両者を合成する [`OverridableStore`] を実装済みである。
-//!
-//! - OS 既定パスの解決は [`OsDefaultStore`]（TASK-60（60.3）・#202）。
-//!   `directories` は #200 の判断（推移的依存 `option-ext` が MPL-2.0）で不採用と
-//!   し、std の環境変数だけで自前解決する
-//! - 明示指定による上書き（`RootSource::Explicit`。`PROF-1`）は [`ExplicitStore`]・
-//!   [`OverridableStore`]（TASK-60（60.4）・#203）。明示指定が既定解決より優先される
-//! - 削除（`PROF-5`）: #188（TASK-53（53.2））。[`ProfileStore::delete`] の既定実装は
-//!   成功を装わず [`ProfileError::Unsupported`] を返す
-//! - Windows 長パス（`XOS-8`）は [`to_long_path`] として実装済み（TASK-61（61.1）・#205）。
-//!   `LongPathsEnabled` 非依存の結合テストは `tests/long_path.rs`（TASK-61（61.2）・#206）。
-//!   [`ProfileStore::open_or_create`] が適用するが、Windows の [`Profile::open`] は
-//!   verbatim ルートも `canonicalize` して `%LOCALAPPDATA%` 配下かを判定する（Issue #928）
-//! - 名前正規化（`XOS-9`、TASK-62）は将来この層へ差し込む。Windows の [`Profile::open`] は
-//!   `%LOCALAPPDATA%` 配下のルートだけ成功し、配下外は `Unsupported` を返す
-//!   （新規ルートには保護付き DACL を付け、既存ルートは所有者・DACL を検証して拒否する。`XOS-7`・`XOS-10`）。[`ProfileStore::open_or_create`] も
-//!   それをそのまま伝える
+//! - 具象型: [`OsDefaultStore`]（OS 既定パス解決。TASK-60（60.3）。`directories` は推移的依存が MPL-2.0 のため不採用で、std の環境変数だけで解決）、
+//!   [`ExplicitStore`]・[`OverridableStore`]（明示指定の上書き。`RootSource::Explicit`、`PROF-1`、TASK-60（60.4）。明示指定が既定解決より優先）。
+//! - 削除（`PROF-5`、TASK-53（53.2））: [`ProfileStore::delete`] の既定実装は成功を装わず [`ProfileError::Unsupported`] を返す。
+//! - Windows 長パス（`XOS-8`）は [`to_long_path`]（TASK-61（61.1）。結合テストは `tests/long_path.rs`、TASK-61（61.2））で、
+//!   [`ProfileStore::open_or_create`] が適用する。Windows の [`Profile::open`] は verbatim ルートも `canonicalize` して `%LOCALAPPDATA%` 配下かを判定する。
+//! - 名前正規化（`XOS-9`、TASK-62）は将来この層へ差し込む。Windows の [`Profile::open`] は配下外ルートを `Unsupported` とし
+//!   （新規は保護付き DACL、既存は所有者・DACL を検証して拒否。`XOS-7`・`XOS-10`）、[`ProfileStore::open_or_create`] はそれを伝える。
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -91,7 +73,7 @@ impl ResolvedRoot {
 pub trait ProfileStore {
     /// プロファイルルートを解決する。絶対パスを返すこと。
     ///
-    /// 既定実装は置かない（偽装や #202 との重複を避ける）。
+    /// 既定実装は置かない（偽装や [`OsDefaultStore`] との重複を避ける）。
     fn resolve_root(&self) -> Result<ResolvedRoot, ProfileError>;
 
     /// 解決したルートでプロファイルを開く。存在しなければ作成する。
@@ -110,7 +92,7 @@ pub trait ProfileStore {
         }
         // Windows では 260 文字制約を避けるため verbatim パスへ変換してから渡す（`XOS-8`、
         // TASK-61（61.1））。`Profile::open` の Windows 分岐は verbatim ルートも
-        // `canonicalize` して `%LOCALAPPDATA%` 配下かを判定する（`local_root.rs`。Issue #928）。
+        // `canonicalize` して `%LOCALAPPDATA%` 配下かを判定する（`local_root.rs`）。
         // `assert_within_root` の比較対象を verbatim 形へ揃える件は、Windows でハンドル基準の
         // ファイル操作を実装する際の引き継ぎ事項（REPAIR-3）。
         #[cfg(windows)]
@@ -123,11 +105,11 @@ pub trait ProfileStore {
     /// プロファイルを削除する。
     ///
     /// 既定実装は fail-closed で [`ProfileError::Unsupported`] を返し、成功を装わない
-    /// （`PROF-5`・REPAIR-3）。#188（TASK-53（53.2））が置き換える。`Profile` を借用で
+    /// （`PROF-5`・REPAIR-3。TASK-53（53.2）が置き換える）。`Profile` を借用で
     /// 受け取るのは、ロック保持者だけが削除できるようにするためと、削除失敗時に
     /// 呼び出し側が `Profile`（と `profile.lock`）を保持し続けられるようにするため
     /// （値渡しだと失敗時にロックが解放され、他プロセスが同一プロファイルを開ける。
-    /// `PROF-1`）。成功時のロック解放の扱いは #188 が定める。
+    /// `PROF-1`）。成功時のロック解放の扱いは `PROF-5` の実装が定める。
     fn delete(&self, profile: &Profile) -> Result<(), ProfileError> {
         let _ = profile;
         Err(ProfileError::Unsupported {
@@ -143,7 +125,7 @@ pub trait ProfileStore {
 pub const APP_DIR_NAME: &str = "fandhe-browser";
 
 /// OS 慣習に従って既定のプロファイルルートを解決する [`ProfileStore`]
-/// （`XOS-7`、TASK-60（60.3）・#202、MS-3）。
+/// （`XOS-7`、TASK-60（60.3）、MS-3）。
 ///
 /// `fandhe-browser-cli`（TASK-41 で追加予定）が、明示指定がないときの保存先として
 /// 使う。解決規則（いずれも `<app>` は [`APP_DIR_NAME`]）:
@@ -157,7 +139,7 @@ pub const APP_DIR_NAME: &str = "fandhe-browser";
 /// 必要な環境変数が使えなければ暗黙の代替先へ落とさず
 /// [`ProfileError::DefaultRootUnavailable`] を返す（fail-closed）。プロセスの環境変数は
 /// 書き換えない。明示指定による上書き（`RootSource::Explicit`）は [`OverridableStore`]
-/// （TASK-60（60.4）・#203）が担う。
+/// （TASK-60（60.4））が担う。
 #[derive(Debug, Clone, Default)]
 pub struct OsDefaultStore {
     _private: (),
@@ -180,33 +162,22 @@ impl ProfileStore for OsDefaultStore {
     }
 }
 
-/// 明示指定されたプロファイルルートを返す [`ProfileStore`]
-/// （`PROF-1`・`XOS-7`、TASK-60（60.4）・#203、MS-3）。
+/// 明示指定されたプロファイルルートを返す [`ProfileStore`]（`PROF-1`・`XOS-7`、TASK-60（60.4）、MS-3）。
 ///
-/// `fandhe-browser-cli`（TASK-41 で追加予定）が、利用者の「任意のパスをルートに
-/// 指定する」オプションを受け取ったときに作る。通常は [`OverridableStore`] 経由で
-/// 既定解決より優先させる。
+/// `fandhe-browser-cli`（TASK-41 で追加予定）が、利用者の「任意のパスをルートに指定する」オプションを受け取ったときに作る。
+/// 通常は [`OverridableStore`] 経由で既定解決より優先させる。
 ///
-/// - 相対パスは [`ExplicitStore::new`] の時点で 1 回だけ絶対化して固定する
-///   （実行中の `chdir` で保存先が変わらないようにするため）
-/// - `canonicalize` はしない。symlink の検証は [`Profile::open`] がハンドル基準で
-///   行う（`PROF-1`・`PROF-4`）。macOS の `/var` など OS 標準の symlink を含む
-///   パスは [`Profile::open`] が拒否し、実体パスを案内する理由（symlink を含む旨）を
-///   返す。境界は緩めず、`canonicalize` は呼び出し側の責務とする（#1089 の方針 A）
-/// - `..` を含むパスは受け付けるが、[`ExplicitStore::new`] が副作用の前に字句的に
-///   畳み込んで保存する（`/tmp/new-dir/../profile` は `/tmp/profile`）。畳み込まずに
-///   [`Profile::open`] へ渡すと、途中要素（`/tmp/new-dir`）が最終ルートの外に作成される
-///   ため（`PROF-1`・`PROF-4`）。畳み込まれる要素（`a/link/..` の `link`）が既存の
-///   symlink の場合は、OS の解決先と字句的な結果が食い違うため [`ProfileError::InvalidLayout`]
-///   で拒否する
-/// - 既存ディレクトリが他者と共有される形（unix で group/other にアクセス権がある、または sticky 等が立っている。
-///   `/tmp`・`0755`・`0770` 等）の場合は、[`Profile::open`] の `fchmod(0700)` が共有ディレクトリ自体へ
-///   及ぶため [`ProfileError::InvalidLayout`] で拒否する。専用の子ディレクトリを指定する
-/// - `..` を畳み込んだ結果が OS のルート（`/`・ドライブルート）になる指定は、
-///   `fchmod(0700)` やファイル作成が OS ルートへ及ぶため [`ExplicitStore::new`] が
-///   [`ProfileError::InvalidLayout`] で拒否する
+/// - 相対パスは [`ExplicitStore::new`] の時点で 1 回だけ絶対化して固定する（実行中の `chdir` で保存先が変わらないようにするため）。
+/// - `canonicalize` はしない。symlink の検証は [`Profile::open`] がハンドル基準で行い（`PROF-1`・`PROF-4`）、macOS の `/var` など
+///   OS 標準 symlink を含むパスは実体パスを案内する理由つきで拒否する。境界は緩めず、`canonicalize` は呼び出し側の責務。
+/// - `..` を含むパスは [`ExplicitStore::new`] が副作用の前に字句的に畳み込んで保存する（`/tmp/new-dir/../profile` は `/tmp/profile`）。
+///   畳み込まないと途中要素（`/tmp/new-dir`）が最終ルートの外に作成される（`PROF-1`・`PROF-4`）。畳み込まれる要素（`a/link/..` の `link`）が
+///   既存の symlink だと OS の解決先と字句的な結果が食い違うため [`ProfileError::InvalidLayout`] で拒否する。
+///   畳み込んだ結果が OS のルート（`/`・ドライブルート）になる指定も、`fchmod(0700)` やファイル作成が及ぶため同様に拒否する。
+/// - 既存ディレクトリが他者と共有される形（unix で group/other にアクセス権がある、または sticky 等が立っている。`/tmp`・`0755`・`0770` 等）は、
+///   [`Profile::open`] の `fchmod(0700)` が共有ディレクトリ自体へ及ぶため [`ProfileError::InvalidLayout`] で拒否する。専用の子ディレクトリを指定する。
 ///
-/// [`ProfileStore::delete`] は既定実装（`Unsupported`）のままで、#188 が担う。
+/// [`ProfileStore::delete`] は既定実装（`Unsupported`）のまま。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplicitStore {
     root: PathBuf,
@@ -345,14 +316,14 @@ fn is_filesystem_root(path: &Path) -> bool {
 }
 
 /// 明示指定 > 既定（既定は型パラメータ `D`。通常 [`OsDefaultStore`]）の優先順位で
-/// ルートを解決する [`ProfileStore`]（`PROF-1`・`XOS-7`、TASK-60（60.4）・#203）。
+/// ルートを解決する [`ProfileStore`]（`PROF-1`・`XOS-7`、TASK-60（60.4））。
 ///
 /// `fandhe-browser-cli`（TASK-41 で追加予定）が `Box<dyn ProfileStore>` として保持する
 /// 想定（`'static` なら dyn 化できる。enum 分岐にはしない）。明示指定があるときは
 /// 既定側の `resolve_root` を呼ばないため、`HOME` 等が使えない環境
 /// （`DefaultRootUnavailable`）でも明示指定だけで動く。明示指定がなく既定も解決
 /// できなければ、暗黙の代替先へ落とさずそのエラーを返す。
-/// [`ProfileStore::delete`] は既定実装のまま（#188）。
+/// [`ProfileStore::delete`] は既定実装のまま。
 #[derive(Debug, Clone)]
 pub struct OverridableStore<D = OsDefaultStore> {
     explicit: Option<ExplicitStore>,
@@ -465,7 +436,7 @@ fn resolve_macos<F: Fn(&str) -> Option<OsString>>(
 }
 
 /// Windows の既定ルート。入力は既知フォルダ `FOLDERID_LocalAppData` の取得結果
-/// （`win32::known_local_app_data`。取得失敗は `None`）で、環境変数は見ない（Issue #951）。
+/// （`win32::known_local_app_data`。取得失敗は `None`）で、環境変数は見ない。
 /// `USERPROFILE` 等へもフォールバックしない。純粋関数のため Linux でも単体テストできる。
 ///
 /// 取得失敗は `DefaultRootUnavailable`（`resolve_root` の既存契約。REPAIR-4）。一方
@@ -501,7 +472,7 @@ fn platform_default_parts<F: Fn(&str) -> Option<OsString>>(
 fn platform_default_parts<F: Fn(&str) -> Option<OsString>>(
     _env: &F,
 ) -> Result<(PathBuf, PathBuf), ProfileError> {
-    // Windows は環境変数を見ない（既知フォルダ API。Issue #951）。シグネチャは他 OS と揃える。
+    // Windows は環境変数を見ない（既知フォルダ API）。シグネチャは他 OS と揃える。
     resolve_windows(crate::win32::known_local_app_data().ok())
 }
 
@@ -572,29 +543,20 @@ const VERBATIM_MAX_PREFIX_UNITS: usize = 8;
 
 /// `\\?\` プレフィックスを付けた verbatim パスへ変換する（`XOS-8`、TASK-61（61.1）、MS-3）。
 ///
-/// [`ProfileStore::open_or_create`] が Windows でルートを [`Profile::open`] へ渡す前に
-/// 呼ぶ。`LongPathsEnabled` レジストリ設定に依存せず 260 文字（`MAX_PATH`）の制約を
-/// 回避するための変換で、規則は次のとおり。
+/// [`ProfileStore::open_or_create`] が Windows でルートを [`Profile::open`] へ渡す前に呼ぶ。`LongPathsEnabled` に依存せず
+/// 260 文字（`MAX_PATH`）の制約を回避する。std も長い絶対パスを自動で verbatim 化するが長さは実装詳細のため、
+/// 本関数で暗黙依存をなくし、`std::fs` を経由しない経路（子プロセスへの引数・`XOS-7` の ACL の Win32 直接呼び出し等）でも長パスを扱えるようにする。
 ///
-/// - `C:\a` → `\\?\C:\a`（[`LongPathKind::Disk`]）
-/// - `\\server\share\a` → `\\?\UNC\server\share\a`（[`LongPathKind::Unc`]）
-/// - 既に `\\?\` で始まる → 変更しない（[`LongPathKind::AlreadyVerbatim`]）
-///   （`\\?\X:\...` と `\\?\UNC\server\share\...` のみ許可し、`..`・`.`・空要素・`/`・
-///   `GLOBALROOT` 等のデバイス名前空間は検証して拒否する）
-/// - `\\?\` は Win32 の正規化を無効にするため、`/` を `\` へ、連続区切りを 1 つへ、
-///   `.` 要素を除去する。末尾のドット・空白は verbatim では保存される（名前の
-///   正規化は `XOS-9`・TASK-62 の責務でここでは行わない）
+/// - `C:\a` → `\\?\C:\a`（[`LongPathKind::Disk`]）、`\\server\share\a` → `\\?\UNC\server\share\a`（[`LongPathKind::Unc`]）
+/// - 既に `\\?\` で始まる → 変更しない（[`LongPathKind::AlreadyVerbatim`]）。`\\?\X:\...` と `\\?\UNC\server\share\...` のみ許可し、
+///   `..`・`.`・空要素・`/`・`GLOBALROOT` 等のデバイス名前空間は検証して拒否する
+/// - `\\?\` は Win32 の正規化を無効にするため、`/` を `\` へ、連続区切りを 1 つへ、`.` 要素を除去する。末尾のドット・空白は
+///   verbatim では保存される（名前の正規化は `XOS-9`・TASK-62 の責務でここでは行わない）
 ///
-/// fail-closed で [`ProfileError::InvalidLayout`] を返す入力: `..` 要素（verbatim では
-/// リテラル扱いとなり、解決するとプロファイル境界外へ抜ける経路になるため）、
-/// 相対・ドライブ相対・ルート相対・空のパス、デバイス名前空間（`\\.\`・`//?/` 等）、
-/// 上限（終端 NUL を含め 32767 UTF-16 単位、すなわち本体 32766 単位）超過。
+/// fail-closed で [`ProfileError::InvalidLayout`] を返す入力: `..` 要素（verbatim ではリテラル扱いとなり、解決するとプロファイル境界外へ抜けるため）、
+/// 相対・ドライブ相対・ルート相対・空のパス、デバイス名前空間（`\\.\`・`//?/` 等）、上限（終端 NUL を含め 32767 UTF-16 単位）超過。
 ///
-/// Rust の `std::fs` も Windows で長い絶対パスを自動的に verbatim 化するが、どの長さで
-/// 変換されるかは std の実装詳細である。本関数は std 内部への暗黙依存をなくし、
-/// 子プロセスへ渡す引数や `XOS-7` の ACL 実装で使う Win32 直接呼び出し等、`std::fs` を
-/// 経由しない経路でも長パスを扱えるようにする。
-///
+/// Windows 以外では入力をそのまま [`LongPathKind::Unchanged`] で返す（意図的な no-op）。
 /// Windows 以外では入力をそのまま [`LongPathKind::Unchanged`] で返す（意図的な no-op）。
 #[cfg(windows)]
 pub fn to_long_path(path: &Path) -> Result<LongPath, ProfileError> {
