@@ -17,9 +17,9 @@ use fandhe_browser_render::codec::{
     effective_limit, encode_request, parse_json, read_frame, read_response, response_frame_limit,
 };
 use fandhe_browser_render::protocol::{
-    BoundingBoxParams, HostErrorKind, ImageFormat, LoadFrozenParams, LoadParams, Method,
-    MethodResult, ProtocolError, Request, RequestId, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT,
-    SCREENSHOT_FULL_PAGE, ScreenshotParams, ViewportParams, VisibilityParams,
+    BoundingBoxParams, HostErrorKind, ImageFormat, LoadFrozenParams, LoadParams,
+    MeasureFrozenParams, Method, MethodResult, ProtocolError, Request, RequestId, SCREENSHOT_CLIP,
+    SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE, ScreenshotParams, ViewportParams, VisibilityParams,
 };
 use serde_json::Value;
 
@@ -813,6 +813,10 @@ fn cdp8_frozen_requests_match_fixtures() {
             "request-screenshot-clip",
             Request::Screenshot(ScreenshotParams::frozen(3, FROZEN_CLIP).unwrap()),
         ),
+        (
+            "request-measure-frozen-ok",
+            Request::MeasureFrozen(MeasureFrozenParams::new(3).unwrap()),
+        ),
     ];
     for (name, req) in cases {
         let env = frozen(name);
@@ -885,6 +889,18 @@ fn cdp8_frozen_responses_match_fixtures() {
         other => panic!("{other:?}"),
     }
     assert!(decode("response-inspect-dom-bad-attr", Method::InspectDom).is_err());
+    // 中身の値は `protocol/frozen.rs` の試験が見る（crate の外へは件数だけを出す）。
+    match decode("response-measure-frozen-ok", Method::MeasureFrozen)
+        .unwrap()
+        .outcome
+    {
+        Ok(MethodResult::MeasureFrozen(m)) => assert_eq!(
+            format!("{m:?}"),
+            "MeasureFrozenResult { doc_seq: 3, elements: 3, .. }"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(decode("response-measure-frozen-bad-element", Method::MeasureFrozen).is_err());
     for (name, kind) in [
         ("response-error-not-frozen", HostErrorKind::InvalidState),
         ("response-error-screenshot-stale", HostErrorKind::Stale),
@@ -896,6 +912,7 @@ fn cdp8_frozen_responses_match_fixtures() {
         .unwrap();
     assert!(h.capabilities.iter().any(|c| c == "load_frozen"));
     assert!(h.capabilities.iter().any(|c| c == "inspect_dom"));
+    assert!(h.capabilities.iter().any(|c| c == "measure_frozen"));
     assert!(h.capabilities.iter().any(|c| c == SCREENSHOT_CLIP));
     assert_eq!(
         (
