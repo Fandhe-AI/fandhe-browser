@@ -9,7 +9,8 @@ use fandhe_browser_core::js_stub::{JsRuntime, execute_js_stub};
 use fandhe_browser_core::selector::parse_selector_list;
 use fandhe_browser_core::{
     Config, DocumentReadyState, DomBridge, DomBridgeLimits, DomLimits, Error, ExceptionKind,
-    LocationChangeKind, NodeId, ParseOptions, parse_document, query_selector,
+    LocationChangeKind, NodeId, ParseOptions, parse_document, profile_gate_from_name,
+    query_selector,
 };
 
 const FIXTURE: &str =
@@ -803,6 +804,19 @@ fn window_cases(engine: &str) {
         "false",
     );
     check(&mut p, "typeof window.chrome", "undefined");
+    eprintln!("case: SEC-2 navigator is unaffected by the CSSOM profile version (PLUG-12)");
+    for name in ["chrome@120", "safari@15"] {
+        let gate = profile_gate_from_name(Some(name)).expect("gate");
+        assert!(gate.version().is_some());
+        let mut gated = setup(engine, None);
+        check(
+            &mut gated,
+            "Object.getOwnPropertyNames(Navigator.prototype).concat(Object.keys(navigator)).sort() \
+             .filter(function (k) { return k !== 'constructor'; }) \
+             .map(function (k) { return k + '=' + navigator[k]; }).join('|')",
+            &format!("userAgent={ua}|webdriver=true"),
+        );
+    }
     check(
         &mut p,
         "try { navigator.webdriver = false; } catch (e) {} navigator.webdriver",

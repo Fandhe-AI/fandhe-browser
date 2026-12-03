@@ -555,8 +555,7 @@ mod diff {
 /// `Fetcher` が送る HTTP `User-Agent` ヘッダなので、これを検証対象とする。
 ///
 /// 未検証の範囲（実装済みを装わない。REPAIR-3）:
-/// - `navigator.userAgent` は JS グローバル `navigator` が未実装のため検証できない。
-///   実装時に本節へ JS 評価ベースの検証を追加すること。
+/// - `navigator` は JS エンジンが要るため `support/js_shim_cases.rs`（`SEC-2` のケース）が検証する。
 /// - cdp の `/json/version`・`Browser.getVersion` は cdp crate 側の範囲で、本節の対象外。
 ///
 /// 検証範囲の限定（実装済みを装わない。REPAIR-3）:
@@ -588,10 +587,10 @@ mod identity {
         format!("fandhe-browser/{}", env!("CARGO_PKG_VERSION"))
     }
 
-    /// 受信した `User-Agent` ヘッダ値を channel へ送り、空の 200 を返す
+    /// 受信したリクエストの先頭部（リクエスト行とヘッダ）を channel へ送り、空の 200 を返す
     /// ループバック専用サーバーを起動する。1 リクエストだけ処理して終了し、
     /// 呼び出し側が `JoinHandle` で回収できる（スレッド・ソケットを残さない）。
-    fn spawn_ua_capture_server() -> (u16, mpsc::Receiver<Option<String>>, thread::JoinHandle<()>) {
+    fn spawn_head_capture_server() -> (u16, mpsc::Receiver<String>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
         let port = listener.local_addr().expect("local_addr").port();
         let (tx, rx) = mpsc::channel();
@@ -605,14 +604,7 @@ mod identity {
                         Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
                     }
                 }
-                let head = String::from_utf8_lossy(&buf).into_owned();
-                let ua = head.split("\r\n").skip(1).find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.trim()
-                        .eq_ignore_ascii_case("user-agent")
-                        .then(|| value.trim().to_string())
-                });
-                let _ = tx.send(ua);
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
@@ -621,9 +613,10 @@ mod identity {
         (port, rx, handle)
     }
 
-    /// ループバックへ 1 回 GET し、サーバーが受け取った `User-Agent` を返す。
-    async fn sent_user_agent() -> String {
-        let (port, rx, handle) = spawn_ua_capture_server();
+    /// ループバックへ 1 回 GET し、サーバーが受け取ったヘッダ（小文字の名前と値。待ち受け
+    /// ポートで変わる `host` を除く）を受信順で返す。
+    async fn sent_headers() -> Vec<(String, String)> {
+        let (port, rx, handle) = spawn_head_capture_server();
         let options = FetchOptions::new().with_allow_private_network_access(true);
         let fetcher = Fetcher::new(options).expect("Fetcher::new");
         let resp = fetcher
@@ -631,12 +624,25 @@ mod identity {
             .await
             .expect("get");
         assert_eq!(resp.status(), 200);
-        let ua = rx
+        let head = rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("server must receive request")
-            .expect("User-Agent header must be present");
+            .expect("server must receive request");
         handle.join().expect("capture server thread must exit");
-        ua
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .filter(|(name, _)| name != "host")
+            .collect()
+    }
+
+    /// ループバックへ 1 回 GET し、サーバーが受け取った `User-Agent` を返す。
+    async fn sent_user_agent() -> String {
+        sent_headers()
+            .await
+            .into_iter()
+            .find_map(|(name, value)| (name == "user-agent").then_some(value))
+            .expect("User-Agent header must be present")
     }
 
     /// gate を実際に適用し、除去されたプロパティ名を返す（gate が効いていることの確認用）。
@@ -697,6 +703,18 @@ mod identity {
             Err(Error::BrowserProfileName(_))
         ));
         assert_eq!(sent_user_agent().await, expected_user_agent());
+    }
+
+    /// 版の指定（TASK-136・`PLUG-12`）でも送信ヘッダは変わらない（`SEC-2`）。
+    #[tokio::test]
+    async fn plug12_identity_request_headers_unaffected_by_profile_version() {
+        let before = sent_headers().await;
+        assert!(before.contains(&("user-agent".to_string(), expected_user_agent())));
+        for name in ["chrome", "chrome@120", "chrome@1", "safari@15"] {
+            let gate = profile_gate_from_name(Some(name)).expect("gate");
+            assert!(gate.is_enabled());
+            assert_eq!(sent_headers().await, before, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -774,6 +792,157 @@ mod remap {
             for p in ["-webkit-text-size-adjust", "-ms-text-size-adjust"] {
                 assert_eq!(t.property_support(p), PropertySupport::Unlisted, "{p}");
             }
+        }
+    }
+}
+
+// ---- TASK-136（Issue #1808）: 版の指定 ----
+
+/// `chrome@120` 形式の版の指定（`PLUG-12`・MS-13）。比較規則の表は `profiles/README.md`。
+mod version {
+    use fandhe_browser_core::cssom::{collect_document_styles, computed_style_in_document};
+    use fandhe_browser_core::cssom_profile::BrowserProfileParseError;
+    use fandhe_browser_core::{
+        BrowserProfile, Error, ParseOptions, parse_document, profile_gate_from_name,
+    };
+
+    /// `name` の gate で除去されたプロパティ名を返す。
+    fn removed(name: &str, style: &str) -> Vec<String> {
+        let html = format!(r#"<p style="{style}">x</p>"#);
+        let doc = parse_document(&html, &ParseOptions::default())
+            .expect("parse")
+            .document;
+        let styles = collect_document_styles(&doc).expect("collect");
+        let p = doc
+            .descendants(doc.root())
+            .find(|&i| doc.local_name(i) == Some("p"))
+            .expect("p");
+        let style = computed_style_in_document(&doc, p, &styles).expect("computed");
+        let gate = profile_gate_from_name(Some(name)).expect("gate");
+        let gated = gate.apply(&style);
+        gated
+            .removed()
+            .iter()
+            .map(|d| d.property().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn plug12_removes_properties_newer_than_version() {
+        // aspect-ratio: Chrome 88・Safari 15 / position-area: Chrome 129・Safari 26 /
+        // text-wrap: Chrome 114・Safari 17.4
+        const STYLE: &str = "width:1px;aspect-ratio:1;position-area:top;text-wrap:balance";
+        assert_eq!(
+            removed("chrome@87", STYLE),
+            ["aspect-ratio", "position-area", "text-wrap"]
+        );
+        assert_eq!(removed("chrome@88", STYLE), ["position-area", "text-wrap"]);
+        assert_eq!(removed("chrome@120", STYLE), ["position-area"]);
+        assert!(removed("chrome@129", STYLE).is_empty());
+        assert!(removed("chrome", STYLE).is_empty());
+        // 整数 N は N.0 とみなすため、17.4 の機能は safari@17 で除去する。
+        assert_eq!(removed("safari@17", STYLE), ["position-area", "text-wrap"]);
+        assert_eq!(removed("safari@18", STYLE), ["position-area"]);
+    }
+
+    #[test]
+    fn plug12_keeps_properties_older_than_their_feature() {
+        // feature の対応開始版はこれらのプロパティの初出より新しい。`outline` と接頭辞付きは null（不明）。
+        const STYLE: &str = "cursor:auto;overflow:hidden;max-width:1px;outline:none;\
+                             column-gap:1px;-webkit-user-select:none;-webkit-transform:none";
+        assert!(removed("chrome@10", STYLE).is_empty());
+        assert!(removed("safari@4", STYLE).is_empty());
+    }
+
+    #[test]
+    fn plug12_removes_unsupported_properties_at_any_version() {
+        for name in ["chrome@1", "chrome@153"] {
+            assert_eq!(removed(name, "speak:none"), ["speak"], "{name}");
+        }
+    }
+
+    #[test]
+    fn plug12_gate_reports_version() {
+        let gate = profile_gate_from_name(Some("chrome@120")).expect("gate");
+        assert_eq!(
+            (gate.profile(), gate.version()),
+            (Some(BrowserProfile::Chrome), Some(120))
+        );
+        for name in [None, Some("chrome")] {
+            assert_eq!(profile_gate_from_name(name).expect("gate").version(), None);
+        }
+    }
+
+    fn name_error(name: &str) -> BrowserProfileParseError {
+        match profile_gate_from_name(Some(name)) {
+            Err(Error::BrowserProfileName(e)) => e,
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plug12_rejects_malformed_version() {
+        for v in [
+            "",
+            "0",
+            "0120",
+            "+120",
+            "-1",
+            "120.0",
+            " 120",
+            "120 ",
+            "v120",
+            "latest",
+            "１２０",
+            "120@1",
+            "4294967296",
+        ] {
+            assert_eq!(
+                name_error(&format!("chrome@{v}")),
+                BrowserProfileParseError::InvalidVersion {
+                    value: v.to_string()
+                }
+            );
+        }
+        let BrowserProfileParseError::InvalidVersion { value } =
+            name_error(&format!("chrome@{}", "9".repeat(1000)))
+        else {
+            panic!("expected InvalidVersion");
+        };
+        assert_eq!(value.len(), 64);
+        assert_eq!(
+            name_error("chrome@x").to_string(),
+            "invalid browser profile version 'x' (expected an integer, e.g. chrome@120)"
+        );
+        for name in ["firefox@120", "@120", "Chrome@120"] {
+            assert!(matches!(
+                name_error(name),
+                BrowserProfileParseError::Unknown { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn plug12_rejects_version_missing_from_data_without_rounding() {
+        // Chrome 82 と Safari 19〜25 は公開されていない。
+        for (profile, version) in [
+            (BrowserProfile::Chrome, 82),
+            (BrowserProfile::Chrome, 154),
+            (BrowserProfile::Safari, 19),
+            (BrowserProfile::Safari, 25),
+            (BrowserProfile::Safari, 28),
+        ] {
+            assert_eq!(
+                name_error(&format!("{profile}@{version}")),
+                BrowserProfileParseError::UnknownVersion { profile, version }
+            );
+        }
+        assert_eq!(
+            name_error("chrome@82").to_string(),
+            "browser profile data has no version 82 of chrome"
+        );
+        for name in ["chrome@1", "chrome@81", "chrome@153", "safari@26"] {
+            assert!(profile_gate_from_name(Some(name)).is_ok(), "{name}");
         }
     }
 }

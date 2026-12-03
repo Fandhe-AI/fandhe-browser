@@ -28,11 +28,37 @@ Rust 側の読み込み・照会は `fandhe-browser-core` の `cssom_profile` �
 | `sources` | 出典（名前・バージョン・ライセンス・URL） |
 | `features` | feature ID → `{ supported, sinceVersion }`（122 件） |
 | `cssProperties` | CSS プロパティ名 → feature ID（318 件。両ファイルで同一） |
+| `propertySinceVersions` | CSS プロパティ名 → 対応開始版。feature の `sinceVersion` と違うものだけ（Chrome 134 件・Safari 155 件） |
+| `versionRanges` | 版として指定できる整数の範囲（`[最小, 最大]` の列。両端を含む） |
 
 - `supported`: web-features の `status.support.<browser>` が存在すれば true。部分対応も true に含まれる
-- `sinceVersion`: 文字列または null。`"≤4"` のような表記を含むため数値として解釈しない
+- `sinceVersion`: 文字列または null。`"≤4"` のような表記を含みうる（読み方は「版の比較規則」）
 - `cssProperties` に載っていないプロパティは gating しない（素通し）。除外は安全側の操作である
 - キーは昇順ソート。データ内の文字列は英語・ASCII のみ
+
+## 版の比較規則
+
+（`PLUG-12`・TASK-136・`MS-13`）
+
+`chrome@120` のように版を指定すると、対応開始版が指定版より新しいプロパティの宣言も除去する。版なしの `chrome`・`safari` の動きは変わらない。
+
+| 対応開始版 | 扱い |
+| ---------- | ---- |
+| `N`・`N.M` | 数値として比べる。指定版 N は N.0 とみなす（`15.4` の機能は `safari@15` で除去し、`safari@16` で残す） |
+| `≤N` | 除去しない（N より前のいつから対応したか分からない） |
+| null・上記以外の文字列 | 除去しない |
+
+- 対応開始版は `propertySinceVersions` を優先し、無ければ feature の `sinceVersion` を使う
+- `supported` が false のものは、版によらず除去する
+- 版は整数のみ。`versionRanges` に無い版（公開されていない Chrome 82・Safari 19〜25、`snapshotDate` より後の版）と形式の誤りはエラーにし、近い版へ丸めない
+- データは対応開始の版だけを持つため、後の版での機能の削除は再現しない
+- 効くのは本体側（静的モード）の computed style だけで、Servo ホストのページには効かない
+
+`propertySinceVersions` を置く理由: feature の `sinceVersion` はプロパティの初出より新しいことがある。そのまま比べると `chrome@60` で `cursor`・`overflow` を、`chrome@50` で `-webkit-user-select` を誤って除去する。
+
+- 値は web-features 3.39.0 の `status.by_compat_key` の `css.properties.<prop>`。キーが無いもの（接頭辞付き）は null
+- 部分対応の期間が先にあるものは null（「部分対応も対応に数える」に合わせる）。Chrome の `mask`・`outline`・`overscroll-behavior-y`・`text-decoration-thickness`、Safari の `accent-color`・`hanging-punctuation`・`mask`・`outline`・`scroll-padding-top` の 9 件
+- `versionRanges` は同じ版の `browsers.<browser>.releases` のうち整数の版
 
 ## 出典・帰属表示
 

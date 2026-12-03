@@ -4,6 +4,7 @@
 //! CSS プロパティ単位の対応可否を照会する。公開入口は [`profile_gate`]・[`profile_gate_from_name`] とハンドル [`ProfileGate`]（TASK-100.3）。
 //! gating 本体 [`ProfileGate::filter_declarations`]・[`ProfileGate::apply`]（TASK-100.4）は computed style の宣言列（`cssom::ComputedStyle`）から
 //! 非対応プロパティの宣言を除去する（カスケード後に絞る方式。プロパティ単位のため事前に絞る方式と結果は等価）。
+//! 版の指定（例: `chrome@120`。TASK-136・`PLUG-12`）は [`profile_gate_from_name`] だけが受ける。比較規則は `profiles/README.md`。
 //!
 //! # 線引き・注意
 //!
@@ -71,6 +72,18 @@ pub enum BrowserProfileParseError {
         /// 与えられた文字列（切り詰め済み）。
         value: String,
     },
+    /// 版の形式が不正（`@` の後ろが先頭 0 の無い整数でない）。`value` は上限バイト数で切り詰め済み。
+    InvalidVersion {
+        /// 与えられた版（切り詰め済み）。
+        value: String,
+    },
+    /// プロファイルデータに無い版。近い版へは丸めない（`PLUG-12`）。
+    UnknownVersion {
+        /// 対象のプロファイル。
+        profile: BrowserProfile,
+        /// 指定された版。
+        version: u32,
+    },
 }
 
 impl fmt::Display for BrowserProfileParseError {
@@ -80,6 +93,16 @@ impl fmt::Display for BrowserProfileParseError {
                 f,
                 "unknown browser profile '{value}' (expected chrome or safari)"
             ),
+            BrowserProfileParseError::InvalidVersion { value } => write!(
+                f,
+                "invalid browser profile version '{value}' (expected an integer, e.g. chrome@120)"
+            ),
+            BrowserProfileParseError::UnknownVersion { profile, version } => {
+                write!(
+                    f,
+                    "browser profile data has no version {version} of {profile}"
+                )
+            }
         }
     }
 }
@@ -95,17 +118,20 @@ impl FromStr for BrowserProfile {
         match s {
             "chrome" => Ok(BrowserProfile::Chrome),
             "safari" => Ok(BrowserProfile::Safari),
-            other => {
-                let mut end = other.len().min(MAX_PROFILE_NAME_BYTES);
-                while !other.is_char_boundary(end) {
-                    end -= 1;
-                }
-                Err(BrowserProfileParseError::Unknown {
-                    value: other.get(..end).unwrap_or("").to_string(),
-                })
-            }
+            other => Err(BrowserProfileParseError::Unknown {
+                value: truncated(other),
+            }),
         }
     }
+}
+
+/// エラーに載せる入力値を [`MAX_PROFILE_NAME_BYTES`] 以下へ切り詰める。
+fn truncated(value: &str) -> String {
+    let mut end = value.len().min(MAX_PROFILE_NAME_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.get(..end).unwrap_or("").to_string()
 }
 
 /// CSS プロパティ単位の対応可否。
@@ -128,11 +154,23 @@ impl PropertySupport {
     }
 }
 
+/// 対応開始版（major, minor）。
+type Since = (u32, u32);
+
+/// プロパティ 1 件の対応状況。`since` は対応開始版（`None` は不明で、版の指定では除去しない）。
+#[derive(Debug, Clone, Copy)]
+struct Support {
+    supported: bool,
+    since: Option<Since>,
+}
+
 /// 解決済みのプロファイル対応可否テーブル。
 #[derive(Debug)]
 pub struct ProfileTable {
     profile: BrowserProfile,
-    properties: BTreeMap<String, bool>,
+    properties: BTreeMap<String, Support>,
+    /// 版として指定できる整数の範囲（両端を含む）。
+    version_ranges: Vec<(u32, u32)>,
     feature_count: usize,
 }
 
@@ -145,10 +183,43 @@ impl ProfileTable {
     /// プロパティの対応可否を返す。`property` は ASCII 小文字に正規化済みであること
     /// （`cssom::Declaration::property` は正規化済みなのでそのまま渡せる）。
     pub fn property_support(&self, property: &str) -> PropertySupport {
-        match self.properties.get(property) {
-            Some(true) => PropertySupport::Supported,
-            Some(false) => PropertySupport::Unsupported,
-            None => PropertySupport::Unlisted,
+        self.property_support_at(property, None)
+    }
+
+    /// `version` 時点の対応可否。対応開始版が `version`（N は N.0 とみなす）より新しければ非対応。
+    fn property_support_at(&self, property: &str, version: Option<u32>) -> PropertySupport {
+        let Some(entry) = self.properties.get(property) else {
+            return PropertySupport::Unlisted;
+        };
+        let newer = match (entry.since, version) {
+            (Some(since), Some(version)) => since > (version, 0),
+            _ => false,
+        };
+        if entry.supported && !newer {
+            PropertySupport::Supported
+        } else {
+            PropertySupport::Unsupported
+        }
+    }
+
+    /// `@` の後ろの版を解釈する。整数以外とデータに無い版は拒否する。
+    fn parse_version(&self, value: &str) -> Result<u32, BrowserProfileParseError> {
+        let version = parse_decimal(value)
+            .filter(|_| !value.starts_with('0'))
+            .ok_or_else(|| BrowserProfileParseError::InvalidVersion {
+                value: truncated(value),
+            })?;
+        if self
+            .version_ranges
+            .iter()
+            .any(|&(min, max)| (min..=max).contains(&version))
+        {
+            Ok(version)
+        } else {
+            Err(BrowserProfileParseError::UnknownVersion {
+                profile: self.profile,
+                version,
+            })
         }
     }
 
@@ -250,17 +321,26 @@ pub fn load_profile(profile: BrowserProfile) -> Result<&'static ProfileTable, Pr
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileGate {
     table: Option<&'static ProfileTable>,
+    version: Option<u32>,
 }
 
 impl ProfileGate {
     /// gating 無効（`--profile` 指定なし）。全プロパティを素通しとして扱う。
     pub const fn disabled() -> Self {
-        Self { table: None }
+        Self {
+            table: None,
+            version: None,
+        }
     }
 
     /// 有効時のプロファイル種別。無効なら `None`。
     pub fn profile(&self) -> Option<BrowserProfile> {
         self.table.map(ProfileTable::profile)
+    }
+
+    /// 指定された版。版の指定が無ければ `None`（TASK-136・`PLUG-12`）。
+    pub fn version(&self) -> Option<u32> {
+        self.version
     }
 
     /// gating が有効（プロファイル指定あり）か。
@@ -273,7 +353,7 @@ impl ProfileGate {
     /// （`cssom::Declaration::property` と同じ契約）。
     pub fn property_support(&self, property: &str) -> PropertySupport {
         match self.table {
-            Some(table) => table.property_support(property),
+            Some(table) => table.property_support_at(property, self.version),
             None => PropertySupport::Unlisted,
         }
     }
@@ -382,6 +462,7 @@ pub fn profile_gate(profile: Option<BrowserProfile>) -> crate::Result<ProfileGat
         None => Ok(ProfileGate::disabled()),
         Some(p) => Ok(ProfileGate {
             table: Some(load_profile(p)?),
+            version: None,
         }),
     }
 }
@@ -389,12 +470,19 @@ pub fn profile_gate(profile: Option<BrowserProfile>) -> crate::Result<ProfileGat
 /// CLI の `--profile` 値（文字列）から直接 gating を起動する糖衣。
 ///
 /// 呼び出し元: `fandhe-browser-cli` が引数文字列をそのまま渡す。完全一致の
-/// `chrome` / `safari` のみ受理し（trim・小文字化はしない）、未知の名前は
-/// [`crate::Error::BrowserProfileName`]（入力値は 64 バイトへ切り詰め済み）を返す。
-/// 他の契約は [`profile_gate`] と同じ。TASK-100.3・Issue #267・`PLUG-8`。
+/// `chrome` / `safari` と、整数の版を付けた `chrome@120` の形のみ受理する（trim・小文字化はしない）。
+/// 未知の名前・形式が不正な版・データに無い版は [`crate::Error::BrowserProfileName`]
+/// （入力値は 64 バイトへ切り詰め済み）を返す。
+/// 他の契約は [`profile_gate`] と同じ。TASK-100.3・TASK-136・`PLUG-8`・`PLUG-12`。
 pub fn profile_gate_from_name(name: Option<&str>) -> crate::Result<ProfileGate> {
-    let profile = name.map(str::parse::<BrowserProfile>).transpose()?;
-    profile_gate(profile)
+    let Some((name, version)) = name.and_then(|n| n.split_once('@')) else {
+        return profile_gate(name.map(str::parse).transpose()?);
+    };
+    let table = load_profile(name.parse()?)?;
+    Ok(ProfileGate {
+        table: Some(table),
+        version: Some(table.parse_version(version)?),
+    })
 }
 
 /// 簡易照会。未掲載プロパティは `Ok(true)`。
@@ -412,7 +500,7 @@ enum Json {
     Bool(bool),
     Num(u64),
     Str(String),
-    Arr,
+    Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
 }
 
@@ -546,19 +634,20 @@ impl Parser<'_> {
             }
             Some(b'[') => {
                 self.i += 1;
+                let mut items = Vec::new();
                 self.ws();
                 if self.peek() == Some(b']') {
                     self.i += 1;
-                    return Ok(Json::Arr);
+                    return Ok(Json::Arr(items));
                 }
                 loop {
-                    self.value(depth + 1)?;
+                    items.push(self.value(depth + 1)?);
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.i += 1,
                         Some(b']') => {
                             self.i += 1;
-                            return Ok(Json::Arr);
+                            return Ok(Json::Arr(items));
                         }
                         _ => return self.err("expected ',' or ']'"),
                     }
@@ -606,6 +695,50 @@ fn object<'a>(v: &'a Json, field: &'static str) -> Result<&'a [(String, Json)], 
     }
 }
 
+/// ASCII 数字だけの整数を読む（符号・空白・空文字列は `None`）。
+fn parse_decimal(s: &str) -> Option<u32> {
+    s.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then_some(s)?
+        .parse()
+        .ok()
+}
+
+/// 対応開始版（`N` か `N.M`）を読む。それ以外の文字列（`≤4` 等）と null は「不明」の `None`。
+fn since_version(v: &Json, field: &'static str) -> Result<Option<Since>, ProfileLoadError> {
+    match v {
+        Json::Null => Ok(None),
+        Json::Str(s) => {
+            let (major, minor) = s.split_once('.').unwrap_or((s, "0"));
+            Ok(parse_decimal(major).zip(parse_decimal(minor)))
+        }
+        _ => Err(ProfileLoadError::InvalidField { field }),
+    }
+}
+
+/// `[[min, max], ...]` を読む。
+fn version_ranges(v: &Json) -> Result<Vec<(u32, u32)>, ProfileLoadError> {
+    const INVALID: ProfileLoadError = ProfileLoadError::InvalidField {
+        field: "versionRanges",
+    };
+    let Json::Arr(ranges) = v else {
+        return Err(INVALID);
+    };
+    ranges
+        .iter()
+        .map(|range| match range {
+            Json::Arr(pair) => match pair.as_slice() {
+                [Json::Num(min), Json::Num(max)] => {
+                    u32::try_from(*min).ok().zip(u32::try_from(*max).ok())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or(INVALID)
+}
+
 /// JSON 文字列から [`ProfileTable`] を構築・検証する（`load_profile` の本体。
 /// ユニットテストが不正入力を渡せるよう分離している）。
 fn build_table(profile: BrowserProfile, json: &str) -> Result<ProfileTable, ProfileLoadError> {
@@ -627,13 +760,14 @@ fn build_table(profile: BrowserProfile, json: &str) -> Result<ProfileTable, Prof
         _ => return Err(ProfileLoadError::InvalidField { field: "browser" }),
     }
 
-    let mut features: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut features: BTreeMap<&str, Support> = BTreeMap::new();
     for (id, v) in object(member(root, "features")?, "features")? {
         let entry = object(v, "features")?;
-        match member(entry, "supported")? {
-            Json::Bool(b) => features.insert(id.as_str(), *b),
-            _ => return Err(ProfileLoadError::InvalidField { field: "supported" }),
+        let Json::Bool(supported) = *member(entry, "supported")? else {
+            return Err(ProfileLoadError::InvalidField { field: "supported" });
         };
+        let since = since_version(member(entry, "sinceVersion")?, "sinceVersion")?;
+        features.insert(id.as_str(), Support { supported, since });
     }
 
     let mut properties = BTreeMap::new();
@@ -648,10 +782,19 @@ fn build_table(profile: BrowserProfile, json: &str) -> Result<ProfileTable, Prof
             .ok_or(ProfileLoadError::UnknownFeatureReference)?;
         properties.insert(name.clone(), *supported);
     }
+    // feature 単位の版と違うプロパティだけ、プロパティ単位の版へ置き換える。
+    const OVERRIDES: &str = "propertySinceVersions";
+    for (name, v) in object(member(root, OVERRIDES)?, OVERRIDES)? {
+        properties
+            .get_mut(name)
+            .ok_or(ProfileLoadError::InvalidField { field: OVERRIDES })?
+            .since = since_version(v, OVERRIDES)?;
+    }
 
     Ok(ProfileTable {
         profile,
         properties,
+        version_ranges: version_ranges(member(root, "versionRanges")?)?,
         feature_count: features.len(),
     })
 }
@@ -660,7 +803,7 @@ fn build_table(profile: BrowserProfile, json: &str) -> Result<ProfileTable, Prof
 mod tests {
     use super::*;
 
-    const OK: &str = r#"{"schemaVersion":1,"browser":"chrome","features":{"a":{"supported":true,"sinceVersion":"1"},"b":{"supported":false,"sinceVersion":null}},"cssProperties":{"p":"a","q":"b"}}"#;
+    const OK: &str = r#"{"schemaVersion":1,"browser":"chrome","features":{"a":{"supported":true,"sinceVersion":"1"},"b":{"supported":false,"sinceVersion":null}},"cssProperties":{"p":"a","q":"b"},"propertySinceVersions":{},"versionRanges":[[1,3],[5,9]]}"#;
 
     fn build(json: &str) -> Result<ProfileTable, ProfileLoadError> {
         build_table(BrowserProfile::Chrome, json)
@@ -673,6 +816,65 @@ mod tests {
         assert_eq!(t.property_support("q"), PropertySupport::Unsupported);
         assert_eq!(t.property_support("zzz"), PropertySupport::Unlisted);
         assert_eq!((t.property_count(), t.feature_count()), (2, 2));
+    }
+
+    /// 版の比較規則（`PLUG-12`。`profiles/README.md`「版の比較規則」の表）。
+    #[test]
+    fn plug12_since_version_comparison_rules() {
+        use PropertySupport::{Supported, Unsupported};
+        for (since, version, expected) in [
+            (r#""5""#, 5, Supported),
+            (r#""5""#, 4, Unsupported),
+            (r#""10""#, 9, Unsupported),
+            (r#""15.4""#, 16, Supported),
+            (r#""15.4""#, 15, Unsupported),
+            (r#""15.0""#, 15, Supported),
+            (r#""≤4""#, 1, Supported),
+            ("null", 1, Supported),
+            (r#""preview""#, 1, Supported),
+            (r#""13.0.1""#, 1, Supported),
+            (r#""+9""#, 1, Supported),
+            (r#""""#, 1, Supported),
+        ] {
+            let t = build(&OK.replace(r#""1""#, since)).expect("valid");
+            let at = |v| t.property_support_at("p", v);
+            assert_eq!(at(Some(version)), expected, "{since} at {version}");
+            assert_eq!(at(None), Supported, "{since} without version");
+            assert_eq!(t.property_support_at("q", Some(version)), Unsupported);
+        }
+    }
+
+    #[test]
+    fn plug12_property_since_overrides_feature_since() {
+        let json = OK.replace(
+            r#""propertySinceVersions":{}"#,
+            r#""propertySinceVersions":{"p":"7"}"#,
+        );
+        let t = build(&json).expect("valid");
+        assert_eq!(
+            t.property_support_at("p", Some(6)),
+            PropertySupport::Unsupported
+        );
+        assert_eq!(
+            t.property_support_at("p", Some(7)),
+            PropertySupport::Supported
+        );
+        let dangling = json.replace(r#"{"p":"7"}"#, r#"{"zz":"7"}"#);
+        assert_eq!(
+            build(&dangling).unwrap_err(),
+            ProfileLoadError::InvalidField {
+                field: "propertySinceVersions"
+            }
+        );
+        for bad in ["1", "[1]", "[[1]]", "[[1,4294967296]]", r#"[["1",2]]"#] {
+            assert_eq!(
+                build(&OK.replace("[[1,3],[5,9]]", bad)).unwrap_err(),
+                ProfileLoadError::InvalidField {
+                    field: "versionRanges"
+                },
+                "{bad}"
+            );
+        }
     }
 
     #[test]
