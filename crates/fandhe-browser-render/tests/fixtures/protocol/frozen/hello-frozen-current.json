@@ -22,7 +22,8 @@
         "load_frozen",
         "inspect_dom",
         "screenshot.full_page",
-        "screenshot.element"
+        "screenshot.element",
+        "screenshot.clip"
       ],
       "limits": {
         "request_frame_bytes": 65536,

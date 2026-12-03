@@ -158,7 +158,8 @@ fn hello_then_unsupported_then_shutdown() {
             "inspect_dom",
             "shutdown",
             "screenshot.full_page",
-            "screenshot.element"
+            "screenshot.element",
+            "screenshot.clip"
         ])
     );
 
@@ -4211,6 +4212,76 @@ fn s4_frozen_full_page_does_not_run_resize_handlers() {
             img.get_pixel(640, y)
         );
     }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+/// TASK-135・`CDP-8`: 写しの範囲の撮影。外側の画素へ丸め、左・上へはみ出した部分は切り、下へはみ出した部分は描画先を伸ばして
+/// 写す（`resize` のハンドラは動かない）。写る部分なしは `not_actionable`、上限超えは `too_large`。どう終わっても 1 回でページを
+/// 閉じる。スクリプトが動く `load` のページは `invalid_state` で断り、ページは残る。
+#[test]
+fn cdp8_frozen_clip_crops_and_checks_bounds() {
+    use serde_json::json;
+    let html = ELEMENT_BODY.replace("<body ", "<body onresize=\"document.body.innerHTML=''\" ");
+    let (port, srv, stop) = serve_http_with(ELEMENT_BODY, false);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/c");
+    let clip = |x: f64, y: f64, width: f64, height: f64| json!({"clip": {"x": x, "y": y, "width": width, "height": height}});
+    let blue = |p: [u8; 4]| p[2] > 200 && p[0] < 60 && p[1] < 60;
+
+    // `#a` は (10, 20) から 100x50 の赤、`#low` は (0, 1500) から 200x100 の青。
+    for (params, size, red, is_blue) in [
+        (clip(10.0, 20.0, 100.0, 50.0), (100, 50), true, false),
+        (clip(10.5, 20.5, 99.0, 49.0), (100, 50), true, false),
+        (clip(-10.0, -5.0, 120.0, 75.0), (110, 70), true, false),
+        (clip(0.0, 1500.0, 200.0, 100.0), (200, 100), false, true),
+        (clip(1270.0, 100.0, 100.0, 10.0), (10, 10), false, false),
+    ] {
+        let seq = load_frozen_html(&mut h, &mut id, &url, &html);
+        let r = shoot_frozen(&mut h, &mut id, seq, params.clone());
+        let img = png_of(&r);
+        assert_eq!((img.width(), img.height()), size, "{params}");
+        let mid = img.get_pixel(size.0 / 2, size.1 / 2).0;
+        assert_eq!(
+            (is_red(mid), blue(mid)),
+            (red, is_blue),
+            "{params}: {mid:?}"
+        );
+        let r = shoot_frozen(&mut h, &mut id, seq, params);
+        assert_eq!(r["error"]["kind"], "not_loaded", "{r}");
+    }
+    for (params, kind) in [
+        (clip(0.0, 0.0, 0.0, 10.0), "not_actionable"),
+        (clip(1280.0, 0.0, 10.0, 10.0), "not_actionable"),
+        (clip(0.0, -10.0, 10.0, 10.0), "not_actionable"),
+        (clip(0.0, 16_384.0, 10.0, 1.0), "too_large"),
+    ] {
+        let seq = load_frozen_html(&mut h, &mut id, &url, &html);
+        let r = shoot_frozen(&mut h, &mut id, seq, params.clone());
+        assert_eq!(r["error"]["kind"], kind, "{params}: {r}");
+        let r = shoot_frozen(&mut h, &mut id, seq, json!({}));
+        assert_eq!(r["error"]["kind"], "not_loaded", "{r}");
+    }
+    // `doc_seq` の照合は範囲の撮影にも効く。
+    for (extra, kind) in [(json!(null), "invalid_params"), (json!(0), "stale")] {
+        load_frozen_html(&mut h, &mut id, &url, &html);
+        let mut params = clip(0.0, 0.0, 10.0, 10.0);
+        if !extra.is_null() {
+            params["doc_seq"] = extra;
+        }
+        let r = request_with(&mut h, &mut id, "screenshot", &params);
+        assert_eq!(r["error"]["kind"], kind, "{params}: {r}");
+    }
+    load_page(&mut h, &mut id, &url);
+    let params = clip(10.0, 20.0, 100.0, 50.0);
+    let r = request_with(&mut h, &mut id, "screenshot", &params);
+    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    let r = request_with(&mut h, &mut id, "screenshot", &json!({}));
+    assert_eq!(r["result"]["width"], 1280, "{}", r["error"]);
+
     finish_host(h, id + 1);
     let _ = stop.send(());
     let _ = srv.join();

@@ -1,0 +1,28 @@
+{
+  "case": "screenshot-clip-missing-height",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "screenshot",
+    "params": {
+      "doc_seq": 3,
+      "clip": {
+        "x": 0,
+        "y": 0,
+        "width": 10
+      }
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "範囲は 4 つの数がすべて要る"
+}

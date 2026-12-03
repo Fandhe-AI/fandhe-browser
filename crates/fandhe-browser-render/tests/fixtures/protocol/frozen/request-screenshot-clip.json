@@ -1,0 +1,21 @@
+{
+  "case": "screenshot-clip",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "screenshot",
+    "params": {
+      "doc_seq": 3,
+      "clip": {
+        "x": 10,
+        "y": 20.5,
+        "width": 100,
+        "height": 50
+      }
+    }
+  },
+  "note": "写しの範囲の撮影"
+}

@@ -360,8 +360,19 @@ impl CurrentPage {
             || self.evaluate(engine, script.clone(), deadline),
         )?;
         let b = layout::parse_bounding_box(value).map_err(|e| PageError::Element(e.kind()))?;
-        let clip = screenshot::element_clip(viewport, (b.x, b.y, b.width, b.height))
-            .map_err(PageError::Element)?;
+        self.capture_clip(engine, viewport, (b.x, b.y, b.width, b.height), deadline)
+    }
+
+    /// 範囲 `rect`（ビューポート相対の CSS px）を撮る。丸め・はみ出し・上限は [`screenshot::element_clip`]。ページの値は
+    /// 読まないため、画像の大きさは `rect` と描画の大きさだけで決まる。
+    fn capture_clip(
+        &self,
+        engine: &Engine,
+        viewport: (u32, u32),
+        rect: (f64, f64, f64, f64),
+        deadline: Instant,
+    ) -> Result<RgbaImage, PageError> {
+        let clip = screenshot::element_clip(viewport, rect).map_err(PageError::Element)?;
         let image =
             self.capture_resized(engine, viewport, (viewport.0, clip.canvas_height), deadline)?;
         Ok(image::imageops::crop_imm(&image, clip.x, clip.y, clip.width, clip.height).to_image())
@@ -780,10 +791,12 @@ impl ServoHandler {
 
 impl Handler for ServoHandler {
     fn features(&self) -> &'static [&'static str] {
-        &[
-            crate::server::SCREENSHOT_FULL_PAGE,
-            crate::server::SCREENSHOT_ELEMENT,
-        ]
+        use crate::server::{SCREENSHOT_CLIP, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE};
+        if self.interactive {
+            &[SCREENSHOT_FULL_PAGE, SCREENSHOT_ELEMENT]
+        } else {
+            &[SCREENSHOT_FULL_PAGE, SCREENSHOT_ELEMENT, SCREENSHOT_CLIP]
+        }
     }
 
     fn capabilities(&self) -> &'static [Method] {
@@ -1040,8 +1053,8 @@ impl Handler for ServoHandler {
 
     /// 現在ページのビューポート（既定 1280x800。`set_viewport` で変わる）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
     /// `full_page` ならページ全体（幅はビューポートのまま。[`CurrentPage::capture_full_page`]。`RENDER-9`・TASK-134）、
-    /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）。セレクタの検証を最初に行うため、未ロードでも
-    /// 不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
+    /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）、`clip` ならその範囲
+    /// （[`CurrentPage::capture_clip`]。写しだけ）。セレクタの検証を最初に行うため、未ロードでも不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
         // `load_frozen` のページは入口で取り出してある（[`Handler::begin_request`]）。戻るときに捨てる。
         let frozen = self.frozen_shot.take();
@@ -1060,15 +1073,20 @@ impl Handler for ServoHandler {
         if frozen.is_some() && p.doc_seq.is_none() {
             return Err(HandlerError(ErrorKind::InvalidParams));
         }
+        // 範囲の撮影は、スクリプトを止めた写しだけで受ける（CDP-8）。
+        if frozen.is_none() && p.clip.is_some() {
+            return Err(HandlerError(ErrorKind::NotFrozen));
+        }
         let start = self.doc_seq.get();
         if p.doc_seq.is_some_and(|seq| seq != start) {
             return Err(HandlerError(ErrorKind::Stale));
         }
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
-        let captured = match script {
-            Some(script) => page.capture_element(engine, self.viewport, script, deadline),
-            None if p.full_page => page.capture_full_page(engine, self.viewport, deadline),
-            None => page.capture(engine, deadline),
+        let captured = match (script, p.clip) {
+            (Some(script), _) => page.capture_element(engine, self.viewport, script, deadline),
+            (None, Some(rect)) => page.capture_clip(engine, self.viewport, rect, deadline),
+            (None, None) if p.full_page => page.capture_full_page(engine, self.viewport, deadline),
+            (None, None) => page.capture(engine, deadline),
         };
         // クラッシュしたページは保持しない（以後は not_loaded になる。`run_query` と同じ）。
         if matches!(captured, Err(PageError::Crashed)) {
@@ -1763,6 +1781,7 @@ mod tests {
             h.screenshot(&ScreenshotParams {
                 full_page,
                 selector: selector.map(str::to_owned),
+                clip: None,
                 doc_seq: None,
             })
             .err()

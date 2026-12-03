@@ -417,6 +417,38 @@ fn render9_screenshot_selector_params() {
     }
 }
 
+/// TASK-135・`CDP-8`: 撮影の `clip` は 4 つの数の組だけを受け、`full_page: true`・`selector` とは同時に受けない。
+#[test]
+fn cdp8_screenshot_clip_params() {
+    let shot = |params: Value| json!({"v":1,"id":1,"method":"screenshot","params":params});
+    let rect = json!({"x": -1.5, "y": 0, "width": 10.5, "height": 0});
+    for ok in [
+        json!({"clip": rect, "doc_seq": 3}),
+        json!({"clip": rect, "full_page": false}),
+    ] {
+        let (r, calls) = run(jframe(&shot(ok.clone())));
+        assert!(r.frames[1]["result"].is_object(), "{ok}: {}", r.frames[1]);
+        assert_eq!(calls, vec!["screenshot"]);
+    }
+    for bad in [
+        json!({"clip": null}),
+        json!({"clip": [0, 0, 10, 10]}),
+        json!({"clip": {"x": 0, "y": 0, "width": 10}}),
+        json!({"clip": {"x": "0", "y": 0, "width": 10, "height": 10}}),
+        json!({"clip": {"x": 0, "y": 0, "width": -1, "height": 10}}),
+        json!({"clip": {"x": 0, "y": 0, "width": 10, "height": -0.5}}),
+        json!({"clip": {"x": 0, "y": 0, "width": 10, "height": 10, "scale": 1}}),
+        json!({"clip": rect, "full_page": true}),
+        json!({"clip": rect, "selector": "#a"}),
+    ] {
+        assert_eq!(
+            resp_kind(shot(bad.clone())).as_deref(),
+            Some("invalid_params"),
+            "{bad}"
+        );
+    }
+}
+
 fn load_req(url: &str) -> Value {
     json!({"v":1,"id":1,"method":"load","params":{"url":url}})
 }
