@@ -1237,12 +1237,14 @@ fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
 
 /// `Page.captureScreenshot` の引数を撮り方に直す（TASK-135・`CDP-8`・`RENDER-8`・`RENDER-9`）。受けるのは
 /// Playwright 1.63.0・Puppeteer 25.12.0 の実測の形だけで、画像を変える値は `None`（呼び出し元が `UNSUPPORTED_PARAMS`）。
-/// 返すのはページ全体を撮るか（`true` は Puppeteer の `fullPage`）。
+/// 返すのはページ全体を撮るか（`true` はクライアントの `fullPage`）。
 ///
 /// - `format` は `"png"`、`optimizeForSpeed` は `false`、`fromSurface` は `true` だけ（どれも省略可。`quality` は受けない）
-/// - `clip` は今の表示範囲そのもの（`{x:0,y:0,width,height,scale:1}`）だけ。Playwright が表示範囲の撮影で送る
-/// - `captureBeyondViewport:true` は `clip` なしのときページ全体（Puppeteer の `fullPage`）。`clip` と組むもの
-///   （Playwright の `fullPage`・要素の撮影）は描画先の大きさが変わるため受けない
+/// - `clip` は次の 2 つだけで、どちらも `captureBeyondViewport:true` とは組めない
+///   - 今の表示範囲そのもの（`{x:0,y:0,width,height,scale:1}`）。Playwright が表示範囲の撮影で送る
+///   - 大きさが `null` のもの（`{x:0,y:0,width:null,height:null,scale:1}`）はページ全体。Playwright の `fullPage` が送る
+///     （本体の JS はレイアウトの大きさを持たず、文書の `scrollWidth` などから測る大きさが `null` になる）
+/// - `captureBeyondViewport:true` は `clip` なしのときページ全体（Puppeteer の `fullPage`）
 ///
 /// 大きさは変えない（`set_viewport` を呼ばない。`SEC-2`）。
 fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
@@ -1258,13 +1260,18 @@ fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
             _ => return None,
         }
     }
-    if let Some(c) = clip {
-        let (width, height) = viewport;
-        if beyond || *c != json!({"x": 0, "y": 0, "width": width, "height": height, "scale": 1}) {
-            return None;
-        }
+    let Some(clip) = clip else {
+        return Some(beyond);
+    };
+    let (width, height) = viewport;
+    if beyond {
+        None
+    } else if *clip == json!({"x": 0, "y": 0, "width": null, "height": null, "scale": 1}) {
+        Some(true)
+    } else {
+        (*clip == json!({"x": 0, "y": 0, "width": width, "height": height, "scale": 1}))
+            .then_some(false)
     }
-    Some(beyond)
 }
 
 /// `Page.captureScreenshot`: 今の確定文書を PNG で撮り `{data: <base64>}` を返す（TASK-135・`CDP-8`・`RENDER-9`。
@@ -5132,8 +5139,10 @@ mod tests {
         /// [`PNG_SIGNATURE`] の base64。
         const PNG_SIGNATURE_B64: &str = "iVBORw0KGgo=";
 
-        /// Playwright 1.63.0・Puppeteer 25.12.0 が Chrome へ送った実測の引数（表示範囲・Puppeteer の `fullPage`）。
+        /// Playwright 1.63.0・Puppeteer 25.12.0 が送った実測の引数（表示範囲・`fullPage`）。`PW_FULL` だけは本サーバーへ
+        /// 送ったもの（本体の JS にレイアウトの大きさが無いため `null` になる）で、他は Chrome へ送ったもの。
         const PW_SHOT: &str = r#"{"format":"png","clip":{"x":0,"y":0,"width":1280,"height":720,"scale":1},"captureBeyondViewport":false}"#;
+        const PW_FULL: &str = r#"{"format":"png","clip":{"x":0,"y":0,"width":null,"height":null,"scale":1},"captureBeyondViewport":false}"#;
         const PPTR_SHOT: &str = r#"{"format":"png","optimizeForSpeed":false,"fromSurface":true,"captureBeyondViewport":false}"#;
         const PPTR_FULL: &str = r#"{"format":"png","optimizeForSpeed":false,"fromSurface":true,"captureBeyondViewport":true}"#;
 
@@ -5151,23 +5160,29 @@ mod tests {
             (st, r, c, sid)
         }
 
-        /// `CDP-8`・`RENDER-9`・`RENDER-8`・`SEC-2`: 実測の 3 つの形と `{}` を受け、PNG を base64 で返す。Puppeteer の
+        /// `CDP-8`・`RENDER-9`・`RENDER-8`・`SEC-2`: 実測の 4 つの形と `{}` を受け、PNG を base64 で返す。Playwright・Puppeteer の
         /// `fullPage` はページ全体で撮り、大きさは変えない（撮影の前後で `set_viewport` を呼ばず、1280x720 のまま）。
         #[tokio::test]
         async fn cdp8_capture_screenshot_accepts_client_shapes_and_keeps_viewport() {
             let dir = TempDir::new();
             let (st, r, c, sid) = shot_session(&dir).await;
             let m = "Page.captureScreenshot";
-            for (id, p) in [(10, PW_SHOT), (11, PPTR_SHOT), (12, PPTR_FULL), (13, "{}")] {
+            for (id, p) in [
+                (10, PW_SHOT),
+                (11, PPTR_SHOT),
+                (12, PPTR_FULL),
+                (13, "{}"),
+                (14, PW_FULL),
+            ] {
                 assert_eq!(
                     call(&st, Some(c), &sreq(id, m, &sid, p)).await,
                     [json!({"id": id, "sessionId": sid, "result": {"data": PNG_SIGNATURE_B64}})],
                     "{p}"
                 );
             }
-            assert_eq!(*r.shots.lock().unwrap(), [false, false, true, false]);
+            assert_eq!(*r.shots.lock().unwrap(), [false, false, true, false, true]);
             // どの形も照合した大きさ（`clip` の無い形でも今の大きさ）を描画層へ渡す。
-            assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 4]);
+            assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 5]);
             assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
             assert_eq!(r.sets.load(Ordering::SeqCst), 1);
             assert_eq!(r.viewport(), Some((1280, 720)));
@@ -5246,6 +5261,15 @@ mod tests {
                 (m, PW_SHOT.replace("\"x\":0", "\"x\":1")),
                 (m, PW_SHOT.replace("\"scale\":1", "\"scale\":2")),
                 (m, PW_SHOT.replace("\"width\":1280", "\"width\":1280.5")),
+                (m, PW_SHOT.replace("\"width\":1280", "\"width\":null")),
+                (m, PW_FULL.replace("\"y\":0", "\"y\":1")),
+                (
+                    m,
+                    PW_FULL.replace(
+                        "\"captureBeyondViewport\":false",
+                        "\"captureBeyondViewport\":true",
+                    ),
+                ),
                 (
                     m,
                     PW_SHOT.replace(

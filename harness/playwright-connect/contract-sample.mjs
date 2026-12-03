@@ -18,13 +18,13 @@ const page = {
     };
     return l;
   },
-  // PNG の署名と IHDR（1280x720）だけのバイト列。
-  screenshot: async () => {
+  // PNG の署名と IHDR（表示範囲は 1280x720、fullPage は 1280x1440）だけのバイト列。
+  screenshot: async ({ fullPage }) => {
     const b = Buffer.alloc(24);
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]).copy(b);
     b.write("IHDR", 12, "latin1");
     b.writeUInt32BE(1280, 16);
-    b.writeUInt32BE(720, 20);
+    b.writeUInt32BE(fullPage ? 1440 : 720, 20);
     return b;
   },
 };

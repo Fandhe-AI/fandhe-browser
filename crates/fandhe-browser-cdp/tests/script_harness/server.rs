@@ -187,10 +187,11 @@ impl Renderer for HeaderOnlyRenderer {
     /// （比較は core の試験と render の `real_host` が見る）。core の写しの検査（流れ 4）は撮る前に通る。
     fn capture_frozen_screenshot(
         &self,
-        _: &FrozenCapture,
+        capture: &FrozenCapture,
         _: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
     ) -> Result<Screenshot, RenderError> {
         let (w, h) = self.viewport().ok_or(RenderError::RenderingDisabled)?;
+        let h = if capture.full_page { h * 2 } else { h };
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
         png.extend_from_slice(b"IHDR");
         png.extend_from_slice(&w.to_be_bytes());
