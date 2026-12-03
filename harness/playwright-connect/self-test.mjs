@@ -1,7 +1,7 @@
 // stages.mjs のオフライン自己テスト（TASK-44.1・#476、ビヘイビア CDP-2）。
 // 偽 chromium で段階別結果を具体値検証する。Playwright・ネットワーク不要。
 import assert from "node:assert/strict";
-import { FIXTURE_EXPECT, runStages } from "./stages.mjs";
+import { ELEMENT_EXPECT, FIXTURE_EXPECT, runStages, shootElements } from "./stages.mjs";
 
 // PNG の署名と IHDR（幅・高さ）だけのバイト列。
 function pngHead(w, h) {
@@ -183,6 +183,24 @@ for (const at of ALL) {
     onStage: (n) => seen.push(n),
   });
   assert.deepEqual(seen, ALL);
+}
+{
+  // 要素の撮影: 大きさが違う・表示範囲の外の要素が撮れてしまう・別の理由で失敗する、のどれも失敗にする。
+  const shoot = async ({ height = 0, outside = new Error("element does not fit in the viewport") }) => {
+    const shots = ELEMENT_EXPECT.map((e) => pngHead(e.width, e.height + height));
+    const screenshot = async () => {
+      const next = shots.shift() ?? outside;
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    const page = { goto: async () => {}, locator: () => ({ nth: () => ({ screenshot }) }) };
+    const browser = { newContext: async (o) => (assert.equal(o.viewport, null), { newPage: async () => page }) };
+    return shootElements({ chromium: { connectOverCDP: async () => browser } }).then(() => "ok", (e) => e.message);
+  };
+  assert.equal(await shoot({}), "ok");
+  assert.equal(await shoot({ height: 1 }), "expected 1088x36 got 1088x37");
+  assert.equal(await shoot({ outside: pngHead(1, 1) }), "element outside the viewport: captured");
+  assert.equal(await shoot({ outside: new Error("boom") }), "element outside the viewport: boom");
 }
 console.log("playwright-connect self-test: all passed");
 process.exit(0);

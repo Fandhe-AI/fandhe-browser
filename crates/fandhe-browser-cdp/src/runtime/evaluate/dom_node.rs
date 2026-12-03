@@ -22,7 +22,7 @@
 use serde_json::{Map, Value, json};
 
 use super::{
-    ContextLookupError, Envelope, EvalLimits, EvalSite, LocateError, MAX_CONTEXT_ID,
+    ContextLookupError, Envelope, EvalLimits, EvalSite, LocateError, Located, MAX_CONTEXT_ID,
     discard_source, ensure_helper, helper_call_source, locate, parse_envelope, parse_object_id,
     remote_object,
 };
@@ -30,6 +30,7 @@ use crate::dom::{
     MAX_BACKEND_NODE_ID, check_pierce, describe_issued_node, order_in_range, parse_depth,
 };
 use crate::protocol::{BoxFuture, CdpError, CommandContext, CommandHandler, HandlerOutput};
+use crate::target::TargetId;
 use fandhe_browser_core::ScriptContextKey;
 
 /// ハンドルのノードの初期の文書順番号を問うヘルパー呼び出しのソース（可変データはリテラル 1 個だけ）。
@@ -125,6 +126,61 @@ fn parse_resolve_params(params: &Value) -> Result<ResolveParams, CdpError> {
     })
 }
 
+/// `objectId` のノードの初期の文書順番号を読む（どちらの world のハンドルでもよい）。戻り値はターゲット・評価文書・番号。
+pub(super) async fn node_order(
+    ctx: &CommandContext<'_>,
+    context_id: u64,
+    handle: u64,
+    limits: &EvalLimits,
+) -> Result<(TargetId, Located, u64), CdpError> {
+    let sid = ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+    let state = ctx.state;
+    let registry = state.registry();
+    let tid = registry
+        .session_target(sid)
+        .ok_or(CdpError::INVALID_PARAMS)?;
+    if registry.is_paused(&tid) {
+        return Err(CdpError::TARGET_WAITING_FOR_DEBUGGER);
+    }
+    if !state.evaluator_enabled() {
+        return Err(CdpError::EXECUTION_CONTEXTS_UNAVAILABLE);
+    }
+    let located = locate(state, sid, &tid, Some(context_id)).map_err(|e| match e {
+        LocateError::Document => CdpError::TARGET_DOCUMENT_UNAVAILABLE,
+        LocateError::Lookup(ContextLookupError::UnknownContext) => {
+            CdpError::REMOTE_OBJECT_NOT_FOUND
+        }
+        LocateError::Lookup(l) => l.to_cdp(),
+        LocateError::Create(c) => c.to_cdp(),
+    })?;
+    // ヘルパー未注入ならハンドルが存在し得ないので、評価器を起動せず「無い」とする。
+    let view = located.view.clone();
+    let epoch = view.helper_epoch.ok_or(CdpError::REMOTE_OBJECT_NOT_FOUND)?;
+    let key = ScriptContextKey::new(located.scope, located.generation, view.id);
+    let site = EvalSite {
+        state,
+        sid,
+        view: &view,
+        located: &located,
+        key,
+        epoch,
+        limits,
+    };
+    let text = site.run(&node_order_source(epoch, handle)).await?;
+    let order = match parse_envelope(&text)? {
+        Envelope::Order { order } => order,
+        Envelope::ObjectNotFound => return Err(CdpError::REMOTE_OBJECT_NOT_FOUND),
+        Envelope::NotNode => return Err(CdpError::OBJECT_NOT_A_NODE),
+        Envelope::NodeUnavailable => return Err(CdpError::NODE_HAS_NO_BACKEND_ID),
+        Envelope::Reset => {
+            registry.invalidate_context(sid, view.id);
+            return Err(CdpError::EXECUTION_CONTEXT_RESET);
+        }
+        _ => return Err(CdpError::SERVER_ERROR),
+    };
+    Ok((tid, located, order))
+}
+
 /// `DOM.describeNode`（`CDP-2`・`CDP-3`・`SEC-2`・#1348）。
 ///
 /// `objectId`（`Runtime` のハンドル）のノードを、DOM ドメインの ID 空間の `Node`
@@ -147,52 +203,10 @@ impl CommandHandler for DomDescribeNode {
         params: &'a Value,
     ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
         Box::pin(async move {
-            let sid = ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+            ctx.session_id.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
             let p = parse_describe_params(params)?;
-            let state = ctx.state;
-            let registry = state.registry();
-            let tid = registry
-                .session_target(sid)
-                .ok_or(CdpError::INVALID_PARAMS)?;
-            if registry.is_paused(&tid) {
-                return Err(CdpError::TARGET_WAITING_FOR_DEBUGGER);
-            }
-            if !state.evaluator_enabled() {
-                return Err(CdpError::EXECUTION_CONTEXTS_UNAVAILABLE);
-            }
-            let located = locate(state, sid, &tid, Some(p.context_id)).map_err(|e| match e {
-                LocateError::Document => CdpError::TARGET_DOCUMENT_UNAVAILABLE,
-                LocateError::Lookup(ContextLookupError::UnknownContext) => {
-                    CdpError::REMOTE_OBJECT_NOT_FOUND
-                }
-                LocateError::Lookup(l) => l.to_cdp(),
-                LocateError::Create(c) => c.to_cdp(),
-            })?;
-            // ヘルパー未注入ならハンドルが存在し得ないので、評価器を起動せず「無い」とする。
-            let view = located.view.clone();
-            let epoch = view.helper_epoch.ok_or(CdpError::REMOTE_OBJECT_NOT_FOUND)?;
-            let key = ScriptContextKey::new(located.scope, located.generation, view.id);
-            let site = EvalSite {
-                state,
-                sid,
-                view: &view,
-                located: &located,
-                key,
-                epoch,
-                limits: &self.limits,
-            };
-            let text = site.run(&node_order_source(epoch, p.handle)).await?;
-            let order = match parse_envelope(&text)? {
-                Envelope::Order { order } => order,
-                Envelope::ObjectNotFound => return Err(CdpError::REMOTE_OBJECT_NOT_FOUND),
-                Envelope::NotNode => return Err(CdpError::OBJECT_NOT_A_NODE),
-                Envelope::NodeUnavailable => return Err(CdpError::NODE_HAS_NO_BACKEND_ID),
-                Envelope::Reset => {
-                    registry.invalidate_context(sid, view.id);
-                    return Err(CdpError::EXECUTION_CONTEXT_RESET);
-                }
-                _ => return Err(CdpError::SERVER_ERROR),
-            };
+            let (tid, located, order) =
+                node_order(&ctx, p.context_id, p.handle, &self.limits).await?;
             let node = describe_issued_node(&ctx, &tid, &located.doc, order, p.depth)?;
             Ok(HandlerOutput::result(json!({ "node": node })))
         })

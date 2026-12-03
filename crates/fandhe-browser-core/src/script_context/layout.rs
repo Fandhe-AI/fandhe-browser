@@ -7,17 +7,18 @@ use std::time::{Duration, Instant};
 
 use fandhe_browser_js::{EvaluateOptions, JsEngineError, JsValue};
 
-use crate::dom_bridge::{DomBridge, InitialNodeOrder};
+use crate::dom_bridge::{DomBridge, DomBridgeLimits, InitialNodeOrder};
 use crate::js_shim::ISOLATED_LAYOUT_SOURCE;
 use crate::js_stub::JsRuntime;
+use crate::parse::{ParseOptions, parse_document};
 use crate::render::{FrozenLayout, RenderError};
 use crate::state::{AppState, NavigationResult, NavigationState};
 
 /// JS から 1 回呼ばれるごとに測定を待つ上限（評価の期限の既定 5 秒に収める）。
 const LAYOUT_WAIT: Duration = Duration::from_secs(3);
 
-/// `Emulation.setDeviceMetricsOverride` の指定が無いときの描画の大きさ（cdp が受ける値はどれもこれと違う）。
-const UNSET_VIEWPORT: (u32, u32) = (1280, 800);
+/// 画面の大きさの指定があるときの例外の文言。
+const OVERRIDDEN: &str = "layout is not available while device metrics are overridden";
 
 type Measured = Result<Arc<FrozenLayout>, RenderError>;
 
@@ -37,6 +38,9 @@ impl std::fmt::Debug for IsolatedLayout {
 }
 
 impl IsolatedLayout {
+    /// 測ってよい画面の大きさ。`Emulation.setDeviceMetricsOverride` の指定が無いときの値で、cdp が受ける値はどれもこれと違う。
+    pub const VIEWPORT: (u32, u32) = (1280, 800);
+
     /// `nav` はそのターゲットのナビゲーション状態。
     pub fn new(app: &Arc<AppState>, nav: Arc<NavigationState>) -> Self {
         Self {
@@ -53,12 +57,34 @@ impl IsolatedLayout {
     /// - そのほかは [`AppState::frozen_layout_of`] と同じ
     pub fn measure(&self, document: &Arc<NavigationResult>, refresh: bool) -> Measured {
         let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
-        let layout = app.frozen_layout_at(&self.nav, UNSET_VIEWPORT, refresh)?;
+        let layout = app.frozen_layout_at(&self.nav, Self::VIEWPORT, refresh)?;
         // 確定文書は前の値に戻らないため、後で見れば足りる。
         match self.nav.latest() {
             Some(latest) if Arc::ptr_eq(&latest, document) => Ok(layout),
             _ => Err(RenderError::Stale),
         }
+    }
+
+    /// [`Self::measure`] の実測値と、`document` の文書順番号 `order` の要素の添字を返す（`DOM.getBoxModel` 用）。
+    ///
+    /// 要素でない番号は [`RenderError::ElementNotFound`]。文書の木と実測値の並びが違えば [`RenderError::NotCapturable`]。
+    pub fn measure_element(
+        &self,
+        document: &Arc<NavigationResult>,
+        order: u64,
+    ) -> Result<(Arc<FrozenLayout>, usize), RenderError> {
+        let layout = self.measure(document, false)?;
+        // 番号は評価環境と同じ読み方で作った木で数える。
+        let bridge = DomBridge::new(DomBridgeLimits::default());
+        let orders = parse_document(document.html(), &ParseOptions::default())
+            .ok()
+            .and_then(|p| bridge.attach(p.document).ok())
+            .and_then(|_| bridge.match_elements(layout.elements()).ok()?)
+            .ok_or(RenderError::NotCapturable)?;
+        let index = orders
+            .binary_search_by_key(&order, |o| o.get())
+            .map_err(|_| RenderError::ElementNotFound)?;
+        Ok((layout, index))
     }
 
     /// 評価環境に API を足す。
@@ -115,9 +141,10 @@ impl LayoutHost {
         if self.bridge.tree_changed()? {
             return Err(fail("layout is unavailable after the DOM was changed"));
         }
-        let layout = self
-            .measure()
-            .map_err(|e| fail(&format!("layout is unavailable: {e}")))?;
+        let layout = self.measure().map_err(|e| match e {
+            RenderError::ViewportMismatch => fail(OVERRIDDEN),
+            e => fail(&format!("layout is unavailable: {e}")),
+        })?;
         let orders = match self.matched.take() {
             Some((l, orders)) if Arc::ptr_eq(&l, &layout) => orders,
             _ => self
@@ -187,12 +214,10 @@ mod tests {
     use fandhe_browser_profile::Profile;
 
     use super::*;
-    use crate::dom_bridge::DomBridgeLimits;
     use crate::render::{
         BoundingBox, ElementRef, ElementVisibility, FrozenCapture, FrozenDom, Renderer, Screenshot,
         ScreenshotOptions,
     };
-    use crate::{ParseOptions, parse_document};
 
     /// 写しの測定だけをする偽の描画層。`gate` があれば、測る前に合図を送り、1 通届くまで待つ。`during` は測る間に大きさを変える。
     /// `reads` は大きさを読まれるたびに先頭から返す値（尽きたら `viewport`）。
@@ -259,7 +284,7 @@ mod tests {
             let dir = fandhe_browser_profile::test_base_dir()
                 .join(format!("fandhe-core-layout-{name}-{}", std::process::id()));
             let fake = Arc::new(Fake::default());
-            *fake.viewport.lock().unwrap() = Some(UNSET_VIEWPORT);
+            *fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
             let app = Arc::new(AppState::new(
                 Arc::new(Profile::open(&dir).unwrap()),
                 Arc::clone(&fake) as Arc<dyn Renderer>,
@@ -317,7 +342,11 @@ mod tests {
 
     fn refused(page: &mut Page, reason: &RenderError) {
         let message = page.rect().unwrap_err();
-        assert!(message.contains(&reason.to_string()), "{message}");
+        let expected = match reason {
+            RenderError::ViewportMismatch => OVERRIDDEN.to_owned(),
+            reason => reason.to_string(),
+        };
+        assert!(message.contains(&expected), "{message}");
     }
 
     /// `SEC-2`・#1790: 受け付けた大きさがある・分からないときは測らずに断る。測る間に指定が入っても値を返さない。
@@ -330,12 +359,12 @@ mod tests {
         }
         assert_eq!(page.measures(), 0);
 
-        *page.fake.viewport.lock().unwrap() = Some(UNSET_VIEWPORT);
+        *page.fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
         *page.fake.during.lock().unwrap() = Some((800, 600));
         refused(&mut page, &RenderError::Stale);
         assert_eq!(page.measures(), 1);
 
-        *page.fake.viewport.lock().unwrap() = Some(UNSET_VIEWPORT);
+        *page.fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
         assert_eq!(page.rect().as_deref(), Ok(ZERO));
         // 覚えた値も、指定が入ったら返さない。
         *page.fake.viewport.lock().unwrap() = Some((800, 600));
@@ -352,10 +381,10 @@ mod tests {
             if remembered {
                 *page.fake.viewport.lock().unwrap() = Some(set);
                 page.app.frozen_layout_of(&page.nav, false).unwrap();
-                *page.fake.viewport.lock().unwrap() = Some(UNSET_VIEWPORT);
+                *page.fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
             }
             // 1 回目の読みだけが指定なし。判定の後に読み直す実装は、ここで指定の大きさの値を返す。
-            let mut reads = vec![UNSET_VIEWPORT, set];
+            let mut reads = vec![IsolatedLayout::VIEWPORT, set];
             if !remembered {
                 reads.push(set);
             }

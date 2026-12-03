@@ -2,7 +2,8 @@
 //! （`CDP-2`・`CDP-6`・`CDP-7`・`SEC-2`・`REPAIR-3`・`JS-6`・`PERF-7`・MS-4）。
 //!
 //! 親 [`super`] の表（[`super::ExecutionContextTable`]）で解決した評価コンテキスト（core の `ScriptContextHandle`）上で
-//! 式を評価し RemoteObject に整える（呼び出し元は `protocol::builtin_handlers_with`）。`DOM.describeNode`・`resolveNode` は子モジュール `dom_node` が同じ経路で実装する。
+//! 式を評価し RemoteObject に整える（呼び出し元は `protocol::builtin_handlers_with`）。`DOM.describeNode`・`resolveNode` は子モジュール `dom_node`、
+//! `getBoxModel`・`scrollIntoViewIfNeeded` は `element_box` が同じ経路で実装する。
 //! - ハンドル表は JS 内: `helper.js` をコンテキストごとに 1 回注入し（`__fandheCdpHelper`。freeze 済み）、式の評価・
 //!   整形・`objectId`（`<contextId>.<n>`）の払い出しと解放をそこで行う。core は完了値が文字列のときだけ成功なので、
 //!   ヘルパーは常に JSON 文字列（封筒）を返す。epoch は注入ごとの番号で、不一致・ヘルパー消失なら contextId を失効させる。
@@ -24,18 +25,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fandhe_browser_core::blocking::run_blocking;
+use fandhe_browser_core::render::RenderError;
 use fandhe_browser_core::{
-    DEFAULT_SCRIPT_EVAL_TIMEOUT, MAX_SCRIPT_CONTEXT_SOURCE_BYTES, NavigationGeneration,
-    NavigationResult, NavigationScope, RestartCause, ScriptContextError, ScriptContextKey,
-    ScriptContextLimit, ScriptEvalOptions, UnavailableReason,
+    DEFAULT_SCRIPT_EVAL_TIMEOUT, IsolatedLayout, MAX_SCRIPT_CONTEXT_SOURCE_BYTES,
+    NavigationGeneration, NavigationResult, NavigationScope, NavigationState, RestartCause,
+    ScriptContextError, ScriptContextKey, ScriptContextLimit, ScriptEvalOptions, UnavailableReason,
 };
 use serde_json::{Map, Value, json};
 
 mod call_function_on;
 mod dom_node;
+mod element_box;
 
 pub(crate) use call_function_on::RuntimeCallFunctionOn;
 pub(crate) use dom_node::{DomDescribeNode, DomResolveNode};
+pub(crate) use element_box::ElementBox;
 
 use super::{ContextError, ContextLookupError, ContextView, MAX_CONTEXT_ID, World};
 use crate::protocol::{BoxFuture, CdpError, CommandContext, CommandHandler, HandlerOutput};
@@ -67,8 +71,6 @@ const MAX_FRAME_CALLBACKS: usize = 1024;
 const MAX_FRAMES: u32 = 10;
 /// この時間を過ぎたら次のコマを始めない。始めた測定は、描画層の期限まで待つ。
 const FRAMES_DEADLINE: Duration = Duration::from_secs(10);
-/// 大きさの指定が無いときの画面（`Emulation.clearDeviceMetricsOverride` が戻す大きさ）。
-const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
 /// 大きさの指定があるときの例外の文言。
 const FRAME_OVERRIDDEN: &str =
     "animation frames are not available while device metrics are overridden";
@@ -531,9 +533,24 @@ struct Located {
     scope: NavigationScope,
     generation: NavigationGeneration,
     doc: Arc<NavigationResult>,
+    nav: Arc<NavigationState>,
     /// 解決した評価コンテキスト。`contextId` 省略時はセッションの現在の文書の main world（無ければ作る。
     /// イベントは送らない。Chromium と同じく `Runtime.enable` なしでも評価できる。#1347）。
     view: ContextView,
+}
+
+impl Located {
+    /// このページの写しを測る口。
+    fn layout(&self, state: &CdpState) -> IsolatedLayout {
+        IsolatedLayout::new(state.app_state(), Arc::clone(&self.nav))
+    }
+
+    /// 測る API（`getBoundingClientRect`・`requestAnimationFrame` など）を足す world か。main world とページのスクリプトには
+    /// 足さない（`SEC-2`）。描画層が無ければ isolated world にも足さない。
+    fn measurable(&self, state: &CdpState) -> bool {
+        matches!(self.view.world, World::Isolated(_))
+            && state.app_state().renderer().viewport().is_some()
+    }
 }
 
 /// 確定文書の確認と contextId の解決の失敗。呼び出し側が自分の検証順に合わせて CDP エラーへ写す。
@@ -584,24 +601,30 @@ fn locate(
         generation: after,
         doc,
         view,
+        nav,
     })
 }
 
-/// 1 回の評価を core へ出し、結果の文字列（封筒）を返す。
+/// 1 回の評価を core へ出し、結果の文字列（封筒）を返す。評価環境は最初の評価が作るため、測る API の有無をここで決める。
 async fn run_script(
     state: &CdpState,
     key: ScriptContextKey,
-    doc: &Arc<NavigationResult>,
+    located: &Located,
     source: &str,
     timeout: Duration,
 ) -> Result<String, ScriptContextError> {
     let opts = ScriptEvalOptions::default().with_timeout(timeout);
-    state
-        .app_state()
-        .script_contexts()
-        .evaluate(key, Arc::clone(doc), source, &opts)
-        .await
-        .map(fandhe_browser_core::ScriptEvalOutput::into_value)
+    let contexts = state.app_state().script_contexts();
+    let doc = Arc::clone(&located.doc);
+    let output = if located.measurable(state) {
+        let layout = located.layout(state);
+        contexts
+            .evaluate_isolated(key, doc, source, &opts, layout)
+            .await
+    } else {
+        contexts.evaluate(key, doc, source, &opts).await
+    };
+    output.map(fandhe_browser_core::ScriptEvalOutput::into_value)
 }
 
 /// コンテキストの評価ヘルパーを用意し、その epoch を返す。未注入なら epoch を払い出して注入し、結果を
@@ -621,17 +644,15 @@ async fn ensure_helper(
     let epoch = registry
         .allocate_helper_epoch()
         .map_err(super::ContextError::to_cdp)?;
-    // main world とページのスクリプトには `requestAnimationFrame` を足さない。描画層が無ければ isolated world にも足さない。
-    let frame_callbacks = match view.world {
-        World::Isolated(_) if state.app_state().renderer().viewport().is_some() => {
-            MAX_FRAME_CALLBACKS
-        }
-        _ => 0,
+    let frame_callbacks = if located.measurable(state) {
+        MAX_FRAME_CALLBACKS
+    } else {
+        0
     };
     let text = run_script(
         state,
         key,
-        &located.doc,
+        located,
         &install_source(epoch, limits, frame_callbacks),
         limits.timeout,
     )
@@ -676,7 +697,7 @@ impl EvalSite<'_> {
         run_script(
             self.state,
             self.key,
-            &self.located.doc,
+            self.located,
             source,
             self.limits.timeout,
         )
@@ -759,18 +780,14 @@ impl EvalSite<'_> {
     /// コマを 1 つ描く: 写しを測り直し、覚えた値を置き換える（`CDP-8`・#1790。設計
     /// `docs/design/cdp-element-screenshot.md`）。評価の期限の外で待つ。エラーは JS の例外の固定文言。
     ///
-    /// 受け付けた画面の大きさを JS へ写さないため、大きさの指定があるときは測らずに断る（`SEC-2`・AGENTS.md）。
+    /// 大きさの指定があるときは [`IsolatedLayout::measure`] が測らずに断る（`SEC-2`）。
     async fn draw_frame(&self) -> Result<(), &'static str> {
-        let app = Arc::clone(self.state.app_state());
-        if app.renderer().viewport() != Some(DEFAULT_VIEWPORT) {
-            return Err(FRAME_OVERRIDDEN);
-        }
-        // 共有の状態（最後に確定したページ）ではなく、このページの文書を測る。
-        let nav = self.state.navigations().get(&self.view.target);
-        let nav = nav.ok_or(FRAME_FAILED)?;
+        let layout = self.located.layout(self.state);
+        let doc = Arc::clone(&self.located.doc);
         // 測定が 1 コマの長さより長いため、コマの間に待ちは足さない。
-        match run_blocking(move || app.frozen_layout_of(&nav, true)).await {
+        match run_blocking(move || layout.measure(&doc, true)).await {
             Some(Ok(_)) => Ok(()),
+            Some(Err(RenderError::ViewportMismatch)) => Err(FRAME_OVERRIDDEN),
             _ => Err(FRAME_FAILED),
         }
     }
@@ -969,7 +986,7 @@ impl CommandHandler for RuntimeReleaseObject {
             let text = match run_script(
                 state,
                 key,
-                &located.doc,
+                &located,
                 &release_source(epoch, handle),
                 timeout,
             )

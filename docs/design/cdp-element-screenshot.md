@@ -1,7 +1,7 @@
 # CDP の要素の撮影（`locator.screenshot()`）の設計（TASK-135）
 
 **対象**: TASK-135 / `CDP-8` / `RENDER-8` / `RENDER-9` / `SEC-2` / MS-12
-**状態**: 設計（未実装。実装は下の「実装の PR の切り方」の順で行う）
+**状態**: 画面の大きさの指定が無いとき（`viewport: null`）だけ実装済み。指定があるときは測らずに断る（AGENTS.md の例外を使う実装は別の PR）
 **関連**: #1790・[cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md)（撮影の土台。以下「撮影の設計」）
 
 ## 目的
@@ -12,7 +12,7 @@
 ## 前提
 
 - 実測値を CDP の操作側へ返すには、AGENTS.md「CDP の stealth 系メソッド登録」（P0）に例外が要る。
-  決定は `docs/decisions/2026-12-03-element-rect-exception.md`（#1851）。**AGENTS.md に例外が写るまでは、画面の大きさの指定が無いときだけ値を返し、
+  決定は `docs/decisions/2026-12-03-element-rect-exception.md`（#1851）。**例外を使う実装（別の PR）が入るまでは、画面の大きさの指定が無いときだけ値を返し、
   `Emulation.setDeviceMetricsOverride` で受け付けた大きさがあるときは測らずに断る**
 - 撮影の守り（AGENTS.md「撮影の守りの範囲」）は変えない。撮影を断る文書は、測定も断る
 - 測るのは静的モードの確定文書の写しだけ。操作モードの文書は断る（今の撮影と同じ）
@@ -99,6 +99,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 - 値は要素ごとに返す。全要素をまとめて JS へ渡すと、20,000 要素で応答の上限を超えた（試作）
 - 評価環境の DOM と `FrozenLayout` の並びを比べ、合わなければ例外にする（`noscript` の読み方が違うため）。評価環境の DOM を変えた後も、変える前の値を返さず例外にする
 - `createTreeWalker` は足さない。Playwright は撮影の準備でこれを使って `style` を差し込むため、足すと上の「DOM を変えた後」に当たる見込み（読解。未実測）
+- `isConnected` も足す。Playwright は測る前に、要素が文書の中にあるかをこれで見る
 - 最初の呼び出しは測定を**最大 3 秒**待つ。**この 3 秒は案で、未検証**。評価の期限 5 秒に収めるための値で、過ぎたら例外にし、測定は続けて次の呼び出しで使う。Playwright は例外をやり直さず、その操作を失敗にする（playwright-core 1.63.0 の読解。未実測）
 - `requestAnimationFrame` は評価の期限の外で進める。コマ数の上限・間隔・1 回の呼び出し全体の期限を置く（値は G で測って決める）
 
@@ -140,7 +141,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 | M-4 | E | 覚えた値を、世代・画面の大きさが変わった後と、伏せた世代・操作モードになった後に返さない |
 | M-5 | E | 件数・添字・数値・文字列の決まりから外れる応答を断る |
 | M-6 | F | main world の評価とページのスクリプトから、API が見えない |
-| M-7 | H | 実 Playwright の `locator.screenshot()` が、既定の画面サイズと `viewport: null` で通り、画像が要素の大きさになる。表示範囲の外の要素は失敗する |
+| M-7 | H | 実 Playwright の `locator.screenshot()` が `viewport: null` で通り、画像が要素の大きさになる（既定の画面サイズは、例外を使う実装の PR で確かめる）。表示範囲の外の要素は失敗する |
 | M-8 | H | **画面の無い Ubuntu**（`xos-measure.yml` の `suite=playwright-screenshot` に要素の撮影を足す）で、Playwright から要素だけを撮れる。確かめるまで #1790 は閉じない |
 
 ## 試作で分かったこと
@@ -150,4 +151,4 @@ macOS・実 Servo ホスト（dev ビルド）・playwright-core 1.63.0。試作
 - 既定の画面サイズと `viewport: null` の両方で撮れた。1 回 0.8〜1.3 秒
 - 測る時間は、小さいページ 0.17〜0.27 秒、5,000 要素 0.7 秒、20,000 要素 2.2 秒
 - 毎回測り直す形は重いページで遅い（5,000 要素で 4.5 秒、2 秒遅れる画像で 13.2 秒）。そのため測定値を覚えて使い回す
-- 非表示の要素（`title`）は「Element is not attached to the DOM」になった。原因は未調査（H で見る）
+- 描かれない要素（`title`）は「Element is not attached to the DOM」になる。Playwright は「見えない」と正しく判定した後、ページ内の `setTimeout` で待ってからやり直すが、本体はタイマーを進めないため

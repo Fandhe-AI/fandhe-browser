@@ -1,5 +1,5 @@
-// js_shim/isolated_layout.js: isolated world だけに足す `getBoundingClientRect`・`getComputedStyle`
-// （ビヘイビア CDP-8・SEC-2・#1790。設計 docs/design/cdp-element-screenshot.md「ページ内の API」）。
+// js_shim/isolated_layout.js: isolated world だけに足す `getBoundingClientRect`・`getComputedStyle`・`isConnected`・`scrollX`・
+// `scrollY`（ビヘイビア CDP-8・SEC-2・#1790。設計 docs/design/cdp-element-screenshot.md「ページ内の API」）。
 //
 // 役割: 要素の文書順番号をネイティブ関数 `__fandheLayout` へ渡し、写しの実測値を返す。測れないとき・断るときは例外。
 // 呼び出し元: core の `script_context`（isolated world の評価環境だけ）。dom.js の後に 1 回だけ評価する。
@@ -50,4 +50,21 @@
             cursor: v[2] || undefined
         };
     });
+
+    // 操作側が、測る前に要素が文書の中にあるかを見る。
+    Object.defineProperty(global.Node.prototype, 'isConnected', {
+        get: function isConnected() {
+            var node = this;
+            while (node && node !== global.document) {
+                node = node.parentNode;
+            }
+            return Boolean(node);
+        },
+        configurable: true,
+        enumerable: true
+    });
+
+    // 写しは位置 0 から描く。
+    define(global, 'scrollX', 0);
+    define(global, 'scrollY', 0);
 })(globalThis);
