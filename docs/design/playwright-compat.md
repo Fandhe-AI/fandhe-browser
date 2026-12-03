@@ -913,9 +913,9 @@ Playwright の兄弟結合子（`h1 + p`・`h1 ~ p`）が、例外にならず�
 | Playwright の `page.screenshot({ fullPage: true })` | 成功（1280×2000） | 成功（1280×2000） |
 | Playwright の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Playwright の `locator.screenshot()` | 未対応 | 未対応 |
-| Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 未実施 |
-| Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 未実施 |
-| Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 未実施 |
+| Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 成功（800×600） |
+| Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 成功（800×2000） |
+| Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Puppeteer の `elementHandle.screenshot()` | 未対応 | 未実施 |
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
@@ -937,8 +937,10 @@ gh workflow run xos-measure.yml --ref test/1806-playwright-headless-shots -f sui
 gh workflow run xos-measure.yml --ref main -f suite=playwright-screenshot
 # Ubuntu の要素の撮影
 gh workflow run xos-measure.yml --ref test/1806-headless-element-shot -f suite=playwright-screenshot
+# Ubuntu の Puppeteer の表示範囲・fullPage・clip
+gh workflow run xos-measure.yml --ref ci/1806-puppeteer-screenshot-ubuntu -f suite=puppeteer-screenshot
 ```
 
-Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）
+Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）・[run 47057687133](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47057687133)（Puppeteer。`7f2afe96`）
 
 要素の撮影が Mac より高いのは、文字の折り返しが 4 行になったため（字体の違いによると推定）。
