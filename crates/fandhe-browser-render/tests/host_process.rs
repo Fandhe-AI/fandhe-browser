@@ -1149,7 +1149,7 @@ fn t_interactive_viewport() {
     h.shutdown();
 }
 
-/// `PROF-7`・#1811: コンテキストが変わったら、前のホストの終了を待ってから起動し直す（`load`・`call_on_page`・写しの
+/// `PROF-7`・TASK-116・MS-3・#1811: コンテキストが変わったら、前のホストの終了を待ってから起動し直す（`load`・`call_on_page`・写しの
 /// 撮影と測定）。同じなら同じホストを使い、渡さなければ既定のコンテキストとして扱う。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_context_change_restarts_host() {
@@ -1201,7 +1201,7 @@ fn t_context_change_restarts_host() {
     h.shutdown();
 }
 
-/// `PROF-7`・#1811: 操作モードのホストは、コンテキストの値が変わっても止めない（ページの状態を保つ）。
+/// `PROF-7`・TASK-116・MS-3・#1811: 操作モードのホストは、コンテキストの値が変わっても止めない（ページの状態を保つ）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_context_change_keeps_host() {
     let Some((_root, mut h)) = interactive_host("int-ctx", "ok", base_timeouts()) else {

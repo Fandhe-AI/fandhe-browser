@@ -155,7 +155,7 @@ impl HostRenderer {
         let viewport = unpack(self.viewport.load(Ordering::Acquire));
         inner.process.set_viewport(viewport);
         inner.interactive.set_viewport(viewport);
-        // コンテキストを渡さない描画は既定のコンテキストで行う（前の描画の値を残さない。`PROF-7`・#1811）。
+        // コンテキストを渡さない描画は既定のコンテキストで行う（前の描画の値を残さない。`PROF-7`・TASK-116・MS-3・#1811）。
         inner.process.set_context(None);
         Ok((inner, viewport))
     }
