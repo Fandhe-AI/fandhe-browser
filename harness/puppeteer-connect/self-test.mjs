@@ -1,7 +1,7 @@
 // stages.mjs のオフライン自己テスト（TASK-45.2、ビヘイビア CDP-3）。
 // 偽 puppeteer で段階別結果を具体値検証する。Puppeteer・ネットワーク不要。
 import assert from "node:assert/strict";
-import { runStages } from "./stages.mjs";
+import { CLIP, runStages } from "./stages.mjs";
 
 // PNG の署名と IHDR（幅・高さ）だけのバイト列。
 function pngHead(w, h) {
@@ -13,7 +13,7 @@ function pngHead(w, h) {
   return b;
 }
 
-function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisconnect, shot = pngHead(800, 600), full = pngHead(800, 1500) } = {}) {
+function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisconnect, shot = pngHead(800, 600), full = pngHead(800, 1500), clip = pngHead(640, 200) } = {}) {
   const calls = { disconnect: 0, screenshot: [], goto: [] };
   const maybe = async (name, v) => {
     if (hangAt === name) await new Promise(() => {});
@@ -36,7 +36,7 @@ function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisc
     $: () => maybe("selector", nullBody ? null : {}),
     screenshot: (o) => {
       calls.screenshot.push(o);
-      return maybe("screenshot", o?.fullPage ? full : shot);
+      return maybe("screenshot", o?.clip ? clip : o?.fullPage ? full : shot);
     },
   };
   const browser = {
@@ -91,15 +91,16 @@ for (const [at, expected] of [
   assert.equal(f.calls.disconnect, at === "connect" ? 0 : 1);
 }
 {
-  // 撮影段階: fixture ページ（http）へ遷移してから、表示範囲（引数なし）と fullPage を順に撮る。表示範囲は 800x600、
-  // fullPage は幅 800 だけを見る。about:blank の写しは描画層が撮らないため、goto 段階の about:blank では撮らない。
+  // 撮影段階: fixture ページ（http）へ遷移してから、表示範囲（引数なし）・fullPage・clip を順に撮る。表示範囲は 800x600、
+  // fullPage は幅 800 だけ、clip は指定した大きさを見る。about:blank の写しは描画層が撮らないため、goto 段階の about:blank では撮らない。
   const f = fake();
   await run(f);
   assert.deepEqual(f.calls.goto, ["about:blank", FIXTURE_URL]);
-  assert.deepEqual(f.calls.screenshot, [undefined, { fullPage: true }]);
+  assert.deepEqual(f.calls.screenshot, [undefined, { fullPage: true }, { clip: CLIP }]);
   for (const [opts, message] of [
     [{ shot: pngHead(1280, 720) }, "expected 800x600 got 1280x720"],
     [{ full: pngHead(1024, 1500) }, "expected fullPage width 800 got 1024"],
+    [{ clip: pngHead(800, 600) }, "expected clip 640x200 got 800x600"],
     [{ shot: Buffer.from("not png") }, "not a PNG (7 bytes)"],
     [{ full: new Uint8Array(0) }, "not a PNG (0 bytes)"],
   ]) {
@@ -124,7 +125,7 @@ for (const [at, expected] of [
       onShot: (name, png) => shots.push([name, png.readUInt32BE(20)]),
     });
     assert.deepEqual(r.error, error);
-    assert.deepEqual(shots, [["viewport", 600], ["full-page", 1500]]);
+    assert.deepEqual(shots, [["viewport", 600], ["full-page", 1500], ...(error ? [] : [["clip", 200]])]);
   }
 }
 {

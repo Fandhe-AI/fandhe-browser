@@ -273,11 +273,15 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
 | ------ | ---- |
 | `page.screenshot()`（表示範囲） | 成功（800×600） |
 | `page.screenshot({ fullPage: true })` | 成功（800×2000） |
-| `page.screenshot({ clip })` | 未対応。Puppeteer が `clip` と `captureBeyondViewport: true` を組で送り、`-32602`（`unsupported params`）で断る |
+| `page.screenshot({ clip })`（表示範囲の中） | 成功（640×200） |
+| `page.screenshot({ clip })`（表示範囲からはみ出す） | 未対応。`-32602`（`unsupported params`）で断る |
 | `elementHandle.screenshot()` | 未対応。`element.isConnected` が無く `Node is detached from document` で止まる |
 
-- `clip` は `captureBeyondViewport: false` を付けても撮れない（`window.visualViewport` が無い）
+- `clip` は `captureBeyondViewport: false` を付けると撮れない（`window.visualViewport` が無い。受理した画面の大きさを JS へ写さない決まりのため足さない。`SEC-2`）
 - 要素の撮影は `scrollIntoView: false` を付けても撮れない（`getClientRects` が無い）
-- `fullPage: true` に `captureBeyondViewport: false` を付けると、エラーにならず表示範囲（800×600）だけの画像が返る
+- **制約**: `fullPage: true` に `captureBeyondViewport: false` を付けると、エラーにならず表示範囲（800×600）だけの画像が返る（#1839）。
+  ページ全体を撮るときは `captureBeyondViewport` を付けない
+  - Puppeteer は文書の `scrollWidth`・`scrollHeight` を測って画面の大きさを変えてから、`fullPage` でない撮影と同じ引数の `Page.captureScreenshot` を送る
+  - 本体の JS に 2 つの値が無いため、画面の大きさは 800×600 のまま送られ、サーバーは通常の撮影と区別できない
 
-`run.sh` が撮るのは上の 2 行。未対応の 2 行と補足は、同じ構成で手で 1 回ずつ走らせた結果。
+`run.sh` が撮るのは「成功」の 3 行。「未対応」の行と補足は、同じ構成で手で 1 回ずつ走らせた結果。

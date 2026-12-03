@@ -1240,11 +1240,12 @@ fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
 /// 返すのは撮る範囲。
 ///
 /// - `format` は `"png"`、`optimizeForSpeed` は `false`、`fromSurface` は `true` だけ（どれも省略可。`quality` は受けない）
-/// - `clip` は次の 2 つだけで、どちらも `captureBeyondViewport:true` とは組めない
+/// - `clip` は次の 2 つだけ
 ///   - 今の表示範囲に収まる、等倍で整数の範囲（大きさは 1 以上）。はみ出す・小数の範囲は、描画層が切る・丸めると
-///     画像の大きさが要求と食い違うため断る（Playwright は表示範囲へ切り詰めてから送る）
-///   - 大きさが `null` のもの（`{x:0,y:0,width:null,height:null,scale:1}`）はページ全体。Playwright の `fullPage` が送る
-///     （本体の JS はレイアウトの大きさを持たず、文書の `scrollWidth` などから測る大きさが `null` になる）
+///     画像の大きさが要求と食い違うため断る。収まる範囲は `captureBeyondViewport` で画像が
+///     変わらないため、どちらの値でも受ける（Puppeteer は `true` を付ける）
+///   - 大きさが `null` のもの（`{x:0,y:0,width:null,height:null,scale:1}`）は、`captureBeyondViewport:false` のときだけ
+///     ページ全体。Playwright の `fullPage` が送る（本体の JS はレイアウトの大きさを持たず、文書の `scrollWidth` などから測る大きさが `null` になる）
 /// - `captureBeyondViewport:true` は `clip` なしのときページ全体（Puppeteer の `fullPage`）
 ///
 /// 大きさは変えない（`set_viewport` を呼ばない。`SEC-2`）。
@@ -1268,10 +1269,7 @@ fn screenshot_area(params: &Value, viewport: (u32, u32)) -> Option<FrozenArea> {
             FrozenArea::Viewport
         });
     };
-    if beyond {
-        return None;
-    }
-    if *clip == json!({"x": 0, "y": 0, "width": null, "height": null, "scale": 1}) {
+    if !beyond && *clip == json!({"x": 0, "y": 0, "width": null, "height": null, "scale": 1}) {
         return Some(FrozenArea::FullPage);
     }
     let px = |key: &str| u32::try_from(clip.get(key)?.as_u64()?).ok();
@@ -5218,8 +5216,15 @@ mod tests {
             )
         }
 
-        /// `CDP-8`・`RENDER-8`・`SEC-2`・#1790: 表示範囲（1280x720）に収まる `clip` はその範囲で撮る（右下の端に接する
-        /// 範囲まで）。大きさは変えず、照合した大きさを描画層へ渡す。
+        /// Puppeteer 25.12.0 の `page.screenshot({ clip })` が送る形。
+        fn pptr_clip(x: &str, y: &str, width: &str, height: &str) -> String {
+            format!(
+                r#"{{"format":"png","optimizeForSpeed":false,"fromSurface":true,"clip":{{"x":{x},"y":{y},"width":{width},"height":{height},"scale":1}},"captureBeyondViewport":true}}"#
+            )
+        }
+
+        /// `CDP-8`・`RENDER-8`・`SEC-2`: 表示範囲（1280x720）に収まる `clip` はその範囲で撮る（右下の端に接する
+        /// 範囲まで。Playwright・Puppeteer の形）。大きさは変えず、照合した大きさを描画層へ渡す。
         #[tokio::test]
         async fn cdp8_capture_screenshot_accepts_clip_inside_viewport() {
             let dir = TempDir::new();
@@ -5228,6 +5233,8 @@ mod tests {
             for (id, p) in [
                 (10, pw_clip("10", "20", "100", "50")),
                 (11, pw_clip("1279", "719", "1", "1")),
+                (12, pptr_clip("10", "20", "100", "50")),
+                (13, pptr_clip("0", "0", "1280", "720")),
             ] {
                 assert_eq!(
                     call(&st, Some(c), &sreq(id, m, &sid, &p)).await,
@@ -5243,9 +5250,14 @@ mod tests {
             };
             assert_eq!(
                 *r.shots.lock().unwrap(),
-                [area(10, 20, 100, 50), area(1279, 719, 1, 1)]
+                [
+                    area(10, 20, 100, 50),
+                    area(1279, 719, 1, 1),
+                    area(10, 20, 100, 50),
+                    FrozenArea::Viewport
+                ]
             );
-            assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 2]);
+            assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 4]);
             assert_eq!(r.sets.load(Ordering::SeqCst), 1);
         }
 
@@ -5300,8 +5312,8 @@ mod tests {
             );
         }
 
-        /// `CDP-8`・`RENDER-8`: 画像を変える引数（形式・画質・速度優先・表示範囲に収まらない `clip`・`clip` と
-        /// `captureBeyondViewport` の組・未知の項目）は黙って無視せず `-32602` で断り、撮らない。
+        /// `CDP-8`・`RENDER-8`: 画像を変える引数（形式・画質・速度優先・表示範囲に収まらない `clip`・未知の
+        /// 項目）は黙って無視せず `-32602` で断り、撮らない。
         #[tokio::test]
         async fn cdp8_capture_screenshot_rejects_params_that_change_the_image() {
             let dir = TempDir::new();
@@ -5345,13 +5357,10 @@ mod tests {
                         "\"captureBeyondViewport\":true",
                     ),
                 ),
-                (
-                    m,
-                    PW_SHOT.replace(
-                        "\"captureBeyondViewport\":false",
-                        "\"captureBeyondViewport\":true",
-                    ),
-                ),
+                // `captureBeyondViewport:true` でも、はみ出す範囲は撮らない。
+                (m, pptr_clip("1181", "0", "100", "50")),
+                (m, pptr_clip("0", "671", "100", "50")),
+                (m, pptr_clip("0", "720", "100", "50")),
                 (
                     m,
                     PPTR_SHOT.replace(
