@@ -1,7 +1,7 @@
 # CDP の要素の撮影（`locator.screenshot()`）の設計（TASK-135）
 
 **対象**: TASK-135 / `CDP-8` / `RENDER-8` / `RENDER-9` / `SEC-2` / MS-12
-**状態**: 画面の大きさの指定が無いとき（`viewport: null`）だけ実装済み。指定があるときは測らずに断る（AGENTS.md の例外を使う実装は別の PR）
+**状態**: 実装済み。画面の大きさの指定が無いとき（`viewport: null`）も、あるとき（既定の Playwright）も撮れる
 **関連**: #1790・[cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md)（撮影の土台。以下「撮影の設計」）
 
 ## 目的
@@ -12,8 +12,8 @@
 ## 前提
 
 - 実測値を CDP の操作側へ返すには、AGENTS.md「CDP の stealth 系メソッド登録」（P0）に例外が要る。
-  決定は `docs/decisions/2026-12-03-element-rect-exception.md`（#1851）。**例外を使う実装（別の PR）が入るまでは、画面の大きさの指定が無いときだけ値を返し、
-  `Emulation.setDeviceMetricsOverride` で受け付けた大きさがあるときは測らずに断る**
+  決定は `docs/decisions/2026-12-03-element-rect-exception.md`（#1851）。4 つの条件を 1 つでも外す変更は P0 になる
+- 測るのは今の画面の大きさで、`FrozenCapture` に渡して撮影と同じ照合を通す。測る間に変わったら値を返さない
 - 撮影の守り（AGENTS.md「撮影の守りの範囲」）は変えない。撮影を断る文書は、測定も断る
 - 測るのは静的モードの確定文書の写しだけ。操作モードの文書は断る（今の撮影と同じ）
 
@@ -22,7 +22,7 @@
 1. Playwright が isolated world で `getComputedStyle`・`getBoundingClientRect` を呼ぶ
 2. core は、今の確定結果・画面の大きさの測定値を覚えていれば、それで答える。無ければ写しを測る（次の節）
 3. Playwright が `requestAnimationFrame` で要素が動いていないかを見る。1 コマごとに写しを測り直し、覚えた値を置き換えてから呼び出す
-4. `DOM.scrollIntoViewIfNeeded` は、要素が表示範囲に収まるときだけ成功にする
+4. `DOM.scrollIntoViewIfNeeded` は、要素が表示範囲（測ったときの画面の大きさ）に収まるときだけ成功にする。測った値は返さない
 5. `DOM.getBoxModel` は実測値から 4 つの四角形を返す。`scrollX`・`scrollY` は 0（写しは位置 0 から描く）
 6. `Page.captureScreenshot` の `clip` で撮る。この口は実装済みで変えない
 
@@ -112,7 +112,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 | 撮影を断る文書（伏せる対象の入力欄・iframe など） | 測定も断る |
 | 画像が遅いページ | 測定が 3 秒を超えると、最初の呼び出しは失敗する（試作では 8 秒遅れる画像で 8.2 秒） |
 | 測定と撮影の間のずれ | 別の描画なので、画像などの取り直しで矩形と画素がずれることがある。受け入れる |
-| 画面の大きさが測定と撮影の間で変わる | 今の撮影の照合（`clip` と画面の大きさ）で断る |
+| 画面の大きさが測定と撮影の間で変わる | 測った値は使い回さず、次の読み取りで測り直す。`clip` が新しい大きさに収まらなければ撮影を断る。収まれば、新しい大きさで描いた画像の同じ範囲が撮れる（別の接続が変えたとき） |
 
 ## 実装の PR の切り方
 
@@ -135,13 +135,13 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 
 | # | PR | 確かめること |
 | - | -- | ------------ |
-| M-1 | D | 実 Servo で、測った矩形が同じ要素の撮影画像の実寸と一致する。1280x720 と 800x600 の両方 |
+| M-1 | D | 実 Servo で、測った矩形が同じ要素の撮影画像の実寸と一致する。1280x720 と 800x600 の両方。本体の側は `sec2_real_host_measured_rect_matches_screenshot` |
 | M-2 | D | ページが `getBoundingClientRect` などを上書きする HTML でも値が変わらない。`load` のページは `invalid_state`、2 回目は `not_loaded` |
 | M-3 | E | 撮影を断る文書のすべてで、ホストに何も送らない。検査で断ったら `measure_frozen` を送らない。旧ホストにも何も送らない |
 | M-4 | E | 覚えた値を、世代・画面の大きさが変わった後と、伏せた世代・操作モードになった後に返さない |
 | M-5 | E | 件数・添字・数値・文字列の決まりから外れる応答を断る |
 | M-6 | F | main world の評価とページのスクリプトから、API が見えない |
-| M-7 | H | 実 Playwright の `locator.screenshot()` が `viewport: null` で通り、画像が要素の大きさになる（既定の画面サイズは、例外を使う実装の PR で確かめる）。表示範囲の外の要素は失敗する |
+| M-7 | H | 実 Playwright の `locator.screenshot()` が `viewport: null` と既定の画面サイズの両方で通り、画像が要素の大きさになる。表示範囲の外の要素は失敗する |
 | M-8 | H | **画面の無い Ubuntu**（`xos-measure.yml` の `suite=playwright-screenshot` に要素の撮影を足す）で、Playwright から要素だけを撮れる。確かめるまで #1790 は閉じない |
 
 ## 試作で分かったこと

@@ -134,11 +134,6 @@ impl CdpError {
     pub const NO_LAYOUT_OBJECT: Self = Self::new(-32000, "Node does not have a layout object");
     /// 要素の位置と大きさを測れない（理由は分けない。`CDP-8`）。
     pub const ELEMENT_BOX_UNAVAILABLE: Self = Self::new(-32000, "Could not compute box model.");
-    /// 画面の大きさの指定があるため、要素を測らない（`CDP-8`・`SEC-2`）。
-    pub const ELEMENT_BOX_OVERRIDDEN: Self = Self::new(
-        -32000,
-        "element boxes are not available while device metrics are overridden",
-    );
     /// 要素が表示範囲に収まらない。スクロールは未実装で、成功を装わない（`CDP-8`・`REPAIR-3`）。
     pub const SCROLL_UNSUPPORTED: Self = Self::new(
         -32000,

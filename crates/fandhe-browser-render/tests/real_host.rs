@@ -704,6 +704,64 @@ fn cdp8_real_host_frozen_capture_matches_tree_a() {
     assert_eq!(srv.accepted(), 0);
 }
 
+/// 画面の大きさで位置と大きさが変わる赤い要素（最後の要素）だけのページ。
+const SIZED_BODY: &str = "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>sized</title>\
+<style>body{margin:0}div{position:absolute;left:25%;top:25vh;width:50%;height:50vh;background:#f00}</style></head>\
+<body><div></div></body></html>";
+
+/// `SEC-2`・`CDP-8`・#1790: CDP が受ける大きさのそれぞれで、写しの実測の矩形と撮影画像が一致する（実測値を返してよい条件。
+/// `docs/decisions/2026-12-03-element-rect-exception.md`）。画像の大きさと、矩形の四隅の内側・外側の画素で確かめる。
+#[test]
+fn sec2_real_host_measured_rect_matches_screenshot() {
+    let srv = Server::start(false);
+    let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
+    let r: &dyn Renderer = &concrete;
+    let mut check = |dom: &_| fandhe_browser_core::frozen::check_copy(SIZED_BODY, dom);
+    for ((width, height), (x, y, w, h)) in [
+        ((1280, 720), (320, 180, 640, 360)),
+        ((800, 600), (200, 150, 400, 300)),
+    ] {
+        r.set_viewport(width, height).expect("viewport");
+        let capture = |area| {
+            FrozenCapture::new(srv.url("/sized"), SIZED_BODY, area)
+                .with_viewport(Some((width, height)))
+        };
+        let layout = r
+            .measure_frozen(&capture(FrozenArea::Viewport), &mut check)
+            .expect("measure");
+        let rect = layout.rect(layout.elements().len() - 1).expect("rect");
+        let expected = [x, y, w, h].map(f64::from);
+        assert_eq!([rect.x, rect.y, rect.width, rect.height], expected);
+
+        let shot = r
+            .capture_frozen_screenshot(&capture(FrozenArea::Viewport), &mut check)
+            .expect("viewport");
+        assert_eq!((shot.width, shot.height), (width, height));
+        let pixel = |x: u32, y: u32| png_pixel(&shot.data, x as usize, y as usize);
+        let (right, bottom) = (x + w, y + h);
+        for (inner, outer) in [
+            ((x, y), (x - 1, y - 1)),
+            ((right - 1, y), (right, y - 1)),
+            ((x, bottom - 1), (x - 1, bottom)),
+            ((right - 1, bottom - 1), (right, bottom)),
+        ] {
+            assert_eq!(pixel(inner.0, inner.1), [255, 0, 0, 255], "{inner:?}");
+            assert_eq!(pixel(outer.0, outer.1), [255; 4], "{outer:?}");
+        }
+
+        let area = FrozenArea::Clip {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        let shot = r
+            .capture_frozen_screenshot(&capture(area), &mut check)
+            .expect("clip");
+        assert_eq!((shot.width, shot.height), (w, h));
+    }
+}
+
 /// RENDER-4: 応答しないサーバーへの load は Timeout で失敗し、同じホストで回復できる。
 ///
 /// load の timeout は load ごとにホストへ送られる。cold な CI で初期化・初回フレームが 1 秒を

@@ -128,7 +128,7 @@ fn eval_with(
         .map(ScriptEvalOutput::into_value)
 }
 
-/// [`HTML`] の写しを測る偽の描画層。
+/// [`HTML`] の写しを測る偽の描画層。`h1` の幅は、測る画面の幅と同じ。
 struct LayoutRenderer {
     viewport: Mutex<Option<(u32, u32)>>,
 }
@@ -148,7 +148,7 @@ impl Renderer for LayoutRenderer {
     }
     fn measure_frozen(
         &self,
-        _: &FrozenCapture,
+        capture: &FrozenCapture,
         check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
     ) -> Result<FrozenLayout, RenderError> {
         let ns = "http://www.w3.org/1999/xhtml";
@@ -160,7 +160,8 @@ impl Renderer for LayoutRenderer {
             let visible = Some("visible".to_string());
             FrozenStyle::new(Some(d.to_string()), visible, None, None)
         };
-        let h1 = BoundingBox::new(8.0, -4.5, 20.0, 30.0);
+        let width = f64::from(capture.viewport.map_or(0, |v| v.0));
+        let h1 = BoundingBox::new(8.0, -4.5, width, 30.0);
         let boxes = vec![(0, None), (1, None), (0, None), (0, Some(h1))];
         Ok(FrozenLayout::new(
             elements,
@@ -171,7 +172,7 @@ impl Renderer for LayoutRenderer {
 }
 
 /// `CDP-8`・`SEC-2`・#1790（設計の M-6）: 実測値の API は isolated world の環境だけにあり、main world には無い。
-/// 画面の大きさの指定があるとき・DOM を変えた後は値を返さない。
+/// 画面の大きさの指定があっても同じで、値はその大きさで測ったもの。大きさが分からないとき・DOM を変えた後は値を返さない。
 fn isolated_layout_cases(engine: &str, rt: &tokio::runtime::Runtime) {
     let dir = fandhe_browser_profile::test_base_dir().join(format!(
         "fandhe-core-isolated-{engine}-{}",
@@ -201,34 +202,36 @@ fn isolated_layout_cases(engine: &str, rt: &tokio::runtime::Runtime) {
 
     let names = "[typeof getComputedStyle, typeof Element.prototype.getBoundingClientRect, \
                  typeof __fandheLayout, typeof document.defaultView.getComputedStyle].join()";
-    let seen = [isolated(2, names), eval(rt, &h, key(1), &doc, names)];
-    assert_eq!(
-        seen[0].as_deref(),
-        Ok("function,function,undefined,function")
-    );
-    assert_eq!(
-        seen[1].as_deref(),
-        Ok("undefined,undefined,undefined,undefined")
-    );
-
     let read = "(function () { var e = document.querySelector('h1'); \
                 var s = getComputedStyle(e); var b = e.getBoundingClientRect(); \
                 var n = document.head.getBoundingClientRect(); \
                 return [b.x, b.y, b.width, b.height, b.top, b.right, b.bottom, b.left, \
                 s.display, s.visibility, s.cursor, n.width, getComputedStyle(document.head).display] \
                 .join(); })()";
-    let values = "8,-4.5,20,30,-4.5,28,25.5,8,block,visible,,0,none";
-    assert_eq!(isolated(2, read).as_deref(), Ok(values));
+    for size in [(1280, 800), (1280, 720), (800, 600)] {
+        *renderer.viewport.lock().expect("viewport") = Some(size);
+        let seen = [isolated(2, names), eval(rt, &h, key(1), &doc, names)];
+        assert_eq!(
+            seen[0].as_deref(),
+            Ok("function,function,undefined,function")
+        );
+        assert_eq!(
+            seen[1].as_deref(),
+            Ok("undefined,undefined,undefined,undefined")
+        );
+        let (w, right) = (size.0, size.0 + 8);
+        let values = format!("8,-4.5,{w},30,-4.5,{right},25.5,8,block,visible,,0,none");
+        assert_eq!(isolated(2, read), Ok(values));
+    }
 
     let threw = |src: &str| {
         format!(
             "(function () {{ try {{ return String({src}); }} catch (e) {{ return 'threw'; }} }})()"
         )
     };
-    *renderer.viewport.lock().expect("viewport") = Some((800, 600));
+    *renderer.viewport.lock().expect("viewport") = None;
     assert_eq!(isolated(2, &threw(read)).as_deref(), Ok("threw"));
     *renderer.viewport.lock().expect("viewport") = Some((1280, 800));
-    assert_eq!(isolated(2, &threw(read)).as_deref(), Ok(values));
     let changed = format!("document.body.setAttribute('a', 'b'); {}", threw(read));
     assert_eq!(isolated(2, &changed).as_deref(), Ok("threw"));
 

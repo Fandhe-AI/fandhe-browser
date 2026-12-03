@@ -17,9 +17,6 @@ use crate::state::{AppState, NavigationResult, NavigationState};
 /// JS から 1 回呼ばれるごとに測定を待つ上限（評価の期限の既定 5 秒に収める）。
 const LAYOUT_WAIT: Duration = Duration::from_secs(3);
 
-/// 画面の大きさの指定があるときの例外の文言。
-const OVERRIDDEN: &str = "layout is not available while device metrics are overridden";
-
 type Measured = Result<Arc<FrozenLayout>, RenderError>;
 
 /// `nav` の確定文書の写しを測る口。[`super::ScriptContextHandle::evaluate_isolated`] に渡す。
@@ -38,9 +35,6 @@ impl std::fmt::Debug for IsolatedLayout {
 }
 
 impl IsolatedLayout {
-    /// 測ってよい画面の大きさ。`Emulation.setDeviceMetricsOverride` の指定が無いときの値で、cdp が受ける値はどれもこれと違う。
-    pub const VIEWPORT: (u32, u32) = (1280, 800);
-
     /// `nav` はそのターゲットのナビゲーション状態。
     pub fn new(app: &Arc<AppState>, nav: Arc<NavigationState>) -> Self {
         Self {
@@ -51,13 +45,13 @@ impl IsolatedLayout {
 
     /// `document` の写しの実測値を返す。同期でブロックしうる。
     ///
-    /// - 画面の大きさの指定があるとき（大きさが分からないときも）は [`RenderError::ViewportMismatch`]。受け付けた大きさを
-    ///   実測値に写して返さないため（AGENTS.md「CDP の stealth 系メソッド登録」・`SEC-2`）
+    /// - 値は今の画面の大きさで描いて測ったもの。渡してよい先は AGENTS.md「CDP の stealth 系メソッド登録」の例外が
+    ///   決める（`SEC-2`）
     /// - `document` が今の確定文書でなければ [`RenderError::Stale`]
     /// - そのほかは [`AppState::frozen_layout_of`] と同じ
     pub fn measure(&self, document: &Arc<NavigationResult>, refresh: bool) -> Measured {
         let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
-        let layout = app.frozen_layout_at(&self.nav, Self::VIEWPORT, refresh)?;
+        let layout = app.frozen_layout_of(&self.nav, refresh)?;
         // 確定文書は前の値に戻らないため、後で見れば足りる。
         match self.nav.latest() {
             Some(latest) if Arc::ptr_eq(&latest, document) => Ok(layout),
@@ -141,10 +135,9 @@ impl LayoutHost {
         if self.bridge.tree_changed()? {
             return Err(fail("layout is unavailable after the DOM was changed"));
         }
-        let layout = self.measure().map_err(|e| match e {
-            RenderError::ViewportMismatch => fail(OVERRIDDEN),
-            e => fail(&format!("layout is unavailable: {e}")),
-        })?;
+        let layout = self
+            .measure()
+            .map_err(|e| fail(&format!("layout is unavailable: {e}")))?;
         let orders = match self.matched.take() {
             Some((l, orders)) if Arc::ptr_eq(&l, &layout) => orders,
             _ => self
@@ -215,12 +208,12 @@ mod tests {
 
     use super::*;
     use crate::render::{
-        BoundingBox, ElementRef, ElementVisibility, FrozenCapture, FrozenDom, Renderer, Screenshot,
-        ScreenshotOptions,
+        BoundingBox, DEFAULT_VIEWPORT, ElementRef, ElementVisibility, FrozenCapture, FrozenDom,
+        Renderer, Screenshot, ScreenshotOptions,
     };
 
     /// 写しの測定だけをする偽の描画層。`gate` があれば、測る前に合図を送り、1 通届くまで待つ。`during` は測る間に大きさを変える。
-    /// `reads` は大きさを読まれるたびに先頭から返す値（尽きたら `viewport`）。
+    /// `reads` は大きさを読まれるたびに先頭から返す値（尽きたら `viewport`）。`html` の矩形は、測る大きさと同じ。
     #[derive(Default)]
     struct Fake {
         viewport: Mutex<Option<(u32, u32)>>,
@@ -260,7 +253,9 @@ mod tests {
             if let Some(size) = self.during.lock().unwrap().take() {
                 *self.viewport.lock().unwrap() = Some(size);
             }
-            let boxes = vec![(0, None); elements.len()];
+            let mut boxes = vec![(0, None); elements.len()];
+            let (w, h) = capture.viewport.unwrap();
+            boxes[0].1 = Some(BoundingBox::new(0.0, 0.0, f64::from(w), f64::from(h)));
             Ok(FrozenLayout::new(elements, Vec::new(), boxes))
         }
     }
@@ -284,7 +279,7 @@ mod tests {
             let dir = fandhe_browser_profile::test_base_dir()
                 .join(format!("fandhe-core-layout-{name}-{}", std::process::id()));
             let fake = Arc::new(Fake::default());
-            *fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
+            *fake.viewport.lock().unwrap() = Some(DEFAULT_VIEWPORT);
             let app = Arc::new(AppState::new(
                 Arc::new(Profile::open(&dir).unwrap()),
                 Arc::clone(&fake) as Arc<dyn Renderer>,
@@ -338,53 +333,53 @@ mod tests {
             .unwrap();
     }
 
-    const ZERO: &str = "0\n0\n0\n0";
+    /// [`DEFAULT_VIEWPORT`] で測った `html` の矩形。
+    const DEFAULT_RECT: &str = "0\n0\n1280\n800";
 
     fn refused(page: &mut Page, reason: &RenderError) {
         let message = page.rect().unwrap_err();
-        let expected = match reason {
-            RenderError::ViewportMismatch => OVERRIDDEN.to_owned(),
-            reason => reason.to_string(),
-        };
-        assert!(message.contains(&expected), "{message}");
+        assert!(message.contains(&reason.to_string()), "{message}");
     }
 
-    /// `SEC-2`・#1790: 受け付けた大きさがある・分からないときは測らずに断る。測る間に指定が入っても値を返さない。
+    /// `SEC-2`・#1790: 今の大きさで測った値だけを返す。大きさが変われば、覚えた値を使わずに測り直す。大きさが分からない
+    /// ときは測らずに断り、測る間に変わったら値を返さない。
     #[test]
-    fn sec2_layout_is_refused_while_a_viewport_is_set() {
+    fn sec2_layout_is_measured_at_the_current_viewport() {
         let mut page = Page::new("viewport", "<p>a</p>");
-        for size in [Some((1280, 720)), Some((800, 600)), None] {
-            *page.fake.viewport.lock().unwrap() = size;
-            refused(&mut page, &RenderError::ViewportMismatch);
+        for (size, rect) in [
+            ((1280, 720), "0\n0\n1280\n720"),
+            ((800, 600), "0\n0\n800\n600"),
+            (DEFAULT_VIEWPORT, DEFAULT_RECT),
+        ] {
+            *page.fake.viewport.lock().unwrap() = Some(size);
+            assert_eq!(page.rect().as_deref(), Ok(rect));
         }
-        assert_eq!(page.measures(), 0);
+        assert_eq!(page.measures(), 3);
 
-        *page.fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
+        *page.fake.viewport.lock().unwrap() = None;
+        refused(&mut page, &RenderError::ViewportMismatch);
+        assert_eq!(page.measures(), 3);
+
+        *page.fake.viewport.lock().unwrap() = Some((1280, 720));
         *page.fake.during.lock().unwrap() = Some((800, 600));
         refused(&mut page, &RenderError::Stale);
-        assert_eq!(page.measures(), 1);
-
-        *page.fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
-        assert_eq!(page.rect().as_deref(), Ok(ZERO));
-        // 覚えた値も、指定が入ったら返さない。
-        *page.fake.viewport.lock().unwrap() = Some((800, 600));
-        refused(&mut page, &RenderError::ViewportMismatch);
+        assert_eq!(page.measures(), 4);
     }
 
-    /// `SEC-2`・#1790: 判定と測定は同じ大きさを見る。判定の後に指定が入って解除されても、指定の大きさで測った値・
-    /// 覚えた値を返さない。
+    /// `SEC-2`・#1790: 測る大きさは 1 回だけ読む。測り始めた後に別の大きさになったら、その大きさで測った値・覚えた値を
+    /// 返さない。
     #[test]
-    fn sec2_layout_is_checked_and_measured_at_one_viewport() {
+    fn sec2_layout_is_refused_when_the_viewport_changes_after_the_first_read() {
         let set = (1280, 720);
         for remembered in [false, true] {
             let mut page = Page::new(&format!("one-{remembered}"), "<p>a</p>");
             if remembered {
                 *page.fake.viewport.lock().unwrap() = Some(set);
                 page.app.frozen_layout_of(&page.nav, false).unwrap();
-                *page.fake.viewport.lock().unwrap() = Some(IsolatedLayout::VIEWPORT);
+                *page.fake.viewport.lock().unwrap() = Some(DEFAULT_VIEWPORT);
             }
-            // 1 回目の読みだけが指定なし。判定の後に読み直す実装は、ここで指定の大きさの値を返す。
-            let mut reads = vec![IsolatedLayout::VIEWPORT, set];
+            // 1 回目の読みだけが既定の大きさ。測る前に読み直す実装は、ここで `set` の値を返す。
+            let mut reads = vec![DEFAULT_VIEWPORT, set];
             if !remembered {
                 reads.push(set);
             }
@@ -397,7 +392,7 @@ mod tests {
     #[test]
     fn cdp8_layout_of_another_document_is_refused() {
         let mut page = Page::new("document", "<p>a</p>");
-        assert_eq!(page.rect().as_deref(), Ok(ZERO));
+        assert_eq!(page.rect().as_deref(), Ok(DEFAULT_RECT));
         commit(&page.nav, "<p>a</p>");
         refused(&mut page, &RenderError::Stale);
 
@@ -418,7 +413,7 @@ mod tests {
         refused(&mut page, &RenderError::Timeout);
         gate.send(()).unwrap();
         page.host.wait = Duration::from_secs(20);
-        assert_eq!(page.rect().as_deref(), Ok(ZERO));
+        assert_eq!(page.rect().as_deref(), Ok(DEFAULT_RECT));
         assert_eq!(page.measures(), 1);
 
         // 待ちきれなかった測定の結果は、条件が変わっていれば使わない（使えば、その測定の `Stale` が返る）。
@@ -430,6 +425,6 @@ mod tests {
         *page.fake.viewport.lock().unwrap() = Some((800, 600));
         gate.send(()).unwrap();
         page.host.wait = Duration::from_secs(20);
-        refused(&mut page, &RenderError::ViewportMismatch);
+        assert_eq!(page.rect().as_deref(), Ok("0\n0\n800\n600"));
     }
 }
