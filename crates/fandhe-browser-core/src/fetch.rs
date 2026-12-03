@@ -714,10 +714,11 @@ impl Fetcher {
     /// （`PROF-7`・TASK-116・MS-3）。[`FetchOptions::with_session_cookies`] が偽なら何も保存しない。
     ///
     /// 同じプロファイルには 1 つだけ作る（2 つ作ると、保存した Cookie を互いに上書きする）。
+    /// Windows では保存せず、メモリだけに持つ（`Profile::delete` が未実装で、保存すると消せない。`PROF-5`・TASK-53）。
     /// 使い捨てのブラウザコンテキストには使わない。保存先を開けない・読めないときは [`Error::Io`]。
     /// [`Fetcher::get`] は保存が終わるのを待つが、[`FetchOptions::timeout`] を過ぎたら待たずに返す（保存は続く）。
     pub fn with_profile(options: FetchOptions, profile: Arc<Profile>) -> Result<Self> {
-        let jar = if options.session_cookies {
+        let jar = if options.session_cookies && cfg!(unix) {
             CookieJar::open(profile)?
         } else {
             CookieJar::default()
