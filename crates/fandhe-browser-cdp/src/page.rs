@@ -435,7 +435,7 @@ pub(crate) async fn navigate_gated(
 
 /// `Page.navigate` ハンドラ。文書の取得器（`Fetcher`）を browser context ごとに分け、Cookie を混ぜない（`PROF-7`・TASK-116・MS-3）。
 pub(crate) struct PageNavigate {
-    /// 既定の browser context と `sessionId` なしの遷移の取得器。起動時に 1 回だけ構築する。
+    /// 既定の browser context と `sessionId` なしの遷移の取得器。`AppState::profile_fetcher` があれば、そちらを使う。
     fetcher: Fetcher,
     /// ほかの browser context の取得器（[`TargetRegistry::context_fetcher`]）を作る設定。
     options: FetchOptions,
@@ -620,7 +620,10 @@ impl CommandHandler for PageNavigate {
                         slot.get_or_init(|| new)
                     }
                 },
-                None => &self.fetcher,
+                None => {
+                    let shared = ctx.state.app_state().profile_fetcher();
+                    shared.unwrap_or(&self.fetcher)
+                }
             };
             let app_nav = ctx.state.app_state().navigation();
             // 遷移が確定し結果が公開された場合のみ `Some(確定 URL)`。イベント送出の根拠になる。
@@ -1991,7 +1994,7 @@ mod tests {
             assert_eq!(latest.html(), "<p>via cdp</p>");
         }
 
-        /// `/login` で Cookie を発行し、ほかは受け取った `Cookie` ヘッダ（無ければ `-`）を本文に返す。
+        /// `/login` と `/remember`（期限つき）で Cookie を発行し、ほかは受け取った `Cookie` ヘッダ（無ければ `-`）を本文に返す。
         fn serve_cookie_echo() -> String {
             use std::io::{BufRead, BufReader};
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2003,11 +2006,10 @@ mod tests {
                         .map_while(Result::ok)
                         .take_while(|line| !line.is_empty())
                         .collect();
-                    let login = head.first().is_some_and(|l| l.contains(" /login "));
-                    let set = if login {
-                        "Set-Cookie: sid=dummy\r\n"
-                    } else {
-                        ""
+                    let set = match head.first().and_then(|l| l.split(' ').nth(1)) {
+                        Some("/login") => "Set-Cookie: sid=dummy\r\n",
+                        Some("/remember") => "Set-Cookie: keep=dummy; Max-Age=3600\r\n",
+                        _ => "",
                     };
                     let cookie = head.iter().find_map(|l| l.strip_prefix("cookie: "));
                     let body = cookie.unwrap_or("-");
@@ -2090,6 +2092,64 @@ mod tests {
             st.registry().dispose_browser_context(&a).unwrap();
             let c = st.registry().create_browser_context().unwrap();
             assert_eq!(open_in(&d, &st, &c, &base).await, "-");
+        }
+
+        /// プロファイルの Cookie を使う状態。
+        fn state_with_profile_cookies(dir: &TempDir) -> Arc<CdpState> {
+            let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
+            let options = FetchOptions::new().with_allow_private_network_access(true);
+            let app = AppState::with_disabled_renderer(profile).with_profile_cookies(options);
+            Arc::new(CdpState::new(Arc::new(app.expect("cookies"))))
+        }
+
+        /// `PROF-7`・TASK-116・MS-3: プロファイルの Cookie は既定の browser context だけで使う。有効にしなければ、どこにも付かない。
+        #[tokio::test]
+        async fn prof_7_profile_cookies_are_for_default_context_only() {
+            let (on, off) = (TempDir::new(), TempDir::new());
+            for (st, d, want, other_want) in [
+                (
+                    state_with_profile_cookies(&on),
+                    cookie_dispatcher(),
+                    "sid=dummy",
+                    "keep=dummy",
+                ),
+                (state(&off), allowed_dispatcher(), "-", "-"),
+            ] {
+                let base = serve_cookie_echo();
+                let default = st.registry().default_browser_context();
+                let other = st.registry().create_browser_context().unwrap();
+
+                open_in(&d, &st, &other, &format!("{base}/remember")).await;
+                assert_eq!(open_in(&d, &st, &default, &base).await, "-");
+                open_in(&d, &st, &default, &format!("{base}/login")).await;
+                assert_eq!(open_in(&d, &st, &default, &base).await, want);
+                assert_eq!(open_in(&d, &st, &other, &base).await, other_want);
+                let url = format!("{base}/browser-level");
+                let req = json!({"id": 1, "method": "Page.navigate", "params": {"url": url}});
+                d.dispatch(&st, &req.to_string()).await;
+                let latest = st.app_state().navigation().latest().unwrap();
+                assert_eq!((latest.url(), latest.html()), (&*url, want));
+            }
+        }
+
+        /// `PROF-7`・TASK-116・MS-3: 期限のある Cookie は、プロファイルを開き直した後も付く（Windows では保存しない）。
+        /// 値は応答・イベント・`Debug` に出ない。
+        #[tokio::test]
+        async fn prof_7_profile_cookies_survive_reopen() {
+            let dir = TempDir::new();
+            let base = serve_cookie_echo();
+            for (path, want) in [
+                ("/remember", "-"),
+                ("/home", if cfg!(windows) { "-" } else { "keep=dummy" }),
+            ] {
+                let st = state_with_profile_cookies(&dir);
+                let url = format!("{base}{path}");
+                let req = json!({"id": 1, "method": "Page.navigate", "params": {"url": url}});
+                let f = frames(allowed_dispatcher().dispatch(&st, &req.to_string()).await);
+                assert_eq!(st.app_state().navigation().latest().unwrap().html(), want);
+                let shown = format!("{f:?} {:?}", st.app_state());
+                assert!(!shown.contains("dummy"), "{shown}");
+            }
         }
 
         /// `PROF-7`・TASK-116・MS-3: 共有の状態は、既定の browser context で開いたページだけで変わる。

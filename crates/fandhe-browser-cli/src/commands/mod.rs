@@ -343,6 +343,11 @@ fn write_help(out: &mut impl Write, registry: &Registry<'_>) -> io::Result<()> {
         "  {:<18} Use PATH as the profile storage directory instead of the OS default",
         "--profile-dir PATH"
     )?;
+    writeln!(
+        out,
+        "  {:<18} ('launch' also saves cookies there; on Windows, in memory only)",
+        ""
+    )?;
     writeln!(out)?;
     writeln!(out, "Launch options:")?;
     writeln!(

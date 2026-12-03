@@ -28,8 +28,8 @@ use fandhe_backend_core::server::{BoundServer, Server};
 use fandhe_backend_routes::{Router, RouterMergeError};
 use fandhe_browser_cdp::{CdpState, WsConfigError, endpoints};
 use fandhe_browser_core::render::Renderer;
-use fandhe_browser_core::{AppState, Config, PageScriptHandle, ScriptContextHandle};
-use fandhe_browser_profile::{ProfileError, ProfileStore};
+use fandhe_browser_core::{AppState, Config, FetchOptions, PageScriptHandle, ScriptContextHandle};
+use fandhe_browser_profile::{ProfileError, ProfileStore, RootSource};
 use fandhe_browser_render::host_process::{EgressIsolationUnavailable, HostProcessError};
 
 /// 既定の待ち受けアドレス。9333 は spec `api-cdp.md` のレスポンス例（`CDP-1`）に合わせた値。
@@ -104,6 +104,8 @@ pub(crate) enum StartupError {
     ProfileRootNotWired,
     /// プロファイルのルート解決・open の失敗（Windows で `%LOCALAPPDATA%` 配下でない場合などの `Unsupported`・二重起動の `Locked` を含む）。
     Profile(ProfileError),
+    /// プロファイルに保存した Cookie を開けない（`PROF-7`・TASK-116・MS-3）。
+    Cookies(fandhe_browser_core::Error),
     /// CDP の WebSocket 設定の構築失敗。
     WebSocketConfig(WsConfigError),
     /// 追加ルータが既存ルートと衝突した。
@@ -147,6 +149,7 @@ impl fmt::Display for StartupError {
                 write!(f, "invalid profile directory: {reason}")
             }
             Self::Profile(_) => f.write_str("failed to open profile"),
+            Self::Cookies(_) => f.write_str("failed to open the profile cookies"),
             Self::WebSocketConfig(_) => f.write_str("failed to build websocket config"),
             Self::RouteConflict(_) => f.write_str("router merge conflict"),
             Self::NonLoopbackAddr => f.write_str("refusing to bind a non-loopback address"),
@@ -166,7 +169,7 @@ impl fmt::Display for StartupError {
 impl std::error::Error for StartupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Config(e) => Some(e),
+            Self::Config(e) | Self::Cookies(e) => Some(e),
             Self::ConfigPathEmpty | Self::ProfileRootNotWired => None,
             Self::Profile(e) => Some(e),
             Self::WebSocketConfig(e) => Some(e),
@@ -209,6 +212,8 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
 ///
 /// `interactive` は設定キー `[rendering] interactive`（操作モードを許すか。既定 false。`AISNAP-16`・`AISNAP-21`・
 /// TASK-131・MS-11）。
+///
+/// プロファイルを明示したときだけ、Cookie を保存・送出する（`PROF-7`・TASK-116・MS-3）。
 pub(crate) fn open_app_state_with(
     store: &dyn ProfileStore,
     page_scripts: PageScriptHandle,
@@ -216,13 +221,21 @@ pub(crate) fn open_app_state_with(
     renderer: Arc<dyn Renderer>,
     interactive: bool,
 ) -> Result<Arc<AppState>, StartupError> {
+    let source = store
+        .resolve_root()
+        .map_err(StartupError::Profile)?
+        .source();
     let profile = store.open_or_create().map_err(StartupError::Profile)?;
-    Ok(Arc::new(
-        AppState::new(Arc::new(profile), renderer)
-            .with_page_scripts(page_scripts)
-            .with_script_contexts(script_contexts)
-            .with_interactive(interactive),
-    ))
+    let app = AppState::new(Arc::new(profile), renderer)
+        .with_page_scripts(page_scripts)
+        .with_script_contexts(script_contexts)
+        .with_interactive(interactive);
+    if source != RootSource::Explicit {
+        return Ok(Arc::new(app));
+    }
+    app.with_profile_cookies(FetchOptions::default())
+        .map(Arc::new)
+        .map_err(StartupError::Cookies)
 }
 
 /// 起動時の設定 `config` から [`open_app_state_with`] の引数を組み立てて開く（本番の起動経路。`run` から呼ばれる）。
@@ -1158,6 +1171,23 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(app.interactive_allowed(), want, "{toml:?}");
         }
+    }
+
+    /// `PROF-7`・TASK-116・MS-3: プロファイルを明示したときだけ、Cookie を保存・送出する取得器を持つ。
+    #[test]
+    fn prof_7_profile_cookies_need_explicit_profile() {
+        use fandhe_browser_profile::ResolvedRoot;
+        struct OsDefaultStore(std::path::PathBuf);
+        impl ProfileStore for OsDefaultStore {
+            fn resolve_root(&self) -> Result<ResolvedRoot, ProfileError> {
+                Ok(ResolvedRoot::new(self.0.clone(), RootSource::OsDefault))
+            }
+        }
+        let (a, b) = (support::TempDir::new(), support::TempDir::new());
+        let explicit = open_app_state(&support::FixedStore(a.path.clone())).unwrap();
+        let os_default = open_app_state(&OsDefaultStore(b.path.clone())).unwrap();
+        assert!(explicit.profile_fetcher().is_some());
+        assert!(os_default.profile_fetcher().is_none());
     }
 
     /// SEC-4・TASK-127 の受け入れ条件: `bind` は loopback 以外のアドレスを bind の前に拒否する（`/ai/navigate`
