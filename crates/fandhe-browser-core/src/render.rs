@@ -137,6 +137,21 @@ pub trait Renderer: Send + Sync {
         let _ = (capture, check);
         Err(RenderError::Unsupported)
     }
+
+    /// 本体の確定文書の写しを、スクリプトを走らせずに描いて、全要素の位置・大きさと見た目の値を測る（TASK-135・`CDP-8`・
+    /// #1790。設計 `docs/design/cdp-element-screenshot.md`「測る口」）。
+    ///
+    /// `check`・失敗・読み込み済みのページの扱いは [`Self::capture_frozen_screenshot`] と同じ。
+    /// `capture.area` は [`FrozenArea::Viewport`] だけを受け、ほかは [`RenderError::InvalidParams`]。
+    /// 既定実装は [`RenderError::Unsupported`]（成功を装わない。REPAIR-3）。
+    fn measure_frozen(
+        &self,
+        capture: &FrozenCapture,
+        check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<FrozenLayout, RenderError> {
+        let _ = (capture, check);
+        Err(RenderError::Unsupported)
+    }
 }
 
 /// 写しの撮影で撮る範囲（TASK-135・`CDP-8`）。
@@ -277,6 +292,86 @@ impl FrozenDom {
             frames,
             shadow_roots,
         }
+    }
+}
+
+/// 写しの要素の見た目の値（`CDP-8`・#1790。ホストの `measure_frozen` の `styles` の 1 件）。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrozenStyle {
+    /// `display` の計算値（キーワードで表せない値は `None`。ほかの 2 つも同じ）。
+    pub display: Option<String>,
+    /// `visibility` の計算値。
+    pub visibility: Option<String>,
+    /// `cursor` の計算値。
+    pub cursor: Option<String>,
+    /// margin・border・padding の順に、それぞれ上・右・下・左の幅（CSS px）。描かれない要素・平行移動以外の変形が
+    /// 指定された要素とその子孫・幅が px で決まらない要素は `None`。
+    pub edges: Option<[f64; 12]>,
+}
+
+impl FrozenStyle {
+    /// [`FrozenStyle`] を構築する。
+    pub fn new(
+        display: Option<String>,
+        visibility: Option<String>,
+        cursor: Option<String>,
+        edges: Option<[f64; 12]>,
+    ) -> Self {
+        Self {
+            display,
+            visibility,
+            cursor,
+            edges,
+        }
+    }
+}
+
+/// 写しの全要素の位置・大きさと見た目の値（`CDP-8`・#1790。[`Renderer::measure_frozen`] の結果）。
+/// `Debug` は要素の数だけを出す（ページの内容をログへ出さない）。
+#[derive(Clone, PartialEq)]
+pub struct FrozenLayout {
+    elements: Vec<FrozenElement>,
+    styles: Vec<FrozenStyle>,
+    boxes: Vec<(usize, Option<BoundingBox>)>,
+}
+
+impl FrozenLayout {
+    /// [`FrozenLayout`] を構築する。`boxes` は `elements` と同じ順の（`styles` の添字, 矩形）。
+    /// 件数と添字は呼び出し元（描画実装）が検証する。
+    pub fn new(
+        elements: Vec<FrozenElement>,
+        styles: Vec<FrozenStyle>,
+        boxes: Vec<(usize, Option<BoundingBox>)>,
+    ) -> Self {
+        Self {
+            elements,
+            styles,
+            boxes,
+        }
+    }
+
+    /// 要素の並び（[`FrozenDom::elements`] と同じ順）。
+    pub fn elements(&self) -> &[FrozenElement] {
+        &self.elements
+    }
+
+    /// `index` 番目の要素の見た目の値。
+    pub fn style(&self, index: usize) -> Option<&FrozenStyle> {
+        self.styles.get(self.boxes.get(index)?.0)
+    }
+
+    /// `index` 番目の要素の矩形（表示範囲の左上から。CSS px）。描かれない要素は `None`。
+    pub fn rect(&self, index: usize) -> Option<BoundingBox> {
+        self.boxes.get(index)?.1
+    }
+}
+
+impl std::fmt::Debug for FrozenLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrozenLayout")
+            .field("elements", &self.elements.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -618,6 +713,14 @@ impl Renderer for DisabledRenderer {
         _capture: &FrozenCapture,
         _check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
     ) -> Result<Screenshot, RenderError> {
+        Err(RenderError::RenderingDisabled)
+    }
+
+    fn measure_frozen(
+        &self,
+        _capture: &FrozenCapture,
+        _check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<FrozenLayout, RenderError> {
         Err(RenderError::RenderingDisabled)
     }
 }
@@ -1463,7 +1566,7 @@ mod tests {
         assert!(matches!(err, RenderError::RenderingDisabled));
     }
 
-    /// TASK-135・`CDP-8`: 写しの撮影は、既定実装（写しを描けない描画層）が `Unsupported`、`DisabledRenderer` が
+    /// TASK-135・`CDP-8`: 写しの撮影と測定は、既定実装（写しを描けない描画層）が `Unsupported`、`DisabledRenderer` が
     /// `RenderingDisabled` で、どちらも `check` を呼ばない。
     #[test]
     fn cdp8_capture_frozen_screenshot_defaults_do_not_call_check() {
@@ -1482,9 +1585,14 @@ mod tests {
             .capture_frozen_screenshot(&capture, &mut check)
             .unwrap_err();
         assert!(matches!(err, RenderError::Unsupported), "{err:?}");
-        let err = DisabledRenderer::new()
+        let err = mock.measure_frozen(&capture, &mut check).unwrap_err();
+        assert!(matches!(err, RenderError::Unsupported), "{err:?}");
+        let disabled = DisabledRenderer::new();
+        let err = disabled
             .capture_frozen_screenshot(&capture, &mut check)
             .unwrap_err();
+        assert!(matches!(err, RenderError::RenderingDisabled), "{err:?}");
+        let err = disabled.measure_frozen(&capture, &mut check).unwrap_err();
         assert!(matches!(err, RenderError::RenderingDisabled), "{err:?}");
         assert_eq!(called, 0);
         // HTML は Debug に出さない。

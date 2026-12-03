@@ -1,4 +1,4 @@
-//! 写しをスクリプトなしで描く撮影（`load_frozen`・`inspect_dom`）のクライアント側型（TASK-135・`CDP-8`・#1625。
+//! 写しをスクリプトなしで描く撮影と測定（`load_frozen`・`inspect_dom`・`measure_frozen`）のクライアント側型（TASK-135・`CDP-8`・#1625。
 //! 設計 `docs/design/cdp-screenshot-frozen-render.md`）。
 //!
 //! 親モジュール [`crate::protocol`] と同じ方針で、要求は検証付きコンストラクタでだけ作り、応答は untrusted として
@@ -9,10 +9,12 @@
 use std::fmt;
 
 use fandhe_browser_core::base64;
+use fandhe_browser_core::render::{BoundingBox, FrozenStyle};
 use serde_json::{Map, Value};
 
 use super::{
-    MAX_DOM_SNAPSHOT_HTML_BYTES, MAX_REQUEST_ID, ProtocolError, bad, uint_field, validate_url,
+    MAX_DOM_SNAPSHOT_HTML_BYTES, MAX_REQUEST_ID, ProtocolError, as_uint, bad, uint_field,
+    validate_url,
 };
 
 /// `load_frozen` の HTML の上限（復号後の UTF-8 のバイト。8 MiB。`RENDER-11` の `dom_snapshot` と同じ）。
@@ -213,6 +215,132 @@ pub(super) fn parse_inspect_dom(
     })
 }
 
+/// `measure_frozen` のパラメータ（`CDP-8`・#1790）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MeasureFrozenParams {
+    pub(super) doc_seq: u64,
+}
+
+impl MeasureFrozenParams {
+    /// 測る文書の番号（`load_frozen` の結果）を検証して作る。
+    pub fn new(doc_seq: u64) -> Result<Self, ProtocolError> {
+        if doc_seq > MAX_REQUEST_ID {
+            return Err(ProtocolError::InvalidParams("doc_seq out of range"));
+        }
+        Ok(Self { doc_seq })
+    }
+}
+
+/// `measure_frozen` の結果。要素は `inspect_dom` と同じ順（件数の照合は [`crate::host_process`]）。
+#[derive(Clone, PartialEq)]
+#[non_exhaustive]
+pub struct MeasureFrozenResult {
+    pub(crate) doc_seq: u64,
+    pub(crate) styles: Vec<FrozenStyle>,
+    /// 要素ごとの（`styles` の添字, 矩形）。添字は検証済み。
+    pub(crate) boxes: Vec<(usize, Option<BoundingBox>)>,
+}
+
+impl fmt::Debug for MeasureFrozenResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeasureFrozenResult")
+            .field("doc_seq", &self.doc_seq)
+            .field("elements", &self.boxes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 見た目の値: 英小文字・`-`・空白の 1〜64 文字か `null`。
+fn style_keyword(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, ProtocolError> {
+    match obj.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s))
+            if (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b' ') =>
+        {
+            Ok(Some(s.clone()))
+        }
+        _ => Err(bad("invalid style value")),
+    }
+}
+
+/// `N` 個の有限の数の並び。`from` 番目からは 0 以上。
+fn lengths<const N: usize>(values: &[Value], from: usize) -> Result<[f64; N], ProtocolError> {
+    let mut out = [0.0; N];
+    if values.len() != N {
+        return Err(bad("invalid length count"));
+    }
+    for (i, (slot, v)) in out.iter_mut().zip(values).enumerate() {
+        *slot = match v.as_f64() {
+            Some(n) if n.is_finite() && (i < from || n >= 0.0) => n,
+            _ => return Err(bad("invalid length")),
+        };
+    }
+    Ok(out)
+}
+
+/// `measure_frozen` の結果を検証する。件数は確保の前に上限と比べる（フレームは 12 MiB 以下で読み済み）。
+pub(super) fn parse_measure_frozen(
+    obj: &Map<String, Value>,
+) -> Result<MeasureFrozenResult, ProtocolError> {
+    let list = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .ok_or(bad("invalid layout"))
+    };
+    let (raw_styles, raw_elements) = (list("styles")?, list("elements")?);
+    if raw_elements.len() > MAX_INSPECT_DOM_ELEMENTS || raw_styles.len() > raw_elements.len() {
+        return Err(bad("too many elements"));
+    }
+    let mut styles = Vec::with_capacity(raw_styles.len());
+    for s in raw_styles {
+        let s = s.as_object().ok_or(bad("invalid style"))?;
+        let edges = match s.get("edges") {
+            Some(Value::Null) => None,
+            // margin（先頭の 4 個）だけは負になりうる。
+            Some(Value::Array(a)) => Some(lengths::<12>(a, 4)?),
+            _ => return Err(bad("invalid edges")),
+        };
+        styles.push(FrozenStyle::new(
+            style_keyword(s, "display")?,
+            style_keyword(s, "visibility")?,
+            style_keyword(s, "cursor")?,
+            edges,
+        ));
+    }
+    let mut boxes = Vec::with_capacity(raw_elements.len());
+    for e in raw_elements {
+        let Some((style, rect)) = e.as_array().and_then(|e| e.split_first()) else {
+            return Err(bad("invalid element"));
+        };
+        let style = as_uint(style)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(bad("invalid style index"))?;
+        let edges = match styles.get(style) {
+            Some(s) => &s.edges,
+            None => return Err(bad("invalid style index")),
+        };
+        let rect = if rect.is_empty() {
+            // 描かれない要素は幅を持たない。
+            if edges.is_some() {
+                return Err(bad("edges without a box"));
+            }
+            None
+        } else {
+            let [x, y, width, height] = lengths::<4>(rect, 2)?;
+            Some(BoundingBox::new(x, y, width, height))
+        };
+        boxes.push((style, rect));
+    }
+    Ok(MeasureFrozenResult {
+        doc_seq: doc_seq_field(obj)?,
+        styles,
+        boxes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +407,123 @@ mod tests {
                 .len(),
             MAX_INSPECT_DOM_ELEMENTS
         );
+    }
+
+    /// 設計 `cdp-element-screenshot.md`「ホストと本体の間の型」の応答。
+    fn measured() -> Value {
+        serde_json::json!({
+            "doc_seq": 3,
+            "styles": [
+                { "display": "block", "visibility": "visible", "cursor": "auto",
+                  "edges": [8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0] },
+                { "display": "none", "visibility": "visible", "cursor": "auto", "edges": null }
+            ],
+            "elements": [[0, 8, 8.0, 1264.0, 18.5], [1]]
+        })
+    }
+
+    /// `CDP-8`・#1790: 設計の JSON をそのまま読み、要求は `doc_seq` だけを送る。
+    #[test]
+    fn cdp8_measure_frozen_reads_the_designed_shape() {
+        let v = measured();
+        let r = parse_measure_frozen(v.as_object().unwrap()).unwrap();
+        assert_eq!(r.doc_seq, 3);
+        assert_eq!(
+            r.boxes,
+            vec![
+                (0, Some(BoundingBox::new(8.0, 8.0, 1264.0, 18.5))),
+                (1, None)
+            ]
+        );
+        assert_eq!(r.styles[0].display.as_deref(), Some("block"));
+        assert_eq!(
+            r.styles[0].edges,
+            Some([8.0, 8.0, 8.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(r.styles[1].edges, None);
+        assert_eq!(
+            format!("{r:?}"),
+            "MeasureFrozenResult { doc_seq: 3, elements: 2, .. }"
+        );
+        let id = crate::protocol::RequestId::new(3).unwrap();
+        let request = crate::protocol::Request::MeasureFrozen(MeasureFrozenParams::new(3).unwrap());
+        assert_eq!(
+            request.to_json(id),
+            serde_json::json!({"v": 1, "id": 3, "method": "measure_frozen", "params": {"doc_seq": 3}})
+        );
+        assert!(MeasureFrozenParams::new(MAX_REQUEST_ID + 1).is_err());
+        assert_eq!(
+            crate::codec::response_frame_limit(crate::protocol::Method::MeasureFrozen),
+            12 * 1024 * 1024
+        );
+    }
+
+    /// M-5（`CDP-8`・#1790）: 件数・添字・数値・文字列の決まりから外れる応答を断り、境目の値は通す。
+    #[test]
+    fn cdp8_measure_frozen_refuses_out_of_contract_values() {
+        use serde_json::json;
+        let patched = |pointer: &str, value: Value| {
+            let mut v = measured();
+            *v.pointer_mut(pointer).expect(pointer) = value;
+            parse_measure_frozen(v.as_object().unwrap())
+        };
+        for (pointer, value) in [
+            ("/elements/0", json!([0, -1.5, -2, 0, 0])),
+            ("/styles/0/edges/0", json!(-8)),
+            ("/styles/0/edges", json!(null)),
+            ("/styles/0/cursor", json!(null)),
+            ("/styles/0/display", json!("inline flow-root")),
+            ("/styles/0/display", json!("a".repeat(64))),
+        ] {
+            assert!(patched(pointer, value.clone()).is_ok(), "{pointer} {value}");
+        }
+        for (pointer, value) in [
+            ("/doc_seq", json!(-1)),
+            ("/doc_seq", json!(MAX_REQUEST_ID + 1)),
+            ("/styles", json!({})),
+            ("/elements", json!(null)),
+            // `styles` が `elements` より多い。
+            ("/elements", json!([[0, 8, 8, 1, 1]])),
+            (
+                "/elements",
+                json!(vec![json!([1]); MAX_INSPECT_DOM_ELEMENTS + 1]),
+            ),
+            // 要素の形と添字。
+            ("/elements/0", json!([])),
+            ("/elements/0", json!(0)),
+            ("/elements/0", json!([0, 8, 8, 1264])),
+            ("/elements/0", json!([0, 8, 8, 1264, 18.5, 1])),
+            ("/elements/0/0", json!(2)),
+            ("/elements/0/0", json!(-1)),
+            ("/elements/0/0", json!(0.5)),
+            ("/elements/0/0", json!("0")),
+            // 矩形。
+            ("/elements/0/1", json!(null)),
+            ("/elements/0/3", json!(-1)),
+            ("/elements/0/4", json!(-0.5)),
+            // 描かれない要素が幅を持つ。
+            ("/elements/1", json!([0])),
+            // 見た目の値。
+            ("/styles/0/display", json!("")),
+            ("/styles/0/display", json!("Block")),
+            ("/styles/0/visibility", json!(1)),
+            ("/styles/0/cursor", json!("url(https://e.com/)")),
+            ("/styles/0/cursor", json!("a".repeat(65))),
+            ("/styles/0/edges", json!([8, 8, 8, 8])),
+            ("/styles/0/edges", json!("8")),
+            ("/styles/0/edges/4", json!(-1)),
+            ("/styles/0/edges/11", json!(-1)),
+        ] {
+            assert!(patched(pointer, value.clone()).is_err(), "{pointer}");
+        }
+        // 必須の項目が無い。
+        for key in ["display", "visibility", "cursor", "edges"] {
+            let mut v = measured();
+            v["styles"][0].as_object_mut().unwrap().remove(key);
+            assert!(
+                parse_measure_frozen(v.as_object().unwrap()).is_err(),
+                "{key}"
+            );
+        }
     }
 }

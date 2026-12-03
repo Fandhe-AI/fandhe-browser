@@ -68,8 +68,9 @@ use crate::egress_proxy::{
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, InspectDomResult, LoadFrozenParams, LoadParams,
     LoadResult, MAX_LOAD_FROZEN_HTML_BYTES, MAX_LOAD_TIMEOUT_MS, MAX_SELECTOR_BYTES, MAX_URL_BYTES,
-    Method, MethodResult, PROTOCOL_VERSION, ProtocolError, Request, RequestId, SCREENSHOT_CLIP,
-    SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE, ScreenshotParams, ScreenshotResult, ViewportParams,
+    MeasureFrozenParams, MeasureFrozenResult, Method, MethodResult, PROTOCOL_VERSION,
+    ProtocolError, Request, RequestId, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE,
+    ScreenshotParams, ScreenshotResult, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -658,7 +659,8 @@ fn request_within_limits(
         | Request::DomSnapshot
         | Request::Act(_)
         | Request::Wait(_)
-        | Request::InspectDom => true,
+        | Request::InspectDom
+        | Request::MeasureFrozen(_) => true,
     };
     param_ok && frame_len <= frame_max
 }
@@ -840,6 +842,7 @@ impl HostProcess {
                 | Request::Wait(_)
                 | Request::LoadFrozen(_)
                 | Request::InspectDom
+                | Request::MeasureFrozen(_)
         ) {
             return Err(HostProcessError::InvalidRequest);
         }
@@ -904,19 +907,82 @@ impl HostProcess {
     ///
     /// `load_frozen` → `inspect_dom` → `check` → `screenshot { doc_seq }` を続けて送り、間に他の要求を挟まない
     /// （呼び出し側が `&mut self` を持つ間に完結する）。`check` が `Err` なら撮らずに `Ok(Err(_))` を返す。
-    /// `hello` の `capabilities` に `load_frozen` と `inspect_dom` の両方（全ページなら `screenshot.full_page`、範囲なら `screenshot.clip` も）を
-    /// 載せないホストには何も送らず [`HostProcessError::MethodUnsupported`]。
-    ///
-    /// `load_frozen` を送った時点でホストは今のページを閉じるため、送った後はどう終わっても読み込み済みの記録を
-    /// 捨てる（次の [`Self::call_on_page`] が読み直す）。写しのページは撮影の後にホストが閉じ、撮らずに終わったときは
-    /// 次の要求の処理の前に閉じる（ホストの契約。スクリプトの走らない文書が残るだけで、次の要求には答えない）。
-    /// `inspect_dom` の `doc_seq` が `load_frozen` の結果と違うのはホストの契約違反として、ホストを破棄する。
+    /// 旧ホストと読み込み済みの記録の扱いは [`Self::inspect_frozen`]（全ページは `screenshot.full_page`、範囲は
+    /// `screenshot.clip` も要る）。
     pub fn capture_frozen<E>(
         &mut self,
         page: LoadFrozenParams,
         area: FrozenArea,
         check: impl FnOnce(InspectDomResult) -> Result<(), E>,
     ) -> Result<Result<ScreenshotResult, E>, HostProcessError> {
+        let feature = match area {
+            FrozenArea::Viewport => None,
+            FrozenArea::FullPage => Some(SCREENSHOT_FULL_PAGE),
+            FrozenArea::Clip { .. } => Some(SCREENSHOT_CLIP),
+        };
+        let doc_seq = match self.inspect_frozen(page, feature, check)? {
+            Ok(doc_seq) => doc_seq,
+            Err(e) => return Ok(Err(e)),
+        };
+        let shot = ScreenshotParams::frozen(doc_seq, area)
+            .map_err(|_| HostProcessError::InvalidRequest)?;
+        let request = Request::Screenshot(shot);
+        let (wait, phase) = self.wait_for(&request);
+        match self.exchange(&request, wait, phase)? {
+            MethodResult::Screenshot(s) => Ok(Ok(s)),
+            _ => Err(self.unexpected_result()),
+        }
+    }
+
+    /// 本体の写しをスクリプトなしで描いて、全要素の矩形と見た目の値を測る（`CDP-8`・#1790。設計
+    /// `docs/design/cdp-element-screenshot.md`「測る口」）。
+    ///
+    /// [`Self::capture_frozen`] の最後を `measure_frozen { doc_seq }` に替えたもの。測った文書の番号か要素の件数が
+    /// `inspect_dom` と違えば、ホストの契約違反としてホストを破棄する。
+    pub fn measure_frozen<E>(
+        &mut self,
+        page: LoadFrozenParams,
+        check: impl FnOnce(InspectDomResult) -> Result<(), E>,
+    ) -> Result<Result<MeasureFrozenResult, E>, HostProcessError> {
+        let mut elements = 0;
+        let inspected = self.inspect_frozen(page, Some(Method::MeasureFrozen.as_str()), |dom| {
+            elements = dom.elements().len();
+            check(dom)
+        })?;
+        let doc_seq = match inspected {
+            Ok(doc_seq) => doc_seq,
+            Err(e) => return Ok(Err(e)),
+        };
+        let params =
+            MeasureFrozenParams::new(doc_seq).map_err(|_| HostProcessError::InvalidRequest)?;
+        let request = Request::MeasureFrozen(params);
+        let (wait, phase) = self.wait_for(&request);
+        match self.exchange(&request, wait, phase)? {
+            MethodResult::MeasureFrozen(m) if m.doc_seq == doc_seq && m.boxes.len() == elements => {
+                Ok(Ok(m))
+            }
+            MethodResult::MeasureFrozen(_) => {
+                Err(self.discard(HostProcessError::ProtocolViolation(
+                    ProtocolError::InvalidMessage("measure_frozen does not match inspect_dom"),
+                )))
+            }
+            _ => Err(self.unexpected_result()),
+        }
+    }
+
+    /// 写しの撮影と測定の前段（`load_frozen` → `inspect_dom` → `check`）。`Ok(Ok(_))` は検査を通った文書の番号。
+    ///
+    /// - `load_frozen`・`inspect_dom`・`feature` のどれかを `hello` の `capabilities` に載せないホストには何も送らず
+    ///   [`HostProcessError::MethodUnsupported`]
+    /// - `load_frozen` を送った時点でホストは今のページを閉じるため、送った後はどう終わっても読み込み済みの記録を
+    ///   捨てる（次の [`Self::call_on_page`] が読み直す）。写しのページは、次の要求の後か処理の前にホストが閉じる
+    /// - `inspect_dom` の `doc_seq` が `load_frozen` の結果と違えば、契約違反としてホストを破棄する
+    fn inspect_frozen<E>(
+        &mut self,
+        page: LoadFrozenParams,
+        feature: Option<&str>,
+        check: impl FnOnce(InspectDomResult) -> Result<(), E>,
+    ) -> Result<Result<u64, E>, HostProcessError> {
         if self.config.interactive {
             return Err(HostProcessError::InvalidRequest);
         }
@@ -924,11 +990,6 @@ impl HostProcess {
             self.stop();
         }
         self.ensure_running()?;
-        let feature = match area {
-            FrozenArea::Viewport => None,
-            FrozenArea::FullPage => Some(SCREENSHOT_FULL_PAGE),
-            FrozenArea::Clip { .. } => Some(SCREENSHOT_CLIP),
-        };
         if !self.advertises(Method::LoadFrozen)
             || !self.advertises(Method::InspectDom)
             || feature.is_some_and(|f| !self.advertises_name(f))
@@ -958,17 +1019,7 @@ impl HostProcess {
             }
             _ => return Err(self.unexpected_result()),
         };
-        if let Err(e) = check(dom) {
-            return Ok(Err(e));
-        }
-        let shot = ScreenshotParams::frozen(doc_seq, area)
-            .map_err(|_| HostProcessError::InvalidRequest)?;
-        let request = Request::Screenshot(shot);
-        let (wait, phase) = self.wait_for(&request);
-        match self.exchange(&request, wait, phase)? {
-            MethodResult::Screenshot(s) => Ok(Ok(s)),
-            _ => Err(self.unexpected_result()),
-        }
+        Ok(check(dom).map(|()| doc_seq))
     }
 
     fn unexpected_result(&mut self) -> HostProcessError {
@@ -1157,8 +1208,8 @@ impl HostProcess {
                 t.load_default.saturating_add(t.load_grace),
                 TimeoutPhase::Load,
             ),
-            // ホストの `inspect_dom` の期限（30 s）は `dom_snapshot` と同じ。
-            Request::DomSnapshot | Request::InspectDom => (
+            // ホストの `inspect_dom`・`measure_frozen` の期限（30 s）は `dom_snapshot` と同じ。
+            Request::DomSnapshot | Request::InspectDom | Request::MeasureFrozen(_) => (
                 t.dom_snapshot.saturating_add(t.interactive_grace),
                 TimeoutPhase::DomSnapshot,
             ),
@@ -1228,7 +1279,7 @@ impl HostProcess {
                 Method::Screenshot => Some(h.limits.screenshot_frame_bytes),
                 // 申告が無ければ固定上限（12 MiB）だけで判定する。
                 Method::DomSnapshot => h.limits.dom_snapshot_frame_bytes,
-                Method::InspectDom => h.limits.inspect_dom_frame_bytes,
+                Method::InspectDom | Method::MeasureFrozen => h.limits.inspect_dom_frame_bytes,
                 _ => Some(h.limits.response_frame_bytes),
             });
             let limit = effective_limit(response_frame_limit(method), declared);

@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 pub use frozen::{
     InspectDomResult, InspectedElement, LoadFrozenParams, LoadFrozenResult,
-    MAX_INSPECT_DOM_ELEMENTS, MAX_LOAD_FROZEN_HTML_BYTES,
+    MAX_INSPECT_DOM_ELEMENTS, MAX_LOAD_FROZEN_HTML_BYTES, MeasureFrozenParams, MeasureFrozenResult,
 };
 pub use interactive::{
     ActExpect, ActParams, ActResult, Action, DomSnapshotResult, MAX_DOM_SNAPSHOT_HTML_BYTES,
@@ -168,6 +168,8 @@ pub enum Method {
     LoadFrozen,
     /// `load_frozen` で描いた文書の要素の並び（TASK-135・`CDP-8`）。
     InspectDom,
+    /// `load_frozen` で描いた文書の要素の矩形と見た目の値（`CDP-8`・#1790）。
+    MeasureFrozen,
     /// ホストの終了。
     Shutdown,
 }
@@ -186,6 +188,7 @@ impl Method {
             Self::Wait => "wait",
             Self::LoadFrozen => "load_frozen",
             Self::InspectDom => "inspect_dom",
+            Self::MeasureFrozen => "measure_frozen",
             Self::Shutdown => "shutdown",
         }
     }
@@ -485,6 +488,8 @@ pub enum Request {
     LoadFrozen(LoadFrozenParams),
     /// `load_frozen` で描いた文書の要素の並び（params なし）。
     InspectDom,
+    /// `load_frozen` で描いた文書の要素の矩形と見た目の値。
+    MeasureFrozen(MeasureFrozenParams),
     /// ホスト終了（params なし）。
     Shutdown,
 }
@@ -503,6 +508,7 @@ impl Request {
             Self::Wait(_) => Method::Wait,
             Self::LoadFrozen(_) => Method::LoadFrozen,
             Self::InspectDom => Method::InspectDom,
+            Self::MeasureFrozen(_) => Method::MeasureFrozen,
             Self::Shutdown => Method::Shutdown,
         }
     }
@@ -564,6 +570,9 @@ impl Request {
                     "params".into(),
                     json!({ "url": p.url, "html": p.html_base64 }),
                 );
+            }
+            Self::MeasureFrozen(p) => {
+                obj.insert("params".into(), json!({ "doc_seq": p.doc_seq }));
             }
             // `params` を省く（fixture `frozen/request-inspect-dom-ok` の形）。
             Self::InspectDom | Self::Shutdown => {}
@@ -724,6 +733,8 @@ pub enum MethodResult {
     LoadFrozen(LoadFrozenResult),
     /// `inspect_dom` の結果。
     InspectDom(InspectDomResult),
+    /// `measure_frozen` の結果。
+    MeasureFrozen(MeasureFrozenResult),
     /// `shutdown` の結果。
     Shutdown(ShutdownResult),
 }
@@ -1035,6 +1046,9 @@ fn parse_result(v: &Value, method: Method) -> Result<MethodResult, ProtocolError
         Method::Wait => Ok(MethodResult::Wait(interactive::parse_wait(obj)?)),
         Method::LoadFrozen => Ok(MethodResult::LoadFrozen(frozen::parse_load_frozen(obj)?)),
         Method::InspectDom => Ok(MethodResult::InspectDom(frozen::parse_inspect_dom(obj)?)),
+        Method::MeasureFrozen => Ok(MethodResult::MeasureFrozen(frozen::parse_measure_frozen(
+            obj,
+        )?)),
         Method::SetViewport => Ok(MethodResult::SetViewport(SetViewportResult {})),
         Method::Shutdown => Ok(MethodResult::Shutdown(ShutdownResult {})),
     }
