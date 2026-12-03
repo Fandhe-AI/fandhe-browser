@@ -15,9 +15,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use fandhe_browser_core::NavigationGeneration;
+use fandhe_browser_core::{Fetcher, NavigationGeneration};
 
 use crate::conn_state::DownloadSettings;
 use crate::runtime::{ContextError, ContextView, ExecutionContextTable};
@@ -298,12 +298,26 @@ impl fmt::Debug for TargetInfo {
     }
 }
 
+/// browser context の取得器の置き場所。最初の `Page.navigate` が作る。
+pub(crate) type FetcherSlot = Arc<OnceLock<Fetcher>>;
+
 /// browser context 1 件の状態。
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ContextEntry {
     /// context 単位のダウンロード設定（保持のみ。実行系は未実装で `REPAIR-3`）。
     /// context の破棄で一緒に消える。
     download: Option<DownloadSettings>,
+    /// この context だけの取得器（`PROF-7`・TASK-116・MS-3）。Cookie ごと context の破棄で消える。既定 context では使わない。
+    fetcher: FetcherSlot,
+}
+
+impl fmt::Debug for ContextEntry {
+    /// 取得器は Cookie を持つため出さない。
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextEntry")
+            .field("download", &self.download)
+            .finish_non_exhaustive()
+    }
 }
 
 /// セッション単位で有効化できるドメイン（43.3j・#1038・`CDP-2`）。
@@ -1285,6 +1299,24 @@ impl TargetRegistry {
         Ok(closed)
     }
 
+    /// `target` が属する browser context の取得器の置き場所。既定 context なら `None`
+    /// （`Page.navigate` が持つ既定の取得器を使う）。
+    ///
+    /// 閉じたターゲットはエラーにし、既定の取得器へ落とさない（context の間で Cookie を混ぜない。`PROF-7`・TASK-116・MS-3）。
+    pub(crate) fn context_fetcher(
+        &self,
+        target: &TargetId,
+    ) -> Result<Option<FetcherSlot>, CdpStateError> {
+        let t = self.lock();
+        let info = t.targets.get(target).ok_or(CdpStateError::UnknownTarget)?;
+        if info.browser_context_id == t.default_context {
+            return Ok(None);
+        }
+        let context = t.contexts.get(&info.browser_context_id);
+        let context = context.ok_or(CdpStateError::UnknownBrowserContext)?;
+        Ok(Some(Arc::clone(&context.fetcher)))
+    }
+
     /// context 単位のダウンロード設定を置き換える（存在確認と設定を 1 回のロックで行う）。
     pub(crate) fn set_context_download(
         &self,
@@ -1333,6 +1365,25 @@ mod tests {
 
     fn page(r: &TargetRegistry) -> TargetId {
         r.create_target(TargetKind::Page, "about:blank").unwrap()
+    }
+
+    /// `PROF-7`・TASK-116・MS-3: 取得器の置き場所は browser context ごとに 1 つ。閉じたターゲットは既定へ落とさない。
+    #[test]
+    fn prof_7_fetcher_slot_belongs_to_one_browser_context() {
+        let r = TargetRegistry::new();
+        let a = r.create_browser_context().unwrap();
+        let b = r.create_browser_context().unwrap();
+        let page = |c| r.create_target_in(c, TargetKind::Page, "").unwrap();
+        let (a1, a2, b1) = (page(&a), page(&a), page(&b));
+        let slot = |t| r.context_fetcher(t).unwrap().expect("own slot");
+
+        assert!(Arc::ptr_eq(&slot(&a1), &slot(&a2)));
+        assert!(!Arc::ptr_eq(&slot(&a1), &slot(&b1)));
+        let default = page(&r.default_browser_context());
+        assert!(matches!(r.context_fetcher(&default), Ok(None)));
+        r.close_target(&a1).unwrap();
+        let closed = r.context_fetcher(&a1).err();
+        assert_eq!(closed, Some(CdpStateError::UnknownTarget));
     }
 
     #[test]

@@ -433,9 +433,12 @@ pub(crate) async fn navigate_gated(
     })
 }
 
-/// `Page.navigate` ハンドラ。`Fetcher`（接続プール）を所有し、起動時に 1 回だけ構築する。
+/// `Page.navigate` ハンドラ。文書の取得器（`Fetcher`）を browser context ごとに分け、Cookie を混ぜない（`PROF-7`・TASK-116・MS-3）。
 pub(crate) struct PageNavigate {
+    /// 既定の browser context と `sessionId` なしの遷移の取得器。起動時に 1 回だけ構築する。
     fetcher: Fetcher,
+    /// ほかの browser context の取得器（[`TargetRegistry::context_fetcher`]）を作る設定。
+    options: FetchOptions,
     /// ターゲット別の遷移状態は `CdpState::navigations()`（`DOM.getDocument` も読む。`CDP-1`）に置く。
     /// `sessionId` なし（ブラウザレベル）は従来どおり `AppState::navigation()` を直接使う。
     /// 成功した遷移は `AppState::navigation()` へ「直近にナビゲートしたページ」としてミラーする。
@@ -553,7 +556,8 @@ impl PageNavigate {
     /// （内部アドレス拒否の安全側既定）、テストのみループバックを許可する。
     pub fn new(options: FetchOptions) -> Result<Self, Error> {
         Ok(Self {
-            fetcher: Fetcher::new(options)?,
+            fetcher: Fetcher::new(options.clone())?,
+            options,
             published: Mutex::new(Published {
                 seq: 0,
                 mirrored: None,
@@ -598,6 +602,26 @@ impl CommandHandler for PageNavigate {
                 .and_then(Value::as_str)
                 .filter(|u| !u.is_empty() && u.len() <= MAX_URL_LEN)
                 .ok_or(CdpError::INVALID_PARAMS)?;
+            let slot = match &target_id {
+                Some(tid) => ctx
+                    .state
+                    .registry()
+                    .context_fetcher(tid)
+                    .map_err(|_| CdpError::INVALID_PARAMS)?,
+                None => None,
+            };
+            let fetcher = match &slot {
+                Some(slot) => match slot.get() {
+                    Some(fetcher) => fetcher,
+                    None => {
+                        let new = Fetcher::new(self.options.clone())
+                            .map_err(|_| CdpError::SERVER_ERROR)?;
+                        // 並行する遷移が先に入れていれば、そちらを使う。
+                        slot.get_or_init(|| new)
+                    }
+                },
+                None => &self.fetcher,
+            };
             let app_nav = ctx.state.app_state().navigation();
             // 遷移が確定し結果が公開された場合のみ `Some(確定 URL)`。イベント送出の根拠になる。
             let mut navigated: Option<String> = None;
@@ -619,7 +643,7 @@ impl CommandHandler for PageNavigate {
                     // 再文字列化（Unicode パスのパーセントエンコード等）で `MAX_URL_LEN` を超える
                     // URL は、世代の払い出し・ドキュメントの無効化の前に固定文言の失敗として返し、
                     // ターゲット表と共有状態を食い違わせない（`CDP-1`・`SEC-2`）。
-                    let stored = match self.fetcher.sanitize_url(url) {
+                    let stored = match fetcher.sanitize_url(url) {
                         Ok(u) if u.len() <= MAX_URL_LEN => u,
                         _ => {
                             return Ok(HandlerOutput::result(json!({
@@ -634,7 +658,7 @@ impl CommandHandler for PageNavigate {
                     };
                     let nav = ctx.state.navigations().get_or_create(registry, tid);
                     let out = navigate_gated(
-                        &self.fetcher,
+                        fetcher,
                         &nav,
                         url,
                         ctx.state.commit_gate(),
@@ -755,7 +779,7 @@ impl CommandHandler for PageNavigate {
                         ctx.state.commit_gate(),
                     ));
                     let out = navigate_gated(
-                        &self.fetcher,
+                        fetcher,
                         app_nav,
                         url,
                         ctx.state.commit_gate(),
@@ -1964,6 +1988,107 @@ mod tests {
             let latest = st.app_state().navigation().latest().unwrap();
             assert_eq!(latest.url(), url);
             assert_eq!(latest.html(), "<p>via cdp</p>");
+        }
+
+        /// `/login` で Cookie を発行し、ほかは受け取った `Cookie` ヘッダ（無ければ `-`）を本文に返す。
+        fn serve_cookie_echo() -> String {
+            use std::io::{BufRead, BufReader};
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let base = format!("http://{}", listener.local_addr().expect("addr"));
+            thread::spawn(move || {
+                for mut s in listener.incoming().flatten() {
+                    let head: Vec<String> = BufReader::new(&s)
+                        .lines()
+                        .map_while(Result::ok)
+                        .take_while(|line| !line.is_empty())
+                        .collect();
+                    let login = head.first().is_some_and(|l| l.contains(" /login "));
+                    let set = if login {
+                        "Set-Cookie: sid=dummy\r\n"
+                    } else {
+                        ""
+                    };
+                    let cookie = head.iter().find_map(|l| l.strip_prefix("cookie: "));
+                    let body = cookie.unwrap_or("-");
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\n{set}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            base
+        }
+
+        fn cookie_dispatcher() -> Dispatcher {
+            let options = FetchOptions::new()
+                .with_allow_private_network_access(true)
+                .with_session_cookies(true);
+            let h = PageNavigate::new(options).unwrap();
+            Dispatcher::from_handlers(vec![("Page.navigate", Box::new(h))]).unwrap()
+        }
+
+        /// `context` に新しいページを作って `url` を開き、本文を返す。
+        async fn open_in(
+            d: &Dispatcher,
+            st: &Arc<CdpState>,
+            context: &crate::target::BrowserContextId,
+            url: &str,
+        ) -> String {
+            let kind = crate::target::TargetKind::Page;
+            let tid = st.registry().create_target_in(context, kind, "").unwrap();
+            let sid = st.registry().attach(&tid).unwrap();
+            let req = json!({"id": 1, "method": "Page.navigate", "sessionId": sid.as_str(),
+                "params": {"url": url}});
+            d.dispatch(st, &req.to_string()).await;
+            let nav = st.navigations().get_or_create(st.registry(), &tid);
+            nav.latest().expect("committed").html().to_string()
+        }
+
+        /// `PROF-7`・TASK-116・MS-3: 既定の browser context のページと、`sessionId` なしの遷移は Cookie を共有する。
+        #[tokio::test]
+        async fn prof_7_default_context_pages_share_cookies() {
+            let dir = TempDir::new();
+            let st = state(&dir);
+            let d = cookie_dispatcher();
+            let base = serve_cookie_echo();
+            let default = st.registry().default_browser_context();
+
+            assert_eq!(
+                open_in(&d, &st, &default, &format!("{base}/login")).await,
+                "-"
+            );
+            assert_eq!(open_in(&d, &st, &default, &base).await, "sid=dummy");
+            let url = format!("{base}/browser-level");
+            let req = json!({"id": 1, "method": "Page.navigate", "params": {"url": url}});
+            d.dispatch(&st, &req.to_string()).await;
+            let latest = st.app_state().navigation().latest().unwrap();
+            assert_eq!((latest.url(), latest.html()), (&*url, "sid=dummy"));
+        }
+
+        /// `PROF-7`・TASK-116・MS-3、`CDP-2`・TASK-43.3d・MS-4: Cookie は browser context の中だけで共有し、ほかの context へ漏れない。
+        #[tokio::test]
+        async fn prof_7_cookies_do_not_cross_browser_contexts() {
+            let dir = TempDir::new();
+            let st = state(&dir);
+            let d = cookie_dispatcher();
+            let base = serve_cookie_echo();
+            let login = format!("{base}/login");
+            let default = st.registry().default_browser_context();
+            let a = st.registry().create_browser_context().unwrap();
+            let b = st.registry().create_browser_context().unwrap();
+
+            open_in(&d, &st, &a, &login).await;
+            assert_eq!(open_in(&d, &st, &a, &base).await, "sid=dummy");
+            assert_eq!(open_in(&d, &st, &b, &base).await, "-");
+            assert_eq!(open_in(&d, &st, &default, &base).await, "-");
+
+            open_in(&d, &st, &default, &login).await;
+            assert_eq!(open_in(&d, &st, &b, &base).await, "-");
+            // 破棄した context の Cookie は、次に作る context へ引き継がない。
+            st.registry().dispose_browser_context(&a).unwrap();
+            let c = st.registry().create_browser_context().unwrap();
+            assert_eq!(open_in(&d, &st, &c, &base).await, "-");
         }
 
         /// 成功遷移は `frameNavigated` → `loadEventFired` を具体値で送出する
