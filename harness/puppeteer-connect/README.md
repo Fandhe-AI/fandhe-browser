@@ -54,6 +54,9 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> bash harness/puppeteer-connect/run.sh <PNG の保存先>
 ```
 
+画面のない Ubuntu では、手動専用の `xos-measure.yml`（`suite=puppeteer-screenshot`・#1806）が同じコマンドを実行し、
+PNG をアーティファクトに残す。runner にある node（22.12 以上が必要）を使う。
+
 `cargo test` から実 Puppeteer を使う試験ターゲットは未追加（下記「導入状況」）。ほかに実行できるのは
 基盤の自己テスト（`cargo test -p fandhe-browser-cdp --test puppeteer_connect`）と、
 `make check-puppeteer-connect`（`stages.mjs` の自己テストと契約テスト `puppeteer_contract`）のみ。
