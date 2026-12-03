@@ -1,4 +1,4 @@
-<!-- 決定記録。AGENTS.md（ai-review が base の版を読む）と docs/design/anti-bot-review.md「CDP-6 の継続監視」へは、本記録のマージ後に別の PR で写す。写すまでは AGENTS.md の現行の基準が正で、値を外へ返す実装は入れない -->
+<!-- 決定記録。AGENTS.md「CDP の stealth 系メソッド登録」の行と docs/design/anti-bot-review.md「CDP-6 の継続監視」へ写し済み。ai-review は base の AGENTS.md を読むため、両者が食い違えば AGENTS.md を正とする -->
 
 # 要素の撮影に使う矩形の実測値を、CDP の操作側へ返すことを認める
 
