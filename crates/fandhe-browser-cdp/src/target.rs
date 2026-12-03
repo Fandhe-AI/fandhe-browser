@@ -307,7 +307,7 @@ struct ContextEntry {
     /// context 単位のダウンロード設定（保持のみ。実行系は未実装で `REPAIR-3`）。
     /// context の破棄で一緒に消える。
     download: Option<DownloadSettings>,
-    /// この context だけの取得器（`PROF-7`）。Cookie ごと context の破棄で消える。既定 context では使わない。
+    /// この context だけの取得器（`PROF-7`・TASK-116・MS-3）。Cookie ごと context の破棄で消える。既定 context では使わない。
     fetcher: FetcherSlot,
 }
 
@@ -1302,7 +1302,7 @@ impl TargetRegistry {
     /// `target` が属する browser context の取得器の置き場所。既定 context なら `None`
     /// （`Page.navigate` が持つ既定の取得器を使う）。
     ///
-    /// 閉じたターゲットはエラーにし、既定の取得器へ落とさない（context の間で Cookie を混ぜない。`PROF-7`）。
+    /// 閉じたターゲットはエラーにし、既定の取得器へ落とさない（context の間で Cookie を混ぜない。`PROF-7`・TASK-116・MS-3）。
     pub(crate) fn context_fetcher(
         &self,
         target: &TargetId,
@@ -1367,7 +1367,7 @@ mod tests {
         r.create_target(TargetKind::Page, "about:blank").unwrap()
     }
 
-    /// `PROF-7`: 取得器の置き場所は browser context ごとに 1 つ。閉じたターゲットは既定へ落とさない。
+    /// `PROF-7`・TASK-116・MS-3: 取得器の置き場所は browser context ごとに 1 つ。閉じたターゲットは既定へ落とさない。
     #[test]
     fn prof_7_fetcher_slot_belongs_to_one_browser_context() {
         let r = TargetRegistry::new();

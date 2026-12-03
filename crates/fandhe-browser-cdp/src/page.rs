@@ -433,7 +433,7 @@ pub(crate) async fn navigate_gated(
     })
 }
 
-/// `Page.navigate` ハンドラ。文書の取得器（`Fetcher`）を browser context ごとに分け、Cookie を混ぜない（`PROF-7`）。
+/// `Page.navigate` ハンドラ。文書の取得器（`Fetcher`）を browser context ごとに分け、Cookie を混ぜない（`PROF-7`・TASK-116・MS-3）。
 pub(crate) struct PageNavigate {
     /// 既定の browser context と `sessionId` なしの遷移の取得器。起動時に 1 回だけ構築する。
     fetcher: Fetcher,
@@ -2045,7 +2045,7 @@ mod tests {
             nav.latest().expect("committed").html().to_string()
         }
 
-        /// `PROF-7`: 既定の browser context のページと、`sessionId` なしの遷移は Cookie を共有する。
+        /// `PROF-7`・TASK-116・MS-3: 既定の browser context のページと、`sessionId` なしの遷移は Cookie を共有する。
         #[tokio::test]
         async fn prof_7_default_context_pages_share_cookies() {
             let dir = TempDir::new();
@@ -2066,7 +2066,7 @@ mod tests {
             assert_eq!((latest.url(), latest.html()), (&*url, "sid=dummy"));
         }
 
-        /// `PROF-7`・`CDP-2`: Cookie は browser context の中だけで共有し、ほかの context へ漏れない。
+        /// `PROF-7`・TASK-116・MS-3、`CDP-2`・TASK-43.3d・MS-4: Cookie は browser context の中だけで共有し、ほかの context へ漏れない。
         #[tokio::test]
         async fn prof_7_cookies_do_not_cross_browser_contexts() {
             let dir = TempDir::new();
