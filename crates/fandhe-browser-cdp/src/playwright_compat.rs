@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use fandhe_browser_core::base64;
 use fandhe_browser_core::blocking::run_blocking;
-use fandhe_browser_core::render::RenderError;
+use fandhe_browser_core::render::{FrozenArea, RenderError};
 use serde_json::{Value, json};
 
 use crate::conn_state::{
@@ -1237,17 +1237,18 @@ fn require_host_session(ctx: &CommandContext<'_>) -> Result<(), CdpError> {
 
 /// `Page.captureScreenshot` の引数を撮り方に直す（TASK-135・`CDP-8`・`RENDER-8`・`RENDER-9`）。受けるのは
 /// Playwright 1.63.0・Puppeteer 25.12.0 の実測の形だけで、画像を変える値は `None`（呼び出し元が `UNSUPPORTED_PARAMS`）。
-/// 返すのはページ全体を撮るか（`true` はクライアントの `fullPage`）。
+/// 返すのは撮る範囲。
 ///
 /// - `format` は `"png"`、`optimizeForSpeed` は `false`、`fromSurface` は `true` だけ（どれも省略可。`quality` は受けない）
 /// - `clip` は次の 2 つだけで、どちらも `captureBeyondViewport:true` とは組めない
-///   - 今の表示範囲そのもの（`{x:0,y:0,width,height,scale:1}`）。Playwright が表示範囲の撮影で送る
+///   - 今の表示範囲に収まる、等倍で整数の範囲（大きさは 1 以上）。はみ出す・小数の範囲は、描画層が切る・丸めると
+///     画像の大きさが要求と食い違うため断る（Playwright は表示範囲へ切り詰めてから送る）
 ///   - 大きさが `null` のもの（`{x:0,y:0,width:null,height:null,scale:1}`）はページ全体。Playwright の `fullPage` が送る
 ///     （本体の JS はレイアウトの大きさを持たず、文書の `scrollWidth` などから測る大きさが `null` になる）
 /// - `captureBeyondViewport:true` は `clip` なしのときページ全体（Puppeteer の `fullPage`）
 ///
 /// 大きさは変えない（`set_viewport` を呼ばない。`SEC-2`）。
-fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
+fn screenshot_area(params: &Value, viewport: (u32, u32)) -> Option<FrozenArea> {
     let mut beyond = false;
     let mut clip = None;
     for (k, v) in params.as_object()? {
@@ -1261,17 +1262,40 @@ fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
         }
     }
     let Some(clip) = clip else {
-        return Some(beyond);
+        return Some(if beyond {
+            FrozenArea::FullPage
+        } else {
+            FrozenArea::Viewport
+        });
     };
-    let (width, height) = viewport;
     if beyond {
-        None
-    } else if *clip == json!({"x": 0, "y": 0, "width": null, "height": null, "scale": 1}) {
-        Some(true)
-    } else {
-        (*clip == json!({"x": 0, "y": 0, "width": width, "height": height, "scale": 1}))
-            .then_some(false)
+        return None;
     }
+    if *clip == json!({"x": 0, "y": 0, "width": null, "height": null, "scale": 1}) {
+        return Some(FrozenArea::FullPage);
+    }
+    let px = |key: &str| u32::try_from(clip.get(key)?.as_u64()?).ok();
+    let (x, y, width, height) = (px("x")?, px("y")?, px("width")?, px("height")?);
+    // 組み直した形と比べ、未知の項目と等倍以外を断る。
+    if *clip != json!({"x": x, "y": y, "width": width, "height": height, "scale": 1})
+        || width == 0
+        || height == 0
+        || x.checked_add(width)? > viewport.0
+        || y.checked_add(height)? > viewport.1
+    {
+        return None;
+    }
+    // 表示範囲そのものは `clip` なしで撮る（`screenshot.clip` の無い旧ホストでも撮れる）。
+    Some(if (width, height) == viewport {
+        FrozenArea::Viewport
+    } else {
+        FrozenArea::Clip {
+            x,
+            y,
+            width,
+            height,
+        }
+    })
 }
 
 /// `Page.captureScreenshot`: 今の確定文書を PNG で撮り `{data: <base64>}` を返す（TASK-135・`CDP-8`・`RENDER-9`。
@@ -1282,7 +1306,7 @@ fn screenshot_full_page(params: &Value, viewport: (u32, u32)) -> Option<bool> {
 /// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。対象はプロファイルの今の
 /// ページで、セッションのターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。`RENDER-8`）。
 /// ページが無ければ `no document loaded`。断った・失敗したとき（`NotCapturable`・`Redacted`・`TooLarge`・`Stale`・
-/// `Unsupported`〔写しを描けない旧ホスト〕・`ViewportMismatch`〔照合の後に大きさが変わった〕・`Internal`〔http・https
+/// `Unsupported`〔写しを描けない・範囲を撮れない旧ホスト〕・`ViewportMismatch`〔照合の後に大きさが変わった〕・`Internal`〔http・https
 /// 以外の URL（`about:blank` を含む）など〕）は、理由を分けずに固定文の `server error`（`-32000`）で、画像を返さない
 /// （AGENTS.md「撮影の守りの範囲」）。
 pub(crate) struct PageCaptureScreenshot;
@@ -1297,14 +1321,12 @@ impl CommandHandler for PageCaptureScreenshot {
             require_host_session(&ctx)?;
             let app = Arc::clone(ctx.state.app_state());
             let viewport = app.renderer().viewport().ok_or(CdpError::SERVER_ERROR)?;
-            let full_page =
-                screenshot_full_page(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+            let area = screenshot_area(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
             // 照合した大きさを渡し、描画層が撮影に使う大きさと同じロックの中で比べさせる（違えば撮らない。
             // 別の接続の `Emulation.setDeviceMetricsOverride` が間に挟まっても `clip` と違う画像を返さない）。
-            let shot =
-                run_blocking(move || app.capture_frozen_screenshot(full_page, Some(viewport)))
-                    .await
-                    .ok_or(CdpError::SERVER_ERROR)?;
+            let shot = run_blocking(move || app.capture_frozen_screenshot(area, Some(viewport)))
+                .await
+                .ok_or(CdpError::SERVER_ERROR)?;
             match shot {
                 Ok(c) => {
                     let data = base64::encode(&c.screenshot.data).ok_or(CdpError::SERVER_ERROR)?;
@@ -5053,7 +5075,7 @@ mod tests {
 
         // ---- Page.captureScreenshot・Page.getLayoutMetrics（TASK-135・#1625・`CDP-8`・`RENDER-9`） ----
 
-        /// 大きさを持ち、写しの撮影（`full_page`）と大きさの指定を記録し、PNG の署名 8 バイトを返す描画層。
+        /// 大きさを持ち、写しの撮影の範囲と大きさの指定を記録し、PNG の署名 8 バイトを返す描画層。
         ///
         /// `frozen_dom` を置くと、それを描画層が作った DOM として core の検査（木 A との比較）へ渡す。置かなければ
         /// 比較を呼ばない（偽の描画層は写しから DOM を作れない。比較そのものは core の S-6 と実ホストの試験が見る）。
@@ -5061,7 +5083,7 @@ mod tests {
         struct ShotRenderer {
             size: std::sync::Mutex<(u32, u32)>,
             sets: AtomicUsize,
-            shots: std::sync::Mutex<Vec<bool>>,
+            shots: std::sync::Mutex<Vec<FrozenArea>>,
             /// 撮影の要求に載った、照合した大きさ。
             shot_viewports: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
             script_shots: AtomicUsize,
@@ -5096,7 +5118,7 @@ mod tests {
                 capture: &FrozenCapture,
                 check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
             ) -> Result<Screenshot, RenderError> {
-                self.shots.lock().unwrap().push(capture.full_page);
+                self.shots.lock().unwrap().push(capture.area);
                 self.shot_viewports.lock().unwrap().push(capture.viewport);
                 // HostRenderer と同じく、http・https 以外の URL は送る前に断る（到達先の検査。`RENDER-3`）。
                 if !capture.url.starts_with("http://") && !capture.url.starts_with("https://") {
@@ -5180,12 +5202,51 @@ mod tests {
                     "{p}"
                 );
             }
-            assert_eq!(*r.shots.lock().unwrap(), [false, false, true, false, true]);
+            let (view, full) = (FrozenArea::Viewport, FrozenArea::FullPage);
+            assert_eq!(*r.shots.lock().unwrap(), [view, view, full, view, full]);
             // どの形も照合した大きさ（`clip` の無い形でも今の大きさ）を描画層へ渡す。
             assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 5]);
             assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
             assert_eq!(r.sets.load(Ordering::SeqCst), 1);
             assert_eq!(r.viewport(), Some((1280, 720)));
+        }
+
+        /// Playwright 1.63.0 の `page.screenshot({ clip })` が送る形（[`PW_SHOT`] と範囲だけ違う）。
+        fn pw_clip(x: &str, y: &str, width: &str, height: &str) -> String {
+            format!(
+                r#"{{"format":"png","clip":{{"x":{x},"y":{y},"width":{width},"height":{height},"scale":1}},"captureBeyondViewport":false}}"#
+            )
+        }
+
+        /// `CDP-8`・`RENDER-8`・`SEC-2`・#1790: 表示範囲（1280x720）に収まる `clip` はその範囲で撮る（右下の端に接する
+        /// 範囲まで）。大きさは変えず、照合した大きさを描画層へ渡す。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_accepts_clip_inside_viewport() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let m = "Page.captureScreenshot";
+            for (id, p) in [
+                (10, pw_clip("10", "20", "100", "50")),
+                (11, pw_clip("1279", "719", "1", "1")),
+            ] {
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, &p)).await,
+                    [json!({"id": id, "sessionId": sid, "result": {"data": PNG_SIGNATURE_B64}})],
+                    "{p}"
+                );
+            }
+            let area = |x, y, width, height| FrozenArea::Clip {
+                x,
+                y,
+                width,
+                height,
+            };
+            assert_eq!(
+                *r.shots.lock().unwrap(),
+                [area(10, 20, 100, 50), area(1279, 719, 1, 1)]
+            );
+            assert_eq!(*r.shot_viewports.lock().unwrap(), [Some((1280, 720)); 2]);
+            assert_eq!(r.sets.load(Ordering::SeqCst), 1);
         }
 
         /// `CDP-8`・`RENDER-3`・`SEC-2`: `about:blank` の写しは描画層が http・https 以外として断り（`HostRenderer` は
@@ -5205,7 +5266,8 @@ mod tests {
                     "{p}"
                 );
             }
-            assert_eq!(*r.shots.lock().unwrap(), [false, false, true]);
+            let (view, full) = (FrozenArea::Viewport, FrozenArea::FullPage);
+            assert_eq!(*r.shots.lock().unwrap(), [view, view, full]);
             assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
         }
 
@@ -5238,7 +5300,7 @@ mod tests {
             );
         }
 
-        /// `CDP-8`・`RENDER-8`: 画像を変える引数（形式・画質・速度優先・表示範囲以外の `clip`・`clip` と
+        /// `CDP-8`・`RENDER-8`: 画像を変える引数（形式・画質・速度優先・表示範囲に収まらない `clip`・`clip` と
         /// `captureBeyondViewport` の組・未知の項目）は黙って無視せず `-32602` で断り、撮らない。
         #[tokio::test]
         async fn cdp8_capture_screenshot_rejects_params_that_change_the_image() {
@@ -5263,6 +5325,19 @@ mod tests {
                 (m, PW_SHOT.replace("\"width\":1280", "\"width\":1280.5")),
                 (m, PW_SHOT.replace("\"width\":1280", "\"width\":null")),
                 (m, PW_FULL.replace("\"y\":0", "\"y\":1")),
+                // はみ出す・小数・大きさ 0 の範囲（画像の大きさが要求と食い違う）。
+                (m, pw_clip("-1", "0", "100", "50")),
+                (m, pw_clip("0", "-1", "100", "50")),
+                (m, pw_clip("1181", "0", "100", "50")),
+                (m, pw_clip("0", "671", "100", "50")),
+                (m, pw_clip("4294967295", "0", "100", "50")),
+                (m, pw_clip("10.5", "0", "100", "50")),
+                (m, pw_clip("0", "0", "0", "50")),
+                (m, pw_clip("0", "0", "100", "0")),
+                (
+                    m,
+                    pw_clip("0", "0", "100", "50").replace("\"scale\":1", "\"scale\":1,\"z\":1"),
+                ),
                 (
                     m,
                     PW_FULL.replace(

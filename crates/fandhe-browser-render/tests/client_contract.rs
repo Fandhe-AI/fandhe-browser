@@ -11,14 +11,15 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use fandhe_browser_core::render::FrozenArea;
 use fandhe_browser_render::codec::{
     MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, decode_hello, decode_response,
     effective_limit, encode_request, parse_json, read_frame, read_response, response_frame_limit,
 };
 use fandhe_browser_render::protocol::{
     BoundingBoxParams, HostErrorKind, ImageFormat, LoadFrozenParams, LoadParams, Method,
-    MethodResult, ProtocolError, Request, RequestId, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE,
-    ScreenshotParams, ViewportParams, VisibilityParams,
+    MethodResult, ProtocolError, Request, RequestId, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT,
+    SCREENSHOT_FULL_PAGE, ScreenshotParams, ViewportParams, VisibilityParams,
 };
 use serde_json::Value;
 
@@ -464,7 +465,7 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             .collect()
     };
     let id = RequestId::new(1).expect("id");
-    let cases: [(Request, &str); 9] = [
+    let cases: [(Request, &str); 10] = [
         (
             Request::Load(LoadParams::new("https://example.com/", Some(1000)).expect("p")),
             "LoadParams",
@@ -491,11 +492,15 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         ),
         // 写しの撮影（TASK-135・`CDP-8`・#1625）。
         (
-            Request::Screenshot(ScreenshotParams::frozen(3, false).expect("p")),
+            Request::Screenshot(ScreenshotParams::frozen(3, FrozenArea::Viewport).expect("p")),
             "ScreenshotParams",
         ),
         (
-            Request::Screenshot(ScreenshotParams::frozen(3, true).expect("p")),
+            Request::Screenshot(ScreenshotParams::frozen(3, FrozenArea::FullPage).expect("p")),
+            "ScreenshotParams",
+        ),
+        (
+            Request::Screenshot(ScreenshotParams::frozen(3, FROZEN_CLIP).expect("p")),
             "ScreenshotParams",
         ),
         (
@@ -536,12 +541,7 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         assert!(forbidden.iter().all(|f| !keys.contains(*f)), "{def}");
     }
     for (def, keys) in emitted {
-        let mut expected = props(def);
-        if def == "ScreenshotParams" {
-            // 範囲の撮影はホストだけが持ち、本体はまだ送らない（#1790）。
-            assert!(expected.remove("clip"));
-        }
-        assert_eq!(keys, expected, "{def}");
+        assert_eq!(keys, props(def), "{def}");
     }
     assert!(Request::Shutdown.to_json(id).get("params").is_none());
     // `InspectDomParams` は properties を持たず、追加のキーを許さない。
@@ -777,6 +777,14 @@ fn render11_interactive_responses_match_fixtures() {
 
 // ---- 写しの撮影（TASK-135・`CDP-8`・#1625。fixture は `frozen/`） ----
 
+/// fixture `request-screenshot-clip` の範囲。
+const FROZEN_CLIP: FrozenArea = FrozenArea::Clip {
+    x: 10,
+    y: 20,
+    width: 100,
+    height: 50,
+};
+
 fn frozen(name: &str) -> Value {
     let p = dir().join("frozen").join(format!("{name}.json"));
     serde_json::from_str(&std::fs::read_to_string(p).expect("fixture")).expect("fixture json")
@@ -795,11 +803,15 @@ fn cdp8_frozen_requests_match_fixtures() {
         ("request-inspect-dom-ok", Request::InspectDom),
         (
             "request-screenshot-doc-seq",
-            Request::Screenshot(ScreenshotParams::frozen(3, false).unwrap()),
+            Request::Screenshot(ScreenshotParams::frozen(3, FrozenArea::Viewport).unwrap()),
         ),
         (
             "request-screenshot-doc-seq-full-page",
-            Request::Screenshot(ScreenshotParams::frozen(3, true).unwrap()),
+            Request::Screenshot(ScreenshotParams::frozen(3, FrozenArea::FullPage).unwrap()),
+        ),
+        (
+            "request-screenshot-clip",
+            Request::Screenshot(ScreenshotParams::frozen(3, FROZEN_CLIP).unwrap()),
         ),
     ];
     for (name, req) in cases {
@@ -812,7 +824,7 @@ fn cdp8_frozen_requests_match_fixtures() {
     }
     // 不正な要求（html なし・未知のキー・inspect_dom の params・負の doc_seq）は API の形で組めない。範囲外の
     // doc_seq も断る。
-    assert!(ScreenshotParams::frozen(u64::MAX, false).is_err());
+    assert!(ScreenshotParams::frozen(u64::MAX, FrozenArea::Viewport).is_err());
     assert!(LoadFrozenParams::new("file:///etc/passwd", html).is_err());
     // `load_frozen` の要求フレームだけが 8 MiB の HTML の base64 を収める上限（hello の申告と同じ値）。
     assert_eq!(MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES, 11_250_348);
@@ -884,6 +896,7 @@ fn cdp8_frozen_responses_match_fixtures() {
         .unwrap();
     assert!(h.capabilities.iter().any(|c| c == "load_frozen"));
     assert!(h.capabilities.iter().any(|c| c == "inspect_dom"));
+    assert!(h.capabilities.iter().any(|c| c == SCREENSHOT_CLIP));
     assert_eq!(
         (
             h.limits.load_frozen_html_bytes,

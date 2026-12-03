@@ -139,6 +139,27 @@ pub trait Renderer: Send + Sync {
     }
 }
 
+/// 写しの撮影で撮る範囲（TASK-135・`CDP-8`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenArea {
+    /// 表示範囲。
+    Viewport,
+    /// ページ全体。
+    FullPage,
+    /// 表示範囲の左上からの位置と大きさ（CSS px）。画像をこの大きさにするため、呼び出し元は、大きさが 1 以上で
+    /// 表示範囲に収まる値だけを渡す（はみ出しは描画層が切る）。
+    Clip {
+        /// 左端。
+        x: u32,
+        /// 上端。
+        y: u32,
+        /// 幅。
+        width: u32,
+        /// 高さ。
+        height: u32,
+    },
+}
+
 /// [`Renderer::capture_frozen_screenshot`] の要求（TASK-135・`CDP-8`）。`html` は本体の確定文書の写し（UTF-8）で、
 /// 大きさの上限（8 MiB。`RENDER-11`）は描画実装が送る前に検証する。`Debug` に HTML を出さない（ページの内容をログへ出さない）。
 #[non_exhaustive]
@@ -148,8 +169,8 @@ pub struct FrozenCapture {
     pub url: String,
     /// 写しの HTML。
     pub html: String,
-    /// ページ全体を撮るか（`false` は表示範囲）。
-    pub full_page: bool,
+    /// 撮る範囲。
+    pub area: FrozenArea,
     /// 呼び出し元が照合に使った大きさ（CSS px の幅・高さ）。`Some` なら、描画実装は撮影に使う大きさを同じロックの中で
     /// 確定してから比べ、違えば [`RenderError::ViewportMismatch`] で撮らない（cdp の `clip` の照合と撮影の間に、別の接続の
     /// `Emulation.setDeviceMetricsOverride` が大きさを変えた場合。TASK-135・`CDP-8`・`RENDER-8`）。`None` は比べない。
@@ -158,11 +179,11 @@ pub struct FrozenCapture {
 
 impl FrozenCapture {
     /// [`FrozenCapture`] を構築する（TASK-135）。大きさは比べない（[`Self::with_viewport`] で足す）。
-    pub fn new(url: impl Into<String>, html: impl Into<String>, full_page: bool) -> Self {
+    pub fn new(url: impl Into<String>, html: impl Into<String>, area: FrozenArea) -> Self {
         Self {
             url: url.into(),
             html: html.into(),
-            full_page,
+            area,
             viewport: None,
         }
     }
@@ -180,7 +201,7 @@ impl std::fmt::Debug for FrozenCapture {
         f.debug_struct("FrozenCapture")
             .field("url", &self.url)
             .field("html_bytes", &self.html.len())
-            .field("full_page", &self.full_page)
+            .field("area", &self.area)
             .field("viewport", &self.viewport)
             .finish()
     }
@@ -1446,7 +1467,7 @@ mod tests {
     /// `RenderingDisabled` で、どちらも `check` を呼ばない。
     #[test]
     fn cdp8_capture_frozen_screenshot_defaults_do_not_call_check() {
-        let capture = FrozenCapture::new("https://example.com/", "<p>x</p>", false);
+        let capture = FrozenCapture::new("https://example.com/", "<p>x</p>", FrozenArea::Viewport);
         let mut called = 0;
         let mut check = |_: &FrozenDom| -> Result<(), RenderError> {
             called += 1;
@@ -1469,7 +1490,7 @@ mod tests {
         // HTML は Debug に出さない。
         assert_eq!(
             format!("{capture:?}"),
-            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, full_page: false, viewport: None }"#
+            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, area: Viewport, viewport: None }"#
         );
     }
 

@@ -21,6 +21,7 @@ mod interactive;
 
 use std::fmt;
 
+use fandhe_browser_core::render::FrozenArea;
 use serde_json::{Map, Value, json};
 
 pub use frozen::{
@@ -291,15 +292,20 @@ pub const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
 /// `hello.capabilities` に載る、要素の撮影（`screenshot` の `selector`）の拡張名（`RENDER-9`・TASK-134・MS-12）。
 /// 載せないホスト（旧ホスト）へは要素の撮影を送らない。
 pub const SCREENSHOT_ELEMENT: &str = "screenshot.element";
+/// `hello.capabilities` に載る、範囲の撮影（`screenshot` の `clip`）の拡張名（TASK-135・`CDP-8`）。
+/// 載せないホスト（旧ホスト）へは範囲の撮影を送らない。
+pub const SCREENSHOT_CLIP: &str = "screenshot.clip";
 
-/// `screenshot` のパラメータ。大きさは持たない（[`ViewportParams`] で決めた描画の大きさで撮る。RENDER-8・TASK-133・MS-12）。
-/// 範囲は表示範囲・ページ全体・要素のどれか 1 つ（RENDER-9・TASK-134）。
+/// `screenshot` のパラメータ。描画の大きさは持たない（[`ViewportParams`] で決めた大きさで描く。RENDER-8・TASK-133・MS-12）。
+/// 範囲は表示範囲・ページ全体・要素・座標の範囲のどれか 1 つ（RENDER-9・TASK-134・TASK-135）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ScreenshotParams {
     full_page: bool,
     selector: Option<String>,
     doc_seq: Option<u64>,
+    /// x・y・幅・高さ（CSS px）。
+    clip: Option<[u32; 4]>,
 }
 
 impl ScreenshotParams {
@@ -309,19 +315,30 @@ impl ScreenshotParams {
             full_page,
             selector: None,
             doc_seq: None,
+            clip: None,
         }
     }
 
     /// `load_frozen` で描いた文書（番号 `doc_seq`）を撮る（TASK-135・`CDP-8`）。ホストは撮る前と後に今の文書の番号と
-    /// 比べ、違えば `stale`。要素の撮影とは組み合わせない（設計の範囲は表示範囲とページ全体）。
-    pub fn frozen(doc_seq: u64, full_page: bool) -> Result<Self, ProtocolError> {
+    /// 比べ、違えば `stale`。要素の撮影とは組み合わせない。
+    pub fn frozen(doc_seq: u64, area: FrozenArea) -> Result<Self, ProtocolError> {
         if doc_seq > MAX_REQUEST_ID {
             return Err(ProtocolError::InvalidParams("doc_seq out of range"));
         }
+        let clip = match area {
+            FrozenArea::Clip {
+                x,
+                y,
+                width,
+                height,
+            } => Some([x, y, width, height]),
+            FrozenArea::Viewport | FrozenArea::FullPage => None,
+        };
         Ok(Self {
-            full_page,
+            full_page: area == FrozenArea::FullPage,
             selector: None,
             doc_seq: Some(doc_seq),
+            clip,
         })
     }
 
@@ -332,6 +349,7 @@ impl ScreenshotParams {
             full_page: false,
             selector: Some(selector.to_owned()),
             doc_seq: None,
+            clip: None,
         })
     }
 
@@ -506,7 +524,7 @@ impl Request {
                 obj.insert("params".into(), Value::Object(params));
             }
             Self::Screenshot(p) => {
-                let params = match (&p.selector, p.doc_seq) {
+                let mut params = match (&p.selector, p.doc_seq) {
                     (Some(selector), _) => json!({ "selector": selector }),
                     // `load_frozen` のページの撮影は `full_page` を真のときだけ出す（fixture `frozen/` の形）。
                     (None, Some(doc_seq)) if p.full_page => {
@@ -515,6 +533,9 @@ impl Request {
                     (None, Some(doc_seq)) => json!({ "doc_seq": doc_seq }),
                     (None, None) => json!({ "full_page": p.full_page }),
                 };
+                if let Some([x, y, width, height]) = p.clip {
+                    params["clip"] = json!({ "x": x, "y": y, "width": width, "height": height });
+                }
                 obj.insert("params".into(), params);
             }
             Self::Visibility(p) => {

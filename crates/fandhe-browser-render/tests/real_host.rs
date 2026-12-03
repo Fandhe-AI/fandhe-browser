@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use fandhe_browser_core::EgressIsolationMode;
 use fandhe_browser_core::render::{
-    ElementRef, FrozenCapture, ImageFormat, PageRef, RenderError, Renderer, ScreenshotOptions,
+    ElementRef, FrozenArea, FrozenCapture, ImageFormat, PageRef, RenderError, Renderer,
+    ScreenshotOptions,
 };
 use fandhe_browser_render::host_process::{
     EgressIsolationStatus, EgressIsolationUnavailable, HOST_BINARY_ENV, HostProcess,
@@ -670,7 +671,7 @@ fn cdp8_real_host_frozen_capture_matches_tree_a() {
     let srv = Server::start(false);
     let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
     let r: &dyn Renderer = &concrete;
-    let capture = FrozenCapture::new(srv.url("/frozen"), FROZEN_BODY, false);
+    let capture = FrozenCapture::new(srv.url("/frozen"), FROZEN_BODY, FrozenArea::Viewport);
     let mut checked = 0;
     let shot = r
         .capture_frozen_screenshot(&capture, &mut |dom| {
@@ -683,6 +684,23 @@ fn cdp8_real_host_frozen_capture_matches_tree_a() {
     assert_eq!((shot.width, shot.height), (1280, 800));
     let top = png_pixel(&shot.data, 640, 100);
     assert!(top[0] > 200 && top[1] < 60 && top[2] < 60, "top {top:?}");
+
+    // 範囲の撮影は、その大きさで切り出す（#1790）。赤の帯（高さ 400）の下端をまたぐ範囲で、位置も確かめる。
+    let area = FrozenArea::Clip {
+        x: 600,
+        y: 390,
+        width: 80,
+        height: 30,
+    };
+    let capture = FrozenCapture::new(srv.url("/frozen"), FROZEN_BODY, area);
+    let shot = r
+        .capture_frozen_screenshot(&capture, &mut |dom| {
+            fandhe_browser_core::frozen::check_copy(FROZEN_BODY, dom)
+        })
+        .expect("frozen clip");
+    assert_eq!((shot.width, shot.height), (80, 30));
+    assert_eq!(png_pixel(&shot.data, 40, 5), top);
+    assert_ne!(png_pixel(&shot.data, 40, 20), top);
     assert_eq!(srv.accepted(), 0);
 }
 

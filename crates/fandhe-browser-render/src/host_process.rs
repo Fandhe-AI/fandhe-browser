@@ -68,11 +68,12 @@ use crate::egress_proxy::{
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, InspectDomResult, LoadFrozenParams, LoadParams,
     LoadResult, MAX_LOAD_FROZEN_HTML_BYTES, MAX_LOAD_TIMEOUT_MS, MAX_SELECTOR_BYTES, MAX_URL_BYTES,
-    Method, MethodResult, PROTOCOL_VERSION, ProtocolError, Request, RequestId, SCREENSHOT_ELEMENT,
-    SCREENSHOT_FULL_PAGE, ScreenshotParams, ScreenshotResult, ViewportParams,
+    Method, MethodResult, PROTOCOL_VERSION, ProtocolError, Request, RequestId, SCREENSHOT_CLIP,
+    SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE, ScreenshotParams, ScreenshotResult, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
+use fandhe_browser_core::render::FrozenArea;
 use isolation::{Plan, Sandbox};
 use rss::{PidSource, RssMonitor};
 /// 診断・テスト用の再公開（`real_host` の `EGRESS-PROCTREE` 記録が使う。RENDER-3）。
@@ -903,7 +904,7 @@ impl HostProcess {
     ///
     /// `load_frozen` → `inspect_dom` → `check` → `screenshot { doc_seq }` を続けて送り、間に他の要求を挟まない
     /// （呼び出し側が `&mut self` を持つ間に完結する）。`check` が `Err` なら撮らずに `Ok(Err(_))` を返す。
-    /// `hello` の `capabilities` に `load_frozen` と `inspect_dom` の両方（全ページなら `screenshot.full_page` も）を
+    /// `hello` の `capabilities` に `load_frozen` と `inspect_dom` の両方（全ページなら `screenshot.full_page`、範囲なら `screenshot.clip` も）を
     /// 載せないホストには何も送らず [`HostProcessError::MethodUnsupported`]。
     ///
     /// `load_frozen` を送った時点でホストは今のページを閉じるため、送った後はどう終わっても読み込み済みの記録を
@@ -913,7 +914,7 @@ impl HostProcess {
     pub fn capture_frozen<E>(
         &mut self,
         page: LoadFrozenParams,
-        full_page: bool,
+        area: FrozenArea,
         check: impl FnOnce(InspectDomResult) -> Result<(), E>,
     ) -> Result<Result<ScreenshotResult, E>, HostProcessError> {
         if self.config.interactive {
@@ -923,9 +924,14 @@ impl HostProcess {
             self.stop();
         }
         self.ensure_running()?;
+        let feature = match area {
+            FrozenArea::Viewport => None,
+            FrozenArea::FullPage => Some(SCREENSHOT_FULL_PAGE),
+            FrozenArea::Clip { .. } => Some(SCREENSHOT_CLIP),
+        };
         if !self.advertises(Method::LoadFrozen)
             || !self.advertises(Method::InspectDom)
-            || (full_page && !self.advertises_name(SCREENSHOT_FULL_PAGE))
+            || feature.is_some_and(|f| !self.advertises_name(f))
         {
             return Err(HostProcessError::MethodUnsupported);
         }
@@ -955,7 +961,7 @@ impl HostProcess {
         if let Err(e) = check(dom) {
             return Ok(Err(e));
         }
-        let shot = ScreenshotParams::frozen(doc_seq, full_page)
+        let shot = ScreenshotParams::frozen(doc_seq, area)
             .map_err(|_| HostProcessError::InvalidRequest)?;
         let request = Request::Screenshot(shot);
         let (wait, phase) = self.wait_for(&request);

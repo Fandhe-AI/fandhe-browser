@@ -18,7 +18,7 @@ name: XOS Measure
 #                          egress-host-ubuntu は ubuntu-latest の 2 エントリ matrix（ubuntu: 既定のまま /
 #                          ubuntu-noaa: AppArmor の userns 制限を sysctl で 0 にして測る。#1487・#1457）
 #                          ubuntu-22.04 は Servo の freetype 要件を満たせず不使用
-#   suite=playwright-screenshot 画面のない Ubuntu で、実 Playwright の page.screenshot()（表示範囲・fullPage）を実 Servo ホストで撮り、
+#   suite=playwright-screenshot 画面のない Ubuntu で、実 Playwright の page.screenshot()（表示範囲・fullPage・clip）を実 Servo ホストで撮り、
 #                          PNG をアーティファクトに残す（#1806・TASK-135・CDP-8・RENDER-9。harness/playwright-connect/real_host.rs）
 #                          npm から取るのは固定版の playwright-core だけ（integrity を検証。install script・ブラウザ本体なし）
 # Windows の egress-isolation は #1401 で opt-in のループバック免除（CheckNetIsolation LoopbackExempt。ハーネスが作った

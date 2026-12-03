@@ -13,7 +13,7 @@ function pngHead(w, h) {
   return b;
 }
 
-function fake({ failAt, hangAt, lateRejectAt, text = FIXTURE_EXPECT.text, attr = FIXTURE_EXPECT.attribute.value, count = 1, shot = pngHead(1280, 720), full = pngHead(1280, 1440) } = {}) {
+function fake({ failAt, hangAt, lateRejectAt, text = FIXTURE_EXPECT.text, attr = FIXTURE_EXPECT.attribute.value, count = 1, shot = pngHead(1280, 720), full = pngHead(1280, 1440), clip = pngHead(640, 200) } = {}) {
   const calls = { connectArgs: null, contextArgs: null, gotoArgs: null, loadStateArgs: null, attrArgs: null, screenshotArgs: [] };
   const maybe = async (name, v) => {
     if (hangAt === name) await new Promise(() => {});
@@ -52,7 +52,7 @@ function fake({ failAt, hangAt, lateRejectAt, text = FIXTURE_EXPECT.text, attr =
     },
     screenshot: (o) => {
       calls.screenshotArgs.push(o);
-      return maybe("screenshot", o.fullPage ? full : shot);
+      return maybe("screenshot", o.fullPage ? full : o.clip ? clip : shot);
     },
   };
   const context = { newPage: () => maybe("newPage", page) };
@@ -89,7 +89,11 @@ const ALL = ["connect", "newContext", "newPage", "goto", "selector", "screenshot
   assert.equal(r.ok, true);
   assert.equal(r.step, "screenshot");
   assert.deepEqual(statuses(r), ALL.map((n) => `${n}:ok`));
-  assert.deepEqual(f.calls.screenshotArgs, [{ timeout: 200 }, { fullPage: true, timeout: 200 }]);
+  assert.deepEqual(f.calls.screenshotArgs, [
+    { timeout: 200 },
+    { fullPage: true, timeout: 200 },
+    { clip: { x: 96, y: 64, width: 640, height: 200 }, timeout: 200 },
+  ]);
   assert.deepEqual(f.calls.gotoArgs, [
     "http://127.0.0.1:2/index.html",
     { waitUntil: "domcontentloaded", timeout: 200 },
@@ -143,12 +147,13 @@ for (const at of ALL) {
   assert.equal(r.ok, true);
 }
 {
-  // 撮影段階: 表示範囲（1280x720）・fullPage（1280x1440）の PNG でなければ具体値のエラーで失敗する。
+  // 撮影段階: 表示範囲（1280x720）・fullPage（1280x1440）・clip（640x200）の PNG でなければ具体値のエラーで失敗する。
   for (const [images, message] of [
     [{ shot: pngHead(1280, 800) }, "expected 1280x720 got 1280x800"],
     [{ shot: Buffer.from("not png") }, "not a PNG (7 bytes)"],
     [{ shot: new Uint8Array(0) }, "not a PNG (0 bytes)"],
     [{ full: pngHead(1280, 720) }, "expected 1280x1440 got 1280x720"],
+    [{ clip: pngHead(640, 199) }, "expected 640x200 got 640x199"],
   ]) {
     const r = await run(fake(images));
     assert.equal(r.step, "screenshot");

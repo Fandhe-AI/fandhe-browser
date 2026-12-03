@@ -16,8 +16,8 @@ use fandhe_backend_core::server::Server;
 use fandhe_browser_cdp::{CdpState, endpoints};
 #[cfg(feature = "test-support")]
 use fandhe_browser_core::render::{
-    BoundingBox, ElementRef, ElementVisibility, FrozenCapture, FrozenDom, ImageFormat, PageLoad,
-    PageRef, RenderError, Screenshot, ScreenshotOptions,
+    BoundingBox, ElementRef, ElementVisibility, FrozenArea, FrozenCapture, FrozenDom, ImageFormat,
+    PageLoad, PageRef, RenderError, Screenshot, ScreenshotOptions,
 };
 use fandhe_browser_core::render::{DisabledRenderer, Renderer};
 use fandhe_browser_core::{AppState, ScriptContextHandle};
@@ -191,7 +191,11 @@ impl Renderer for HeaderOnlyRenderer {
         _: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
     ) -> Result<Screenshot, RenderError> {
         let (w, h) = self.viewport().ok_or(RenderError::RenderingDisabled)?;
-        let h = if capture.full_page { h * 2 } else { h };
+        let (w, h) = match capture.area {
+            FrozenArea::Viewport => (w, h),
+            FrozenArea::FullPage => (w, h * 2),
+            FrozenArea::Clip { width, height, .. } => (width, height),
+        };
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
         png.extend_from_slice(b"IHDR");
         png.extend_from_slice(&w.to_be_bytes());

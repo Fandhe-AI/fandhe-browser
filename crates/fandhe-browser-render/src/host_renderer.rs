@@ -370,7 +370,7 @@ impl Renderer for HostRenderer {
     /// 「撮る流れ」の 5〜9）。`load_frozen` から撮影までを 1 つのロックの中で続け、間に他の描画系の要求を挟ませない。
     ///
     /// `check` はホストが作った DOM の並び（`inspect_dom`）を受け、`Err` なら撮らずにそれを返す（木 A との比較は core。
-    /// PR 4）。`load_frozen` と `inspect_dom` を載せない旧ホストには何も送らず `Unsupported`。操作モードのページがある間は
+    /// PR 4）。`load_frozen`・`inspect_dom`・`capture.area` に要る拡張のどれかを載せない旧ホストには何も送らず `Unsupported`。操作モードのページがある間は
     /// 断る（`InvalidState`。操作モードの文書は撮らない）。`current` は変えず、ホストの読み込み済みの記録を捨てるため、
     /// 次の描画系の要求は `current` を読み直す。`capture.viewport` が、このロックで写した大きさ（撮影に使う大きさ）と
     /// 違えば何も送らず `ViewportMismatch`（照合の後に別の接続が大きさを変えた。ロックの後の変更は次の描画から効く）。
@@ -401,7 +401,7 @@ impl Renderer for HostRenderer {
             LoadFrozenParams::new(&url, &capture.html).map_err(|_| RenderError::InvalidParams)?;
         let shot = inner
             .process
-            .capture_frozen(params, capture.full_page, |dom| {
+            .capture_frozen(params, capture.area, |dom| {
                 let frames = dom.frames();
                 let shadow_roots = dom.shadow_roots();
                 let elements = dom
