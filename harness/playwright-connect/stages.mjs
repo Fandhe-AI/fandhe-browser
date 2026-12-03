@@ -11,7 +11,7 @@
 // （TASK-133・RENDER-8。docs/decisions/2026-11-25-device-metrics-exception.md）。
 // goto 段階は waitUntil: "domcontentloaded" で遷移し、続けて waitForLoadState("load") を待つ。
 // DOMContentLoaded の lifecycleEvent を cdp が送ること（CDP-2・CDP-4）の実クライアントでの確認。
-// screenshot 段階は表示範囲と fullPage の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が、それぞれ
+// screenshot 段階は表示範囲・fullPage・clip の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が、それぞれ
 // 期待どおりの大きさの PNG を返すことを IHDR の幅・高さで確かめる。要素の撮影は cdp が未対応のため試さない。
 
 const MAX_LEN = 500;
@@ -25,6 +25,7 @@ export const FIXTURE_EXPECT = {
   attribute: { name: "data-role", value: "greeting" },
   viewport: { width: 1280, height: 720 },
   fullPage: { width: 1280, height: 1440 },
+  clip: { x: 96, y: 64, width: 640, height: 200 },
 };
 
 function stageError(name, message) {
@@ -127,6 +128,7 @@ export async function runStages({
       const shots = [
         ["viewport", () => page.screenshot({ timeout: stageTimeoutMs }), expect.viewport],
         ["full-page", () => page.screenshot({ fullPage: true, timeout: stageTimeoutMs }), expect.fullPage],
+        ["clip", () => page.screenshot({ clip: expect.clip, timeout: stageTimeoutMs }), expect.clip],
       ];
       for (const [name, take, size] of shots) {
         const png = await take();

@@ -39,7 +39,7 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 - 結果行・`stages` の形式は `harness/puppeteer-connect/README.md` と同じ。段階は `connect` / `newContext` / `newPage` / `goto` / `selector` / `screenshot`。
   `goto` 段階は `waitUntil: "domcontentloaded"` で遷移し、同じ段階内で続けて `waitForLoadState("load")` を待つ（`Page.lifecycleEvent` の `DOMContentLoaded` と `load` の送出確認。#1322・`CDP-2`・`CDP-4`）。
   セレクタ段階は `FIXTURE_EXPECT` と比べ、不一致は `SelectorMismatch`（期待値と実測値をメッセージに含む）、要素なしは `SelectorNotFound` で失敗する。
-  撮影段階は表示範囲と `fullPage` の `page.screenshot()`（`Page.captureScreenshot`。TASK-135・`CDP-8`）が PNG を返し、IHDR の大きさが既定のビューポート（1280x720）・偽の描画層が返すページ全体（1280x1440）と一致することを確かめる。
+  撮影段階は表示範囲・`fullPage`・`clip` の `page.screenshot()`（`Page.captureScreenshot`。TASK-135・`CDP-8`）が PNG を返し、IHDR の大きさが既定のビューポート（1280x720）・偽の描画層が返すページ全体（1280x1440）・`clip` の大きさ（640x200）と一致することを確かめる。
   不一致・PNG でないものは `ScreenshotMismatch`。要素の撮影は cdp が未対応のため試さない（#1790 の残り）
 - 既知の回避策: `connectOverCDP(url, { noDefaults: true })`・`newContext({ acceptDownloads: false })`
   （`harness/playwright-trace/README.md`）。ビューポートは既定（1280x720）のまま（#1623・`RENDER-8`）。UA・フィンガープリントは変更しない（SEC-2）
@@ -50,7 +50,7 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 - スクリプト・契約の自己テスト: `make check-playwright-connect`（要 node）
 - 実 Playwright: `make test-playwright-connect`（`--features test-support` 付きで実行。`playwright-core` を `mktemp -d` へ一時導入。
   `scripts/versions.sh` の `PLAYWRIGHT_VERSION` / `PLAYWRIGHT_INTEGRITY`、`verify-install.mjs` で検証）
-- 実 Playwright と実 Servo ホスト（#1806・`CDP-8`・`RENDER-9`）: 次のコマンドで表示範囲（`viewport.png`）と `fullPage`（`full-page.png`）を撮る。
+- 実 Playwright と実 Servo ホスト（#1806・`CDP-8`・`RENDER-9`）: 次のコマンドで表示範囲（`viewport.png`）・`fullPage`（`full-page.png`）・`clip`（`clip.png`）を撮る。
   `fullPage` は実際の文書の高さと比べる。画素は検査しないため、PNG は人が見る。画面のない Ubuntu では `xos-measure.yml` の
   `suite=playwright-screenshot` が同じコマンドを実行する
 
