@@ -443,6 +443,8 @@ struct DataDirFds {
 #[derive(Debug)]
 pub struct Profile {
     root: PathBuf,
+    /// [`Profile::replace_file_in`] の一時ファイルへの書き込みを混ぜない（別プロセスは `profile.lock` が防ぐ）。
+    writing: std::sync::Mutex<()>,
     #[cfg(unix)]
     root_fd: OwnedFd,
     /// `open` 時点でルートの実親として検証済みのディレクトリハンドル。
@@ -603,6 +605,7 @@ impl Profile {
 
             Ok(Profile {
                 root,
+                writing: std::sync::Mutex::default(),
                 root_fd,
                 parent_fd,
                 data_fds,
@@ -674,6 +677,7 @@ impl Profile {
         let root_dir = pinned.into_root_handle()?;
         Ok(Profile {
             root: display_root,
+            writing: std::sync::Mutex::default(),
             _lock: profile_lock,
             data_dirs,
             _root_dir: root_dir,
@@ -818,9 +822,8 @@ impl Profile {
     ) -> Result<(), ProfileError> {
         use std::io::Write;
 
-        // 同じ一時ファイルへの書き込みを混ぜない（別プロセスは `profile.lock` が防ぐ）。
-        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _writing = WRITING
+        let _writing = self
+            .writing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -935,6 +938,7 @@ impl Profile {
                 parent_fd,
                 data_fds,
                 _lock: profile_lock,
+                writing: _,
             } = self;
 
             let Some(root_name) = root.file_name().map(|n| n.to_os_string()) else {
