@@ -21,7 +21,7 @@ TASK・MS の記録は従来どおりで、実装済みであるかのような�
 | 5 | Shadow DOM・`<iframe>` を跨ぐクロスドキュメント操作 | 未実装（Shadow DOM は明示的に無効化） | `parse.rs` の `TreeSink::allow_declarative_shadow_roots` は常に `false` を返す。`<iframe>` は通常要素としてのみパースし子文書は取得・構築しない | `CORE-5` (5) | spec 側で対応 TASK が未割当 | MVP 外（後続マイルストーン） |
 | 6 | `MutationObserver` 等の DOM 変化監視 | 未実装 | 該当コードなし（DOM を動的に変更する経路〔JS 実行〕自体がまだない） | `CORE-5` (6)・`AISNAP-10`〜`13`・`PLUG-9` | spec 側で対応 TASK が未割当（関連: `TASK-30`） | MVP 外（後続マイルストーン） |
 | 7 | 文字コード検出（UTF-8 以外の明示宣言への対応） | 簡易実装（UTF-8 固定） | `parse.rs` の `parse_document_bytes` は UTF-8 を厳密検証し非 UTF-8 は `ParseError::InvalidUtf8`。`fetch.rs` の `body_text_lossy` は `String::from_utf8_lossy` による簡易変換のみ | `CORE-5` (7) | spec 側で対応 TASK が未割当 | MVP 内（日本語等の実サイトでほぼ必須）。spec に TASK 追加が必要（オーナーが spec リポで対応） |
-| 8 | Cookie による複数リクエスト間のセッション維持の実地検証 | 一部実装（メモリのみ・既定は無効） | `fetch.rs` の `FetchOptions::with_session_cookies` と `cookie_jar.rs`。cdp・ai・cli では未使用。`fandhe-browser-profile` は `DataKind::Cookies` の保管領域のみ持つ | `CORE-5` (8)・`PROF-7`・`PROF-1`・`PROF-2`・`PROF-3`・`PROF-5` | `TASK-116`・`MS-3`（関連: `TASK-50`・`TASK-51`・`TASK-52`・`TASK-53`） | MVP 内（ログインを伴う利用に必要） |
+| 8 | Cookie による複数リクエスト間のセッション維持の実地検証 | 一部実装（既定は無効） | `fetch.rs` の `FetchOptions::with_session_cookies`・`Fetcher::with_profile` と `cookie_jar.rs`。cdp・ai・cli では未使用 | `CORE-5` (8)・`PROF-7`・`PROF-1`・`PROF-2`・`PROF-3`・`PROF-5` | `TASK-116`・`MS-3`（関連: `TASK-50`・`TASK-51`・`TASK-52`・`TASK-53`） | MVP 内（ログインを伴う利用に必要） |
 
 ## 項目別詳細
 
@@ -99,10 +99,10 @@ TASK・MS の記録は従来どおりで、実装済みであるかのような�
 
 ### (8) Cookie による複数リクエスト間のセッション維持の実地検証
 
-- **現状**: 一部実装。`Fetcher::get` が Cookie をメモリ上に覚えて返す（既定は無効）。
-- **根拠**: `FetchOptions::with_session_cookies`（`fetch.rs`）と `cookie_jar.rs`。cdp・ai・cli では
-  まだ有効にしていない。`fandhe-browser-profile` は `DataKind::Cookies`（`cookies/` ディレクトリ）の
-  保管領域のみを持ち（`PROF-1`・#437）、プロファイルへの保存は未実装（#1811）。
+- **現状**: 一部実装。`Fetcher::get` が Cookie を覚えて返す（既定は無効）。`Fetcher::with_profile` で作ると、
+  期限のある Cookie をプロファイルの `cookies/cookies.toml` に保存し、開き直したときに読み込む。
+- **根拠**: `FetchOptions::with_session_cookies`・`Fetcher::with_profile`（`fetch.rs`）と `cookie_jar.rs`。
+  cdp・ai・cli ではまだ有効にしていない（#1811）。
 - **関連 ID**: `CORE-5` (8)・`PROF-7`・`PROF-1`・`PROF-2`・`PROF-3`・`PROF-5`。
 - **関連 TASK・依存関係**: `TASK-116`。関連: `TASK-50`（済・骨格）／`TASK-51`・`52`（分離テスト）／
   `TASK-53`（削除）。

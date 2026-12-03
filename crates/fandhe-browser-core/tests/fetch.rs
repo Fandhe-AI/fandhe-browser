@@ -1185,6 +1185,10 @@ fn spawn_cookie_server() -> u16 {
                  Set-Cookie: strict=1; Path=/; SameSite=Strict\r\n"
                     .to_string(),
             ),
+            "/remember" => (
+                "200 OK",
+                "Set-Cookie: sid=kept; Path=/; Max-Age=3600\r\n".to_string(),
+            ),
             "/logout" => (
                 "200 OK",
                 "Set-Cookie: sid=; Path=/; Max-Age=0\r\n".to_string(),
@@ -1333,4 +1337,26 @@ async fn prof_7_redirects_behave_the_same_with_and_without_cookies() {
         let error = error.expect_err("timeout");
         assert!(matches!(error, Error::Timeout { .. }), "{enabled} {error}");
     }
+}
+
+/// `PROF-7`（TASK-116・MS-3）: `with_profile` は開き直しても Cookie を返す。Cookie が無効なら何も保存しない。
+#[tokio::test]
+async fn prof_7_with_profile_keeps_login_after_reopen() {
+    let root = fandhe_browser_profile::test_base_dir()
+        .join(format!("fandhe-core-fetch-cookie-{}", std::process::id()));
+    let open = |enabled| {
+        let profile = fandhe_browser_profile::Profile::open(&root).expect("open profile");
+        let options = loopback_allowed_options().with_session_cookies(enabled);
+        Fetcher::with_profile(options, std::sync::Arc::new(profile)).expect("fetcher")
+    };
+    let base = format!("http://127.0.0.1:{}", spawn_cookie_server());
+
+    get_text(&open(false), &format!("{base}/remember")).await;
+    let saved = std::fs::read_dir(root.join("cookies")).expect("read dir");
+    assert_eq!(saved.count(), 0);
+
+    get_text(&open(true), &format!("{base}/remember")).await;
+    let (status, body) = get_text(&open(true), &format!("{base}/home")).await;
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!((status, body.as_str()), (200, "sid=kept"));
 }

@@ -443,6 +443,8 @@ struct DataDirFds {
 #[derive(Debug)]
 pub struct Profile {
     root: PathBuf,
+    /// [`Profile::replace_file_in`] の一時ファイルへの書き込みを混ぜない（別プロセスは `profile.lock` が防ぐ）。
+    writing: std::sync::Mutex<()>,
     #[cfg(unix)]
     root_fd: OwnedFd,
     /// `open` 時点でルートの実親として検証済みのディレクトリハンドル。
@@ -603,6 +605,7 @@ impl Profile {
 
             Ok(Profile {
                 root,
+                writing: std::sync::Mutex::default(),
                 root_fd,
                 parent_fd,
                 data_fds,
@@ -674,6 +677,7 @@ impl Profile {
         let root_dir = pinned.into_root_handle()?;
         Ok(Profile {
             root: display_root,
+            writing: std::sync::Mutex::default(),
             _lock: profile_lock,
             data_dirs,
             _root_dir: root_dir,
@@ -805,6 +809,52 @@ impl Profile {
         }
     }
 
+    /// データファイル `name` の中身を `contents` に置き換える（`PROF-4`・`PROF-7`・TASK-116・MS-3）。
+    ///
+    /// 一時ファイル（`<name>.tmp`）へ書き終えてから改名するため、途中で止まっても `name` は前の中身か
+    /// 新しい中身のどちらか。名前・既存ファイルの検証と権限は [`Profile::create_file_in`] と同じ。
+    /// 書き込みの完了（fsync）まで呼び出し元のスレッドを止める。
+    pub fn replace_file_in(
+        &self,
+        kind: DataKind,
+        name: &std::ffi::OsStr,
+        contents: &[u8],
+    ) -> Result<(), ProfileError> {
+        use std::io::Write;
+
+        let _writing = self
+            .writing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // 置き換え先も同じ検証を通す（リンク・ディレクトリ・境界外の名前を拒否する）。
+        drop(self.create_file_in(kind, name)?);
+        let mut temp_name = name.to_os_string();
+        temp_name.push(".tmp");
+        let mut temp = self.create_file_in(kind, &temp_name)?;
+        temp.set_len(0)?;
+        temp.write_all(contents)?;
+        temp.sync_all()?;
+        // Windows は開いたままのファイルを改名できない。
+        drop(temp);
+
+        #[cfg(unix)]
+        {
+            let dir = self.data_dir_fd(kind);
+            rustix::fs::renameat(dir, &temp_name, dir, name).map_err(std::io::Error::from)?;
+            // 電源断で改名前の中身へ戻らないようにする。
+            rustix::fs::fsync(dir).map_err(std::io::Error::from)?;
+        }
+        // Windows: ルートとデータディレクトリは改名・削除を共有しないハンドルで固定しているため、
+        // パスで指しても検証済みの場所になる。他の OS は `create_file_in` が `Unsupported` を返す。
+        #[cfg(not(unix))]
+        {
+            let dir = self.data_dir(kind);
+            std::fs::rename(dir.join(&temp_name), dir.join(name))?;
+        }
+        Ok(())
+    }
+
     /// プロファイルを削除する。ロックを解放したうえで、ルートディレクトリごと
     /// 全データ（Cookie・ストレージ・キャッシュ・履歴）を消す（`PROF-5`、
     /// TASK-53（53.2）、MS-3）。値を消費するため、削除後にハンドルを
@@ -888,6 +938,7 @@ impl Profile {
                 parent_fd,
                 data_fds,
                 _lock: profile_lock,
+                writing: _,
             } = self;
 
             let Some(root_name) = root.file_name().map(|n| n.to_os_string()) else {

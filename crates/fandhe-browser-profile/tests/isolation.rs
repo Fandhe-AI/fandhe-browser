@@ -1317,3 +1317,50 @@ fn prof_2_windows_open_profile_root_cannot_be_swapped() {
     std::fs::rename(&root_a, &swapped).unwrap_or_else(|e| panic!("drop 後の rename に失敗: {e}"));
     assert!(swapped.is_dir() && !root_a.exists());
 }
+
+/// `PROF-4`・`PROF-7`（TASK-116・MS-3）: `replace_file_in` は中身を丸ごと置き換え、一時ファイルを残さない。
+/// 途中で止まった一時ファイルが残っていても混ざらず、境界外の名前・ディレクトリは拒否する。
+#[test]
+fn prof_7_replace_file_in_replaces_whole_contents() {
+    let tmp = TempDir::new();
+    let (profile, _other) = open_profile_pair(&tmp);
+    let dir = profile.data_dir(DataKind::Cookies);
+    let replace = |name: &str, contents: &[u8]| {
+        profile.replace_file_in(DataKind::Cookies, OsStr::new(name), contents)
+    };
+    std::fs::write(dir.join("c.tmp"), "leftover-longer-than-contents").expect("write");
+    for contents in [b"first-long".as_slice(), b"2nd", b""] {
+        replace("c", contents).expect("replace");
+        assert_eq!(std::fs::read(dir.join("c")).expect("read"), contents);
+        assert!(!dir.join("c.tmp").exists());
+    }
+    for name in ["..", "../c", "a/b", ""] {
+        assert!(
+            matches!(
+                replace(name, b"x"),
+                Err(fandhe_browser_profile::ProfileError::InvalidComponent { .. })
+            ),
+            "{name}"
+        );
+    }
+    std::fs::create_dir(dir.join("d")).expect("create dir");
+    assert!(replace("d", b"x").is_err());
+}
+
+/// `PROF-4`・`PROF-7`（TASK-116・MS-3）: `replace_file_in` は symlink の先へ書かない。
+#[cfg(unix)]
+#[test]
+fn prof_7_replace_file_in_does_not_follow_symlinks() {
+    let tmp = TempDir::new();
+    let (profile, _other) = open_profile_pair(&tmp);
+    let outside = tmp.path().join("outside");
+    std::fs::write(&outside, "untouched").expect("write");
+    for link in ["c", "c.tmp"] {
+        let link = profile.data_dir(DataKind::Cookies).join(link);
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        let result = profile.replace_file_in(DataKind::Cookies, OsStr::new("c"), b"x");
+        assert!(result.is_err(), "{link:?}");
+        assert_eq!(std::fs::read(&outside).expect("read"), b"untouched");
+        std::fs::remove_file(&link).expect("remove link");
+    }
+}

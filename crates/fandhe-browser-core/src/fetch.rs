@@ -15,19 +15,21 @@
 //! async API（[`Fetcher::get`]）のみを提供し、`reqwest::blocking` は使わない（tokio ランタイム内から呼ぶと panic するため。CDP サーバー（TASK-41）は tokio 前提）。
 //! # 範囲外（将来仕様。REPAIR-3: 実装済みを装わない。いずれも対応 TASK・MS は未割当）
 //! - `file:` の取得。DNS リバインディング対策の強化（TOCTOU: [`SafeResolver`] は解決の都度検証するが、解決と TCP 接続確立の間に別 IP へ切り替わる極端な race までは保証しない）。
-//! - Cookie のプロファイルへの保存（ビヘイビア `PROF-7`・`TASK-116`・`MS-3`。メモリ上では [`FetchOptions::with_session_cookies`] で覚える）・文字コード判定（`CORE-5` (7)・`TASK-25`・`MS-3`。本文は常にバイト列で返す）。
+//! - 文字コード判定（`CORE-5` (7)・`TASK-25`・`MS-3`。本文は常にバイト列で返す）。
 //! - gzip 等の展開・HTTP/2・プロキシ設定（挙動の決定性を優先し、`no_proxy()` で環境変数のプロキシ設定を無視する）。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use fandhe_browser_profile::Profile;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{COOKIE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Url};
 
-use crate::cookie_jar::CookieJar;
+use crate::blocking::run_blocking;
+use crate::cookie_jar::{CookieJar, Saving};
 use crate::error::{Error, Result};
 use crate::observability::{OperationKind, OperationRecorder, RecorderHandle};
 
@@ -118,7 +120,7 @@ impl FetchOptions {
 
     /// [`Fetcher::get`] が Cookie を覚えて返すかを設定する（既定 `false`。`PROF-7`・`CORE-5` (8)）。
     ///
-    /// Cookie は `Fetcher` ごとにメモリ上へ持つ。別のプロファイル・ブラウザコンテキストと
+    /// Cookie は `Fetcher` ごとにメモリ上へ持つ（プロファイルへの保存は [`Fetcher::with_profile`]）。別のプロファイル・ブラウザコンテキストと
     /// 同じ `Fetcher` を共有すると Cookie も共有されるため、共有する `Fetcher` では有効にしない。
     /// `get` 以外の取得（スクリプト・ページ内取得・module）では送らず、覚えない。
     /// 有効にすると、リダイレクト先の要求に `Referer` を付けない。
@@ -705,6 +707,25 @@ impl Fetcher {
     ///   決定性のため。プロキシ対応自体は将来仕様。対応 TASK・MS 未定・
     ///   spec 側で未割当）
     pub fn new(options: FetchOptions) -> Result<Self> {
+        Self::build(options, CookieJar::default())
+    }
+
+    /// [`Fetcher::new`] に加え、期限のある Cookie を `profile` に保存し、保存済みのものを読み込む
+    /// （`PROF-7`・TASK-116・MS-3）。[`FetchOptions::with_session_cookies`] が偽なら何も保存しない。
+    ///
+    /// 同じプロファイルには 1 つだけ作る（2 つ作ると、保存した Cookie を互いに上書きする）。
+    /// 使い捨てのブラウザコンテキストには使わない。保存先を開けない・読めないときは [`Error::Io`]。
+    /// [`Fetcher::get`] は保存が終わるのを待つが、[`FetchOptions::timeout`] を過ぎたら待たずに返す（保存は続く）。
+    pub fn with_profile(options: FetchOptions, profile: Arc<Profile>) -> Result<Self> {
+        let jar = if options.session_cookies {
+            CookieJar::open(profile)?
+        } else {
+            CookieJar::default()
+        };
+        Self::build(options, jar)
+    }
+
+    fn build(options: FetchOptions, jar: CookieJar) -> Result<Self> {
         ensure_crypto_provider_installed();
         options.validate()?;
 
@@ -713,7 +734,7 @@ impl Fetcher {
         let cookies = if options.session_cookies {
             Some(CookieSession {
                 client: build_client(&options, Policy::none())?,
-                jar: Mutex::default(),
+                jar: Mutex::new(jar),
             })
         } else {
             None
@@ -899,12 +920,31 @@ impl Fetcher {
             .await
     }
 
-    /// Cookie を覚えて返す取得（`PROF-7`・`CORE-5` (8)）。
+    /// Cookie を覚えて返す取得（`PROF-7`・`CORE-5` (8)）。保存を待つのも取得の期限まで。
+    async fn get_with_cookies(&self, session: &CookieSession, url: &str) -> Result<FetchResponse> {
+        let start = Instant::now();
+        let mut saving = None;
+        let result = self
+            .follow_with_cookies(session, url, start, &mut saving)
+            .await;
+        if let Some(saving) = saving {
+            let remaining = self.options.timeout.saturating_sub(start.elapsed());
+            run_blocking(move || saving.wait(remaining)).await;
+        }
+        result
+    }
+
+    /// [`Fetcher::get_with_cookies`] の取得。保存を始めたら `saving` に入れる。
     ///
     /// リダイレクトを 1 回ずつたどり、毎回 scheme と宛先の検査を通してから Cookie を付ける。
     /// 最初の要求は利用者が始めた移動とみなす（`SameSite=Strict` も送る）。
-    async fn get_with_cookies(&self, session: &CookieSession, url: &str) -> Result<FetchResponse> {
-        let start = Instant::now();
+    async fn follow_with_cookies(
+        &self,
+        session: &CookieSession,
+        url: &str,
+        start: Instant,
+        saving: &mut Option<Arc<Saving>>,
+    ) -> Result<FetchResponse> {
         let mut url = Url::parse(url).map_err(|source| Error::InvalidInput {
             message: format!("invalid URL: {source}"),
         })?;
@@ -928,7 +968,8 @@ impl Fetcher {
                 .send()
                 .await
                 .map_err(|source| map_reqwest_error(source, &self.options))?;
-            session.jar().store(response.headers(), &url);
+            let stored = session.jar().store(response.headers(), &url);
+            *saving = stored.or(saving.take());
 
             let Some(mut next) = redirect_target(&response, &url) else {
                 break response;
@@ -1300,6 +1341,49 @@ impl FetchResponse {
 
 #[cfg(test)]
 mod tests {
+    /// `PROF-7`（TASK-116・MS-3）: Cookie の保存が止まっても、取得は期限で返り、実行スレッドも止まらない。
+    #[tokio::test]
+    async fn prof_7_stalled_cookie_save_does_not_block_fetch() {
+        use super::{Arc, CookieJar, Duration, FetchOptions, Fetcher};
+        use std::io::{Read, Write};
+        use std::sync::{Mutex, mpsc};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.read(&mut [0; 4096]);
+            let response = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=a; Max-Age=3600\r\n\
+                            Content-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let (release, released) = mpsc::channel::<()>();
+        let (finished, has_finished) = mpsc::channel();
+        let released = Mutex::new(released);
+        let write = move |_: &str| {
+            // 取得がここを待つ実装なら、合図が来ないまま時間切れになる。
+            let released = released.lock().expect("lock");
+            let in_time = released.recv_timeout(Duration::from_secs(20)).is_ok();
+            let _ = finished.send(in_time);
+            in_time
+        };
+        let options = FetchOptions::new()
+            .with_allow_private_network_access(true)
+            .with_session_cookies(true)
+            .with_timeout(Duration::from_secs(2));
+        let jar = CookieJar::default().with_file(String::new(), Arc::new(write));
+        let fetcher = Fetcher::build(options, jar).expect("fetcher");
+
+        let response = fetcher.get(&url).await.expect("response");
+        assert_eq!(response.body(), b"ok");
+        // 保存はまだ止まっていて、取得が返った後も裏で続く。
+        assert_eq!(has_finished.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(fetcher);
+        release.send(()).expect("save is still waiting");
+        assert_eq!(has_finished.recv(), Ok(true));
+    }
+
     /// `CDP-2`・TASK-44.6: origin は scheme・host・port のみ。不透明と解析失敗は区別する。
     #[test]
     fn cdp2_url_origin_distinguishes_tuple_opaque_and_parse_error() {
