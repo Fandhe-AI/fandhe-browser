@@ -1150,3 +1150,187 @@ async fn core_1_fetch_body_text_lossy_replaces_invalid_utf8() {
     assert_eq!(ok.body(), &RAW_BODY);
     assert_eq!(ok.body_text_lossy(), "a\u{FFFD}b");
 }
+
+/// Cookie の試験の見本サーバー。本文に、受け取った `Cookie` ヘッダの値（無ければ `-`）を返す。
+///
+/// `/login` は Cookie を発行して `/home` へ送り、`/home` は Cookie が無ければ 401、`/logout` は
+/// Cookie を消す。`/to?<URL>` は `<URL>` へリダイレクトする。
+fn spawn_cookie_server() -> u16 {
+    spawn_loopback_server(|mut stream| {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let target = head.split(' ').nth(1).unwrap_or("/");
+        let cookie = head
+            .lines()
+            .find_map(|line| line.strip_prefix("cookie: "))
+            .unwrap_or("-");
+        let authorized = head.contains("authorization: Basic");
+        let cookie = if target == "/auth" && authorized {
+            "authorized"
+        } else {
+            cookie
+        };
+        let (status, extra) = match target {
+            "/login" => (
+                "302 Found",
+                "Location: /home\r\n\
+                 Set-Cookie: sid=secret-value; Path=/; HttpOnly\r\n\
+                 Set-Cookie: strict=1; Path=/; SameSite=Strict\r\n"
+                    .to_string(),
+            ),
+            "/logout" => (
+                "200 OK",
+                "Set-Cookie: sid=; Path=/; Max-Age=0\r\n".to_string(),
+            ),
+            "/utf8" => ("302 Found", "Location: /ログイン\r\n".to_string()),
+            "/loop" => {
+                std::thread::sleep(Duration::from_millis(100));
+                ("302 Found", "Location: /loop\r\n".to_string())
+            }
+            "/home" if cookie == "-" => ("401 Unauthorized", String::new()),
+            _ => match target.strip_prefix("/to?") {
+                Some(url) => ("302 Found", format!("Location: {url}\r\n")),
+                None => ("200 OK", String::new()),
+            },
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{cookie}",
+            cookie.len()
+        );
+    })
+}
+
+async fn get_text(fetcher: &Fetcher, url: &str) -> (u16, String) {
+    let response = fetcher.get(url).await.expect("fetch");
+    (response.status(), response.body_text_lossy())
+}
+
+/// `PROF-7`・`CORE-5` (8): ログインで受け取った Cookie を、リダイレクト先と次の読み込みに返す。
+#[tokio::test]
+async fn prof_7_login_cookie_opens_protected_page_until_logout() {
+    let base = format!("http://127.0.0.1:{}", spawn_cookie_server());
+    let fetcher = Fetcher::new(loopback_allowed_options().with_session_cookies(true)).expect("new");
+    let home = format!("{base}/home");
+
+    assert_eq!(get_text(&fetcher, &home).await, (401, "-".into()));
+    let logged_in = (200, "sid=secret-value; strict=1".to_string());
+    let response = fetcher.get(&format!("{base}/login")).await.expect("login");
+    assert_eq!(response.final_url(), home);
+    assert_eq!((response.status(), response.body_text_lossy()), logged_in);
+    assert_eq!(get_text(&fetcher, &home).await, logged_in);
+
+    get_text(&fetcher, &format!("{base}/logout")).await;
+    assert_eq!(get_text(&fetcher, &home).await, (200, "strict=1".into()));
+}
+
+/// `PROF-7`: 別のポート・別のホスト・別の `Fetcher` へ漏れない。リダイレクトで送られても同じ。
+#[tokio::test]
+async fn prof_7_cookie_does_not_leak_to_other_origins() {
+    let port = spawn_cookie_server();
+    let base = format!("http://127.0.0.1:{port}");
+    let other_port = format!("http://127.0.0.1:{}", spawn_cookie_server());
+    let other_host = format!("http://localhost:{port}");
+    let options = loopback_allowed_options().with_session_cookies(true);
+    let fetcher = Fetcher::new(options.clone()).expect("new");
+    get_text(&fetcher, &format!("{base}/login")).await;
+
+    for other in [&other_port, &other_host] {
+        let none = (200, "-".to_string());
+        assert_eq!(get_text(&fetcher, &format!("{other}/x")).await, none);
+        let via_redirect = format!("{base}/to?{other}/x");
+        assert_eq!(get_text(&fetcher, &via_redirect).await, none);
+        // 別のオリジンを経由して戻ると `SameSite=Strict` だけ外れる。
+        let back = format!("{other}/to?{base}/x");
+        let lax = (200, "sid=secret-value".to_string());
+        assert_eq!(get_text(&fetcher, &back).await, lax);
+    }
+    let another = Fetcher::new(options).expect("new");
+    assert_eq!(get_text(&another, &format!("{base}/x")).await.1, "-");
+}
+
+/// `PROF-7`: 既定では覚えない。有効でも `get` 以外の取得では送らない。
+#[tokio::test]
+async fn prof_7_cookies_are_opt_in_and_limited_to_get() {
+    let base = format!("http://127.0.0.1:{}", spawn_cookie_server());
+    let login = format!("{base}/login");
+    let page = format!("{base}/x");
+
+    let off = Fetcher::new(loopback_allowed_options()).expect("new");
+    assert_eq!(get_text(&off, &login).await, (401, "-".into()));
+
+    let on = Fetcher::new(loopback_allowed_options().with_session_cookies(true)).expect("new");
+    get_text(&on, &login).await;
+    let script = on.get_with_max_body(&page, 1024).await.expect("script");
+    assert_eq!(script.body_text_lossy(), "-");
+    let limit = Duration::from_secs(10);
+    let net = on.get_for_page_net(&page, 1024, limit).await.expect("net");
+    assert_eq!(net.body_text_lossy(), "-");
+}
+
+/// `PROF-7`・`SEC-2`: Cookie を覚える取得でも、リダイレクトの検査は変わらない。エラーに値が出ない。
+#[tokio::test]
+async fn prof_7_redirect_checks_apply_and_errors_hide_cookie_value() {
+    let base = format!("http://127.0.0.1:{}", spawn_cookie_server());
+    let options = loopback_allowed_options()
+        .with_session_cookies(true)
+        .with_max_redirects(1);
+    let fetcher = Fetcher::new(options).expect("new");
+    get_text(&fetcher, &format!("{base}/login")).await;
+
+    let file = fetcher.get(&format!("{base}/to?file:///etc/hosts")).await;
+    let file = file.expect_err("file scheme");
+    assert!(matches!(&file, Error::DisallowedScheme { scheme } if scheme == "file"));
+    let many = fetcher.get(&format!("{base}/to?/to?/x")).await;
+    let many = many.expect_err("too many redirects");
+    assert!(matches!(many, Error::TooManyRedirects { limit: 1 }));
+    let refused = fetcher.get(&format!("{base}/to?http://127.0.0.1:1/")).await;
+    let refused = refused.expect_err("connection refused");
+    for error in [file, many, refused] {
+        assert!(!format!("{error:?} {error}").contains("secret-value"));
+    }
+}
+
+/// `PROF-7`・`SEC-2`: Cookie を覚える取得でも、既定では内部アドレスへつながない。
+#[tokio::test]
+async fn prof_7_private_address_is_rejected_with_session_cookies() {
+    let fetcher = Fetcher::new(FetchOptions::new().with_session_cookies(true)).expect("new");
+    let error = fetcher.get("http://127.0.0.1:1/").await.expect_err("ssrf");
+    assert!(matches!(error, Error::DisallowedAddress { .. }), "{error}");
+}
+
+/// `PROF-7`: リダイレクトのたどり方は、Cookie の有効・無効で変わらない。
+#[tokio::test]
+async fn prof_7_redirects_behave_the_same_with_and_without_cookies() {
+    let port = spawn_cookie_server();
+    let base = format!("http://127.0.0.1:{port}");
+    let other = format!("http://127.0.0.1:{}", spawn_cookie_server());
+    for enabled in [false, true] {
+        let options = loopback_allowed_options().with_session_cookies(enabled);
+        let fetcher = Fetcher::new(options.clone()).expect("new");
+
+        let utf8 = fetcher.get(&format!("{base}/utf8")).await.expect("utf8");
+        let expected = format!("{base}/%E3%83%AD%E3%82%B0%E3%82%A4%E3%83%B3");
+        assert_eq!(utf8.final_url(), expected, "{enabled}");
+
+        // URL の認証情報は、別のオリジンへ引き継がない。
+        let to = format!("http://user:dummy@127.0.0.1:{port}/to?");
+        let same = get_text(&fetcher, &format!("{to}/auth")).await.1;
+        let cross = get_text(&fetcher, &format!("{to}{other}/auth")).await.1;
+        assert_eq!((&*same, &*cross), ("authorized", "-"), "{enabled}");
+
+        // 全体タイムアウトはリダイレクトをまたいで 1 つ。
+        let options = options.with_timeout(Duration::from_millis(500));
+        let hasty = Fetcher::new(options.with_max_redirects(20)).expect("new");
+        let error = hasty.get(&format!("{base}/loop")).await;
+        let error = error.expect_err("timeout");
+        assert!(matches!(error, Error::Timeout { .. }), "{enabled} {error}");
+    }
+}

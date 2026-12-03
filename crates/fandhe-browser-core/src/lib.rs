@@ -22,6 +22,7 @@
 pub mod base64;
 pub mod blocking;
 pub mod config;
+mod cookie_jar;
 pub mod cssom;
 pub mod cssom_profile;
 pub mod dom;

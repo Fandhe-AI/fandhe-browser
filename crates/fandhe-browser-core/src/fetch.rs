@@ -15,17 +15,19 @@
 //! async API（[`Fetcher::get`]）のみを提供し、`reqwest::blocking` は使わない（tokio ランタイム内から呼ぶと panic するため。CDP サーバー（TASK-41）は tokio 前提）。
 //! # 範囲外（将来仕様。REPAIR-3: 実装済みを装わない。いずれも対応 TASK・MS は未割当）
 //! - `file:` の取得。DNS リバインディング対策の強化（TOCTOU: [`SafeResolver`] は解決の都度検証するが、解決と TCP 接続確立の間に別 IP へ切り替わる極端な race までは保証しない）。
-//! - Cookie セッション維持（ビヘイビア `CORE-5` (8)・`TASK-25`・`MS-3`）・文字コード判定（`CORE-5` (7)・`TASK-25`・`MS-3`。本文は常にバイト列で返す）。
+//! - Cookie のプロファイルへの保存（ビヘイビア `PROF-7`・`TASK-116`・`MS-3`。メモリ上では [`FetchOptions::with_session_cookies`] で覚える）・文字コード判定（`CORE-5` (7)・`TASK-25`・`MS-3`。本文は常にバイト列で返す）。
 //! - gzip 等の展開・HTTP/2・プロキシ設定（挙動の決定性を優先し、`no_proxy()` で環境変数のプロキシ設定を無視する）。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{COOKIE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Url};
 
+use crate::cookie_jar::CookieJar;
 use crate::error::{Error, Result};
 use crate::observability::{OperationKind, OperationRecorder, RecorderHandle};
 
@@ -81,6 +83,7 @@ pub struct FetchOptions {
     pub allow_private_network_access: bool,
     /// 操作レコードの記録先（`REPAIR-9`・`TASK-10.2.1`）。既定は無効。
     recorder: RecorderHandle,
+    session_cookies: bool,
 }
 
 impl Default for FetchOptions {
@@ -92,6 +95,7 @@ impl Default for FetchOptions {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             allow_private_network_access: false,
             recorder: RecorderHandle::default(),
+            session_cookies: false,
         }
     }
 }
@@ -109,6 +113,18 @@ impl FetchOptions {
     #[must_use]
     pub fn with_recorder(mut self, recorder: Arc<dyn OperationRecorder>) -> Self {
         self.recorder = RecorderHandle::new(recorder);
+        self
+    }
+
+    /// [`Fetcher::get`] が Cookie を覚えて返すかを設定する（既定 `false`。`PROF-7`・`CORE-5` (8)）。
+    ///
+    /// Cookie は `Fetcher` ごとにメモリ上へ持つ。別のプロファイル・ブラウザコンテキストと
+    /// 同じ `Fetcher` を共有すると Cookie も共有されるため、共有する `Fetcher` では有効にしない。
+    /// `get` 以外の取得（スクリプト・ページ内取得・module）では送らず、覚えない。
+    /// 有効にすると、リダイレクト先の要求に `Referer` を付けない。
+    #[must_use]
+    pub fn with_session_cookies(mut self, session_cookies: bool) -> Self {
+        self.session_cookies = session_cookies;
         self
     }
 
@@ -186,7 +202,23 @@ pub struct Fetcher {
     client: Client,
     /// ページ内取得専用。リダイレクト先が最初の要求と別オリジンなら送信前に打ち切る。
     page_client: Client,
+    /// Cookie を覚える取得。`FetchOptions::with_session_cookies` が真のときだけ持つ。
+    cookies: Option<CookieSession>,
     options: FetchOptions,
+}
+
+/// Cookie と、リダイレクトを自動でたどらないクライアント（[`Fetcher::get_with_cookies`] 用）。
+struct CookieSession {
+    client: Client,
+    jar: Mutex<CookieJar>,
+}
+
+impl CookieSession {
+    fn jar(&self) -> std::sync::MutexGuard<'_, CookieJar> {
+        self.jar
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// rustls の crypto provider を 1 回だけ install するためのガード。
@@ -596,13 +628,13 @@ fn resolve_blocking(host: String) -> BlockingDnsFuture {
     BlockingDnsFuture(state)
 }
 
-/// `reqwest::Client` を構築する。`same_origin_only` が真なら、リダイレクト先が最初の要求と
+/// リダイレクトの検査を作る。`same_origin_only` が真なら、リダイレクト先が最初の要求と
 /// 別オリジンの時点で [`Error::CrossOriginRedirect`] として打ち切る（ページ内取得用。
 /// 送信前に検査するため、別オリジンへ要求が出ない。`JS-8`・`SEC-2`）。
-fn build_client(options: &FetchOptions, same_origin_only: bool) -> Result<Client> {
+fn redirect_policy(options: &FetchOptions, same_origin_only: bool) -> Policy {
     let max_redirects = options.max_redirects;
     let allow_private_network_access = options.allow_private_network_access;
-    let redirect_policy = Policy::custom(move |attempt| {
+    Policy::custom(move |attempt| {
         if attempt.previous().len() > max_redirects {
             return attempt.error(RedirectMarker::TooManyRedirects {
                 limit: max_redirects,
@@ -641,8 +673,11 @@ fn build_client(options: &FetchOptions, same_origin_only: bool) -> Result<Client
             });
         }
         attempt.follow()
-    });
+    })
+}
 
+/// `reqwest::Client` を構築する。接続先アドレスの検査（[`SafeResolver`]）は常に入る。
+fn build_client(options: &FetchOptions, redirect_policy: Policy) -> Result<Client> {
     let resolver = Arc::new(SafeResolver {
         allow_private_network_access: options.allow_private_network_access,
     });
@@ -673,12 +708,21 @@ impl Fetcher {
         ensure_crypto_provider_installed();
         options.validate()?;
 
-        let client = build_client(&options, false)?;
-        let page_client = build_client(&options, true)?;
+        let client = build_client(&options, redirect_policy(&options, false))?;
+        let page_client = build_client(&options, redirect_policy(&options, true))?;
+        let cookies = if options.session_cookies {
+            Some(CookieSession {
+                client: build_client(&options, Policy::none())?,
+                jar: Mutex::default(),
+            })
+        } else {
+            None
+        };
 
         Ok(Self {
             client,
             page_client,
+            cookies,
             options,
         })
     }
@@ -697,7 +741,10 @@ impl Fetcher {
     pub async fn get(&self, url: &str) -> Result<FetchResponse> {
         // 無効時は Instant::now() も呼ばない。
         let start = self.options.recorder.is_enabled().then(Instant::now);
-        let result = self.get_inner(url, u64::MAX, false, None, false).await;
+        let result = match &self.cookies {
+            Some(session) => self.get_with_cookies(session, url).await,
+            None => self.get_inner(url, u64::MAX, false, None, false).await,
+        };
         if let Some(start) = start {
             self.options
                 .recorder
@@ -848,7 +895,73 @@ impl Fetcher {
             .send()
             .await
             .map_err(|source| map_reqwest_error(source, &self.options))?;
+        self.read_response(response, limit, drop_oversized_error_body)
+            .await
+    }
 
+    /// Cookie を覚えて返す取得（`PROF-7`・`CORE-5` (8)）。
+    ///
+    /// リダイレクトを 1 回ずつたどり、毎回 scheme と宛先の検査を通してから Cookie を付ける。
+    /// 最初の要求は利用者が始めた移動とみなす（`SameSite=Strict` も送る）。
+    async fn get_with_cookies(&self, session: &CookieSession, url: &str) -> Result<FetchResponse> {
+        let start = Instant::now();
+        let mut url = Url::parse(url).map_err(|source| Error::InvalidInput {
+            message: format!("invalid URL: {source}"),
+        })?;
+        let mut cross_origin = false;
+        let mut redirects = 0;
+        let response = loop {
+            reject_disallowed_scheme(&url)?;
+            reject_disallowed_address(&url, self.options.allow_private_network_access)?;
+            // 全体タイムアウトはリダイレクトをまたいで 1 つ。
+            let remaining = self.options.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(Error::Timeout {
+                    limit: self.options.timeout,
+                });
+            }
+            let mut request = session.client.get(url.clone()).timeout(remaining);
+            if let Some(cookie) = session.jar().header(&url, cross_origin) {
+                request = request.header(COOKIE, cookie);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|source| map_reqwest_error(source, &self.options))?;
+            session.jar().store(response.headers(), &url);
+
+            let Some(mut next) = redirect_target(&response, &url) else {
+                break response;
+            };
+            redirects += 1;
+            if redirects > self.options.max_redirects {
+                return Err(Error::TooManyRedirects {
+                    limit: self.options.max_redirects,
+                });
+            }
+            // URL の認証情報は同じオリジンにだけ引き継ぎ、`Location` が指定したものは使わない。
+            let same_origin = next.origin() == url.origin();
+            let (user, password) = if same_origin {
+                (url.username(), url.password())
+            } else {
+                ("", None)
+            };
+            let _ = next.set_username(user);
+            let _ = next.set_password(password);
+            cross_origin |= !same_origin;
+            url = next;
+        };
+        self.read_response(response, self.options.max_body_bytes, false)
+            .await
+    }
+
+    /// 応答の検査と本文の読み込み（`limit` は本文の上限。リダイレクトをたどり終えた応答を渡す）。
+    async fn read_response(
+        &self,
+        response: reqwest::Response,
+        limit: u64,
+        drop_oversized_error_body: bool,
+    ) -> Result<FetchResponse> {
         let status = response.status().as_u16();
         reject_unresolved_disallowed_redirect(&response)?;
         let drop_oversized = drop_oversized_error_body && !(200..300).contains(&status);
@@ -934,6 +1047,16 @@ impl Fetcher {
             body,
         })
     }
+}
+
+/// 応答がリダイレクトなら行き先を返す。`Location` が無い・解析できない応答は `None`（そのまま返す）。
+fn redirect_target(response: &reqwest::Response, url: &Url) -> Option<Url> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = response.headers().get(LOCATION)?;
+    url.join(std::str::from_utf8(location.as_bytes()).ok()?)
+        .ok()
 }
 
 /// URL の scheme を検証し、`http`/`https` 以外を拒否する
