@@ -101,6 +101,7 @@ TASK・MS の記録は従来どおりで、実装済みであるかのような�
 
 - **現状**: 一部実装。`Fetcher::get` が Cookie を覚えて返す（既定は無効）。`Fetcher::with_profile` で作ると、
   期限のある Cookie をプロファイルの `cookies/cookies.toml` に保存し、開き直したときに読み込む。
+  保存できたかは `Fetcher::save_cookies` で確かめ、失敗していれば保存し直す。
   Windows では、プロファイルの削除（`PROF-5`・`TASK-53`）が実装されるまで保存せず、メモリだけに持つ。
 - **根拠**: `FetchOptions::with_session_cookies`・`Fetcher::with_profile`（`fetch.rs`）と `cookie_jar.rs`。
   cdp・ai・cli ではまだ有効にしていない（#1811）。

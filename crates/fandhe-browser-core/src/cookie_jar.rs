@@ -9,8 +9,8 @@
 //! - 応答は信頼できない外部入力。大きさと件数の上限を、覚える前に検査する
 
 use std::ffi::OsStr;
-use std::io::Read;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::io::{self, Read};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use cookie_store::{Cookie, CookieExpiration, CookieStore, RawCookie};
@@ -42,8 +42,11 @@ pub(crate) struct CookieJar {
     file: Option<(Arc<WriteFile>, Arc<Saving>)>,
 }
 
-/// ファイルの中身を置き換える処理。成功したら真。
-pub(crate) type WriteFile = dyn Fn(&str) -> bool + Send + Sync;
+/// ファイルの中身を置き換える処理。
+pub(crate) type WriteFile = dyn Fn(&str) -> io::Result<()> + Send + Sync;
+
+/// 保存中か、取得器が残っているプロファイルの [`Saving`]。[`CookieJar::open`] が、書き終わっていない中身を引き継ぐ。
+static OPEN: Mutex<Vec<(Weak<Profile>, Weak<Saving>)>> = Mutex::new(Vec::new());
 
 /// 保存の進み具合。書くスレッドは同時に 1 つで、書くのを待つ中身は最新の 1 つだけ持つ。
 pub(crate) struct Saving {
@@ -52,39 +55,102 @@ pub(crate) struct Saving {
 }
 
 struct SaveState {
-    /// 今のファイルの中身。書き込みに失敗したら分からないため `None`（次は必ず書く）。
-    saved: Option<String>,
-    next: Option<String>,
+    /// 保存する最新の中身。
+    latest: Arc<str>,
+    /// 最後の書き込みの失敗。`writing` が偽でこれも `None` なら、`latest` はファイルにある。
+    failed: Option<io::ErrorKind>,
     writing: bool,
 }
 
 impl Saving {
+    /// `saved` は今のファイルの中身。
+    pub(crate) fn new(saved: &str) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SaveState {
+                latest: saved.into(),
+                failed: None,
+                writing: false,
+            }),
+            finished: Condvar::new(),
+        })
+    }
+
+    /// `profile` の保存の進み具合。前の取得器のものが残っていれば、それを使う。
+    fn of(profile: &Arc<Profile>) -> Result<Arc<Self>> {
+        let key = Arc::downgrade(profile);
+        let open = || OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = open()
+            .iter()
+            .filter(|(profile, _)| profile.ptr_eq(&key))
+            .find_map(|(_, saving)| saving.upgrade());
+        if let Some(saving) = known {
+            return Ok(saving);
+        }
+        // 残っていなければ書き込みは終わっていて、ファイルが最新。
+        let saving = Self::new(&read_file(profile)?);
+        let mut open = open();
+        open.retain(|(_, saving)| saving.strong_count() > 0);
+        open.push((key, Arc::downgrade(&saving)));
+        Ok(saving)
+    }
+
     fn state(&self) -> MutexGuard<'_, SaveState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 書き終わるまで、長くても `limit` まで呼び出し元のスレッドを止める。時間切れでも保存は続く。
-    pub(crate) fn wait(&self, limit: Duration) {
-        let _ = self
+    /// 書き終わるまで、長くても `limit` まで呼び出し元のスレッドを止め、保存できたかを返す。
+    ///
+    /// 時間切れは [`Error::Timeout`] で、保存は続く。書き込みの失敗は [`Error::Io`]。
+    pub(crate) fn wait(&self, limit: Duration) -> Result<()> {
+        let (state, _) = self
             .finished
-            .wait_timeout_while(self.state(), limit, |state| state.writing);
+            .wait_timeout_while(self.state(), limit, |state| state.writing)
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.writing {
+            return Err(Error::Timeout { limit });
+        }
+        state
+            .failed
+            .map_or(Ok(()), |kind| Err(Error::Io(kind.into())))
     }
 
-    /// 待っている中身が無くなるまで書く（専用のスレッドで動かす）。
+    /// 最新の中身を書くまで続ける（専用のスレッドで動かす）。失敗したら、次の保存まで試し直さない。
     fn run(&self, write: Arc<WriteFile>) {
         loop {
+            let text = Arc::clone(&self.state().latest);
+            let result = write(&text);
             let mut state = self.state();
-            let Some(text) = state.next.take() else {
+            if state.latest == text {
                 // 待っていた側がすぐプロファイルを開き直せるよう、先に手放す。
                 drop(write);
+                state.failed = result.err().map(|error| error.kind());
                 state.writing = false;
                 self.finished.notify_all();
                 return;
-            };
-            drop(state);
-            let saved = write(&text).then_some(text);
-            self.state().saved = saved;
+            }
         }
+    }
+}
+
+/// 保存したファイルの中身。大きすぎる・UTF-8 でないファイルは空とみなす。
+fn read_file(profile: &Profile) -> Result<String> {
+    let file = profile
+        .create_file_in(DataKind::Cookies, OsStr::new(FILE_NAME))
+        .map_err(|error| Error::Io(into_io(error)))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Ok(String::new());
+    }
+    Ok(String::from_utf8(bytes).unwrap_or_default())
+}
+
+/// プロファイル境界の違反（リンクへの差し替え等）は、入出力の失敗と区別できるよう `InvalidData` にする。
+fn into_io(error: ProfileError) -> io::Error {
+    match error {
+        ProfileError::Io(source) => source,
+        other => io::Error::new(io::ErrorKind::InvalidData, other),
     }
 }
 
@@ -109,22 +175,21 @@ impl CookieJar {
     ///
     /// 壊れたファイル・大きすぎるファイルは読まずに空から始める。開けない・読めないときは、
     /// 空で上書きしないよう `Err` を返す。
+    /// 前の取得器の保存がまだ終わっていなければ、ファイルではなくその中身を引き継ぐ。
     pub(crate) fn open(profile: Arc<Profile>) -> Result<Self> {
-        let file = profile
-            .create_file_in(DataKind::Cookies, OsStr::new(FILE_NAME))
-            .map_err(|source| match source {
-                ProfileError::Io(source) => Error::Io(source),
-                other => Error::Io(std::io::Error::other(other)),
-            })?;
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        let text = if bytes.len() > MAX_FILE_BYTES {
-            String::new()
-        } else {
-            String::from_utf8(bytes).unwrap_or_default()
+        let saving = Saving::of(&profile)?;
+        let write = move |text: &str| {
+            profile
+                .replace_file_in(DataKind::Cookies, OsStr::new(FILE_NAME), text.as_bytes())
+                .map_err(into_io)
         };
+        Ok(Self::with_file(saving, Arc::new(write)))
+    }
+
+    /// `saving` の中身から始め、以後の変更を `write` で保存する。
+    pub(crate) fn with_file(saving: Arc<Saving>, write: Arc<WriteFile>) -> Self {
         let mut jar = Self::default();
+        let text = Arc::clone(&saving.state().latest);
         // 構文エラーは該当行（Cookie の値）を含むため、出さずに捨てる。
         for saved in toml::from_str::<CookieFile>(&text)
             .unwrap_or_default()
@@ -132,27 +197,8 @@ impl CookieJar {
         {
             jar.restore(saved);
         }
-        let write = move |text: &str| {
-            profile
-                .replace_file_in(DataKind::Cookies, OsStr::new(FILE_NAME), text.as_bytes())
-                .is_ok()
-        };
-        Ok(jar.with_file(text, Arc::new(write)))
-    }
-
-    /// 以後の変更を `write` で保存する。`saved` は今のファイルの中身。
-    pub(crate) fn with_file(mut self, saved: String, write: Arc<WriteFile>) -> Self {
-        let state = SaveState {
-            saved: Some(saved),
-            next: None,
-            writing: false,
-        };
-        let saving = Saving {
-            state: Mutex::new(state),
-            finished: Condvar::new(),
-        };
-        self.file = Some((write, Arc::new(saving)));
-        self
+        jar.file = Some((write, saving));
+        jar
     }
 
     /// 保存した 1 件を、応答で受け取ったときと同じ検査を通して戻す。合わなければ捨てる。
@@ -207,22 +253,26 @@ impl CookieJar {
         file
     }
 
-    /// 前に保存した中身から変わっていれば、別のスレッドで保存を始める。失敗しても次の `store` で試す。
-    fn save(&self) -> Option<Arc<Saving>> {
+    /// 前の中身から変わったか、前の保存に失敗していれば、別のスレッドで保存を始める。
+    pub(crate) fn save(&self) -> Option<Arc<Saving>> {
         let (write, saving) = self.file.as_ref()?;
         let text = self.to_toml();
         let mut state = saving.state();
+        let changed = *state.latest != *text;
+        if changed {
+            state.latest = text.into();
+        }
         if !state.writing {
-            if state.saved.as_ref() == Some(&text) {
+            if !changed && state.failed.is_none() {
                 return None;
             }
             let (write, worker) = (Arc::clone(write), Arc::clone(saving));
-            state.writing = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("fandhe-cookie-save".to_owned())
-                .spawn(move || worker.run(write))
-                .is_ok();
+                .spawn(move || worker.run(write));
+            state.writing = spawned.is_ok();
+            state.failed = spawned.err().map(|error| error.kind());
         }
-        state.next = Some(text);
         drop(state);
         Some(Arc::clone(saving))
     }
@@ -343,7 +393,7 @@ mod tests {
 
     fn set(jar: &mut CookieJar, set_cookies: &[&str], from: &str) {
         if let Some(saving) = start_set(jar, set_cookies, from) {
-            saving.wait(LONG);
+            saving.wait(LONG).expect("saved");
         }
     }
 
@@ -585,11 +635,11 @@ mod tests {
         let written = Arc::clone(&file);
         let write = move |text: &str| {
             let _ = started.send(());
-            let released = released.lock().expect("lock").recv_timeout(LONG).is_ok();
+            let released = released.lock().expect("lock").recv_timeout(LONG);
             *written.lock().expect("lock") = text.to_owned();
-            released
+            released.map_err(io::Error::other)
         };
-        let mut jar = CookieJar::default().with_file(String::new(), Arc::new(write));
+        let mut jar = CookieJar::with_file(Saving::new(""), Arc::new(write));
         let e = "https://e.test/";
         start_set(&mut jar, &["sid=a; Max-Age=3600"], e).expect("saving");
         has_started.recv_timeout(LONG).expect("started");
@@ -601,10 +651,74 @@ mod tests {
         has_started.recv_timeout(LONG).expect("started");
         assert!(file.lock().expect("lock").contains("sid=a"));
         release.send(()).expect("release");
-        saving.wait(LONG);
+        saving.wait(LONG).expect("saved");
         assert_eq!(*file.lock().expect("lock"), "");
         // 間の `sid=b` は書かない。
         assert!(has_started.try_recv().is_err());
+    }
+
+    /// `PROF-7`（TASK-116・MS-3）: 保存中に同じプロファイルを開き直しても、消した Cookie は戻らず、ファイルにも残らない。
+    #[test]
+    fn prof_7_reopen_while_saving_keeps_latest_cookies() {
+        let root = TempRoot::new("reopen-saving");
+        let e = "https://e.test/";
+        set(&mut root.open(), &["sid=old; Max-Age=3600"], e);
+
+        let profile = Arc::new(Profile::open(&root.0).expect("open profile"));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let target = Arc::clone(&profile);
+        let write = move |text: &str| {
+            let released = released.lock().expect("lock").recv_timeout(LONG);
+            released.map_err(io::Error::other)?;
+            target
+                .replace_file_in(DataKind::Cookies, OsStr::new(FILE_NAME), text.as_bytes())
+                .map_err(into_io)
+        };
+        let saving = Saving::of(&profile).expect("saving");
+        let mut jar = CookieJar::with_file(saving, Arc::new(write));
+        let saving = start_set(&mut jar, &["sid=; Max-Age=0"], e).expect("saving");
+        drop(jar);
+
+        let mut jar = CookieJar::open(Arc::clone(&profile)).expect("reopen");
+        assert!(root.text().contains("sid=old"), "save is still stalled");
+        assert_eq!(sent(&mut jar, e), None);
+        // 止まっている保存の後に、開き直した側の変更が書かれる。
+        let next = start_set(&mut jar, &["new=1; Max-Age=3600"], e).expect("saving");
+        let stalled = saving.wait(Duration::ZERO);
+        assert!(matches!(stalled, Err(Error::Timeout { .. })), "{stalled:?}");
+        release.send(()).expect("release");
+        release.send(()).expect("release");
+        next.wait(LONG).expect("saved");
+        let text = root.text();
+        assert!(text.contains("new=1") && !text.contains("sid"), "{text}");
+    }
+
+    /// `PROF-7`（TASK-116・MS-3）: 境界の違反で保存に失敗しても、開き直した側が中身を引き継いで保存し直せる。
+    #[cfg(unix)]
+    #[test]
+    fn prof_7_failed_save_is_retried_after_reopen() {
+        let root = TempRoot::new("reopen-failed");
+        let e = "https://e.test/";
+        let profile = Arc::new(Profile::open(&root.0).expect("open profile"));
+        let mut jar = CookieJar::open(Arc::clone(&profile)).expect("open jar");
+        std::fs::remove_file(root.file()).expect("remove");
+        std::os::unix::fs::symlink(root.0.join("outside"), root.file()).expect("symlink");
+        let saving = start_set(&mut jar, &["sid=a; Max-Age=3600"], e).expect("saving");
+        let error = saving.wait(LONG).expect_err("link is rejected");
+        assert!(
+            matches!(&error, Error::Io(source) if source.kind() == io::ErrorKind::InvalidData),
+            "{error:?}"
+        );
+
+        let mut reopened = CookieJar::open(profile).expect("reopen");
+        drop((jar, saving));
+        assert_eq!(sent(&mut reopened, e).as_deref(), Some("sid=a"));
+        std::fs::remove_file(root.file()).expect("remove link");
+        let retry = reopened.save().expect("retry");
+        retry.wait(LONG).expect("saved");
+        assert!(root.text().contains("sid=a"));
+        assert!(reopened.save().is_none());
     }
 
     /// `PROF-7`（TASK-116・MS-3）: 壊れたファイル・大きすぎるファイルは空から始め、次の保存で直る。

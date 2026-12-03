@@ -717,6 +717,7 @@ impl Fetcher {
     /// Windows では保存せず、メモリだけに持つ（`Profile::delete` が未実装で、保存すると消せない。`PROF-5`・TASK-53）。
     /// 使い捨てのブラウザコンテキストには使わない。保存先を開けない・読めないときは [`Error::Io`]。
     /// [`Fetcher::get`] は保存が終わるのを待つが、[`FetchOptions::timeout`] を過ぎたら待たずに返す（保存は続く）。
+    /// 保存できたかは [`Fetcher::save_cookies`] で確かめる。
     pub fn with_profile(options: FetchOptions, profile: Arc<Profile>) -> Result<Self> {
         let jar = if options.session_cookies && cfg!(unix) {
             CookieJar::open(profile)?
@@ -747,6 +748,23 @@ impl Fetcher {
             cookies,
             options,
         })
+    }
+
+    /// Cookie をプロファイルに保存できたかを確かめ、失敗していれば保存し直す（`PROF-7`・TASK-116・MS-3）。
+    ///
+    /// - 戻り値: 保存できていない変更が無ければ `Ok`。保存しない取得器と、上限を超えて保存の対象外の Cookie も `Ok`
+    /// - エラー: 書き込みの失敗は [`Error::Io`]（種類だけで、Cookie とパスを含まない）。
+    ///   [`FetchOptions::timeout`] までに終わらなければ [`Error::Timeout`]（保存は続く）
+    /// - 失敗したまま `Fetcher` を捨てると、その変更は保存されない
+    pub async fn save_cookies(&self) -> Result<()> {
+        let saving = self.cookies.as_ref().and_then(|s| s.jar().save());
+        let Some(saving) = saving else {
+            return Ok(());
+        };
+        let limit = self.options.timeout;
+        run_blocking(move || saving.wait(limit))
+            .await
+            .unwrap_or_else(|| Err(Error::Io(std::io::ErrorKind::Other.into())))
     }
 
     /// `url` を GET で取得する。
@@ -930,7 +948,8 @@ impl Fetcher {
             .await;
         if let Some(saving) = saving {
             let remaining = self.options.timeout.saturating_sub(start.elapsed());
-            run_blocking(move || saving.wait(remaining)).await;
+            // 保存の失敗では取得を失敗にしない。呼び出し元は `save_cookies` で知る。
+            let _ = run_blocking(move || saving.wait(remaining)).await;
         }
         result
     }
@@ -1342,12 +1361,9 @@ impl FetchResponse {
 
 #[cfg(test)]
 mod tests {
-    /// `PROF-7`（TASK-116・MS-3）: Cookie の保存が止まっても、取得は期限で返り、実行スレッドも止まらない。
-    #[tokio::test]
-    async fn prof_7_stalled_cookie_save_does_not_block_fetch() {
-        use super::{Arc, CookieJar, Duration, FetchOptions, Fetcher};
+    /// `Set-Cookie` を 1 回だけ返すサーバーの URL。
+    fn cookie_server() -> String {
         use std::io::{Read, Write};
-        use std::sync::{Mutex, mpsc};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}/", listener.local_addr().expect("addr"));
@@ -1358,6 +1374,59 @@ mod tests {
                             Content-Length: 2\r\nConnection: close\r\n\r\nok";
             let _ = stream.write_all(response.as_bytes());
         });
+        url
+    }
+
+    /// Cookie を `write` で保存する取得器。
+    fn saving_fetcher(
+        timeout: Duration,
+        write: impl Fn(&str) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Fetcher {
+        let options = FetchOptions::new()
+            .with_allow_private_network_access(true)
+            .with_session_cookies(true)
+            .with_timeout(timeout);
+        let jar = CookieJar::with_file(Saving::new(""), Arc::new(write));
+        Fetcher::build(options, jar).expect("fetcher")
+    }
+
+    /// `PROF-7`（TASK-116・MS-3）: 保存の失敗は取得を失敗にせず、`save_cookies` で知れて、保存し直せる。
+    #[tokio::test]
+    async fn prof_7_failed_cookie_save_is_reported_and_retried() {
+        use std::io::ErrorKind::StorageFull;
+
+        let (written, writes) = std::sync::mpsc::channel();
+        let full = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_full = Arc::clone(&full);
+        let fetcher = saving_fetcher(Duration::from_secs(30), move |text| {
+            written.send(text.to_owned()).expect("send");
+            if is_full.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::new(StorageFull, text));
+            }
+            Ok(())
+        });
+
+        let response = fetcher.get(&cookie_server()).await.expect("response");
+        assert_eq!(response.body(), b"ok");
+        let error = fetcher.save_cookies().await.expect_err("disk is full");
+        assert!(
+            matches!(&error, Error::Io(source) if source.kind() == StorageFull),
+            "{error:?}"
+        );
+        assert!(!format!("{error:?} {error}").contains("sid"), "{error:?}");
+        full.store(false, std::sync::atomic::Ordering::SeqCst);
+        fetcher.save_cookies().await.expect("saved");
+        // 保存できた後は書かない。
+        fetcher.save_cookies().await.expect("saved");
+        let writes: Vec<String> = writes.try_iter().collect();
+        assert_eq!(writes.len(), 3);
+        assert!(writes.iter().all(|text| text.contains("sid=a")));
+    }
+
+    /// `PROF-7`（TASK-116・MS-3）: Cookie の保存が止まっても、取得は期限で返り、実行スレッドも止まらない。
+    #[tokio::test]
+    async fn prof_7_stalled_cookie_save_does_not_block_fetch() {
+        use std::sync::mpsc;
 
         let (release, released) = mpsc::channel::<()>();
         let (finished, has_finished) = mpsc::channel();
@@ -1367,17 +1436,14 @@ mod tests {
             let released = released.lock().expect("lock");
             let in_time = released.recv_timeout(Duration::from_secs(20)).is_ok();
             let _ = finished.send(in_time);
-            in_time
+            Ok(())
         };
-        let options = FetchOptions::new()
-            .with_allow_private_network_access(true)
-            .with_session_cookies(true)
-            .with_timeout(Duration::from_secs(2));
-        let jar = CookieJar::default().with_file(String::new(), Arc::new(write));
-        let fetcher = Fetcher::build(options, jar).expect("fetcher");
+        let fetcher = saving_fetcher(Duration::from_secs(2), write);
 
-        let response = fetcher.get(&url).await.expect("response");
+        let response = fetcher.get(&cookie_server()).await.expect("response");
         assert_eq!(response.body(), b"ok");
+        let saved = fetcher.save_cookies().await;
+        assert!(matches!(saved, Err(Error::Timeout { .. })), "{saved:?}");
         // 保存はまだ止まっていて、取得が返った後も裏で続く。
         assert_eq!(has_finished.try_recv(), Err(mpsc::TryRecvError::Empty));
         drop(fetcher);
