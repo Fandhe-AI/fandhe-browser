@@ -65,7 +65,7 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 
 すべての手順を、描画ゲートの 1 回の予約の中で続けて行う（今の `AppState::capture_screenshot` と同じ予約）。
 
-1. cdp: `Page.captureScreenshot` の引数を検査する（#1756 の表のまま。PNG・表示範囲と一致する `clip`・Puppeteer の `fullPage`）。
+1. cdp: `Page.captureScreenshot` の引数を検査する（#1756 の表のまま。PNG・表示範囲と一致する `clip`・Playwright と Puppeteer の `fullPage`）。
    ブロッキングの処理は `spawn_blocking` で呼ぶ
 2. core: 予約を取り、今の世代とモードを確かめる。伏せた世代（#1742）は断る。操作モードは断る
 3. core: 今の確定文書の HTML を写しとして取り出す（上限 8 MiB。`RENDER-11` の `dom_snapshot` と同じ）。以後はこの写しだけを使う
@@ -139,6 +139,8 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 - 表示範囲の撮影: `clip` なし、または今の描画の大きさと等倍で一致する `clip` だけを受ける（#1756 の表のまま）
 - Puppeteer の `fullPage`（`clip` なしの `captureBeyondViewport: true`）: ホストの `full_page`（`servo-host-design.md` §2.3。幅はそのまま、高さを文書の高さまで伸ばして戻す）。
   スクリプトが止まっているため、伸ばす・戻すで起きる `resize` でページが変わらない
+- Playwright の `fullPage`（幅・高さが `null` の `clip`）: 同じくホストの `full_page` で撮る。Playwright は文書の大きさをページ内 JS で測って
+  `clip` に入れるが、本体の JS はレイアウトの大きさを持たないため `null` になる。大きさはホストが実際の文書から決める
 - 位置: 写しの URL から fragment を外して読み込み、位置 0 から描く。`autofocus` によるスクロールは sandbox が止める。
   `Page.getLayoutMetrics` は位置 0・倍率 1 の定数だけを返す（#1756 のまま。受けた大きさを応答に写さない。AGENTS.md「CDP の stealth 系メソッド登録」）
 - 上限: `RENDER-9` の上限（寸法・総画素数）を伸ばす前に検査する（今のホストのまま）
@@ -179,6 +181,6 @@ PR 1・2 はホストの中で閉じ、本体からはまだ呼ばれない。PR
 - AGENTS.md「撮影の守りの範囲」の変更（変えない・狭めない）
 - 操作モードの文書の撮影（ページのスクリプトが動いている文書を、止めて描き直すと画素が今の画面と変わる。別に設計する）
 - CLI の `screenshot`・`POST /ai/screenshot` を本書の流れへ移すかの決定（別の issue で決める）
-- Playwright の `fullPage`・要素の撮影（`clip` と `captureBeyondViewport: true` の組・`DOM.getBoxModel`）、JPEG・WebP、
+- 要素の撮影（位置・大きさが表示範囲と違う `clip`・`DOM.getBoxModel`。Playwright はその前に本体の JS に無い `getComputedStyle` などを呼ぶ）、JPEG・WebP、
   `Page.getLayoutMetrics` の大きさとスクロール位置（#1756 の「やらないこと」のまま）
 - 伏せる対象の値だけを消して撮る形（AGENTS.md は欄がある文書を断ると決めている）

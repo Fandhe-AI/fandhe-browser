@@ -11,18 +11,20 @@
 // （TASK-133・RENDER-8。docs/decisions/2026-11-25-device-metrics-exception.md）。
 // goto 段階は waitUntil: "domcontentloaded" で遷移し、続けて waitForLoadState("load") を待つ。
 // DOMContentLoaded の lifecycleEvent を cdp が送ること（CDP-2・CDP-4）の実クライアントでの確認。
-// screenshot 段階は表示範囲の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が、既定の大きさ（1280x720）の
-// PNG を返すことを IHDR の幅・高さで確かめる。fullPage・要素の撮影は cdp が未対応のため試さない。
+// screenshot 段階は表示範囲と fullPage の page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が、それぞれ
+// 期待どおりの大きさの PNG を返すことを IHDR の幅・高さで確かめる。要素の撮影は cdp が未対応のため試さない。
 
 const MAX_LEN = 500;
 export const STAGE_NAMES = ["connect", "newContext", "newPage", "goto", "selector", "screenshot"];
 
 // fixture ページ（crates/fandhe-browser-cdp/tests/playwright_flow.rs の FIXTURE_HTML）と対応する期待値。
+// fullPage の高さは偽の描画層（tests/script_harness/server.rs）が返す値で、fixture の文書の高さではない。
 export const FIXTURE_EXPECT = {
   selector: "#target",
   text: "Hello fixture",
   attribute: { name: "data-role", value: "greeting" },
   viewport: { width: 1280, height: 720 },
+  fullPage: { width: 1280, height: 1440 },
 };
 
 function stageError(name, message) {
@@ -122,6 +124,7 @@ export async function runStages({
     },
     async () => {
       checkPng(await page.screenshot({ timeout: stageTimeoutMs }), expect.viewport);
+      checkPng(await page.screenshot({ fullPage: true, timeout: stageTimeoutMs }), expect.fullPage);
     },
   ];
   for (let i = 0; i < steps.length; i++) {
