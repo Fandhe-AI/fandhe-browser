@@ -943,7 +943,7 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | Playwright の `page.screenshot({ fullPage: true })` | 成功（1280×2000） | 成功（1280×2000） |
 | Playwright の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Playwright の `locator.screenshot()`（`viewport: null`・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 成功（1088×36・1280×400） |
-| Playwright の `locator.screenshot()`（既定の画面サイズ 1280×720・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 未確認 |
+| Playwright の `locator.screenshot()`（既定の画面サイズ 1280×720・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 成功（1088×36・1280×400） |
 | Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 成功（800×600） |
 | Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 成功（800×2000） |
 | Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
@@ -971,10 +971,12 @@ gh workflow run xos-measure.yml --ref main -f suite=playwright-screenshot
 gh workflow run xos-measure.yml --ref test/1806-headless-element-shot -f suite=playwright-screenshot
 # Ubuntu の Playwright の locator.screenshot()（viewport: null）
 gh workflow run xos-measure.yml --ref feat/1790-cdp-element-screenshot -f suite=playwright-screenshot
+# Ubuntu の Playwright の locator.screenshot()（既定の画面サイズ）
+gh workflow run xos-measure.yml --ref feat/1790-element-screenshot-default-viewport -f suite=playwright-screenshot
 # Ubuntu の Puppeteer の表示範囲・fullPage・clip
 gh workflow run xos-measure.yml --ref ci/1806-puppeteer-screenshot-ubuntu -f suite=puppeteer-screenshot
 ```
 
-Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）・[run 47057687133](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47057687133)（Puppeteer。`7f2afe96`）・[run 47141526494](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47141526494)（`locator.screenshot()`。#1864 の `2f4356cc`）
+Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）・[run 47057687133](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47057687133)（Puppeteer。`7f2afe96`）・[run 47141526494](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47141526494)（`locator.screenshot()`。#1864 の `2f4356cc`）・[run 47152292986](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47152292986)（既定の画面サイズの `locator.screenshot()`。#1865 の `2247384c`）
 
 要素の撮影が Mac より高いのは、文字の折り返しが 4 行になったため（字体の違いによると推定）。
