@@ -12,27 +12,34 @@
 //! `--profile chrome|safari` を cli の契約として予約しているため、`--profile` は未知のオプションのまま残す。
 //! one-shot コマンドは指定があるときだけ [`open_explicit`] でプロファイルを開き、コマンド終了まで
 //! `profile.lock` を保持する。指定が無ければ OS 既定のプロファイルにも触れない。
+//! `navigate` と `query` は [`run_with_fetcher`] で、そのプロファイルの Cookie も使う（`PROF-7`・TASK-116・MS-3）。
 //!
 //! # スタブについて（REPAIR-3）
 //!
-//! - one-shot コマンドでのプロファイルデータ（Cookie 等）の実利用は TASK-116・`PROF-7`（現状は検証・レイアウト作成・ロック保持のみ）
+//! - `screenshot` と `query --file` はプロファイルのロックを保持するだけで、Cookie は使わない
 //! - 設定ファイルの `[profile] root` は未配線（`startup_config` が拒否）。優先順位は `--profile-dir` > 設定 > OS 既定の予定（TASK-60.4）
 //! - 名前によるプロファイル選択は `XOS-9`・TASK-62
 
 use std::fmt;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use fandhe_browser_core::{FetchOptions, Fetcher};
 use fandhe_browser_profile::{
     ExplicitStore, OverridableStore, Profile, ProfileError, ProfileStore,
 };
 
-use super::UsageError;
+use super::navigate::NavigateError;
+use super::{CommandError, UsageError};
 use crate::server::UNSUPPORTED_OS_MESSAGE;
 
 /// 全コマンド共通のオプション名。
 pub(crate) const PROFILE_DIR_OPTION: &str = "--profile-dir";
 /// 値の位置引数名（usage エラー表示用）。
 const VALUE_NAME: &str = "PATH";
+/// Cookie を保存できなかったときの文言。値・サイト・パスは含めない。
+const COOKIES_NOT_SAVED: &str = "failed to save cookies to the profile";
 
 /// プロファイルの選択方法。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +86,10 @@ pub(crate) enum ProfileOptionError {
     InvalidPath { reason: &'static str },
     /// プロファイルを開けなかった（終了コード 1）。
     Open(ProfileError),
+    /// 保存済みの Cookie を開けなかった（終了コード 1）。
+    OpenCookies(fandhe_browser_core::Error),
+    /// コマンドは成功したが、Cookie を保存できなかった（終了コード 1）。
+    SaveCookies(fandhe_browser_core::Error),
 }
 
 impl ProfileOptionError {
@@ -98,6 +109,8 @@ impl fmt::Display for ProfileOptionError {
                 write!(f, "invalid profile directory: {reason}")
             }
             Self::Open(_) => f.write_str("failed to open profile"),
+            Self::OpenCookies(_) => f.write_str("failed to open the profile cookies"),
+            Self::SaveCookies(_) => f.write_str(COOKIES_NOT_SAVED),
         }
     }
 }
@@ -107,6 +120,7 @@ impl std::error::Error for ProfileOptionError {
         match self {
             Self::InvalidPath { .. } => None,
             Self::Open(e) => Some(e),
+            Self::OpenCookies(e) | Self::SaveCookies(e) => Some(e),
         }
     }
 }
@@ -147,6 +161,40 @@ pub(crate) fn open_explicit(
         .open_or_create()
         .map(Some)
         .map_err(ProfileOptionError::Open)
+}
+
+/// one-shot コマンドの取得と出力 `work` を実行する。
+///
+/// 明示指定があるときだけ、そのプロファイルの Cookie を送り、受け取った Cookie を保存する（`PROF-7`・TASK-116・MS-3）。
+/// `work` が失敗しても、終わる前に保存を確かめる（途中のリダイレクトで受け取ることがある）。保存だけが失敗したら
+/// [`ProfileOptionError::SaveCookies`]。両方なら `work` の失敗を返し、保存の失敗は stderr に警告を出す。
+pub(crate) fn run_with_fetcher(
+    selection: &ProfileSelection,
+    options: FetchOptions,
+    work: impl AsyncFnOnce(&Fetcher) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(NavigateError::Runtime)?;
+    // ロックを終了まで保持する（Windows の取得器はプロファイルを持たない）。
+    let profile = open_explicit(selection)?.map(Arc::new);
+    let fetcher = match &profile {
+        Some(p) => Fetcher::with_profile(options.with_session_cookies(true), Arc::clone(p))
+            .map_err(ProfileOptionError::OpenCookies)?,
+        None => Fetcher::new(options).map_err(NavigateError::from)?,
+    };
+    runtime.block_on(async {
+        let done = work(&fetcher).await;
+        match (done, fetcher.save_cookies().await) {
+            (Ok(()), Err(e)) => Err(ProfileOptionError::SaveCookies(e).into()),
+            (Err(e), Err(_)) => {
+                let _ = writeln!(io::stderr(), "warning: {COOKIES_NOT_SAVED}");
+                Err(e)
+            }
+            (done, Ok(())) => done,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -279,6 +327,91 @@ mod tests {
         assert!(t.owned.join("p").join("profile.lock").exists());
         assert!(!t.owned.join("new").exists());
         drop(profile);
+    }
+
+    /// 期限つきの Cookie を発行し、受け取った Cookie（無ければ `-`）を本文に返すサーバー。URL を返す。
+    #[cfg(unix)]
+    fn serve_cookie_echo() -> String {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let cookie = BufReader::new(&s)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .filter_map(|line| line.strip_prefix("cookie: ").map(str::to_string))
+                    .last();
+                let body = cookie.as_deref().unwrap_or("-");
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: keep=dummy; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    }
+
+    /// `before` の後に `url` を開き、`done` で終わる。開いた本文と、コマンドの結果を返す。
+    #[cfg(unix)]
+    fn open_page(
+        selection: &ProfileSelection,
+        url: &str,
+        before: impl FnOnce(),
+        done: Result<(), CommandError>,
+    ) -> (String, Result<(), CommandError>) {
+        let options = FetchOptions::new().with_allow_private_network_access(true);
+        let mut body = String::new();
+        let result = run_with_fetcher(selection, options, async |fetcher| {
+            before();
+            let page = fetcher.get(url).await.expect("page");
+            body = page.body_text_lossy();
+            done
+        });
+        (body, result)
+    }
+
+    /// `PROF-7`（TASK-116・MS-3）: 指定したプロファイルの Cookie は、次に実行したコマンドでも送る（前のコマンドが失敗していても）。
+    /// 別のプロファイルと、指定なしでは送らない。
+    #[cfg(unix)]
+    #[test]
+    fn prof_7_one_shot_commands_share_cookies_only_within_profile() {
+        let (a, b, url) = (TempDir::new(), TempDir::new(), serve_cookie_echo());
+        let selection = |t: &TempDir| ProfileSelection::Explicit(t.path.clone());
+
+        let failed = Err(UsageError::MissingArgument("x").into());
+        assert_eq!(open_page(&selection(&a), &url, || {}, failed).0, "-");
+        for (selection, want) in [
+            (selection(&a), "keep=dummy"),
+            (selection(&b), "-"),
+            (ProfileSelection::OsDefault, "-"),
+        ] {
+            let (sent, result) = open_page(&selection, &url, || {}, Ok(()));
+            assert_eq!((sent.as_str(), result.is_ok()), (want, true));
+        }
+    }
+
+    /// `PROF-7`（TASK-116・MS-3）: Cookie を保存できなければ失敗で終わる。コマンド自体の失敗があれば、そちらを返す。
+    #[cfg(unix)]
+    #[test]
+    fn prof_7_one_shot_command_reports_unsaved_cookies() {
+        let failed = || NavigateError::UrlTooLong { limit: 1 }.into();
+        for (done, want) in [
+            (Ok(()), "failed to save cookies to the profile"),
+            (Err(failed()), "URL is too long (limit 1 bytes)"),
+        ] {
+            let t = TempDir::new();
+            let selection = ProfileSelection::Explicit(t.path.clone());
+            let file = t.path.join("cookies").join("cookies.toml");
+            let block = || {
+                std::fs::remove_file(&file).expect("remove");
+                std::os::unix::fs::symlink(t.owned.join("outside"), &file).expect("symlink");
+            };
+            let (_, result) = open_page(&selection, &serve_cookie_echo(), block, done);
+            assert_eq!(result.expect_err("not saved").to_string(), want);
+        }
     }
 
     #[cfg(unix)]

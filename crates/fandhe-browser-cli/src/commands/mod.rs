@@ -345,7 +345,7 @@ fn write_help(out: &mut impl Write, registry: &Registry<'_>) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "  {:<18} ('launch' also saves cookies there; on Windows, in memory only)",
+        "  {:<18} (also saves and sends cookies, except 'screenshot'; on Windows, in memory only)",
         ""
     )?;
     writeln!(out)?;

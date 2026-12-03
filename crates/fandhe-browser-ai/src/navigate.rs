@@ -388,22 +388,58 @@ mod tests {
         );
     }
 
-    /// ループバックで 1 回だけ `html` を返す HTTP サーバー。URL を返す。
-    fn serve_once(html: &'static str) -> String {
-        use std::io::{Read, Write};
+    /// ループバックで `html` と受け取った Cookie（無ければ `-`）を返す HTTP サーバー。URL を返す。
+    fn serve(html: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}/page", listener.local_addr().expect("addr"));
         std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
-            let _ = write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                html.len()
-            );
+            for mut s in listener.incoming().flatten() {
+                let cookie = BufReader::new(&s)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .filter_map(|line| line.strip_prefix("cookie: ").map(str::to_string))
+                    .last();
+                let html = format!("{html}<p>{}</p>", cookie.as_deref().unwrap_or("-"));
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: keep=dummy; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+            }
         });
         url
+    }
+
+    /// `PROF-7`・TASK-116・MS-3: 静的モードの読み込みは、プロファイルの Cookie を有効にしたときだけ Cookie を送る。
+    #[tokio::test]
+    async fn prof_7_static_navigate_uses_profile_cookies_only_when_enabled() {
+        for (tag, enabled, want) in [
+            ("on", true, "<p>keep=dummy</p>"),
+            ("off", false, "<p>-</p>"),
+        ] {
+            let dir = fandhe_browser_profile::test_base_dir()
+                .join(format!("fandhe-ai-cookie-{tag}-{}", std::process::id()));
+            let profile = fandhe_browser_profile::Profile::open(&dir).expect("profile");
+            let mut app = AppState::with_disabled_renderer(std::sync::Arc::new(profile));
+            let options =
+                fandhe_browser_core::FetchOptions::new().with_allow_private_network_access(true);
+            if enabled {
+                app = app
+                    .with_profile_cookies(options.clone(), || {})
+                    .expect("cookies");
+            }
+            let state = AiState::with_fetch_options(std::sync::Arc::new(app), options);
+            let url = serve("");
+            for html in ["<p>-</p>", want] {
+                navigate_static_mode(&state, &url).await.expect("navigated");
+                let latest = state.app().navigation().latest().expect("committed");
+                assert_eq!(latest.html(), html, "{tag}");
+            }
+            drop(state);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     async fn dispatch(state: &std::sync::Arc<AiState>, raw_head: &str, body: &str) -> Value {
@@ -441,7 +477,7 @@ mod tests {
         };
         let snapshot = "GET /ai/snapshot HTTP/1.1\r\nHost: 127.0.0.1:9222\r\n\r\n";
 
-        let url = serve_once("<title>Static</title><h1>Hello static</h1>");
+        let url = serve("<title>Static</title><h1>Hello static</h1>");
         let body = serde_json::json!({ "url": url }).to_string();
         let v = dispatch(&state, &post(body.len()), &body).await;
         assert_eq!(v["status"], 200, "{v}");

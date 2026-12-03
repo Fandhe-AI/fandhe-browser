@@ -639,18 +639,16 @@ fn cli3_launch_port_without_value_exits_with_usage_error() {
     );
 }
 
-/// `CLI-3`（#823）: ポート 0 で実起動し、stderr の 1 行に実ポートが出て `/json/version` に応答する。
+/// ポート 0 で `launch` を実起動し、stderr の 1 行目と使用中のプロファイルのパスを `check` に渡す。
 /// `#[cfg(unix)]` の理由: Windows は既定プロファイルルートが `%LOCALAPPDATA%` 配下
 /// （`...\AppData\Local` 終端）に限られ、一時ディレクトリでは起動できないため
 /// （既存の `prof1_*` と同じ制約。3 OS 共通検査を飛ばす意図ではない）。
 #[cfg(unix)]
-#[test]
-fn cli3_launch_port_zero_announces_assigned_port() {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
+fn with_launched(tag: &str, check: impl FnOnce(&str, &str) + std::panic::UnwindSafe) {
+    use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
 
-    let home = real_temp_dir().join(format!("fandhe-cli-port0-{}", std::process::id()));
+    let home = real_temp_dir().join(format!("fandhe-cli-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir(&home).expect("home dir");
     let profile = home.join("p");
@@ -676,7 +674,24 @@ fn cli3_launch_port_zero_announces_assigned_port() {
     let line = rx.recv_timeout(DEADLINE);
     let result = std::panic::catch_unwind(|| {
         let line = line.expect("startup line within deadline");
-        let line = line.trim();
+        check(line.trim(), profile.to_str().expect("utf8 path"));
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// `CLI-3`（#823）: ポート 0 で実起動し、stderr の 1 行に実ポートが出て `/json/version` に応答する。
+#[cfg(unix)]
+#[test]
+fn cli3_launch_port_zero_announces_assigned_port() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    with_launched("port0", |line, _| {
         let rest = line
             .strip_prefix("DevTools listening on ws://127.0.0.1:")
             .unwrap_or_else(|| panic!("unexpected line: {line}"));
@@ -703,12 +718,24 @@ fn cli3_launch_port_zero_announces_assigned_port() {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains(id), "{resp}");
     });
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&home);
-    if let Err(e) = result {
-        std::panic::resume_unwind(e);
-    }
+}
+
+/// `PROF-4`・`PROF-7`（TASK-116・MS-3）: サーバーが使っているプロファイルは、単発のコマンドでは開けない
+/// （同時に開くと、保存した Cookie を互いに上書きする）。
+#[cfg(unix)]
+#[test]
+fn prof_4_prof_7_one_shot_cannot_share_profile_with_server() {
+    with_launched("shared", |line, profile| {
+        assert!(line.starts_with("DevTools listening on "), "{line}");
+        for args in [
+            &["navigate", "--profile-dir", profile, "about:blank"][..],
+            &["query", "--profile-dir", profile, "about:blank", "p"],
+        ] {
+            let out = run("shared-one-shot", args);
+            assert_eq!(out.code, Some(1), "{args:?}");
+            assert_eq!(out.stderr.trim(), "error: profile is already in use");
+        }
+    });
 }
 
 /// `query --file` の結合テスト用に一時 fixture ディレクトリを作る（呼び出し側が削除する）。

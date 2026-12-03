@@ -26,7 +26,7 @@ OS 間で違ってよいのは、spec が OS 固有と定める点だけ。具�
 | `screenshot --full-page` | 実装済み（`RENDER-9`・#1624）。ページ全体を撮る。撮れることの確認は描画ホストが要るため範囲外で、重複指定の拒否だけを `CT-SHOT-E2` で扱う |
 | `screenshot --selector <CSS>` | 実装済み（`RENDER-9`・#1624）。最初の一致要素だけを撮る。撮れることの確認は描画ホストが要るため範囲外。`--full-page` との同時指定の拒否は cli の結合テストで扱う |
 | `screenshot --timeout <SECONDS>` | 実装済み（#1301）。`load` の上限（1〜60 秒）。実際に上限が効くことの確認は遅いページが要るため範囲外で、引数検証だけを `CT-SHOT-E4` で扱う |
-| プロファイルデータの実利用 | TASK-116・`PROF-7` |
+| プロファイルの Cookie の保存・送出 | 実装済み（TASK-116・`PROF-7`）。`--profile-dir` を付けた `navigate`・`query`（URL 指定）と `launch` が使う。`screenshot` は使わない。Cookie を発行するページが要るため範囲外で、cli の単体テストで扱う |
 | 名前でのプロファイル選択 | `XOS-9`・TASK-62 |
 | ページ JS の実行 | 対象外 |
 
@@ -43,7 +43,7 @@ OS 間で違ってよいのは、spec が OS 固有と定める点だけ。具�
 | 終了コード | 意味 |
 | ---------- | ---- |
 | 0 | 成功（help を含む） |
-| 1 | 実行時の失敗（取得失敗・描画失敗・プロファイルを開けない・ロック競合・bind 失敗など） |
+| 1 | 実行時の失敗（取得失敗・描画失敗・プロファイルを開けない・ロック競合・Cookie を保存できない・bind 失敗など） |
 | 2 | usage エラー（未知のオプション・引数の不足や過剰・同時指定不可・`--profile-dir` の字句検証エラー） |
 
 stderr は `error: <固定文言>`。usage エラーは末尾に `; run 'fandhe-browser --help' for usage` が付く。根拠: `commands/mod.rs`（`CommandError::exit_code`・`USAGE_EXIT_CODE`）・`main.rs`。
@@ -160,7 +160,7 @@ ID は `CT-<コマンド>-<LINUX|MACOS|WINDOWS>`。3 OS とも argv の形は同
 
 - argv: `["navigate", "--profile-dir", "<P>", "about:blank"]`（`<P>` は 2.5 の表）
 - 期待 stdout: `url=about:blank`（1 行）。stderr は空。終了コード 0。ネットワークには出ない
-- 副作用: `<P>/profile.lock` と `cookies`・`storage`・`cache`・`history` ができる。Linux・macOS ではルート `<P>` のモードが `0700`（Linux で実測）
+- 副作用: `<P>/profile.lock` と `cookies`・`storage`・`cache`・`history` ができる。Linux・macOS ではルート `<P>` のモードが `0700`（Linux で実測）で、空の `cookies/cookies.toml` もできる
 - OS 差異: Windows は `<P>` を `%LOCALAPPDATA%` 配下に置く（`XOS-7`・`XOS-10`）。これは spec が定める OS 固有の条件で、差分とは数えない
 
 ## 4. 補助ケース（異常系。15 件の数には含めず、3 OS とも実施を推奨）
