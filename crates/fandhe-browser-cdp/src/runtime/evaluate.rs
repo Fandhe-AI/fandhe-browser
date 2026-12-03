@@ -14,14 +14,16 @@
 //! - 差異（`REPAIR-3`）: main world は親の「差異」参照（ページ JS のヒープは無く偽の値は返さない。ページスクリプトは動かさないので
 //!   ヘルパーが退避する組込みは改竄されない。`SEC-2`）。
 //!   `awaitPromise: true` は別の評価で microtask checkpoint を 1 回流して決着を読み、pending なら `PROMISE_NOT_SETTLED`
-//!   （評価は最大 3 回で `timeout` の最大 3 倍）。`userGesture`・`silent` は型だけ検査し効果は無い。`getProperties`・
+//!   （評価は最大 3 回で `timeout` の最大 3 倍）。isolated world の `requestAnimationFrame` は、この待ちの中で写しを測り直しながら
+//!   1 コマずつ進める（`EvalSite::draw_frame`。#1790）。`userGesture`・`silent` は型だけ検査し効果は無い。`getProperties`・
 //!   `releaseObjectGroup`・未知キーは成功を装わず `-32601`・`UNSUPPORTED_PARAMS`。`returnByValue` の関数・symbol・循環は
 //!   `VALUE_NOT_SERIALIZABLE`、結果は 1,000,000 UTF-16 単位まで（`EVALUATION_RESULT_TOO_LARGE`）。isolated world は 8 個まで
 //!   作れるが、core の scope あたり 4 コンテキストを超える初回評価は `EVALUATION_RESOURCE_LIMIT`。UA・`navigator` 等の識別面には触れない。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use fandhe_browser_core::blocking::run_blocking;
 use fandhe_browser_core::{
     DEFAULT_SCRIPT_EVAL_TIMEOUT, MAX_SCRIPT_CONTEXT_SOURCE_BYTES, NavigationGeneration,
     NavigationResult, NavigationScope, RestartCause, ScriptContextError, ScriptContextKey,
@@ -59,6 +61,19 @@ const MAX_CLASS_NAME_BYTES: usize = 256 * 3;
 const MAX_UNSERIALIZABLE_BYTES: usize = 1024;
 /// 1 コンテキストが同時に保持できる `awaitPromise` の待機スロット数の上限（`SEC-2`）。
 const MAX_AWAITING_SLOTS: usize = 64;
+/// 1 コンテキストが貯められる `requestAnimationFrame` のコールバック数の上限（`SEC-2`）。
+const MAX_FRAME_CALLBACKS: usize = 1024;
+/// 1 回の呼び出しが進めるコマ数の上限（Playwright が待つのは 2 コマ）。
+const MAX_FRAMES: u32 = 10;
+/// この時間を過ぎたら次のコマを始めない。始めた測定は、描画層の期限まで待つ。
+const FRAMES_DEADLINE: Duration = Duration::from_secs(10);
+/// 大きさの指定が無いときの画面（`Emulation.clearDeviceMetricsOverride` が戻す大きさ）。
+const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
+/// 大きさの指定があるときの例外の文言。
+const FRAME_OVERRIDDEN: &str =
+    "animation frames are not available while device metrics are overridden";
+/// 写しを測れなかったときの例外の文言（理由は分けない）。
+const FRAME_FAILED: &str = "animation frame could not be drawn";
 /// `objectId` の最大バイト長。
 const MAX_OBJECT_ID_BYTES: usize = 64;
 /// ハンドル番号・例外 ID の上限（JS の安全整数）。
@@ -115,7 +130,8 @@ fn js_string_literal(payload: &Value) -> String {
 }
 
 /// ヘルパーの注入ソース（`(関数式)(設定のリテラル)`）。完了値は `{"kind":"installed","epoch":E}`。
-fn install_source(epoch: u64, limits: &EvalLimits) -> String {
+/// `frame_callbacks` が 0 なら `requestAnimationFrame` を定義しない。
+fn install_source(epoch: u64, limits: &EvalLimits, frame_callbacks: usize) -> String {
     let cfg = json!({
         "epoch": epoch,
         "maxHandles": limits.max_handles,
@@ -123,6 +139,7 @@ fn install_source(epoch: u64, limits: &EvalLimits) -> String {
         "maxDescriptionLength": MAX_DESCRIPTION_UNITS,
         "maxUnserializableLength": MAX_UNSERIALIZABLE_BYTES,
         "maxAwaiting": MAX_AWAITING_SLOTS,
+        "maxFrameCallbacks": frame_callbacks,
     });
     format!("{}({})", HELPER_JS.trim(), js_string_literal(&cfg))
 }
@@ -158,11 +175,37 @@ fn checkpoint_source(epoch: u64) -> String {
     helper_call_source("checkpoint", &json!({ "epoch": epoch }))
 }
 
+/// `requestAnimationFrame` のコールバックを 1 コマ分呼ぶ評価ソース。
+fn frame_source(epoch: u64) -> String {
+    helper_call_source("frame", &json!({ "epoch": epoch }))
+}
+
+/// コマを進める間の状態。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frames {
+    /// コマ待ちのコールバックがあれば、次のコマを進める。
+    Run,
+    /// 上限か期限に達した。未決着のまま終える。
+    Limit,
+    /// 断った。この文言の例外で終える。
+    Refused(&'static str),
+}
+
 /// `awaitPromise` の 2 段目（スロットの読み出しと削除）の評価ソース。
-fn settle_source(epoch: u64, slot: u64, return_by_value: bool) -> String {
+fn settle_source(epoch: u64, slot: u64, return_by_value: bool, frames: Frames) -> String {
+    let error = match frames {
+        Frames::Refused(e) => Some(e),
+        _ => None,
+    };
     helper_call_source(
         "settle",
-        &json!({ "epoch": epoch, "slot": slot, "returnByValue": return_by_value }),
+        &json!({
+            "epoch": epoch,
+            "slot": slot,
+            "returnByValue": return_by_value,
+            "stopFrames": frames != Frames::Run,
+            "frameError": error,
+        }),
     )
 }
 
@@ -241,6 +284,8 @@ enum Envelope {
     Checkpointed,
     /// checkpoint の後も Promise が未決着（#1219）。
     NotSettled,
+    /// Promise が未決着で、コマ待ちのコールバックがある（#1790）。
+    FramePending,
     /// `this` または引数のハンドルが無い（`callFunctionOn`。#1219）。
     ObjectNotFound,
     /// `functionDeclaration` が関数に評価されなかった（`callFunctionOn`。#1219）。
@@ -290,6 +335,7 @@ fn parse_envelope(text: &str) -> Result<Envelope, CdpError> {
         },
         "checkpointed" => Envelope::Checkpointed,
         "notSettled" => Envelope::NotSettled,
+        "framePending" => Envelope::FramePending,
         "objectNotFound" => Envelope::ObjectNotFound,
         "notFunction" => Envelope::NotFunction,
         "order" => Envelope::Order {
@@ -575,11 +621,18 @@ async fn ensure_helper(
     let epoch = registry
         .allocate_helper_epoch()
         .map_err(super::ContextError::to_cdp)?;
+    // main world とページのスクリプトには `requestAnimationFrame` を足さない。描画層が無ければ isolated world にも足さない。
+    let frame_callbacks = match view.world {
+        World::Isolated(_) if state.app_state().renderer().viewport().is_some() => {
+            MAX_FRAME_CALLBACKS
+        }
+        _ => 0,
+    };
     let text = run_script(
         state,
         key,
         &located.doc,
-        &install_source(epoch, limits),
+        &install_source(epoch, limits, frame_callbacks),
         limits.timeout,
     )
     .await
@@ -658,28 +711,68 @@ impl EvalSite<'_> {
 
     /// `awaitPromise` の決着: checkpoint（microtask を流す）→ settle（スロットを読んで削除）の 2 評価。
     /// 反応ジョブは JS の呼び出しフレームが残る間は走らないため、評価を分ける（core `script_context` の申し送り）。
+    /// 未決着でコマ待ちのコールバックがあれば、コマを 1 つ進めて繰り返す。
     /// どこかで失敗したらスロットを捨てる（残さない）。
     async fn settle_awaited(&self, slot: u64, return_by_value: bool) -> Result<String, CdpError> {
         let result = async {
-            let t = self.run(&checkpoint_source(self.epoch)).await?;
-            match parse_envelope(&t)? {
-                Envelope::Checkpointed => {}
-                Envelope::Reset => {
-                    self.state
-                        .registry()
-                        .invalidate_context(self.sid, self.view.id);
-                    return Err(CdpError::EXECUTION_CONTEXT_RESET);
+            let started = Instant::now();
+            let mut drawn = 0;
+            let mut frames = Frames::Run;
+            loop {
+                self.step(&checkpoint_source(self.epoch)).await?;
+                let source = settle_source(self.epoch, slot, return_by_value, frames);
+                let text = self.run(&source).await?;
+                if !matches!(parse_envelope(&text), Ok(Envelope::FramePending)) {
+                    return Ok(text);
                 }
-                _ => return Err(CdpError::SERVER_ERROR),
+                if drawn >= MAX_FRAMES || started.elapsed() >= FRAMES_DEADLINE {
+                    frames = Frames::Limit;
+                } else if let Err(e) = self.draw_frame().await {
+                    frames = Frames::Refused(e);
+                } else {
+                    drawn += 1;
+                    self.step(&frame_source(self.epoch)).await?;
+                }
             }
-            self.run(&settle_source(self.epoch, slot, return_by_value))
-                .await
         }
         .await;
         if result.is_err() {
             let _ = self.run(&drop_slot_source(self.epoch, slot)).await;
         }
         result
+    }
+
+    /// 値を返さない評価（checkpoint・frame）を 1 回出す。
+    async fn step(&self, source: &str) -> Result<(), CdpError> {
+        match parse_envelope(&self.run(source).await?)? {
+            Envelope::Checkpointed => Ok(()),
+            Envelope::Reset => {
+                self.state
+                    .registry()
+                    .invalidate_context(self.sid, self.view.id);
+                Err(CdpError::EXECUTION_CONTEXT_RESET)
+            }
+            _ => Err(CdpError::SERVER_ERROR),
+        }
+    }
+
+    /// コマを 1 つ描く: 写しを測り直し、覚えた値を置き換える（`CDP-8`・#1790。設計
+    /// `docs/design/cdp-element-screenshot.md`）。評価の期限の外で待つ。エラーは JS の例外の固定文言。
+    ///
+    /// 受け付けた画面の大きさを JS へ写さないため、大きさの指定があるときは測らずに断る（`SEC-2`・AGENTS.md）。
+    async fn draw_frame(&self) -> Result<(), &'static str> {
+        let app = Arc::clone(self.state.app_state());
+        if app.renderer().viewport() != Some(DEFAULT_VIEWPORT) {
+            return Err(FRAME_OVERRIDDEN);
+        }
+        // 共有の状態（最後に確定したページ）ではなく、このページの文書を測る。
+        let nav = self.state.navigations().get(&self.view.target);
+        let nav = nav.ok_or(FRAME_FAILED)?;
+        // 測定が 1 コマの長さより長いため、コマの間に待ちは足さない。
+        match run_blocking(move || app.frozen_layout_of(&nav, true)).await {
+            Some(Ok(_)) => Ok(()),
+            _ => Err(FRAME_FAILED),
+        }
     }
 
     /// 封筒を CDP の応答へ変換する（`Runtime.evaluate`・`Runtime.callFunctionOn` 共通）。
@@ -717,6 +810,7 @@ impl EvalSite<'_> {
             | Envelope::Released { .. }
             | Envelope::Awaiting { .. }
             | Envelope::Checkpointed
+            | Envelope::FramePending
             | Envelope::Order { .. }
             | Envelope::NotNode
             | Envelope::NodeUnavailable => Err(CdpError::SERVER_ERROR),
@@ -960,7 +1054,7 @@ mod tests {
     #[test]
     fn sec2_install_source_is_helper_plus_one_literal() {
         let limits = EvalLimits::default();
-        let src = install_source(3, &limits);
+        let src = install_source(3, &limits, 0);
         assert!(src.starts_with("// ") || src.starts_with("(function"));
         let cfg = json!({
             "epoch": 3,
@@ -969,6 +1063,7 @@ mod tests {
             "maxDescriptionLength": 4096,
             "maxUnserializableLength": 1024,
             "maxAwaiting": 64,
+            "maxFrameCallbacks": 0,
         });
         assert!(src.ends_with(&format!("({})", js_string_literal(&cfg))));
         assert!(src.starts_with(HELPER_JS.trim()));

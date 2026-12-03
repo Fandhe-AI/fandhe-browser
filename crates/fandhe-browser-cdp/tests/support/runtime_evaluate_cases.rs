@@ -9,12 +9,16 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fandhe_browser_cdp::test_support::RuntimeDispatcher;
 use fandhe_browser_cdp::{CdpState, SessionId, TargetId, TargetKind};
+use fandhe_browser_core::render::{
+    BoundingBox, DisabledRenderer, ElementRef, ElementVisibility, FrozenCapture, FrozenDom,
+    FrozenLayout, RenderError, Renderer, Screenshot, ScreenshotOptions,
+};
 use fandhe_browser_core::{AppState, Config, ScriptContextHandle};
 use fandhe_browser_profile::Profile;
 use serde_json::{Value, json};
@@ -107,9 +111,17 @@ impl Cdp {
     }
 
     fn with(handle: ScriptContextHandle, d: RuntimeDispatcher) -> Self {
+        Self::with_renderer(handle, d, Arc::new(DisabledRenderer))
+    }
+
+    fn with_renderer(
+        handle: ScriptContextHandle,
+        d: RuntimeDispatcher,
+        renderer: Arc<dyn Renderer>,
+    ) -> Self {
         let dir = TempDir::new();
         let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
-        let app = AppState::with_disabled_renderer(profile).with_script_contexts(handle);
+        let app = AppState::new(profile, renderer).with_script_contexts(handle);
         Self {
             st: Arc::new(CdpState::new(Arc::new(app))),
             d,
@@ -281,6 +293,8 @@ pub fn run(engine: &str) {
     rt.block_on(call_function_on_execution_context(engine));
     eprintln!("case: awaitPromise");
     rt.block_on(await_promise(engine));
+    eprintln!("case: requestAnimationFrame (#1790)");
+    rt.block_on(animation_frames(engine));
     eprintln!("case: DOM.describeNode / DOM.resolveNode");
     rt.block_on(dom_node(engine));
 }
@@ -2037,4 +2051,135 @@ async fn sibling_combinator_selector(engine: &str) {
         &json!({"type":"string","value":"DIV:null:true:false"}),
         "{f}"
     );
+}
+
+/// 写しを測った文書の URL を記録する描画層。`size` は今の画面の大きさ、`fail` なら測定に失敗する。
+struct FrameRenderer {
+    size: Mutex<(u32, u32)>,
+    fail: Mutex<bool>,
+    measured: Mutex<Vec<String>>,
+}
+
+impl Renderer for FrameRenderer {
+    fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+        DisabledRenderer.capture_screenshot(o)
+    }
+    fn element_visibility(&self, e: &ElementRef) -> Result<ElementVisibility, RenderError> {
+        DisabledRenderer.element_visibility(e)
+    }
+    fn bounding_box(&self, e: &ElementRef) -> Result<BoundingBox, RenderError> {
+        DisabledRenderer.bounding_box(e)
+    }
+    fn measure_frozen(
+        &self,
+        capture: &FrozenCapture,
+        _: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<FrozenLayout, RenderError> {
+        self.measured
+            .lock()
+            .expect("measured")
+            .push(capture.url.clone());
+        if *self.fail.lock().expect("fail") {
+            return Err(RenderError::Unsupported);
+        }
+        Ok(FrozenLayout::new(Vec::new(), Vec::new(), Vec::new()))
+    }
+    fn viewport(&self) -> Option<(u32, u32)> {
+        Some(*self.size.lock().expect("size"))
+    }
+}
+
+/// isolated world の `requestAnimationFrame`（`CDP-8`・`SEC-2`・`REPAIR-3`・#1790）: 1 コマごとに写しを測り直して呼ぶ。
+/// main world と描画層の無い構成には無い。大きさの指定があるとき・測れないときは例外、上限では未決着のまま終える。
+async fn animation_frames(engine: &str) {
+    const TYPES: &str = "typeof requestAnimationFrame + ' ' + typeof cancelAnimationFrame";
+    let mut c = Cdp::new(engine);
+    let (p, ctx) = c.ready().await;
+    let f = c.eval(&p, ctx, TYPES, true).await;
+    assert_eq!(ro(&f)["value"], "undefined undefined", "{f}");
+
+    let cfg = Config::from_toml_str(&format!("[js]\nengine = \"{engine}\"\n")).expect("config");
+    let r = Arc::new(FrameRenderer {
+        size: Mutex::new((1280, 800)),
+        fail: Mutex::new(false),
+        measured: Mutex::new(Vec::new()),
+    });
+    let count = || r.measured.lock().expect("measured").len();
+    let mut c = Cdp::with_renderer(
+        ScriptContextHandle::new(cfg.js()),
+        RuntimeDispatcher::new().expect("dispatcher"),
+        r.clone(),
+    );
+    let (p, ctx) = c.ready().await;
+    let f = c.eval(&p, ctx, TYPES, true).await;
+    assert_eq!(ro(&f)["value"], "function function", "{f}");
+    let main = json!({"expression": TYPES, "returnByValue": true});
+    let f = c.call(&p, "Runtime.evaluate", main).await.pop().unwrap();
+    assert_eq!(ro(&f)["value"], "undefined undefined", "{f}");
+
+    let wait = |expr: &str, ctx: u64| json!({"expression": expr, "contextId": ctx, "awaitPromise": true, "returnByValue": true});
+    // 2 コマ。取り消した分は呼ばれず、例外を投げるコールバックはほかを止めない。
+    let two = "globalThis.log = []; \
+        requestAnimationFrame(() => { throw new Error('x'); }); \
+        cancelAnimationFrame(requestAnimationFrame(() => log.push('cancelled'))); \
+        new Promise(done => requestAnimationFrame(a => { log.push(typeof a); \
+            requestAnimationFrame(b => { log.push(b >= a); done(log.join()); }); }))";
+    let f = c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
+    let f = f.last().expect("frame");
+    if engine == "v8" {
+        assert_eq!(ro(f)["value"], "number,true", "{f}");
+    } else {
+        // boa は native Promise の決着を読めない（`await_promise` と同じ）。コールバックは呼ばれる。
+        assert!(is_err(f, -32000, "promise was not settled"), "{f}");
+        let f = c.eval(&p, ctx, "log.join()", true).await;
+        assert_eq!(ro(&f)["value"], "number,true", "{f}");
+    }
+    assert_eq!(count(), 2);
+
+    // 終わらない繰り返しは 10 コマで止め、残ったコールバックは次の呼び出しへ持ち越さない。
+    let endless = "new Promise(() => { (function again() { requestAnimationFrame(again); })(); })";
+    for expr in [endless, "new Promise(() => {})"] {
+        let f = c.call(&p, "Runtime.evaluate", wait(expr, ctx)).await;
+        let f = f.last().expect("frame");
+        assert!(is_err(f, -32000, "promise was not settled"), "{f}");
+        assert_eq!(count(), 12, "{expr}");
+    }
+
+    // 大きさの指定があれば、測らずに例外。大きさは文言に出さない。測れないときも例外。
+    for (size, fail, text, measures) in [
+        (
+            (1280, 720),
+            false,
+            "Error: animation frames are not available while device metrics are overridden",
+            12,
+        ),
+        (
+            (1280, 800),
+            true,
+            "Error: animation frame could not be drawn",
+            13,
+        ),
+    ] {
+        *r.size.lock().expect("size") = size;
+        *r.fail.lock().expect("fail") = fail;
+        let f = c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
+        let f = f.last().expect("frame");
+        assert_eq!(
+            f["result"]["exceptionDetails"]["text"], "uncaught exception",
+            "{f}"
+        );
+        let description = ro(f)["description"].as_str().expect("description");
+        assert_eq!(description.lines().next(), Some(text), "{f}");
+        assert_eq!(count(), measures);
+    }
+    *r.fail.lock().expect("fail") = false;
+
+    // 後から別のページが遷移しても、自分の文書を測る。
+    let other = c.page().await;
+    let url = format!("http://127.0.0.1:{}/other", c.port);
+    c.call(&other, "Page.navigate", json!({"url": url})).await;
+    c.call(&p, "Runtime.evaluate", wait(two, ctx)).await;
+    let urls = r.measured.lock().expect("measured").clone();
+    let own = format!("http://127.0.0.1:{}/", c.port);
+    assert_eq!(urls, vec![own; 15]);
 }
