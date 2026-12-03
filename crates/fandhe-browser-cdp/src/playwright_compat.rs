@@ -1769,6 +1769,9 @@ mod tests {
     mod handlers {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use fandhe_browser_core::interactive::{
+            HostDomSnapshot, InteractivePageId, build_interactive_document,
+        };
         use fandhe_browser_core::render::{FrozenCapture, FrozenDom};
         use fandhe_browser_core::{AppState, NavigationResult};
         use fandhe_browser_profile::Profile;
@@ -5171,7 +5174,8 @@ mod tests {
         async fn shot_session(dir: &TempDir) -> (Arc<CdpState>, Arc<ShotRenderer>, ConnId, String) {
             let profile = Arc::new(Profile::open(&dir.0).expect("profile open"));
             let r = Arc::new(ShotRenderer::new());
-            let st = Arc::new(CdpState::new(Arc::new(AppState::new(profile, r.clone()))));
+            let app = AppState::new(profile, r.clone()).with_interactive(true);
+            let st = Arc::new(CdpState::new(Arc::new(app)));
             let c = open_conn(&st, 1);
             let sid = attached_session(&st, c).await;
             let m = "Emulation.setDeviceMetricsOverride";
@@ -5485,6 +5489,48 @@ mod tests {
                 call(&st, Some(c), &sreq(40, m, &sid, PPTR_SHOT)).await,
                 [json!({"id": 40, "sessionId": sid, "result": {"data": PNG_SIGNATURE_B64}})]
             );
+        }
+
+        /// `CDP-8`・`AISNAP-16`・`AISNAP-17`（設計の S-6）: 操作モードの文書と伏せた世代は、中身が撮れる文書でも固定文の
+        /// `-32000` で断り、描画層へ何も送らない。伏せた世代は静的な文書に印を付け、操作モードの断りと分けて確かめる。
+        /// どちらも、次に確定した静的な文書は撮れる。
+        #[tokio::test]
+        async fn cdp8_capture_screenshot_refuses_interactive_and_redacted_generations() {
+            let dir = TempDir::new();
+            let (st, r, c, sid) = shot_session(&dir).await;
+            let m = "Page.captureScreenshot";
+            let (app, nav) = (st.app_state(), st.app_state().navigation());
+            for (id, interactive) in [(10, true), (20, false)] {
+                if interactive {
+                    let page = InteractivePageId::new("s", 1).unwrap();
+                    let html = r#"<p data-fandhe-n="0">a</p>"#.to_owned();
+                    let snap = HostDomSnapshot::new(page, "https://a.example/", html, 1, "s1");
+                    let sync = build_interactive_document(snap.unwrap()).unwrap();
+                    let g = nav.begin_interactive_navigation().unwrap();
+                    app.commit_interactive(g, sync).unwrap();
+                } else {
+                    nav.mark_redact_all(nav.current_generation()).unwrap();
+                }
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, PPTR_SHOT)).await,
+                    [serr(-32000, "server error", id, &sid)],
+                    "interactive: {interactive}"
+                );
+                assert!(r.shots.lock().unwrap().is_empty());
+
+                // 断ったことを持ち越さない。
+                commit_static(&st, "<p>a</p>");
+                let id = id + 1;
+                assert_eq!(
+                    call(&st, Some(c), &sreq(id, m, &sid, PPTR_SHOT)).await,
+                    [json!({"id": id, "sessionId": sid, "result": {"data": PNG_SIGNATURE_B64}})]
+                );
+                assert_eq!(
+                    std::mem::take(&mut *r.shots.lock().unwrap()),
+                    [FrozenArea::Viewport]
+                );
+            }
+            assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
         }
 
         /// `CDP-6`・`SEC-2`: 識別面・画面系のエミュレーションは受理しない（描画層が無い構成。描画層がある構成の
