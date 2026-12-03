@@ -156,6 +156,19 @@ for (const at of ALL) {
   }
 }
 {
+  // 撮れた画像は大きさが期待と違っても onShot に届く（失敗の調査に残すため）。
+  const seen = [];
+  const r = await runStages({
+    chromium: fake({ full: pngHead(1280, 720) }).chromium,
+    endpoint: "http://127.0.0.1:1",
+    fixtureUrl: "http://127.0.0.1:2/index.html",
+    stageTimeoutMs: 200,
+    onShot: (name, png) => seen.push([name, png.readUInt32BE(20)]),
+  });
+  assert.equal(r.step, "screenshot");
+  assert.deepEqual(seen, [["viewport", 720], ["full-page", 720]]);
+}
+{
   const seen = [];
   await runStages({
     chromium: fake().chromium,

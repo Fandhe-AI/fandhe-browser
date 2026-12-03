@@ -9,11 +9,15 @@
 //   FANDHE_CDP_WS_ENDPOINT        ループバックの http:// URL（connectOverCDP は HTTP エンドポイントを取る）
 //   FANDHE_PLAYWRIGHT_MODULE_DIR  playwright-core を導入したディレクトリ（node_modules を含む）
 //   FANDHE_FIXTURE_URL            goto 先の fixture ページ URL（ループバック http:// のみ。必須。TASK-44.3）
+// 実 Servo ホストで撮るとき（real_host.rs。#1806）だけ渡す入力:
+//   FANDHE_FIXTURE_HEIGHT         fixture の文書の高さ（px）。fullPage の期待値にする
+//   FANDHE_PLAYWRIGHT_SHOT_DIR    撮れた PNG の保存先（既存のディレクトリ）
 // UA・フィンガープリントを偽装するオプションは指定しない。
 
+import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { runStages, toError } from "./stages.mjs";
+import { FIXTURE_EXPECT, runStages, toError } from "./stages.mjs";
 
 const PREFIX = "FANDHE_SCRIPT_RESULT ";
 
@@ -67,6 +71,14 @@ if (moduleDir === "") {
   process.exit(1);
 }
 
+// 実ホストは最初の撮影でプロセスを起動するため、段階の期限を延ばす。
+const fixtureHeight = Number(process.env.FANDHE_FIXTURE_HEIGHT ?? 0);
+const realHost = fixtureHeight > 0 && {
+  expect: { ...FIXTURE_EXPECT, fullPage: { width: FIXTURE_EXPECT.viewport.width, height: fixtureHeight } },
+  stageTimeoutMs: 60000,
+};
+const shotDir = process.env.FANDHE_PLAYWRIGHT_SHOT_DIR;
+
 try {
   const { chromium } = createRequire(join(moduleDir, "noop.js"))("playwright-core");
   const result = await runStages({
@@ -76,6 +88,10 @@ try {
     onStage: (name) => {
       currentStage = name;
     },
+    onShot: (name, png) => {
+      if (shotDir) writeFileSync(join(shotDir, `${name}.png`), png);
+    },
+    ...realHost,
   });
   await emit(result);
   process.exit(result.ok ? 0 : 1);
