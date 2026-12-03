@@ -16,7 +16,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
 use fandhe_browser_profile::Profile;
 
@@ -26,8 +26,8 @@ use crate::interactive::{
 use crate::page_actor::PageScriptHandle;
 use crate::render::{
     ActOutcome, ActRequest, BoundingBox, DisabledRenderer, ElementRef, ElementVisibility,
-    FrozenArea, FrozenCapture, InteractivePageLoad, PageRef, RenderError, Renderer, Screenshot,
-    ScreenshotOptions, WaitOutcome, WaitRequest,
+    FrozenArea, FrozenCapture, FrozenDom, FrozenLayout, InteractivePageLoad, PageRef, RenderError,
+    Renderer, Screenshot, ScreenshotOptions, WaitOutcome, WaitRequest,
 };
 use crate::script_context::ScriptContextHandle;
 
@@ -704,9 +704,46 @@ struct RenderGate {
     /// `interactive_generation` と違えば、いまのホストのページは確定に至っていない（検証・保存に失敗した、または
     /// その途中）。次の操作モードの読み込みはそのホストを使い回さない（TASK-130 の指摘 S-1・#1638）。
     interactive_confirmed: AtomicU64,
+    /// 最後に測った写しの要素の値（[`Self::frozen_layout`]。短時間だけ取る）。
+    layout: Mutex<Option<(LayoutKey, Arc<FrozenLayout>)>>,
+    /// 写しの測定を 1 本にまとめるロック。`loaded` より先に取り、`loaded` を持ったまま取らない。
+    measuring: Mutex<()>,
     /// [`Self::drain_released_detached`] が作ったスレッド（テストが終わりを待つため）。
     #[cfg(test)]
     detached: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// 測った値がどの文書・どの画面の大きさのものか（`CDP-8`・#1790）。
+///
+/// 文書は確定結果そのものの同一性で見る（世代の番号は [`NavigationState`] ごとに重なるため、番号だけでは別の
+/// ブラウザコンテキストの値を返しうる）。`Weak` は確保した場所を残すため、別の結果が同じ位置に来ない。
+struct LayoutKey {
+    document: Weak<NavigationResult>,
+    viewport: Option<(u32, u32)>,
+}
+
+impl LayoutKey {
+    fn same(&self, other: &Self) -> bool {
+        self.document.ptr_eq(&other.document) && self.viewport == other.viewport
+    }
+}
+
+/// 写しを撮る・測ってよい確定文書を返す（TASK-135・`CDP-8`）。[`NavigationState::reserve`] の中で呼ぶ。
+fn frozen_source(
+    nav: &NavigationState,
+    generation: NavigationGeneration,
+    latest: Option<&Arc<NavigationResult>>,
+) -> Result<Arc<NavigationResult>, RenderError> {
+    let latest = latest.ok_or(RenderError::PageNotLoaded)?;
+    // 印は操作モードに限らず断る（静的な文書でも、伏せた世代の画素と値を出さない側に倒す）。
+    if nav.redacts_all(generation) {
+        return Err(RenderError::Redacted);
+    }
+    // 操作モードの文書は撮らない（ページのスクリプトが動いている文書を止めて描くと、今の画面と変わる）。
+    if latest.mode() != PageMode::Static {
+        return Err(RenderError::NotCapturable);
+    }
+    Ok(Arc::clone(latest))
 }
 
 impl RenderGate {
@@ -717,6 +754,8 @@ impl RenderGate {
             release_pending: AtomicU64::new(0),
             interactive_generation: AtomicU64::new(0),
             interactive_confirmed: AtomicU64::new(0),
+            layout: Mutex::new(None),
+            measuring: Mutex::new(()),
             #[cfg(test)]
             detached: Mutex::new(Vec::new()),
         }
@@ -870,23 +909,94 @@ impl RenderGate {
         area: FrozenArea,
         viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
+        let (screenshot, generation) =
+            self.with_frozen(nav, area, viewport, |renderer, capture, check| {
+                renderer.capture_frozen_screenshot(capture, check)
+            })?;
+        Ok(CapturedScreenshot {
+            screenshot,
+            generation,
+            mode: PageMode::Static,
+        })
+    }
+
+    /// 今の確定文書の写しの要素を測る（[`AppState::frozen_layout`] の本体。`CDP-8`・#1790）。
+    ///
+    /// 覚えた値を返すときも、伏せた世代・操作モードの文書は毎回断る。同時に来た測定は先の 1 本の結果を待って使う
+    /// （失敗したら次の呼び出しが測り直す）。測る間に文書か画面の大きさが変わったら [`RenderError::Stale`]。
+    fn frozen_layout(
+        &self,
+        nav: &NavigationState,
+        refresh: bool,
+    ) -> Result<Arc<FrozenLayout>, RenderError> {
+        let key = self.layout_key(nav)?;
+        let remembered = || {
+            let layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
+            layout
+                .as_ref()
+                .filter(|(k, _)| k.same(&key))
+                .map(|(_, l)| Arc::clone(l))
+        };
+        let before = remembered();
+        if let (false, Some(layout)) = (refresh, &before) {
+            return Ok(Arc::clone(layout));
+        }
+        let _one = self
+            .measuring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let layout = match remembered() {
+            // 待つ間に先の 1 本が測り終えた。
+            Some(l) if !before.is_some_and(|b| Arc::ptr_eq(&b, &l)) => l,
+            _ => {
+                // 測り直しに失敗したとき、前の値を残さない。
+                *self.layout.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                let (layout, _) = self.with_frozen(
+                    nav,
+                    FrozenArea::Viewport,
+                    key.viewport,
+                    |renderer, capture, check| renderer.measure_frozen(capture, check),
+                )?;
+                Arc::new(layout)
+            }
+        };
+        if !self.layout_key(nav)?.same(&key) {
+            return Err(RenderError::Stale);
+        }
+        *self.layout.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((key, Arc::clone(&layout)));
+        Ok(layout)
+    }
+
+    /// いま測ってよい文書と画面の大きさ。測れない文書は撮影と同じエラーで断る。描画ゲートは待たない。
+    fn layout_key(&self, nav: &NavigationState) -> Result<LayoutKey, RenderError> {
+        let document = nav.reserve(|generation, latest| frozen_source(nav, generation, latest))?;
+        Ok(LayoutKey {
+            document: Arc::downgrade(&document),
+            viewport: self.renderer.viewport(),
+        })
+    }
+
+    /// 写しの検査と予約をして `f`（撮影か測定）を呼び、結果と予約した世代を返す（TASK-135・`CDP-8`・#1790）。
+    /// `f` には描画層・写し・木の比較を渡す。
+    fn with_frozen<T>(
+        &self,
+        nav: &NavigationState,
+        area: FrozenArea,
+        viewport: Option<(u32, u32)>,
+        f: impl FnOnce(
+            &dyn Renderer,
+            &FrozenCapture,
+            &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+        ) -> Result<T, RenderError>,
+    ) -> Result<(T, NavigationGeneration), RenderError> {
         let r = {
             let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
             self.send_reserved(
                 nav,
-                |generation, latest| (generation, latest.cloned(), nav.redacts_all(generation)),
-                |(generation, latest, redacted), renderer| {
-                    let Some(latest) = latest else {
-                        return Err(RenderError::PageNotLoaded);
-                    };
-                    // 印は操作モードに限らず断る（静的な文書でも、伏せた世代の画素を出さない側に倒す）。
-                    if redacted {
-                        return Err(RenderError::Redacted);
-                    }
-                    // 操作モードの文書は撮らない（ページのスクリプトが動いている文書を止めて描くと、今の画面と変わる）。
-                    if latest.mode() != PageMode::Static {
-                        return Err(RenderError::NotCapturable);
-                    }
+                |generation, latest| (generation, frozen_source(nav, generation, latest)),
+                |(generation, latest), renderer| {
+                    let latest = latest?;
                     // 確定結果は丸ごと置き換わるだけで、この `Arc` の HTML は変わらない。検査と描画は同じ写しを使う（T-1）。
                     let tree_a = crate::frozen::inspect_copy(latest.html())?;
                     self.take_release_locked();
@@ -899,15 +1009,10 @@ impl RenderGate {
                     *loaded = None;
                     let capture = FrozenCapture::new(latest.url(), latest.html(), area)
                         .with_viewport(viewport);
-                    renderer
-                        .capture_frozen_screenshot(&capture, &mut |dom| {
-                            crate::frozen::compare(&tree_a, dom)
-                        })
-                        .map(|screenshot| CapturedScreenshot {
-                            screenshot,
-                            generation,
-                            mode: PageMode::Static,
-                        })
+                    f(renderer, &capture, &mut |dom| {
+                        crate::frozen::compare(&tree_a, dom)
+                    })
+                    .map(|t| (t, generation))
                 },
             )
         };
@@ -1345,6 +1450,27 @@ impl AppState {
         self.render.capture_frozen(nav, area, viewport)
     }
 
+    /// 今の確定文書（静的モード）の写しを描いて、全要素の位置・大きさと見た目の値を測る（`CDP-8`・#1790。設計
+    /// `docs/design/cdp-element-screenshot.md`「本体の中の口」）。
+    ///
+    /// - 断る条件とエラー: [`Self::capture_frozen_screenshot`] と同じ。測る間に文書か画面の大きさが変われば
+    ///   [`RenderError::Stale`] か [`RenderError::ViewportMismatch`]
+    /// - 同じ文書・同じ画面の大きさで測った値があれば、それを返す。`refresh` なら測り直す
+    /// - 同期でブロックしうる（async の呼び出し元は `spawn_blocking` 等で呼ぶ）
+    pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderError> {
+        self.frozen_layout_of(&self.navigation, refresh)
+    }
+
+    /// [`Self::frozen_layout`] を `nav`（ブラウザコンテキストごとの状態）の文書に対して行う。その文書が無ければ
+    /// [`RenderError::PageNotLoaded`]（ほかの状態の文書は測らない）。
+    pub fn frozen_layout_of(
+        &self,
+        nav: &NavigationState,
+        refresh: bool,
+    ) -> Result<Arc<FrozenLayout>, RenderError> {
+        self.render.frozen_layout(nav, refresh)
+    }
+
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
     /// 世代の扱いとブロッキングの注意は [`Self::capture_screenshot`] と同じ。
     pub fn element_visibility(
@@ -1771,6 +1897,13 @@ mod tests {
         frozen_dom: Mutex<Option<crate::render::FrozenDom>>,
         /// 次の写しの撮影で、検査を通った後に返すエラー（`Stale` の再現用）。
         frozen_error: Mutex<Option<RenderError>>,
+        /// 写しを測って値を返した回数（検査を通った後だけ数える。#1790）。
+        measures: std::sync::atomic::AtomicUsize,
+        /// 写しを測る途中で 1 回だけ呼ぶ（測る間に文書や画面の大きさが変わった場合の再現用）。
+        during_measure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        viewport: Mutex<Option<(u32, u32)>>,
+        /// 画面の大きさを読むときに 1 回だけ呼ぶ（2 つ目の測定が始まったことを知るため）。
+        during_viewport: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl CountingRenderer {
@@ -1788,7 +1921,33 @@ mod tests {
                 frozen_shots: Default::default(),
                 frozen_dom: Mutex::new(None),
                 frozen_error: Mutex::new(None),
+                measures: Default::default(),
+                during_measure: Mutex::new(None),
+                viewport: Mutex::new(Some((1280, 800))),
+                during_viewport: Mutex::new(None),
             })
+        }
+        fn measures(&self) -> usize {
+            self.measures.load(Ordering::SeqCst)
+        }
+        /// 写しの撮影と測定に共通の前段（受けた写しを記録し、`check` に描画層の DOM を渡す）。
+        fn check_frozen(
+            &self,
+            capture: &FrozenCapture,
+            check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+        ) -> Result<FrozenDom, RenderError> {
+            self.frozen
+                .lock()
+                .unwrap()
+                .push((capture.url.clone(), capture.area));
+            let dom = self.frozen_dom.lock().unwrap().take().unwrap_or_else(|| {
+                FrozenDom::new(crate::frozen::inspect_copy(&capture.html).unwrap(), 0, 0)
+            });
+            check(&dom)?;
+            match self.frozen_error.lock().unwrap().take() {
+                Some(e) => Err(e),
+                None => Ok(dom),
+            }
         }
         fn frozen(&self) -> Vec<(String, FrozenArea)> {
             self.frozen.lock().unwrap().clone()
@@ -1875,22 +2034,7 @@ mod tests {
             capture: &crate::render::FrozenCapture,
             check: &mut dyn FnMut(&crate::render::FrozenDom) -> Result<(), RenderError>,
         ) -> Result<Screenshot, RenderError> {
-            self.frozen
-                .lock()
-                .unwrap()
-                .push((capture.url.clone(), capture.area));
-            let dom = match self.frozen_dom.lock().unwrap().take() {
-                Some(d) => d,
-                None => crate::render::FrozenDom::new(
-                    crate::frozen::inspect_copy(&capture.html).unwrap(),
-                    0,
-                    0,
-                ),
-            };
-            check(&dom)?;
-            if let Some(e) = self.frozen_error.lock().unwrap().take() {
-                return Err(e);
-            }
+            self.check_frozen(capture, check)?;
             self.frozen_shots.fetch_add(1, Ordering::SeqCst);
             Ok(Screenshot::new(
                 crate::render::ImageFormat::Png,
@@ -1898,6 +2042,29 @@ mod tests {
                 1,
                 vec![7],
             ))
+        }
+        fn measure_frozen(
+            &self,
+            capture: &FrozenCapture,
+            check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+        ) -> Result<FrozenLayout, RenderError> {
+            let dom = self.check_frozen(capture, check)?;
+            let n = self.measures.fetch_add(1, Ordering::SeqCst);
+            let hook = self.during_measure.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+            // 1 つ目の要素の x に、何回目の測定かを入れる。
+            let mut boxes = vec![(0, None); dom.elements.len()];
+            boxes[0].1 = Some(BoundingBox::new(n as f64, 0.0, 1.0, 1.0));
+            Ok(FrozenLayout::new(dom.elements, Vec::new(), boxes))
+        }
+        fn viewport(&self) -> Option<(u32, u32)> {
+            let hook = self.during_viewport.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+            *self.viewport.lock().unwrap()
         }
     }
 
@@ -2002,18 +2169,18 @@ mod tests {
         );
     }
 
-    /// `CDP-8`・S-6: ページが無い・伏せた世代（静的な世代の印も）・操作モード・検査で断る文書は、描画層へ何も送らない。
+    /// `CDP-8`・S-6・M-3: ページが無い・伏せた世代（静的な世代の印も）・操作モード・検査で断る文書は、描画層へ何も送らない。
     /// 送っていないため、読み込み済みの世代は保つ。
     #[test]
     fn cdp8_frozen_capture_refusals_send_nothing() {
         let r = CountingRenderer::new();
         let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-refuse");
         let err = |app: &AppState| {
-            format!(
-                "{:?}",
-                app.capture_frozen_screenshot(FrozenArea::Viewport, None)
-                    .unwrap_err()
-            )
+            let shot = app.capture_frozen_screenshot(FrozenArea::Viewport, None);
+            let shot = format!("{:?}", shot.unwrap_err());
+            // #1790: 測る口も同じ文書を同じエラーで断る。
+            assert_eq!(format!("{:?}", app.frozen_layout(false).unwrap_err()), shot);
+            shot
         };
         assert_eq!(err(&app), "PageNotLoaded");
 
@@ -2119,6 +2286,141 @@ mod tests {
                 .unwrap();
             assert_eq!(r.loads(), 2, "{want}: the page is loaded again");
         }
+    }
+
+    /// M-4（`CDP-8`・#1790）: 同じ文書・同じ画面の大きさなら覚えた値を返し、`refresh` なら測り直す。文書か画面の大きさが
+    /// 変わった後と、別の状態の（世代の番号が同じ）文書には返さない。伏せた世代と操作モードになった後は断る。
+    #[test]
+    fn cdp8_frozen_layout_is_remembered_per_document_and_viewport() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "layout-memo");
+        let nth = |refresh| app.frozen_layout(refresh).unwrap().rect(0).unwrap().x;
+        commit_static_page(&app, "<p>a</p><input name=q>");
+        app.element_visibility(&ElementRef::Selector("p".into()))
+            .unwrap();
+        assert_eq!((nth(false), nth(false)), (0.0, 0.0));
+        assert_eq!(r.measures(), 1);
+        assert_eq!(nth(true), 1.0);
+        assert_eq!(
+            r.frozen()[0],
+            ("https://c.example/#top".to_owned(), FrozenArea::Viewport)
+        );
+        app.element_visibility(&ElementRef::Selector("p".into()))
+            .unwrap();
+        assert_eq!(r.loads(), 2, "the page is loaded again after measuring");
+
+        *r.viewport.lock().unwrap() = Some((800, 600));
+        assert_eq!(nth(false), 2.0, "another viewport");
+        let g = commit_static_page(&app, "<p>a</p><input name=q>");
+        assert_eq!(nth(false), 3.0, "another document");
+
+        let other = NavigationState::new();
+        assert!(matches!(
+            app.frozen_layout_of(&other, false),
+            Err(RenderError::PageNotLoaded)
+        ));
+        while other.begin_navigation().unwrap() != g {}
+        other
+            .commit_navigation(g, NavigationResult::new("https://d.example/", "<b>d</b>"))
+            .unwrap();
+        let layout = app.frozen_layout_of(&other, false).unwrap();
+        assert_eq!(layout.elements().last().unwrap().local_name, "b");
+
+        assert_eq!(nth(false), 5.0);
+        app.navigation().mark_redact_all(g).unwrap();
+        assert!(matches!(
+            app.frozen_layout(false),
+            Err(RenderError::Redacted)
+        ));
+        commit_static_page(&app, "<p>a</p>");
+        assert_eq!(nth(false), 6.0);
+        commit_interactive_page(&app);
+        for nav in [app.navigation(), &other] {
+            assert!(
+                matches!(
+                    app.frozen_layout_of(nav, true),
+                    Err(RenderError::NotCapturable)
+                ),
+                "the interactive page is not closed"
+            );
+        }
+        assert_eq!(r.measures(), 7);
+    }
+
+    /// M-4（`CDP-8`・#1790）: 測る間に文書・画面の大きさが変わるか世代が伏せられたら、値を返さず、覚えもしない。
+    /// 描画層の木が写しと食い違うときと、測る途中の失敗も同じ。
+    #[test]
+    fn cdp8_frozen_layout_is_dropped_when_the_page_changes_while_measuring() {
+        type Hook = fn(&CountingRenderer, &NavigationState);
+        let cases: [(Hook, &str); 3] = [
+            (
+                |_, nav| {
+                    let g = nav.begin_navigation().unwrap();
+                    nav.commit_navigation(g, NavigationResult::new("https://c.example/", "<p>"))
+                        .unwrap();
+                },
+                "Stale",
+            ),
+            (
+                |r, _| *r.viewport.lock().unwrap() = Some((800, 600)),
+                "Stale",
+            ),
+            (
+                |_, nav| nav.mark_redact_all(nav.current_generation()).unwrap(),
+                "Redacted",
+            ),
+        ];
+        for (hook, want) in cases {
+            let r = CountingRenderer::new();
+            let (_dir, app) = interactive_app(Arc::clone(&r), "layout-change");
+            let app = Arc::new(app);
+            commit_static_page(&app, "<p>a</p>");
+            let (r2, app2) = (Arc::clone(&r), Arc::clone(&app));
+            *r.during_measure.lock().unwrap() =
+                Some(Box::new(move || hook(&r2, app2.navigation())));
+            let got = format!("{:?}", app.frozen_layout(false).unwrap_err());
+            assert_eq!(got, want);
+            assert!(app.render.layout.lock().unwrap().is_none(), "{want}");
+        }
+
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "layout-fail");
+        commit_static_page(&app, "<p>a</p>");
+        *r.frozen_dom.lock().unwrap() = Some(FrozenDom::new(Vec::new(), 0, 0));
+        assert!(matches!(
+            app.frozen_layout(false),
+            Err(RenderError::NotCapturable)
+        ));
+        *r.frozen_error.lock().unwrap() = Some(RenderError::Stale);
+        assert!(matches!(app.frozen_layout(false), Err(RenderError::Stale)));
+        assert_eq!(r.measures(), 0, "not measured after a refusal");
+        app.frozen_layout(false).expect("measured again");
+        *r.frozen_error.lock().unwrap() = Some(RenderError::Stale);
+        assert!(matches!(app.frozen_layout(true), Err(RenderError::Stale)));
+        assert!(app.render.layout.lock().unwrap().is_none());
+    }
+
+    /// `CDP-8`・#1790: 同じ文書を測る要求が同時に来たら、描くのは 1 回にして同じ値を返す。
+    #[test]
+    fn cdp8_concurrent_frozen_layouts_measure_once() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "layout-once");
+        commit_static_page(&app, "<p>a</p>");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *r.during_measure.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            let _ = go_rx.recv_timeout(std::time::Duration::from_secs(30));
+        }));
+        std::thread::scope(|s| {
+            // 2 つ目の要求が画面の大きさを読んだ時点で、1 つ目の測定を進める。
+            let first = s.spawn(|| app.frozen_layout(false).unwrap());
+            entered_rx.recv().unwrap();
+            *r.during_viewport.lock().unwrap() = Some(Box::new(move || go_tx.send(()).unwrap()));
+            let second = app.frozen_layout(false).unwrap();
+            assert!(Arc::ptr_eq(&first.join().unwrap(), &second));
+        });
+        assert_eq!(r.measures(), 1);
     }
 
     /// `AISNAP-17`・`RENDER-9`・#1624: 操作モードで機密の入力の印がある世代は撮影せず、ホストへ送らずに
