@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use fandhe_browser_core::render::{ElementRef, PageRef, RenderError, Renderer, ScreenshotOptions};
 #[cfg(unix)]
-use fandhe_browser_core::render::{FrozenCapture, FrozenDom, ImageFormat, Screenshot};
+use fandhe_browser_core::render::{FrozenArea, FrozenCapture, FrozenDom, ImageFormat, Screenshot};
 use fandhe_browser_render::host_process::HostTimeouts;
 use fandhe_browser_render::host_renderer::{HostRenderer, HostRendererConfig};
 use support::*;
@@ -456,7 +456,7 @@ fn frozen(
     r: &dyn Renderer,
     url: &str,
     html: &str,
-    full_page: bool,
+    area: FrozenArea,
     reject: bool,
 ) -> (Result<Screenshot, RenderError>, Vec<FrozenDom>) {
     let mut seen = Vec::new();
@@ -469,23 +469,32 @@ fn frozen(
         }
     };
     // 照合した大きさは今の大きさ（cdp の `Page.captureScreenshot` と同じ渡し方）。
-    let capture = FrozenCapture::new(url, html, full_page).with_viewport(r.viewport());
+    let capture = FrozenCapture::new(url, html, area).with_viewport(r.viewport());
     let shot = r.capture_frozen_screenshot(&capture, &mut check);
     (shot, seen)
 }
 
 #[cfg(unix)]
 const FROZEN_HTML: &str = "<p id=\"a\">写し</p>";
+#[cfg(unix)]
+const VIEW: FrozenArea = FrozenArea::Viewport;
+#[cfg(unix)]
+const CLIP: FrozenArea = FrozenArea::Clip {
+    x: 1,
+    y: 2,
+    width: 30,
+    height: 40,
+};
 
 /// S-7・TASK-135・`CDP-8`・#1625: `load_frozen` → `inspect_dom` → 検査 → `screenshot { doc_seq }` の順で送り、
-/// `doc_seq` を受け渡す。`full_page` は真のときだけ送る。撮った後の通常の撮影はページを読み直す。
+/// `doc_seq` を受け渡す。`full_page`・`clip` はその範囲のときだけ送る。撮った後の通常の撮影はページを読み直す。
 #[cfg(unix)]
 fn t_frozen_capture_order() {
     let root = Root::new("b-frozen", "frozen");
     let concrete = renderer(&root, base_timeouts(), false);
     let r: &dyn Renderer = &concrete;
     r.load(&PageRef::new(URL_A)).expect("load");
-    let (shot, seen) = frozen(r, URL_A, FROZEN_HTML, false, false);
+    let (shot, seen) = frozen(r, URL_A, FROZEN_HTML, VIEW, false);
     let shot = shot.expect("frozen shot");
     assert_eq!((shot.width, shot.height), (1280, 800));
     assert_eq!(shot.data, PNG_SIG.to_vec());
@@ -513,10 +522,14 @@ fn t_frozen_capture_order() {
         ]
     );
     assert_eq!((dom.frames, dom.shadow_roots), (0, 1));
-    let (shot, _) = frozen(r, URL_A, FROZEN_HTML, true, false);
+    let (shot, _) = frozen(r, URL_A, FROZEN_HTML, FrozenArea::FullPage, false);
     assert_eq!((shot.expect("full").height), 2400);
+    let (shot, _) = frozen(r, URL_A, FROZEN_HTML, CLIP, false);
+    let shot = shot.expect("clip");
+    assert_eq!((shot.width, shot.height), (30, 40));
     r.capture_screenshot(&ScreenshotOptions::new())
         .expect("plain shot after frozen");
+    let clip = r#"{"height":40,"width":30,"x":1,"y":2}"#;
     let b64 = fandhe_browser_core::base64::encode(FROZEN_HTML.as_bytes()).expect("b64");
     assert_eq!(
         log(&root),
@@ -524,24 +537,27 @@ fn t_frozen_capture_order() {
             "load {URL_A}\nload_frozen {URL_A} html={b64}\ninspect_dom params=false\n\
              screenshot doc_seq=42 full_page=null\nload_frozen {URL_A} html={b64}\n\
              inspect_dom params=false\nscreenshot doc_seq=43 full_page=true\n\
+             load_frozen {URL_A} html={b64}\ninspect_dom params=false\n\
+             screenshot doc_seq=44 full_page=null clip={clip}\n\
              load {URL_A}\nscreenshot full_page=false\n"
         )
     );
     assert_eq!(count(&root.0, "spawns"), 1);
 }
 
-/// S-7: `load_frozen` と `inspect_dom` の両方（全ページなら `screenshot.full_page` も）を載せないホストには何も送らず
+/// S-7: `load_frozen` と `inspect_dom` の両方（全ページなら `screenshot.full_page`、範囲なら `screenshot.clip` も）を載せないホストには何も送らず
 /// `Unsupported`。送る前に断る入力（URL・HTML の上限）もホストへ届かない。
 #[cfg(unix)]
 fn t_frozen_refused_before_sending() {
-    for (scenario, full_page) in [
-        ("ok", false),
-        ("frozen-no-inspect", false),
-        ("frozen-no-full-page", true),
+    for (scenario, area) in [
+        ("ok", VIEW),
+        ("frozen-no-inspect", VIEW),
+        ("frozen-no-full-page", FrozenArea::FullPage),
+        ("frozen-no-clip", CLIP),
     ] {
         let root = Root::new("b-frozen-old", scenario);
         let r = renderer(&root, base_timeouts(), false);
-        let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, full_page, false);
+        let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, area, false);
         assert_eq!(
             variant(&shot.expect_err("old host")),
             "Unsupported",
@@ -562,7 +578,7 @@ fn t_frozen_refused_before_sending() {
         // ホストの申告（16 バイト）を超える。
         (URL_A, "<p>seventeen b</p>", "Internal"),
     ] {
-        let (shot, seen) = frozen(&r, url, html, false, false);
+        let (shot, seen) = frozen(&r, url, html, VIEW, false);
         assert_eq!(variant(&shot.expect_err("refused")), want, "{url}");
         assert!(seen.is_empty());
     }
@@ -574,7 +590,7 @@ fn t_frozen_refused_before_sending() {
     rr.set_viewport(800, 600).expect("set viewport");
     let mut check = |_: &FrozenDom| Ok(());
     for (want, ok) in [((1280, 800), false), ((800, 600), true)] {
-        let capture = FrozenCapture::new(URL_A, FROZEN_HTML, false).with_viewport(Some(want));
+        let capture = FrozenCapture::new(URL_A, FROZEN_HTML, VIEW).with_viewport(Some(want));
         let shot = rr.capture_frozen_screenshot(&capture, &mut check);
         if ok {
             let shot = shot.expect("same viewport");
@@ -591,7 +607,7 @@ fn t_frozen_refused_before_sending() {
     );
     // 送る前に断ったときはホストのページを変えないため、読み込み済みの記録を保ち、読み直さない。
     r.load(&PageRef::new(URL_A)).expect("load");
-    let (shot, _) = frozen(&r, URL_A, "<p>seventeen b</p>", false, false);
+    let (shot, _) = frozen(&r, URL_A, "<p>seventeen b</p>", VIEW, false);
     assert_eq!(variant(&shot.expect_err("over declared")), "Internal");
     r.capture_screenshot(&ScreenshotOptions::new())
         .expect("plain");
@@ -608,7 +624,7 @@ fn t_frozen_failures() {
     let root = Root::new("b-frozen-reject", "frozen");
     let r = renderer(&root, base_timeouts(), false);
     r.load(&PageRef::new(URL_A)).expect("load");
-    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, false, true);
+    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, VIEW, true);
     assert_eq!(variant(&shot.expect_err("rejected")), "InvalidState");
     assert_eq!(seen.len(), 1);
     r.capture_screenshot(&ScreenshotOptions::new())
@@ -625,7 +641,7 @@ fn t_frozen_failures() {
     let root = Root::new("b-frozen-mismatch", "frozen-seq-mismatch");
     let r = renderer(&root, base_timeouts(), false);
     r.load(&PageRef::new(URL_A)).expect("load");
-    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, false, false);
+    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, VIEW, false);
     assert_eq!(variant(&shot.expect_err("mismatch")), "ProtocolMismatch");
     assert!(seen.is_empty());
     r.capture_screenshot(&ScreenshotOptions::new())
@@ -636,7 +652,7 @@ fn t_frozen_failures() {
     let root = Root::new("b-frozen-stale", "frozen-stale");
     let r = renderer(&root, base_timeouts(), false);
     r.load(&PageRef::new(URL_A)).expect("load");
-    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, false, false);
+    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, VIEW, false);
     assert_eq!(variant(&shot.expect_err("stale")), "Stale");
     assert_eq!(seen.len(), 1);
     r.capture_screenshot(&ScreenshotOptions::new())

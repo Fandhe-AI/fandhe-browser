@@ -230,7 +230,7 @@ pub fn fake_host() -> ! {
         hello["data"]["limits"]["dom_snapshot_frame_bytes"] = json!(12_582_912);
     }
     // `frozen*` は写しの撮影（`load_frozen`・`inspect_dom`）を載せるホストを装う（TASK-135・`CDP-8`・#1625）。
-    // `frozen-no-inspect` は `inspect_dom` を、`frozen-no-full-page` は全ページの撮影を載せない。
+    // `frozen-no-inspect` は `inspect_dom` を、`frozen-no-full-page` は全ページの撮影を、`frozen-no-clip` は範囲の撮影を載せない。
     // `frozen-small-html` は `load_frozen` の HTML の上限を 16 バイトと申告する。
     if !interactive
         && scenario.starts_with("frozen")
@@ -239,6 +239,9 @@ pub fn fake_host() -> ! {
         caps.push(json!("load_frozen"));
         if scenario != "frozen-no-inspect" {
             caps.push(json!("inspect_dom"));
+        }
+        if scenario != "frozen-no-clip" {
+            caps.push(json!("screenshot.clip"));
         }
         if scenario == "frozen-no-full-page" {
             caps.retain(|c| c != "screenshot.full_page");
@@ -286,7 +289,12 @@ pub fn fake_host() -> ! {
             "screenshot" => match (params["selector"].as_str(), params["doc_seq"].as_u64()) {
                 (Some(sel), _) => format!("screenshot selector={sel}"),
                 (None, Some(seq)) => {
-                    format!("screenshot doc_seq={seq} full_page={}", params["full_page"])
+                    let clip = params.get("clip").map(|c| format!(" clip={c}"));
+                    format!(
+                        "screenshot doc_seq={seq} full_page={}{}",
+                        params["full_page"],
+                        clip.unwrap_or_default()
+                    )
                 }
                 (None, None) => format!("screenshot full_page={}", params["full_page"]),
             },
@@ -513,15 +521,17 @@ pub fn fake_host() -> ! {
                     send_error(&mut stdout, id, "stale");
                     continue;
                 }
+                let clip = &params["clip"];
+                let width = clip["width"].as_u64().unwrap_or(viewport.0);
                 let height = if params["full_page"] == json!(true) {
                     2400
                 } else {
-                    viewport.1
+                    clip["height"].as_u64().unwrap_or(viewport.1)
                 };
                 send(
                     &mut stdout,
                     id,
-                    json!({"format": "png", "width": viewport.0, "height": height, "data_base64": "iVBORw0KGgo="}),
+                    json!({"format": "png", "width": width, "height": height, "data_base64": "iVBORw0KGgo="}),
                 );
             }
             "load" => {

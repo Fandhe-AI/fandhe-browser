@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use fandhe_browser_core::EgressIsolationMode;
 #[cfg(unix)]
+use fandhe_browser_core::render::FrozenArea;
+#[cfg(unix)]
 use fandhe_browser_render::host_process::HOST_ARGS;
 #[cfg(unix)]
 use fandhe_browser_render::host_process::HostProcessConfig;
@@ -114,7 +116,7 @@ fn t_invalid_request() {
     // 写しの撮影の要求（TASK-135・`CDP-8`）は `capture_frozen` だけが送る。
     for req in [
         Request::InspectDom,
-        Request::Screenshot(ScreenshotParams::frozen(1, false).expect("p")),
+        Request::Screenshot(ScreenshotParams::frozen(1, FrozenArea::Viewport).expect("p")),
     ] {
         let e = h
             .call_on_page(&page(), 1, req)

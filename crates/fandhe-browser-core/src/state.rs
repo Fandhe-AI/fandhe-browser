@@ -26,7 +26,7 @@ use crate::interactive::{
 use crate::page_actor::PageScriptHandle;
 use crate::render::{
     ActOutcome, ActRequest, BoundingBox, DisabledRenderer, ElementRef, ElementVisibility,
-    FrozenCapture, InteractivePageLoad, PageRef, RenderError, Renderer, Screenshot,
+    FrozenArea, FrozenCapture, InteractivePageLoad, PageRef, RenderError, Renderer, Screenshot,
     ScreenshotOptions, WaitOutcome, WaitRequest,
 };
 use crate::script_context::ScriptContextHandle;
@@ -867,7 +867,7 @@ impl RenderGate {
     fn capture_frozen(
         &self,
         nav: &NavigationState,
-        full_page: bool,
+        area: FrozenArea,
         viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
         let r = {
@@ -893,7 +893,7 @@ impl RenderGate {
                     // ここから先は描画層が今のページを閉じうる。どう終わっても、次の描画系の呼び出しで読み直させる
                     // （検査で断ったときも、写しのページはホストが次の要求の前に閉じる）。
                     *loaded = None;
-                    let capture = FrozenCapture::new(latest.url(), latest.html(), full_page)
+                    let capture = FrozenCapture::new(latest.url(), latest.html(), area)
                         .with_viewport(viewport);
                     renderer
                         .capture_frozen_screenshot(&capture, &mut |dom| {
@@ -1317,16 +1317,15 @@ impl AppState {
     /// [`RenderError::TooLarge`]）、描画層が作った DOM が写しの木と食い違えば撮らない（`NotCapturable`）。描画層の
     /// 失敗（`Stale` など）はそのまま返し、スクリプトが動く撮影（[`Self::capture_screenshot`]）へ落とさない。描画層へ
     /// 送った後はどう終わっても読み込み済みの世代を無効にし、次の描画系の呼び出しで今のページを読み直す。
-    /// `viewport` が `Some` なら、描画層が撮影に使う大きさがそれと違うとき [`RenderError::ViewportMismatch`] で撮らない
+    /// `area` は撮る範囲（[`FrozenArea`]）。`viewport` が `Some` なら、描画層が撮影に使う大きさがそれと違うとき [`RenderError::ViewportMismatch`] で撮らない
     /// （呼び出し元が照合した大きさと撮った画像の大きさを揃える。[`FrozenCapture::viewport`]）。
     /// 同期でブロックしうるため、async の呼び出し元は `spawn_blocking` 等で呼ぶこと。
     pub fn capture_frozen_screenshot(
         &self,
-        full_page: bool,
+        area: FrozenArea,
         viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
-        self.render
-            .capture_frozen(&self.navigation, full_page, viewport)
+        self.render.capture_frozen(&self.navigation, area, viewport)
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
@@ -1748,7 +1747,7 @@ mod tests {
         /// `dom_snapshot` の途中で 1 回だけ呼ぶ（送信中の要求に停止が来た場合の再現用）。
         during_dom_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// 写しの撮影（TASK-135）で受けた `(url, full_page)`。
-        frozen: Mutex<Vec<(String, bool)>>,
+        frozen: Mutex<Vec<(String, FrozenArea)>>,
         /// 写しの撮影で画像を返した回数（検査を通った後だけ数える）。
         frozen_shots: std::sync::atomic::AtomicUsize,
         /// 次の写しの撮影で描画層が作った DOM（`None` は写しをそのまま木にしたもの）。
@@ -1774,7 +1773,7 @@ mod tests {
                 frozen_error: Mutex::new(None),
             })
         }
-        fn frozen(&self) -> Vec<(String, bool)> {
+        fn frozen(&self) -> Vec<(String, FrozenArea)> {
             self.frozen.lock().unwrap().clone()
         }
         fn frozen_shots(&self) -> usize {
@@ -1862,7 +1861,7 @@ mod tests {
             self.frozen
                 .lock()
                 .unwrap()
-                .push((capture.url.clone(), capture.full_page));
+                .push((capture.url.clone(), capture.area));
             let dom = match self.frozen_dom.lock().unwrap().take() {
                 Some(d) => d,
                 None => crate::render::FrozenDom::new(
@@ -1961,10 +1960,16 @@ mod tests {
         assert_eq!(r.loads(), 1);
         let renders = r.renders();
 
-        let shot = app.capture_frozen_screenshot(true, None).unwrap();
+        let clip = FrozenArea::Clip {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        };
+        let shot = app.capture_frozen_screenshot(clip, None).unwrap();
         assert_eq!((shot.generation, shot.mode), (g, PageMode::Static));
         assert_eq!(shot.screenshot.data, vec![7]);
-        assert_eq!(r.frozen(), [("https://c.example/#top".to_owned(), true)]);
+        assert_eq!(r.frozen(), [("https://c.example/#top".to_owned(), clip)]);
         assert_eq!(
             (r.renders(), r.loads()),
             (renders, 1),
@@ -1989,7 +1994,8 @@ mod tests {
         let err = |app: &AppState| {
             format!(
                 "{:?}",
-                app.capture_frozen_screenshot(false, None).unwrap_err()
+                app.capture_frozen_screenshot(FrozenArea::Viewport, None)
+                    .unwrap_err()
             )
         };
         assert_eq!(err(&app), "PageNotLoaded");
@@ -2057,7 +2063,9 @@ mod tests {
             let renders = r.renders();
             *r.frozen_dom.lock().unwrap() = dom;
             *r.frozen_error.lock().unwrap() = error;
-            let got = app.capture_frozen_screenshot(false, None).unwrap_err();
+            let got = app
+                .capture_frozen_screenshot(FrozenArea::Viewport, None)
+                .unwrap_err();
             assert_eq!(format!("{got:?}"), want);
             assert_eq!(r.frozen().len(), 1);
             assert_eq!(
