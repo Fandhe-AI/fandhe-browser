@@ -691,9 +691,10 @@ impl AiState {
         &self.sync
     }
 
-    /// 静的モードの取得器（作れなかったら `None`）。
+    /// 静的モードの取得器（作れなかったら `None`）。プロファイルの Cookie を使うなら、cdp と同じ
+    /// `AppState::profile_fetcher` を返す（`PROF-7`・TASK-116・MS-3）。
     pub(crate) fn fetcher(&self) -> Option<&Fetcher> {
-        self.fetcher.as_ref()
+        self.app.profile_fetcher().or(self.fetcher.as_ref())
     }
 
     /// 静的モードの確定の直列化。

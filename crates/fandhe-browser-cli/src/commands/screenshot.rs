@@ -11,7 +11,8 @@
 //! # スタブについて（REPAIR-3）
 //!
 //! - 出力形式 `width=<W> height=<H> bytes=<N> url=<final_url>` は暫定（`CLI-3` の確定と合わせて見直す）。
-//!   `--profile-dir`（TASK-47.6）はプロファイルを開いて `profile.lock` を保持するだけで、Cookie 連携は TASK-116・`PROF-7`
+//!   `--profile-dir`（TASK-47.6）はプロファイルを開いて `profile.lock` を保持するだけ。ページは描画ホストが取得するので、
+//!   プロファイルの Cookie は付かない（`PROF-7`）
 //! - `--full-page`（`RENDER-9`・TASK-134・MS-12）: ページ全体を撮る（既定はビューポート）。横にはみ出した部分は写らず、
 //!   上限（高さ 16384・総画素数 33,554,432）超えは切り詰めず失敗する（設計 `servo-host-design.md` §2.3）
 //! - `--selector <CSS>`（`RENDER-9`・TASK-134・MS-12）: 最初の一致要素の境界ボックスだけを撮る（`--full-page` とは排他）。

@@ -11,11 +11,11 @@
 //! 取得は `FetchOptions::default()`（ループバック・プライベートアドレスを拒否する SSRF 安全側の既定）で行い、
 //! 緩和オプションは提供しない。4xx/5xx は CDP の `Page.navigate` と同じく完了したナビゲーションとして
 //! ステータス付きで成功終了する。接続・DNS・タイムアウト等の失敗は `Result` のエラー（終了コード 1）。
+//! `--profile-dir` を指定すると、そのプロファイルの Cookie を保存・送出する（[`profile::run_with_fetcher`]）。
 //!
 //! # スタブについて（REPAIR-3）
 //!
 //! - 出力形式 `status=<code> url=<final_url>` は暫定。`CLI-3` の出力形式の確定と合わせて見直す
-//! - `--profile-dir`（TASK-47.6）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
 //! - ページ JS の実行（`[js] execute_page_scripts`）: 未対応（HTML 本文も出力しない）
 //! - `navigate --help`: ハンドラは出力先を受け取らないため未対応（トップレベルの `--help` には載る）
 
@@ -194,17 +194,12 @@ fn run(args: CommandArgs) -> Result<CommandOutcome, CommandError> {
     let options = parse_navigate_args(&args)?;
     // 検証エラー（終了コード 2）は副作用の前に確定させる。
     profile::build_store(&options.profile)?;
-    let fetcher = Fetcher::new(FetchOptions::default()).map_err(NavigateError::from)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(NavigateError::Runtime)?;
-    // 指定時のみ開き、コマンド終了までロックを保持する。
-    let _profile = profile::open_explicit(&options.profile)?;
-    let output = runtime.block_on(navigate_with(&fetcher, &options.url))?;
-    output
-        .write_line(&mut io::stdout().lock())
-        .map_err(CommandError::Output)?;
+    profile::run_with_fetcher(&options.profile, FetchOptions::default(), async |fetcher| {
+        navigate_with(fetcher, &options.url)
+            .await?
+            .write_line(&mut io::stdout().lock())
+            .map_err(CommandError::Output)
+    })?;
     Ok(CommandOutcome::Completed)
 }
 

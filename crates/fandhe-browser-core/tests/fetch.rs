@@ -1372,3 +1372,30 @@ async fn prof_7_with_profile_keeps_login_after_reopen() {
     assert_eq!((reopened.0, reopened.1.as_str()), expected);
     assert_eq!(file, !cfg!(windows));
 }
+
+/// `PROF-5`・`PROF-7`（TASK-53・TASK-116・MS-3）: 保存した Cookie は別のプロファイルでは送らず、プロファイルを消すと消える。
+/// Windows では Cookie を保存せず、プロファイルの削除も未実装。
+#[cfg(unix)]
+#[tokio::test]
+async fn prof_5_prof_7_cookies_stay_in_profile_and_are_deleted_with_it() {
+    let root = fandhe_browser_profile::test_base_dir()
+        .join(format!("fandhe-core-fetch-isolated-{}", std::process::id()));
+    std::fs::create_dir(&root).expect("root");
+    let profile = |name| fandhe_browser_profile::Profile::open(root.join(name)).expect("profile");
+    let open = |name| {
+        let options = loopback_allowed_options().with_session_cookies(true);
+        Fetcher::with_profile(options, std::sync::Arc::new(profile(name))).expect("fetcher")
+    };
+    let base = format!("http://127.0.0.1:{}", spawn_cookie_server());
+    let home = format!("{base}/home");
+
+    get_text(&open("a"), &format!("{base}/remember")).await;
+    let kept = get_text(&open("a"), &home).await;
+    let other = get_text(&open("b"), &home).await;
+    profile("a").delete().expect("delete");
+    let deleted = get_text(&open("a"), &home).await;
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(kept, (200, "sid=kept".to_string()));
+    assert_eq!(other, (401, "-".to_string()));
+    assert_eq!(deleted, (401, "-".to_string()));
+}

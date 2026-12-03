@@ -10,12 +10,12 @@
 //!
 //! URL 経路の取得は [`super::navigate::fetch_page`] に一本化し（URL 長検査・SSRF 検証の迂回路を作らない）、
 //! `FetchOptions::default()`（`file:` scheme・ループバック・プライベートアドレスを拒否）のまま緩和しない。4xx/5xx の本文も照会対象。
+//! `--profile-dir` を指定すると、URL 経路の取得でそのプロファイルの Cookie を保存・送出する（[`profile::run_with_fetcher`]）。
 //! 出力は JSON 文字列リテラルを 1 値 1 行で出す（`--all` の境界が曖昧にならず、ページ由来の制御文字が端末へ生で届かない）。
 //!
 //! # スタブについて（REPAIR-3）
 //!
 //! - 出力形式は暫定。`CLI-3` の確定時に上限値（`--all` の件数 [`MAX_RESULT_COUNT`]・合計バイト数 [`MAX_RESULT_BYTES`]）も見直す
-//! - `--profile-dir`（TASK-47.6）はプロファイルを開いて `profile.lock` を保持するだけ。Cookie 連携は TASK-116・`PROF-7`
 //! - ページ JS の実行（`[js] execute_page_scripts`）・文字コード判定（`CORE-5` (7)）: 未対応（JS 生成の要素は取れず、本文は lossy な UTF-8）
 //! - `query --help`: ハンドラは出力先を受け取らないため未対応（トップレベルの `--help` には載る）
 
@@ -415,18 +415,12 @@ fn run(args: CommandArgs) -> Result<CommandOutcome, CommandError> {
             .map_err(CommandError::Output)?;
         return Ok(CommandOutcome::Completed);
     }
-    let fetcher = Fetcher::new(FetchOptions::default())
-        .map_err(|e| QueryError::Navigate(NavigateError::from(e)))?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| QueryError::Navigate(NavigateError::Runtime(e)))?;
-    // 指定時のみ開き、コマンド終了までロックを保持する。
-    let _profile = profile::open_explicit(&options.profile)?;
-    let output = runtime.block_on(query_with(&fetcher, &options))?;
-    output
-        .write_lines(&mut io::stdout().lock())
-        .map_err(CommandError::Output)?;
+    profile::run_with_fetcher(&options.profile, FetchOptions::default(), async |fetcher| {
+        query_with(fetcher, &options)
+            .await?
+            .write_lines(&mut io::stdout().lock())
+            .map_err(CommandError::Output)
+    })?;
     Ok(CommandOutcome::Completed)
 }
 
