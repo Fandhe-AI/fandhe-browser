@@ -6,13 +6,18 @@
 //! スレッド数・子プロセス数の実測は Linux のみ（`/proc`）。他 OS は `stats()` で同じ受入基準を見る。
 //! 期待値は具体値で書く。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use fandhe_browser_core::render::{
+    BoundingBox, ElementRef, ElementVisibility, FrozenCapture, FrozenDom, FrozenElement,
+    FrozenLayout, FrozenStyle, RenderError, Renderer, Screenshot, ScreenshotOptions,
+};
 use fandhe_browser_core::{
-    Config, DomBridgeLimits, NavigationGeneration, NavigationResult, NavigationState, RestartCause,
-    ScriptContextError, ScriptContextHandle, ScriptContextKey, ScriptContextLimit,
-    ScriptContextOptions, ScriptEvalOptions, ScriptEvalOutput, UnavailableReason,
+    AppState, Config, DomBridgeLimits, IsolatedLayout, NavigationGeneration, NavigationResult,
+    NavigationState, RestartCause, ScriptContextError, ScriptContextHandle, ScriptContextKey,
+    ScriptContextLimit, ScriptContextOptions, ScriptEvalOptions, ScriptEvalOutput,
+    UnavailableReason,
 };
 
 const URL: &str = "https://example.test/page";
@@ -121,6 +126,114 @@ fn eval_with(
 ) -> Result<String, ScriptContextError> {
     rt.block_on(h.evaluate(key, Arc::clone(doc), src, opts))
         .map(ScriptEvalOutput::into_value)
+}
+
+/// [`HTML`] の写しを測る偽の描画層。
+struct LayoutRenderer {
+    viewport: Mutex<Option<(u32, u32)>>,
+}
+
+impl Renderer for LayoutRenderer {
+    fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+        Err(RenderError::Unsupported)
+    }
+    fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
+        Err(RenderError::Unsupported)
+    }
+    fn bounding_box(&self, _: &ElementRef) -> Result<BoundingBox, RenderError> {
+        Err(RenderError::Unsupported)
+    }
+    fn viewport(&self) -> Option<(u32, u32)> {
+        *self.viewport.lock().expect("viewport")
+    }
+    fn measure_frozen(
+        &self,
+        _: &FrozenCapture,
+        check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<FrozenLayout, RenderError> {
+        let ns = "http://www.w3.org/1999/xhtml";
+        let elements = ["html", "head", "body", "h1"]
+            .map(|n| FrozenElement::new(Some(ns.to_string()), n, Vec::new()))
+            .to_vec();
+        check(&FrozenDom::new(elements.clone(), 0, 0))?;
+        let style = |d: &str| {
+            let visible = Some("visible".to_string());
+            FrozenStyle::new(Some(d.to_string()), visible, None, None)
+        };
+        let h1 = BoundingBox::new(8.0, -4.5, 20.0, 30.0);
+        let boxes = vec![(0, None), (1, None), (0, None), (0, Some(h1))];
+        Ok(FrozenLayout::new(
+            elements,
+            vec![style("block"), style("none")],
+            boxes,
+        ))
+    }
+}
+
+/// `CDP-8`・`SEC-2`・#1790（設計の M-6）: 実測値の API は isolated world の環境だけにあり、main world には無い。
+/// 画面の大きさの指定があるとき・DOM を変えた後は値を返さない。
+fn isolated_layout_cases(engine: &str, rt: &tokio::runtime::Runtime) {
+    let dir = fandhe_browser_profile::test_base_dir().join(format!(
+        "fandhe-core-isolated-{engine}-{}",
+        std::process::id()
+    ));
+    let profile = fandhe_browser_profile::Profile::open(&dir).expect("profile");
+    let renderer = Arc::new(LayoutRenderer {
+        viewport: Mutex::new(Some((1280, 800))),
+    });
+    let app = Arc::new(AppState::new(
+        Arc::new(profile),
+        Arc::clone(&renderer) as Arc<dyn Renderer>,
+    ));
+    let nav = Arc::new(NavigationState::new());
+    let g = nav.begin_navigation().expect("generation");
+    nav.commit_navigation(g, NavigationResult::new(URL, HTML))
+        .expect("commit");
+    let doc = nav.latest().expect("document");
+    let h = handle_with(engine, ScriptContextOptions::default());
+    let key = |world| ScriptContextKey::new(nav.scope(), g, world);
+    let isolated = |world, src: &str| {
+        let layout = IsolatedLayout::new(&app, Arc::clone(&nav));
+        let opts = ScriptEvalOptions::default();
+        rt.block_on(h.evaluate_isolated(key(world), Arc::clone(&doc), src, &opts, layout))
+            .map(ScriptEvalOutput::into_value)
+    };
+
+    let names = "[typeof getComputedStyle, typeof Element.prototype.getBoundingClientRect, \
+                 typeof __fandheLayout, typeof document.defaultView.getComputedStyle].join()";
+    let seen = [isolated(2, names), eval(rt, &h, key(1), &doc, names)];
+    assert_eq!(
+        seen[0].as_deref(),
+        Ok("function,function,undefined,function")
+    );
+    assert_eq!(
+        seen[1].as_deref(),
+        Ok("undefined,undefined,undefined,undefined")
+    );
+
+    let read = "(function () { var e = document.querySelector('h1'); \
+                var s = getComputedStyle(e); var b = e.getBoundingClientRect(); \
+                var n = document.head.getBoundingClientRect(); \
+                return [b.x, b.y, b.width, b.height, b.top, b.right, b.bottom, b.left, \
+                s.display, s.visibility, s.cursor, n.width, getComputedStyle(document.head).display] \
+                .join(); })()";
+    let values = "8,-4.5,20,30,-4.5,28,25.5,8,block,visible,,0,none";
+    assert_eq!(isolated(2, read).as_deref(), Ok(values));
+
+    let threw = |src: &str| {
+        format!(
+            "(function () {{ try {{ return String({src}); }} catch (e) {{ return 'threw'; }} }})()"
+        )
+    };
+    *renderer.viewport.lock().expect("viewport") = Some((800, 600));
+    assert_eq!(isolated(2, &threw(read)).as_deref(), Ok("threw"));
+    *renderer.viewport.lock().expect("viewport") = Some((1280, 800));
+    assert_eq!(isolated(2, &threw(read)).as_deref(), Ok(values));
+    let changed = format!("document.body.setAttribute('a', 'b'); {}", threw(read));
+    assert_eq!(isolated(2, &changed).as_deref(), Ok("threw"));
+
+    drop((h, app));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 全ケースを `engine`（`"v8"` / `"boa"`）で実行する。
@@ -448,4 +561,7 @@ pub fn run(engine: &str) {
             !h.stats().worker_running() && child_process_count() == base_children
         });
     }
+
+    eprintln!("case: CDP-8 / SEC-2 measured layout is visible only in the isolated world");
+    isolated_layout_cases(engine, &rt);
 }

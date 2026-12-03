@@ -83,6 +83,10 @@ pub const JS_SHIM_SOURCES: &[JsShimSource] = &[
     },
 ];
 
+/// isolated world だけで評価する、写しの実測値を返す API（`CDP-8`・#1790）。[`JS_SHIM_SOURCES`] には入れない
+/// （ページのスクリプトと main world に見せない。`SEC-2`）。
+pub(crate) const ISOLATED_LAYOUT_SOURCE: &str = include_str!("isolated_layout.js");
+
 /// [`install`] の結果（REPAIR-4: 将来の拡張に備え構造体で返す）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

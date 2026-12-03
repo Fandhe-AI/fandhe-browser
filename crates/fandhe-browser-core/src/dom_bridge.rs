@@ -28,6 +28,7 @@ use crate::dom::NodeData;
 use crate::dom::{Document, NodeId, SerializeScope};
 use crate::error::DomError;
 use crate::error::Error;
+use crate::frozen::frozen_element;
 use crate::query::{
     closest_str, element_matches_str, query_selector_all_str_bounded, query_selector_str,
 };
@@ -410,6 +411,20 @@ enum DomOp {
 }
 
 impl DomOp {
+    /// 木を変える操作か（変えた後は写しの実測値を返さない。`CDP-8`・#1790）。
+    fn changes_tree(self) -> bool {
+        matches!(
+            self,
+            Self::AppendChild
+                | Self::InsertBefore
+                | Self::RemoveChild
+                | Self::SetAttribute
+                | Self::RemoveAttribute
+                | Self::SetTextContent
+                | Self::SetInnerHtml
+        )
+    }
+
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "documentRoot" => Self::DocumentRoot,
@@ -780,6 +795,8 @@ struct PageState {
     document: Document,
     /// attach 時点の文書順番号の表（`CDP-2`。#1346）。
     initial_order: InitialOrderTable,
+    /// 木を変える操作が来た（失敗した操作も含む）。
+    tree_changed: bool,
     /// attach 時点の単調時計（`monotonicNow` op の基準）。
     started: std::time::Instant,
     ready_state: DocumentReadyState,
@@ -1982,6 +1999,7 @@ impl DomBridge {
         state.page = Some(PageState {
             document,
             initial_order,
+            tree_changed: false,
             started: std::time::Instant::now(),
             ready_state: DocumentReadyState::Loading,
             current_script: None,
@@ -2035,6 +2053,35 @@ impl DomBridge {
         let state = self.lock()?;
         let page = state.page.as_ref().ok_or(DomBridgeError::Detached)?;
         page.initial_order.node(order)
+    }
+
+    /// アタッチ後に木を変える操作が来たか（`CDP-8`・#1790）。
+    pub(crate) fn tree_changed(&self) -> Result<bool, DomBridgeError> {
+        let state = self.lock()?;
+        let page = state.page.as_ref().ok_or(DomBridgeError::Detached)?;
+        Ok(page.tree_changed)
+    }
+
+    /// 要素の並びが `expected` と同じなら、各要素の文書順番号を返す（昇順）。違えば `None`（`CDP-8`・#1790）。
+    pub(crate) fn match_elements(
+        &self,
+        expected: &[crate::render::FrozenElement],
+    ) -> Result<Option<Vec<InitialNodeOrder>>, DomBridgeError> {
+        let state = self.lock()?;
+        let page = state.page.as_ref().ok_or(DomBridgeError::Detached)?;
+        let doc = &page.document;
+        let mut expected = expected.iter();
+        let mut orders = Vec::with_capacity(expected.len());
+        for id in doc.descendants(doc.root()) {
+            if doc.local_name(id).is_none() {
+                continue;
+            }
+            if expected.next() != Some(&frozen_element(doc, id)) {
+                return Ok(None);
+            }
+            orders.push(page.initial_order.order(id)?);
+        }
+        Ok(expected.next().is_none().then_some(orders))
     }
 
     /// `document.readyState` を更新する（ページ実行ランナー用。TASK-109）。
@@ -2340,6 +2387,7 @@ impl DomBridge {
                 actual: rest.len(),
             });
         }
+        page.tree_changed |= op.changes_tree();
         execute(op, rest, page, limits)
     }
 
