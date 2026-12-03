@@ -39,8 +39,8 @@ Puppeteer 接続試験の実行基盤（TASK-45.1・Issue #480・ビヘイビア
   トップレベル `ok: true` と矛盾する報告は `Malformed`（偽陽性防止）
 - 段階は `connect` → `newPage` → `goto` → `selector` → `screenshot` → `disconnect`。最初の失敗で止め、残りは `not_reached`（先行段階が失敗済みの切断は後始末のみで結果を上書きしない）。
   各段階は期限（既定 10 秒）付き。`goto` は `about:blank` 固定（ネットワーク取得なしで確定遷移として
-  扱われ、SSRF 防御を緩めずに到達可否だけを測るため）。`screenshot` は `FANDHE_FIXTURE_URL` へ遷移してから、表示範囲（800x600）と
-  `fullPage`（幅 800）の `page.screenshot()` が PNG を返すことを IHDR で確かめる（`Page.captureScreenshot`。TASK-135・`CDP-8`・#1625）。
+  扱われ、SSRF 防御を緩めずに到達可否だけを測るため）。`screenshot` は `FANDHE_FIXTURE_URL` へ遷移してから、表示範囲（800x600）・
+  `fullPage`（幅 800）・`clip`（640x200）の `page.screenshot()` が PNG を返すことを IHDR で確かめる（`Page.captureScreenshot`。TASK-135・`CDP-8`・#1625）。
   `about:blank` の写しは描画層が http・https 以外として断るため撮れない（専用の経路は作らない。`RENDER-3`）。不一致は `ScreenshotMismatch`
 - 回収結果は `ScriptOutcome`（`Completed`〈`stages` を含む〉 / `NoResult` / `ExitedAbnormally` /
   `TimedOut` / `SpawnFailed` / `Malformed`）で表す

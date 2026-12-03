@@ -141,8 +141,9 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
   スクリプトが止まっているため、伸ばす・戻すで起きる `resize` でページが変わらない
 - Playwright の `fullPage`（幅・高さが `null` の `clip`）: 同じくホストの `full_page` で撮る。Playwright は文書の大きさをページ内 JS で測って
   `clip` に入れるが、本体の JS はレイアウトの大きさを持たないため `null` になる。大きさはホストが実際の文書から決める
-- 範囲の撮影（Playwright の `clip`）: 表示範囲に収まる、等倍で整数の `clip` を受け、ホストの `clip`（`servo-host-design.md` §2.3）で切り出す。
-  はみ出す・小数の `clip` は断る。ホストが切る・丸めると画像の大きさが要求と食い違うため（Playwright は表示範囲へ切り詰めてから送る）
+- 範囲の撮影（Playwright・Puppeteer の `clip`）: 表示範囲に収まる、等倍で整数の `clip` を受け、ホストの `clip`（`servo-host-design.md` §2.3）で切り出す。
+  はみ出す・小数の `clip` は断る。ホストが切る・丸めると画像の大きさが要求と食い違うため（Playwright は表示範囲へ切り詰めてから送る。
+  Puppeteer は切り詰めず、`captureBeyondViewport: true` を付けて送る）
 - 位置: 写しの URL から fragment を外して読み込み、位置 0 から描く。`autofocus` によるスクロールは sandbox が止める。
   `Page.getLayoutMetrics` は位置 0・倍率 1 の定数だけを返す（#1756 のまま。受けた大きさを応答に写さない。AGENTS.md「CDP の stealth 系メソッド登録」）
 - 上限: `RENDER-9` の上限（寸法・総画素数）を伸ばす前に検査する（今のホストのまま）

@@ -4,14 +4,15 @@
 // 段階別の到達結果（stages）を返す純粋ロジック。puppeteer を注入できるため、
 // self-test.mjs が偽クライアントでオフライン検証する。最初の失敗で止め、残りは not_reached。
 // UA・フィンガープリントを変えるオプションは渡さない（SEC-2）。
-// screenshot 段階は fixtureUrl（ループバック http の fixture ページ）へ遷移してから、表示範囲と fullPage の
+// screenshot 段階は fixtureUrl（ループバック http の fixture ページ）へ遷移してから、表示範囲・fullPage・clip の
 // page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が PNG を返し、表示範囲は既定の大きさ（800x600）、
-// fullPage は幅が同じことを IHDR で確かめる。about:blank の写しは描画層が http・https 以外として断るため撮れない
+// fullPage は幅が同じ、clip は指定した大きさであることを IHDR で確かめる。about:blank の写しは描画層が http・https 以外として断るため撮れない
 // （専用の経路は作らない。RENDER-3）。要素の撮影は cdp が未対応のため試さない。
 
 const MAX_LEN = 500;
 export const STAGE_NAMES = ["connect", "newPage", "goto", "selector", "screenshot", "disconnect"];
 export const VIEWPORT = { width: 800, height: 600 };
+export const CLIP = { x: 40, y: 40, width: 640, height: 200 };
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -111,6 +112,12 @@ export async function runStages({
       }
       if (fullPageHeight !== undefined && full.height !== fullPageHeight) {
         throw mismatch(`expected fullPage height ${fullPageHeight} got ${full.height}`);
+      }
+      const clipPng = await page.screenshot({ clip: CLIP });
+      onShot("clip", clipPng);
+      const clip = pngSize(clipPng);
+      if (clip.width !== CLIP.width || clip.height !== CLIP.height) {
+        throw mismatch(`expected clip ${CLIP.width}x${CLIP.height} got ${clip.width}x${clip.height}`);
       }
     },
   ];
