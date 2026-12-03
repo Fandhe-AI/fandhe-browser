@@ -37,6 +37,8 @@ use fandhe_browser_render::host_process::{
 };
 #[cfg(unix)]
 use fandhe_browser_render::host_process::{FORCED_ENV_NAMES, PASSTHROUGH_ENV_NAMES};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use fandhe_browser_render::protocol::LoadFrozenParams;
 use fandhe_browser_render::protocol::LoadParams;
 #[cfg(unix)]
 use fandhe_browser_render::protocol::{
@@ -1147,6 +1149,74 @@ fn t_interactive_viewport() {
     h.shutdown();
 }
 
+/// `PROF-7`・#1811: コンテキストが変わったら、前のホストの終了を待ってから起動し直す（`load`・`call_on_page`・写しの
+/// 撮影と測定）。同じなら同じホストを使い、渡さなければ既定のコンテキストとして扱う。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_context_change_restarts_host() {
+    let root = Root::new("ctx", "frozen");
+    let mut h = root.host(base_timeouts());
+    let frozen = || LoadFrozenParams::new("https://example.com/", "<p>a</p>").expect("params");
+    let capture = |h: &mut HostProcess| {
+        let shot = h.capture_frozen(frozen(), FrozenArea::Viewport, |_| Ok::<_, ()>(()));
+        shot.expect("capture_frozen").expect("check");
+    };
+    let measure = |h: &mut HostProcess| {
+        let m = h.measure_frozen(frozen(), |_| Ok::<_, ()>(()));
+        m.expect("measure_frozen").expect("check");
+    };
+    let load = |h: &mut HostProcess| {
+        h.load(&page(), 1).expect("load");
+    };
+    let call = |h: &mut HostProcess| {
+        h.call_on_page(&page(), 1, shot()).expect("call_on_page");
+    };
+    type Step<'a> = (&'a str, Option<&'a str>, &'a dyn Fn(&mut HostProcess));
+    // 前の段と同じ値なら同じホスト、違えば新しいホスト。前に使った値へ戻したときも起動し直す。
+    let steps: [Step; 9] = [
+        ("capture default", None, &capture),
+        ("load default", None, &load),
+        ("capture a", Some("a"), &capture),
+        ("measure a", Some("a"), &measure),
+        ("measure b", Some("b"), &measure),
+        ("call a", Some("a"), &call),
+        ("load b", Some("b"), &load),
+        ("call b", Some("b"), &call),
+        ("load default again", None, &load),
+    ];
+    let mut before: Option<(Option<&str>, u32)> = None;
+    for (name, context, step) in steps {
+        // 最初の 2 段は値を渡さない（既定のコンテキスト）。後の段は同じ値でも毎回渡す。
+        if !name.ends_with(" default") {
+            h.set_context(context.map(str::to_owned));
+        }
+        step(&mut h);
+        let pid = h.pid().expect("pid");
+        if let Some((c, old)) = before {
+            assert_eq!(old == pid, c == context, "{name}");
+            assert_eq!(reaped(old), c != context, "{name}: previous host");
+        }
+        before = Some((context, pid));
+    }
+    assert_eq!(count(&root.0, "spawns"), 6);
+    h.shutdown();
+}
+
+/// `PROF-7`・#1811: 操作モードのホストは、コンテキストの値が変わっても止めない（ページの状態を保つ）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_context_change_keeps_host() {
+    let Some((_root, mut h)) = interactive_host("int-ctx", "ok", base_timeouts()) else {
+        return;
+    };
+    h.load(&page(), 1).expect("load");
+    let pid = h.pid();
+    h.set_context(Some("a".to_owned()));
+    assert_eq!(shot_size(h.call_interactive(shot())), (1280, 800));
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, shot())), (1280, 800));
+    h.load(&page(), 2).expect("load again");
+    assert_eq!(h.pid(), pid, "host must be kept");
+    h.shutdown();
+}
+
 /// 実際の隔離（Linux は bwrap、macOS は sandbox-exec）の下で偽ホストを操作モードで動かす。
 /// 使えない環境（ローカルの Linux で bwrap が無い等）では `None`（CI の Linux では使えることを必須にする）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2024,6 +2094,14 @@ fn main() {
         ));
         tests.push(("renderer_interactive_errors", t_renderer_interactive_errors));
         tests.push(("interactive_viewport", t_interactive_viewport));
+        tests.push((
+            "context_change_restarts_host",
+            t_context_change_restarts_host,
+        ));
+        tests.push((
+            "interactive_context_change_keeps_host",
+            t_interactive_context_change_keeps_host,
+        ));
         tests.push((
             "renderer_viewport_across_modes",
             t_renderer_viewport_across_modes,

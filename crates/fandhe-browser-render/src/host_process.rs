@@ -578,6 +578,8 @@ struct Running {
     hello: Option<Hello>,
     /// このホストに効いている描画の大きさ（起動時は既定。`set_viewport` が通ったら更新。RENDER-8・TASK-133）。
     viewport: ViewportParams,
+    /// このホストを起動したときのコンテキスト（[`HostProcess::set_context`]）。
+    context: Option<String>,
     /// 子の親スレッドを生かし続けるための停止用 Sender（`teardown` で drop）。
     parent_stop: Option<Sender<()>>,
     isolation: EgressIsolationStatus,
@@ -595,6 +597,8 @@ pub struct HostProcess {
     loaded: Option<LoadedPage>,
     /// 求められている描画の大きさ（[`Self::set_viewport`]。既定 1280x800）。
     viewport: ViewportParams,
+    /// 次の描画のコンテキスト（[`Self::set_context`]。`None` は既定）。
+    context: Option<String>,
     next_id: u64,
     stderr_tail: Arc<Mutex<StderrTail>>,
     /// 隔離なしの警告を出したか（HostProcess ごとに 1 回）。
@@ -728,6 +732,7 @@ impl HostProcess {
             host_generation: 0,
             loaded: None,
             viewport: ViewportParams::DEFAULT,
+            context: None,
             next_id: 1,
             stderr_tail: Arc::new(Mutex::new(StderrTail::new())),
             isolation_warned: false,
@@ -797,15 +802,38 @@ impl HostProcess {
                 .is_some_and(|r| r.viewport != self.viewport)
     }
 
+    /// 次の描画がどのブラウザコンテキストのものかを覚える（`PROF-7`・#1811）。I/O はしない。
+    ///
+    /// - `None` は既定のコンテキスト。値は次に変えるまで残るため、呼び出し側は描画のたびに渡す
+    /// - 静的モードでは、動いているホストと違えば描画の前に止めて（終了を待って）起動し直す
+    /// - 操作モードのホストは、ページの状態を保つため止めない
+    pub fn set_context(&mut self, context: Option<String>) {
+        self.context = context;
+    }
+
+    /// 動いている静的モードのホストが、別のコンテキストのために起動したものか。
+    fn context_stale(&self) -> bool {
+        !self.config.interactive
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.context != self.context)
+    }
+
+    /// 大きさかコンテキストが違うホストを、次の起動の前に止める（静的な描画と `load` の前に必ず通す）。
+    fn stop_if_stale(&mut self) {
+        if self.viewport_stale() || self.context_stale() {
+            self.stop();
+        }
+    }
+
     /// ページを読み込む。必要ならホストを起動する。
     pub fn load(
         &mut self,
         page: &LoadParams,
         nav_generation: u64,
     ) -> Result<LoadResult, HostProcessError> {
-        if self.viewport_stale() {
-            self.stop();
-        }
+        self.stop_if_stale();
         self.ensure_running()?;
         self.load_inner(page, nav_generation)
     }
@@ -876,10 +904,8 @@ impl HostProcess {
                 Err(_) => Err(HostProcessError::SessionLost),
             };
         }
-        // 静的モード: 合間に死んだホスト・大きさの違うホストは起動し直してから、世代を見て読み直す（評価は起動の後）。
-        if self.viewport_stale() {
-            self.stop();
-        }
+        // 静的モード: 合間に死んだホスト・大きさやコンテキストの違うホストは起動し直してから、世代を見て読み直す（評価は起動の後）。
+        self.stop_if_stale();
         self.ensure_running()?;
         // 拡張を載せない旧ホストへは送らない（読み直す前に断る。RENDER-9・TASK-134）。
         if !self.advertises_features(&request) {
@@ -986,9 +1012,7 @@ impl HostProcess {
         if self.config.interactive {
             return Err(HostProcessError::InvalidRequest);
         }
-        if self.viewport_stale() {
-            self.stop();
-        }
+        self.stop_if_stale();
         self.ensure_running()?;
         if !self.advertises(Method::LoadFrozen)
             || !self.advertises(Method::InspectDom)
@@ -1740,6 +1764,7 @@ impl HostProcess {
             exceeded,
             hello: None,
             viewport: ViewportParams::DEFAULT,
+            context: self.context.clone(),
             parent_stop: Some(parent_stop),
             isolation: launch.status,
             _proxy: launch.proxy.take(),
