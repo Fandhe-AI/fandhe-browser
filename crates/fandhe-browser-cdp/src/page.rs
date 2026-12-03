@@ -1966,6 +1966,81 @@ mod tests {
             assert_eq!(latest.html(), "<p>via cdp</p>");
         }
 
+        /// `/login` で Cookie を発行し、ほかは受け取った `Cookie` ヘッダ（無ければ `-`）を本文に返す。
+        fn serve_cookie_echo() -> String {
+            use std::io::{BufRead, BufReader};
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let base = format!("http://{}", listener.local_addr().expect("addr"));
+            thread::spawn(move || {
+                for mut s in listener.incoming().flatten() {
+                    let head: Vec<String> = BufReader::new(&s)
+                        .lines()
+                        .map_while(Result::ok)
+                        .take_while(|line| !line.is_empty())
+                        .collect();
+                    let login = head.first().is_some_and(|l| l.contains(" /login "));
+                    let set = if login {
+                        "Set-Cookie: sid=dummy\r\n"
+                    } else {
+                        ""
+                    };
+                    let cookie = head.iter().find_map(|l| l.strip_prefix("cookie: "));
+                    let body = cookie.unwrap_or("-");
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\n{set}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            base
+        }
+
+        fn cookie_dispatcher() -> Dispatcher {
+            let options = FetchOptions::new()
+                .with_allow_private_network_access(true)
+                .with_session_cookies(true);
+            let h = PageNavigate::new(options).unwrap();
+            Dispatcher::from_handlers(vec![("Page.navigate", Box::new(h))]).unwrap()
+        }
+
+        /// `context` に新しいページを作って `url` を開き、本文を返す。
+        async fn open_in(
+            d: &Dispatcher,
+            st: &Arc<CdpState>,
+            context: &crate::target::BrowserContextId,
+            url: &str,
+        ) -> String {
+            let kind = crate::target::TargetKind::Page;
+            let tid = st.registry().create_target_in(context, kind, "").unwrap();
+            let sid = st.registry().attach(&tid).unwrap();
+            let req = json!({"id": 1, "method": "Page.navigate", "sessionId": sid.as_str(),
+                "params": {"url": url}});
+            d.dispatch(st, &req.to_string()).await;
+            let nav = st.navigations().get_or_create(st.registry(), &tid);
+            nav.latest().expect("committed").html().to_string()
+        }
+
+        /// `PROF-7`: 既定の browser context のページと、`sessionId` なしの遷移は Cookie を共有する。
+        #[tokio::test]
+        async fn prof_7_default_context_pages_share_cookies() {
+            let dir = TempDir::new();
+            let st = state(&dir);
+            let d = cookie_dispatcher();
+            let base = serve_cookie_echo();
+            let default = st.registry().default_browser_context();
+
+            assert_eq!(
+                open_in(&d, &st, &default, &format!("{base}/login")).await,
+                "-"
+            );
+            assert_eq!(open_in(&d, &st, &default, &base).await, "sid=dummy");
+            let req = json!({"id": 1, "method": "Page.navigate", "params": {"url": base}});
+            d.dispatch(&st, &req.to_string()).await;
+            let latest = st.app_state().navigation().latest().unwrap();
+            assert_eq!(latest.html(), "sid=dummy");
+        }
+
         /// 成功遷移は `frameNavigated` → `loadEventFired` を具体値で送出する
         /// （TASK-42.3・`CDP-1`）。
         #[tokio::test]
