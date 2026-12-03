@@ -90,6 +90,13 @@ name = "competitor_lightpanda_measure"
 path = "../../benches/competitor_lightpanda/measure_tests.rs"
 harness = false
 
+# 実 Playwright の撮影を実 Servo ホストで通す手動の入口（#1806・TASK-135・`CDP-8`）。ループバックを許す cdp の
+# `test-support` を明示したときだけビルドされる。パッケージの外にあり、公開する crate には入らない。
+[[example]]
+name = "playwright_real_host"
+path = "../../harness/playwright-connect/real_host.rs"
+required-features = ["fandhe-browser-cdp/test-support"]
+
 # `cargo install fandhe-browser-cli` はワークスペースのルート manifest を読まず、パッケージ内の
 # manifest の profile だけを使うため、ルート `Cargo.toml` の `[profile.release]` をここへ複製する
 # （#1531。配布バイナリのサイズ最小化と `panic = "abort"` 前提を `cargo install` でも保つ）。

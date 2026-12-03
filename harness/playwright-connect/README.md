@@ -24,13 +24,14 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 | `contract-sample.mjs` | Rust 側パーサーとの契約テスト用に `stages.mjs` の出力を再現する |
 | `self-test.mjs` / `self-test.sh` | オフライン自己テスト（`make check-playwright-connect`。要 node。Playwright・ネットワーク不要） |
 | `run.sh` | 実 Playwright 実行の入口（`make test-playwright-connect`。手動・要ネットワーク・CI 対象外） |
+| `real_host.rs` / `real_host.html` | 実 Servo ホストで撮る入口（cli の example。#1806）と、撮るページ（文書の高さ 2000px） |
 | `tests/script_harness/fixture.rs` | ローカル fixture HTTP サーバー（`127.0.0.1:0` のみ。到達パスを記録） |
 | `tests/playwright_flow.rs` | 基盤の自己テスト（node 不要）と実 Playwright 実行テスト。独自 `main`（`harness = false`。V8 ワーカー役を兼ねる）で、ケース名 `cdp2_real_playwright_goto_and_selector` を引数に渡したときだけ実ケースを実行する（TASK-44.9・#1220） |
 | `tests/playwright_contract.rs` | `stages.mjs` と Rust パーサーの契約テスト（`#[ignore]`。`self-test.sh` が実行し、0 件実行は fail） |
 
 ## スクリプトとの契約
 
-- 環境変数（シェル文字列は経由しない）:
+- 環境変数（シェル文字列は経由しない。実 Servo ホストで撮るときだけの 2 つは `connect.mjs` の先頭を参照）:
   - `FANDHE_CDP_WS_ENDPOINT`: サーバーの HTTP エンドポイント `http://127.0.0.1:<port>`
     （名前は共有基盤のまま。Playwright の `connectOverCDP` は HTTP を受け取る。ループバック IP リテラル以外は拒否）
   - `FANDHE_PLAYWRIGHT_MODULE_DIR`: `node_modules/playwright-core` を持つ導入先
@@ -49,6 +50,13 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 - スクリプト・契約の自己テスト: `make check-playwright-connect`（要 node）
 - 実 Playwright: `make test-playwright-connect`（`--features test-support` 付きで実行。`playwright-core` を `mktemp -d` へ一時導入。
   `scripts/versions.sh` の `PLAYWRIGHT_VERSION` / `PLAYWRIGHT_INTEGRITY`、`verify-install.mjs` で検証）
+- 実 Playwright と実 Servo ホスト（#1806・`CDP-8`・`RENDER-9`）: 次のコマンドで表示範囲（`viewport.png`）と `fullPage`（`full-page.png`）を撮る。
+  `fullPage` は実際の文書の高さと比べる。画素は検査しないため、PNG は人が見る。画面のない Ubuntu では `xos-measure.yml` の
+  `suite=playwright-screenshot` が同じコマンドを実行する
+
+  ```bash
+  FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> PLAYWRIGHT_SHOT_DIR=<PNG の保存先> make test-playwright-connect
+  ```
 
 ## 未導入時の扱い（AC3）
 
@@ -62,9 +70,11 @@ skip せず、理由と導入手順（`PLAYWRIGHT_INSTALL_HINT`）つきの `Har
   `harness/endpoint-swap/run.sh`（TASK-46・#252）が `mktemp -d` へ導入し、終了時に削除する。
   `scripts/versions.sh` の exact 固定版・integrity で検証し、ブラウザ本体は取得しない。リポジトリに `package.json`・lockfile・
   `node_modules` は置かない
-- **未承認**: CI への組み込み（`actions/setup-node` の SHA 固定・npm レジストリへのネットワークアクセス）と、
+- 手動専用の `xos-measure.yml`（`suite=playwright-screenshot`・#1806）も、測定時の一時導入として `run.sh` を使う。
+  runner にある node を使い、`actions/setup-node` は足さない
+- **未承認**: `ci.yml` への組み込み（`actions/setup-node` の SHA 固定・npm レジストリへのネットワークアクセス）と、
   `package.json` + lockfile のコミット（`npm ci --ignore-scripts`）。必要になった場合は別途承認を得る。
-  CI ジョブには組み込んでいない
+  `ci.yml` のジョブには組み込んでいない
 
 ## 既知の制約（TASK-44.3）
 

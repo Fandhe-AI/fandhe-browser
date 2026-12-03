@@ -73,7 +73,7 @@ async function withTimeout(promise, ms) {
   }
 }
 
-// onStage は実行中の段階名の通知（unhandledRejection 時の報告用）。
+// onStage は実行中の段階名の通知（unhandledRejection 時の報告用）。onShot は撮れた画像の通知（大きさの検査の前に呼ぶ）。
 export async function runStages({
   chromium,
   endpoint,
@@ -81,6 +81,7 @@ export async function runStages({
   expect = FIXTURE_EXPECT,
   stageTimeoutMs = 10000,
   onStage = () => {},
+  onShot = () => {},
 }) {
   const stages = STAGE_NAMES.map((name) => ({ name, status: "not_reached", error: null }));
   let browser;
@@ -123,8 +124,15 @@ export async function runStages({
       }
     },
     async () => {
-      checkPng(await page.screenshot({ timeout: stageTimeoutMs }), expect.viewport);
-      checkPng(await page.screenshot({ fullPage: true, timeout: stageTimeoutMs }), expect.fullPage);
+      const shots = [
+        ["viewport", () => page.screenshot({ timeout: stageTimeoutMs }), expect.viewport],
+        ["full-page", () => page.screenshot({ fullPage: true, timeout: stageTimeoutMs }), expect.fullPage],
+      ];
+      for (const [name, take, size] of shots) {
+        const png = await take();
+        onShot(name, png);
+        checkPng(png, size);
+      }
     },
   ];
   for (let i = 0; i < steps.length; i++) {

@@ -18,6 +18,9 @@ name: XOS Measure
 #                          egress-host-ubuntu は ubuntu-latest の 2 エントリ matrix（ubuntu: 既定のまま /
 #                          ubuntu-noaa: AppArmor の userns 制限を sysctl で 0 にして測る。#1487・#1457）
 #                          ubuntu-22.04 は Servo の freetype 要件を満たせず不使用
+#   suite=playwright-screenshot 画面のない Ubuntu で、実 Playwright の page.screenshot()（表示範囲・fullPage）を実 Servo ホストで撮り、
+#                          PNG をアーティファクトに残す（#1806・TASK-135・CDP-8・RENDER-9。harness/playwright-connect/real_host.rs）
+#                          npm から取るのは固定版の playwright-core だけ（integrity を検証。install script・ブラウザ本体なし）
 # Windows の egress-isolation は #1401 で opt-in のループバック免除（CheckNetIsolation LoopbackExempt。ハーネスが作った
 # AppContainer の SID だけ・計測後に解除）を付ける（オーナー承認 2026-11-01。使い捨て runner に限る）。
 # macOS の egress-isolation は sudo なしの `log show` で拒否行を取る（#1402。実測で sudo・`log config` が不要と分かり、
@@ -29,7 +32,8 @@ name: XOS Measure
 #   ここで出る check-run は required に登録しない（登録すると PR で pending のままになりマージできなくなる）。
 # - ci.yml とは別 workflow にする理由: ci.yml が出す check-run はすべて required にする規約のため、非 required の
 #   補助ジョブを足せない（.claude/rules/ci.md「ジョブ構成と required checks」）。bench-competitor.yml と同じ事情。
-# - ジョブは OS × suite の明示ジョブ 10 本（egress-isolation は macOS・Windows、egress-host は ubuntu・macOS のみ。
+# - ジョブは OS × suite の明示ジョブ 11 本（egress-isolation は macOS・Windows、egress-host は ubuntu・macOS、
+#   playwright-screenshot は ubuntu のみ。
 #   egress-host-ubuntu だけは同じ Ubuntu 系の 2 エントリ〔ubuntu・ubuntu-noaa〕で前提ステップが同じため matrix。#1487）。
 #   required にしないので matrix でもよいが、OS ごとに前提ステップの形が
 #   大きく違う（Windows は Servo の MSVC v143・ATL・MozTools・ANGLE、macOS は LLVM_OBJDUMP）ため、
@@ -55,7 +59,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "実行する計測（cli-conformance: TASK-49 / compat-practical: TASK-59 / egress-*: #1387・#1437）"
+        description: "実行する計測（TASK-49 / TASK-59 / egress-*: #1387・#1437 / playwright-screenshot: #1806。先頭コメント参照）"
         type: choice
         required: true
         options:
@@ -63,6 +67,7 @@ on:
           - compat-practical
           - egress-isolation
           - egress-host
+          - playwright-screenshot
       repeat:
         description: "compat-practical の繰り返し回数（1〜5。cli-conformance では使わない）"
         type: string
@@ -1609,5 +1614,62 @@ jobs:
         with:
           name: compat-practical-windows
           path: ${{ runner.temp }}\compat-practical
+          retention-days: 30
+          if-no-files-found: error
+
+  # --------------------------------------------------
+  # playwright-screenshot（#1806・TASK-135・CDP-8）
+  # --------------------------------------------------
+  playwright-screenshot-ubuntu:
+    if: ${{ inputs.suite == 'playwright-screenshot' }}
+    runs-on: ubuntu-latest
+    # cli-conformance-ubuntu と同じ根拠（Servo ホストの release ビルド）+ 本体 workspace の debug ビルドと撮影
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: "画面が無いことの確認（Step Summary へ）"
+        run: |
+          if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+            echo "error: a display is configured (DISPLAY=${DISPLAY:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-})" >&2
+            exit 1
+          fi
+          {
+            echo "## playwright-screenshot"
+            echo "- DISPLAY: unset"
+            echo "- WAYLAND_DISPLAY: unset"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: "出力先の決定（runner context は job env で使えないため GITHUB_ENV 経由）"
+        run: |
+          echo "SERVO_HOST_TARGET_DIR=$RUNNER_TEMP/servo-host-release" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_SHOT_DIR=$RUNNER_TEMP/playwright-screenshot" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - name: "Servo ホストのビルド前提（apt・libclang・bubblewrap）"
+        run: bash scripts/release-host-env.sh ubuntu
+      - name: "[servo-host] cargo build --release"
+        run: cargo build --manifest-path servo-host/Cargo.toml --locked --release --target-dir "$SERVO_HOST_TARGET_DIR"
+      - name: "[servo-host] --selftest"
+        run: '"$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" --selftest'
+      - name: "[playwright-screenshot] 実 Playwright で撮影"
+        run: |
+          FANDHE_BROWSER_RENDER_HOST="$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" \
+            make test-playwright-connect
+          (cd "$PLAYWRIGHT_SHOT_DIR" && file -- *.png) | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: "[playwright-screenshot] PNG をアーティファクトへ"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: playwright-screenshot-ubuntu
+          path: ${{ runner.temp }}/playwright-screenshot
           retention-days: 30
           if-no-files-found: error

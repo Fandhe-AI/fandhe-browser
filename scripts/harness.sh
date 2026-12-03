@@ -27,6 +27,7 @@
 #   measure-cssom-profile-cost  CSSOM プロファイル読み込みのコスト計測（PLUG-8。要 jq）
 #   trace-playwright | check-playwright-trace | check-puppeteer-connect | check-playwright-connect   CDP トレース収集・自己テスト（要 node）
 #   test-playwright-connect  実 Playwright での接続試験（goto・セレクタ取得まで。TASK-44.1〜44.3。要 node/npm/ネットワーク。手動・CI 対象外）
+#                           PLAYWRIGHT_SHOT_DIR を渡すと、実 Servo ホストで撮って PNG をそこへ残す（#1806）
 #   test-harness             harness/render-screenshot のユニット・結合テスト（要 python3）
 #
 # 上書き可能な環境変数（`make <target> VAR=value` も可）: BINARY_SIZE_PACKAGE・BINARY_SIZE_LIMIT_BYTES・
@@ -433,7 +434,8 @@ case "${name}" in
     bash harness/playwright-connect/self-test.sh
     ;;
   test-playwright-connect)
-    bash harness/playwright-connect/run.sh "${PLAYWRIGHT_VERSION}" "${PLAYWRIGHT_INTEGRITY}"
+    bash harness/playwright-connect/run.sh "${PLAYWRIGHT_VERSION}" "${PLAYWRIGHT_INTEGRITY}" \
+      ${PLAYWRIGHT_SHOT_DIR:+"${PLAYWRIGHT_SHOT_DIR}"}
     ;;
   test-harness)
     # harness/render-screenshot は Rust workspace に属さない Python 標準ライブラリのみのスクリプト

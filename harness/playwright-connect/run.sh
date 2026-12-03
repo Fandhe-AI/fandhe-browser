@@ -12,12 +12,19 @@
 # ブラウザ本体は取得せず、install script も実行しない。要 node/npm/cargo とネットワーク。
 # 導入の承認状況（測定時の一時導入のみ承認済み・CI 組み込みは未承認）は README の「導入状況」を参照。
 #
-# 使い方: run.sh <playwright-core の exact バージョン> <npm integrity>
+# PNG の保存先を渡すと、代わりに実 Servo ホスト（FANDHE_BROWSER_RENDER_HOST）で撮る（real_host.rs。#1806）。
+#
+# 使い方: run.sh <playwright-core の exact バージョン> <npm integrity> [PNG の保存先]
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-  echo "usage: run.sh <playwright-version> <integrity>" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "usage: run.sh <playwright-version> <integrity> [shot-dir]" >&2
   exit 2
+fi
+SHOT_DIR=""
+if [ "$#" -eq 3 ]; then
+  mkdir -p "$3"
+  SHOT_DIR="$(cd "$3" && pwd)"
 fi
 PW_VERSION="$1"
 PW_INTEGRITY="$2"
@@ -44,6 +51,11 @@ trap cleanup EXIT
 node "$SCRIPT_DIR/../playwright-trace/verify-install.mjs" "$WORK" playwright-core "$PW_VERSION" "$PW_INTEGRITY"
 
 cd "$REPO_ROOT"
+if [ -n "$SHOT_DIR" ]; then
+  FANDHE_PLAYWRIGHT_MODULE_DIR="$WORK" FANDHE_PLAYWRIGHT_SHOT_DIR="$SHOT_DIR" \
+    cargo run --locked -p fandhe-browser-cli --features fandhe-browser-cdp/test-support --example playwright_real_host
+  exit
+fi
 out="$(FANDHE_PLAYWRIGHT_MODULE_DIR="$WORK" FANDHE_PLAYWRIGHT_VERSION="$PW_VERSION" \
   cargo test -p fandhe-browser-cdp --features test-support,js-v8 --test playwright_flow -- cdp2_real_playwright_goto_and_selector 2>&1)" || {
   printf '%s\n' "$out" >&2
