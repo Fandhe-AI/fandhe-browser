@@ -27,17 +27,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fandhe_browser_core::check_network_target_url;
 use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
 use fandhe_browser_core::render::{
-    ActAction, ActOutcome, ActRequest, BoundingBox, ElementRef, ElementVisibility, FrozenCapture,
-    FrozenDom, FrozenElement, ImageFormat, InteractivePageLoad, PageLoad, PageRef, RenderError,
-    Renderer, Screenshot, ScreenshotOptions, WaitCondition as CoreWaitCondition, WaitOutcome,
-    WaitRequest,
+    ActAction, ActOutcome, ActRequest, BoundingBox, ElementRef, ElementVisibility, FrozenArea,
+    FrozenCapture, FrozenDom, FrozenElement, FrozenLayout, ImageFormat, InteractivePageLoad,
+    PageLoad, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
+    WaitCondition as CoreWaitCondition, WaitOutcome, WaitRequest,
 };
 
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
-    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, LoadFrozenParams, LoadParams,
-    MAX_LOAD_FROZEN_HTML_BYTES, MethodResult, PageInfo, Request, ScreenshotParams,
-    ScreenshotResult, ViewportParams, VisibilityParams, WaitCondition, WaitParams,
+    ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, InspectDomResult,
+    LoadFrozenParams, LoadParams, MAX_LOAD_FROZEN_HTML_BYTES, MethodResult, PageInfo, Request,
+    ScreenshotParams, ScreenshotResult, ViewportParams, VisibilityParams, WaitCondition,
+    WaitParams,
 };
 
 /// PNG ファイルの先頭 8 バイト。
@@ -155,6 +156,34 @@ impl HostRenderer {
         inner.process.set_viewport(viewport);
         inner.interactive.set_viewport(viewport);
         Ok((inner, viewport))
+    }
+
+    /// 写しの撮影と測定の、ホストへ送る前の検査（TASK-135・`CDP-8`）。返したロックを持ったまま続けて送る。
+    fn prepare_frozen(
+        &self,
+        capture: &FrozenCapture,
+    ) -> Result<(std::sync::MutexGuard<'_, Inner>, LoadFrozenParams), RenderError> {
+        let (mut inner, viewport) = self.lock_with_viewport()?;
+        if capture
+            .viewport
+            .is_some_and(|v| v != (viewport.width(), viewport.height()))
+        {
+            return Err(RenderError::ViewportMismatch);
+        }
+        if inner.interactive_loaded {
+            return Err(RenderError::InvalidState);
+        }
+        // 読み込みに失敗した操作モードのホストが残っていれば止める（同時に動かすホストは 1 つ。`load` と同じ）。
+        inner.interactive.stop();
+        // 主フレームの文書は写しに差し替えるが、CSS・画像などはホストが取得するため `load` と同じ到達先の検査をする。
+        let url = check_network_target_url(&capture.url, self.allow_private_network_access)
+            .map_err(|_| internal("url rejected"))?;
+        if capture.html.len() > MAX_LOAD_FROZEN_HTML_BYTES {
+            return Err(RenderError::TooLarge);
+        }
+        let params =
+            LoadFrozenParams::new(&url, &capture.html).map_err(|_| RenderError::InvalidParams)?;
+        Ok((inner, params))
     }
 
     /// 現在のページに対する描画系要求を送る共通経路。
@@ -315,6 +344,17 @@ fn selector_of(element: &ElementRef) -> Result<&str, RenderError> {
     }
 }
 
+/// `inspect_dom` の結果を core の型へ写し替える（TASK-135・`CDP-8`）。
+fn frozen_dom(dom: InspectDomResult) -> FrozenDom {
+    let (frames, shadow_roots) = (dom.frames(), dom.shadow_roots());
+    let elements = dom
+        .into_elements()
+        .into_iter()
+        .map(|e| FrozenElement::new(e.ns, e.name, e.attrs))
+        .collect();
+    FrozenDom::new(elements, frames, shadow_roots)
+}
+
 impl Renderer for HostRenderer {
     fn load(&self, page: &PageRef) -> Result<PageLoad, RenderError> {
         // 失敗経路（入力検証の拒否を含む）のあとの描画が前ページを返さないよう、検証より前に
@@ -379,40 +419,36 @@ impl Renderer for HostRenderer {
         capture: &FrozenCapture,
         check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
     ) -> Result<Screenshot, RenderError> {
-        let (mut inner, viewport) = self.lock_with_viewport()?;
-        if capture
-            .viewport
-            .is_some_and(|v| v != (viewport.width(), viewport.height()))
-        {
-            return Err(RenderError::ViewportMismatch);
-        }
-        if inner.interactive_loaded {
-            return Err(RenderError::InvalidState);
-        }
-        // 読み込みに失敗した操作モードのホストが残っていれば止める（同時に動かすホストは 1 つ。`load` と同じ）。
-        inner.interactive.stop();
-        // 主フレームの文書は写しに差し替えるが、CSS・画像などはホストが取得するため `load` と同じ到達先の検査をする。
-        let url = check_network_target_url(&capture.url, self.allow_private_network_access)
-            .map_err(|_| internal("url rejected"))?;
-        if capture.html.len() > MAX_LOAD_FROZEN_HTML_BYTES {
-            return Err(RenderError::TooLarge);
-        }
-        let params =
-            LoadFrozenParams::new(&url, &capture.html).map_err(|_| RenderError::InvalidParams)?;
+        let (mut inner, params) = self.prepare_frozen(capture)?;
         let shot = inner
             .process
-            .capture_frozen(params, capture.area, |dom| {
-                let frames = dom.frames();
-                let shadow_roots = dom.shadow_roots();
-                let elements = dom
-                    .into_elements()
-                    .into_iter()
-                    .map(|e| FrozenElement::new(e.ns, e.name, e.attrs))
-                    .collect();
-                check(&FrozenDom::new(elements, frames, shadow_roots))
-            })
+            .capture_frozen(params, capture.area, |dom| check(&frozen_dom(dom)))
             .map_err(map_host_error)??;
         decode_png(&shot)
+    }
+
+    /// 写しをスクリプトなしで描いて測る（`CDP-8`・#1790）。送る前の検査と、`check`・旧ホスト・読み込み済みの記録の扱いは
+    /// [`Self::capture_frozen_screenshot`] と同じ。
+    fn measure_frozen(
+        &self,
+        capture: &FrozenCapture,
+        check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<FrozenLayout, RenderError> {
+        if capture.area != FrozenArea::Viewport {
+            return Err(RenderError::InvalidParams);
+        }
+        let (mut inner, params) = self.prepare_frozen(capture)?;
+        let mut elements = Vec::new();
+        let measured = inner
+            .process
+            .measure_frozen(params, |dom| {
+                let dom = frozen_dom(dom);
+                check(&dom)?;
+                elements = dom.elements;
+                Ok::<_, RenderError>(())
+            })
+            .map_err(map_host_error)??;
+        Ok(FrozenLayout::new(elements, measured.styles, measured.boxes))
     }
 
     fn element_visibility(&self, element: &ElementRef) -> Result<ElementVisibility, RenderError> {

@@ -31,11 +31,13 @@ pub const MAX_DOM_SNAPSHOT_RESPONSE_FRAME_BYTES: usize = 12 * 1024 * 1024;
 /// [`MAX_REQUEST_FRAME_BYTES`] を足した 11,250,348 バイト。ホストの上限と同じ。TASK-135・`CDP-8`）。
 pub const MAX_LOAD_FROZEN_REQUEST_FRAME_BYTES: usize = 11_184_812 + MAX_REQUEST_FRAME_BYTES;
 
-/// メソッドに応じた応答フレームの上限。`screenshot` は 24 MiB、`dom_snapshot`・`inspect_dom` は 12 MiB、他は 1 MiB。
+/// メソッドに応じた応答フレームの上限。`screenshot` は 24 MiB、`dom_snapshot`・`inspect_dom`・`measure_frozen` は 12 MiB、他は 1 MiB。
 pub fn response_frame_limit(method: Method) -> usize {
     match method {
         Method::Screenshot => MAX_SCREENSHOT_RESPONSE_FRAME_BYTES,
-        Method::DomSnapshot | Method::InspectDom => MAX_DOM_SNAPSHOT_RESPONSE_FRAME_BYTES,
+        Method::DomSnapshot | Method::InspectDom | Method::MeasureFrozen => {
+            MAX_DOM_SNAPSHOT_RESPONSE_FRAME_BYTES
+        }
         _ => MAX_RESPONSE_FRAME_BYTES,
     }
 }

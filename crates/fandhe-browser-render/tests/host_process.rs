@@ -40,7 +40,7 @@ use fandhe_browser_render::host_process::{FORCED_ENV_NAMES, PASSTHROUGH_ENV_NAME
 use fandhe_browser_render::protocol::LoadParams;
 #[cfg(unix)]
 use fandhe_browser_render::protocol::{
-    BoundingBoxParams, MethodResult, ProtocolError, VisibilityParams,
+    BoundingBoxParams, MeasureFrozenParams, MethodResult, ProtocolError, VisibilityParams,
 };
 #[cfg(unix)]
 use fandhe_browser_render::protocol::{Request, ScreenshotParams, ViewportParams};
@@ -113,9 +113,10 @@ fn t_invalid_request() {
         .call_on_page(&page(), 1, Request::Shutdown)
         .expect_err("shutdown rejected");
     assert!(matches!(e, HostProcessError::InvalidRequest));
-    // 写しの撮影の要求（TASK-135・`CDP-8`）は `capture_frozen` だけが送る。
+    // 写しの撮影の要求（TASK-135・`CDP-8`）は `capture_frozen`・`measure_frozen` だけが送る。
     for req in [
         Request::InspectDom,
+        Request::MeasureFrozen(MeasureFrozenParams::new(1).expect("p")),
         Request::Screenshot(ScreenshotParams::frozen(1, FrozenArea::Viewport).expect("p")),
     ] {
         let e = h

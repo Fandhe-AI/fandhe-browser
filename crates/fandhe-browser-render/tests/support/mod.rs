@@ -231,7 +231,7 @@ pub fn fake_host() -> ! {
     }
     // `frozen*` は写しの撮影（`load_frozen`・`inspect_dom`）を載せるホストを装う（TASK-135・`CDP-8`・#1625）。
     // `frozen-no-inspect` は `inspect_dom` を、`frozen-no-full-page` は全ページの撮影を、`frozen-no-clip` は範囲の撮影を載せない。
-    // `frozen-small-html` は `load_frozen` の HTML の上限を 16 バイトと申告する。
+    // `frozen-no-measure` は `measure_frozen` を載せない（#1790）。`frozen-small-html` は `load_frozen` の HTML の上限を 16 バイトと申告する。
     if !interactive
         && scenario.starts_with("frozen")
         && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
@@ -239,6 +239,9 @@ pub fn fake_host() -> ! {
         caps.push(json!("load_frozen"));
         if scenario != "frozen-no-inspect" {
             caps.push(json!("inspect_dom"));
+        }
+        if scenario != "frozen-no-measure" {
+            caps.push(json!("measure_frozen"));
         }
         if scenario != "frozen-no-clip" {
             caps.push(json!("screenshot.clip"));
@@ -304,6 +307,7 @@ pub fn fake_host() -> ! {
                 params["html"].as_str().unwrap_or("")
             ),
             "inspect_dom" => format!("inspect_dom params={}", v.get("params").is_some()),
+            "measure_frozen" => format!("measure_frozen {params}"),
             "set_viewport" => format!("set_viewport {}x{}", params["width"], params["height"]),
             "visibility" | "bounding_box" => {
                 format!("{method} {}", params["selector"].as_str().unwrap_or(""))
@@ -476,7 +480,8 @@ pub fn fake_host() -> ! {
         }
         let _ = requests;
         let frozen_seq = frozen.take_if(|_| {
-            !(method == "inspect_dom" || (method == "screenshot" && params["doc_seq"].is_u64()))
+            !(matches!(method.as_str(), "inspect_dom" | "measure_frozen")
+                || (method == "screenshot" && params["doc_seq"].is_u64()))
         });
         if frozen_seq.is_some() {
             // 写しのページを閉じた（今のページは無い。本体は次の要求の前に読み直す）。
@@ -514,6 +519,25 @@ pub fn fake_host() -> ! {
                         "shadow_roots": 1
                     }),
                 );
+            }
+            "measure_frozen" => {
+                let seq = frozen.take();
+                if scenario == "frozen-stale" || seq != params["doc_seq"].as_u64() {
+                    send_error(&mut stdout, id, "stale");
+                    continue;
+                }
+                let style = json!({"display": "block", "visibility": "visible", "cursor": null, "edges": null});
+                let mut elements = vec![
+                    json!([0, 0, 0, 1280, 800]),
+                    json!([0, 8, 16.5, 30, 18]),
+                    json!([0]),
+                ];
+                if scenario == "frozen-measure-short" {
+                    elements.pop();
+                }
+                let seq = seq.map(|s| s + u64::from(scenario == "frozen-measure-seq"));
+                let result = json!({"doc_seq": seq, "styles": [style], "elements": elements});
+                send(&mut stdout, id, result);
             }
             "screenshot" if params["doc_seq"].is_u64() => {
                 let seq = frozen.take();

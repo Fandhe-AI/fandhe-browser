@@ -12,6 +12,8 @@ mod support;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use fandhe_browser_core::render::{BoundingBox, FrozenLayout};
 use fandhe_browser_core::render::{ElementRef, PageRef, RenderError, Renderer, ScreenshotOptions};
 #[cfg(unix)]
 use fandhe_browser_core::render::{FrozenArea, FrozenCapture, FrozenDom, ImageFormat, Screenshot};
@@ -665,6 +667,108 @@ fn t_frozen_failures() {
     assert_eq!(count(&root.0, "spawns"), 1);
 }
 
+/// `CDP-8`・#1790: `load_frozen` → `inspect_dom` → 検査 → `measure_frozen { doc_seq }` の順で送り、要素ごとの値を返す。
+/// 測った後の通常の撮影はページを読み直す。
+#[cfg(unix)]
+fn t_measure_frozen_order() {
+    let root = Root::new("b-measure", "frozen");
+    let r = renderer(&root, base_timeouts(), false);
+    let layout = measure(&r, VIEW, false).expect("layout");
+    let names: Vec<_> = layout.elements().iter().map(|e| &*e.local_name).collect();
+    assert_eq!(names, ["html", "p", "x-y"]);
+    assert_eq!(
+        layout.rect(1),
+        Some(BoundingBox::new(8.0, 16.5, 30.0, 18.0))
+    );
+    assert_eq!((layout.rect(2), layout.rect(3)), (None, None));
+    let style = layout.style(2).expect("style");
+    assert_eq!(
+        (style.display.as_deref(), &style.cursor),
+        (Some("block"), &None)
+    );
+    assert!(layout.style(3).is_none());
+    r.load(&PageRef::new(URL_A)).expect("load");
+    measure(&r, VIEW, false).expect("again");
+    r.capture_screenshot(&ScreenshotOptions::new())
+        .expect("plain");
+    let b64 = fandhe_browser_core::base64::encode(FROZEN_HTML.as_bytes()).expect("b64");
+    let sent = |seq: u32| {
+        format!(
+            "load_frozen {URL_A} html={b64}\ninspect_dom params=false\n\
+             measure_frozen {{\"doc_seq\":{seq}}}\n"
+        )
+    };
+    assert_eq!(
+        log(&root),
+        format!(
+            "{}load {URL_A}\n{}load {URL_A}\nscreenshot full_page=false\n",
+            sent(42),
+            sent(43)
+        )
+    );
+}
+
+/// M-3・M-5（`CDP-8`・#1790）: 旧ホスト・違う大きさ・表示範囲以外には何も送らない。検査で断ったら `measure_frozen` を
+/// 送らない。`inspect_dom` と合わない応答はホストを捨てる。
+#[cfg(unix)]
+fn t_measure_frozen_refusals() {
+    for (scenario, area, want) in [
+        ("ok", VIEW, "Unsupported"),
+        ("frozen-no-inspect", VIEW, "Unsupported"),
+        ("frozen-no-measure", VIEW, "Unsupported"),
+        ("frozen", FrozenArea::FullPage, "InvalidParams"),
+        ("frozen", CLIP, "InvalidParams"),
+    ] {
+        let root = Root::new("b-measure-old", scenario);
+        let r = renderer(&root, base_timeouts(), false);
+        let e = measure(&r, area, false).expect_err("refused");
+        assert_eq!(variant(&e), want, "{scenario}");
+        assert_eq!(log(&root), "", "{scenario}: nothing sent");
+    }
+    let root = Root::new("b-measure-resized", "frozen");
+    let r = renderer(&root, base_timeouts(), false);
+    r.set_viewport(800, 600).expect("set viewport");
+    let capture = FrozenCapture::new(URL_A, FROZEN_HTML, VIEW).with_viewport(Some((1280, 800)));
+    let e = r
+        .measure_frozen(&capture, &mut |_| Ok(()))
+        .expect_err("resized");
+    assert_eq!(variant(&e), "ViewportMismatch");
+    assert_eq!(log(&root), "", "nothing sent after resize");
+
+    for (scenario, reject, want, measured, spawns) in [
+        ("frozen", true, "InvalidState", false, 1),
+        ("frozen-seq-mismatch", false, "ProtocolMismatch", false, 2),
+        ("frozen-stale", false, "Stale", true, 1),
+        ("frozen-measure-short", false, "ProtocolMismatch", true, 2),
+        ("frozen-measure-seq", false, "ProtocolMismatch", true, 2),
+    ] {
+        let root = Root::new("b-measure-fail", scenario);
+        let r = renderer(&root, base_timeouts(), false);
+        r.load(&PageRef::new(URL_A)).expect("load");
+        let e = measure(&r, VIEW, reject).expect_err("refused");
+        assert_eq!(variant(&e), want, "{scenario}");
+        assert_eq!(
+            log(&root).contains("measure_frozen"),
+            measured,
+            "{scenario}"
+        );
+        r.capture_screenshot(&ScreenshotOptions::new())
+            .expect("plain");
+        assert_eq!(count(&root.0, "spawns"), spawns, "{scenario}");
+        assert_eq!(count(&root.0, "loads"), 2, "{scenario}: page reloaded");
+    }
+}
+
+/// 写しを測る。`reject` なら `check` は断る（`InvalidState`）。
+#[cfg(unix)]
+fn measure(r: &dyn Renderer, area: FrozenArea, reject: bool) -> Result<FrozenLayout, RenderError> {
+    let capture = FrozenCapture::new(URL_A, FROZEN_HTML, area).with_viewport(r.viewport());
+    r.measure_frozen(&capture, &mut |_| match reject {
+        true => Err(RenderError::InvalidState),
+        false => Ok(()),
+    })
+}
+
 /// 起動直後の crash が 3 回続いたら以後ホストを起動しない（サーキットブレーカー）。
 #[cfg(unix)]
 fn t_api_circuit_breaker() {
@@ -722,6 +826,8 @@ fn main() {
             t_frozen_refused_before_sending,
         ),
         ("frozen_failures", t_frozen_failures),
+        ("measure_frozen_order", t_measure_frozen_order),
+        ("measure_frozen_refusals", t_measure_frozen_refusals),
     ];
     run("basic_api", tests);
 }
