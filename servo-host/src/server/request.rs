@@ -119,6 +119,10 @@ pub(crate) enum Request {
     LoadFrozen(LoadFrozenParams),
     /// params を持たない（`load_frozen` のページの番号は結果の `doc_seq` で返す）。
     InspectDom,
+    /// `doc_seq` は `load_frozen` の結果の値（必須）。
+    MeasureFrozen {
+        doc_seq: u64,
+    },
     Shutdown,
 }
 
@@ -250,6 +254,15 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
         Method::Act => parse_act(p).map(Request::Act).ok_or(invalid),
         Method::Wait => parse_wait(p).map(Request::Wait).ok_or(invalid),
         Method::LoadFrozen => parse_load_frozen(p).map(Request::LoadFrozen).ok_or(invalid),
+        Method::MeasureFrozen => {
+            if !has_only_keys(p, &["doc_seq"]) {
+                return Err(invalid);
+            }
+            let doc_seq = p.get("doc_seq").and_then(|v| as_uint(v, MAX_REQUEST_ID));
+            doc_seq
+                .map(|doc_seq| Request::MeasureFrozen { doc_seq })
+                .ok_or(invalid)
+        }
         Method::DomSnapshot | Method::InspectDom | Method::Shutdown => {
             if !p.is_empty() {
                 return Err(invalid);

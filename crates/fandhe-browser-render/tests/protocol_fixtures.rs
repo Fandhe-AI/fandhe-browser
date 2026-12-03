@@ -33,7 +33,7 @@ const METHODS: [&str; 6] = [
 /// 操作モードのメソッド（設計 §14。fixture は `interactive/`）。
 const INTERACTIVE_METHODS: [&str; 3] = ["dom_snapshot", "act", "wait"];
 /// 写しを描くメソッド（TASK-135・`CDP-8`。fixture は `frozen/`）。
-const FROZEN_METHODS: [&str; 2] = ["load_frozen", "inspect_dom"];
+const FROZEN_METHODS: [&str; 3] = ["load_frozen", "inspect_dom", "measure_frozen"];
 /// v1 の後に足した kind（操作モードのメソッド〔設計 §14.7〕と、`inspect_dom`・`screenshot` が返す）。
 const INTERACTIVE_ERROR_KINDS: [&str; 4] =
     ["invalid_state", "stale", "not_actionable", "too_large"];
@@ -123,7 +123,7 @@ fn frame_limit(direction: &str, method: Option<&str>) -> usize {
         ("request", Some("load_frozen")) => 11_250_348,
         ("request", _) => 65536,
         ("response", Some("screenshot")) => 25_165_824,
-        ("response", Some("dom_snapshot" | "inspect_dom")) => 12_582_912,
+        ("response", Some("dom_snapshot" | "inspect_dom" | "measure_frozen")) => 12_582_912,
         ("response", _) => 1_048_576,
         ("hello", _) => 16384,
         other => panic!("direction {other:?}"),

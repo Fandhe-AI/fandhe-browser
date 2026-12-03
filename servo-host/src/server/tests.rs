@@ -1209,7 +1209,12 @@ struct FrozenHandler {
 
 impl Handler for FrozenHandler {
     fn capabilities(&self) -> &'static [Method] {
-        &[Method::Screenshot, Method::LoadFrozen, Method::InspectDom]
+        &[
+            Method::Screenshot,
+            Method::LoadFrozen,
+            Method::InspectDom,
+            Method::MeasureFrozen,
+        ]
     }
     fn load(&mut self, _p: &LoadParams) -> Result<LoadResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
@@ -1235,6 +1240,32 @@ impl Handler for FrozenHandler {
             ],
             frames: 1,
             shadow_roots: 2,
+        })
+    }
+    /// 契約 fixture `frozen/response-measure-frozen-ok` の値。`attr` が 0 でなければ、その件数の要素を足す。
+    fn measure_frozen(&mut self, _doc_seq: u64) -> Result<Measured, HandlerError> {
+        let style = |display: &str, cursor: Option<&str>, edges| MeasuredStyle {
+            display: Some(display.to_owned()),
+            visibility: Some("visible".to_owned()),
+            cursor: cursor.map(str::to_owned),
+            edges,
+        };
+        let element = |style, rect| MeasuredElement { style, rect };
+        let mut edges = [0.0; 12];
+        edges[..4].fill(8.0);
+        let mut elements = vec![
+            element(0, Some([8.0, 8.0, 1264.0, 18.5])),
+            element(1, None),
+            element(2, Some([-4.5, 20.0, 30.0, 10.0])),
+        ];
+        elements.extend((0..self.attr).map(|_| element(1, None)));
+        Ok(Measured {
+            styles: vec![
+                style("block", Some("auto"), Some(edges)),
+                style("none", Some("auto"), None),
+                style("inline-block", None, None),
+            ],
+            elements,
         })
     }
     fn discard_snapshot(&mut self) {
@@ -1398,6 +1429,31 @@ fn oversized_inspect_dom_is_too_large_and_discarded() {
     );
     assert_eq!(r.frames[1]["error"]["kind"], "too_large", "{}", r.frames[1]);
     assert_eq!(h.discards, 1);
+}
+
+/// TASK-135・`CDP-8`（設計 `cdp-element-screenshot.md`）: `measure_frozen` の応答は契約 fixture と同じ形で、応答フレームが
+/// 上限を超えたら切り詰めず `too_large` にする。
+#[test]
+fn measure_frozen_response_matches_fixture_and_is_not_truncated() {
+    let req = || jframe(&json!({"v":1,"id":3,"method":"measure_frozen","params":{"doc_seq":3}}));
+    let r = run_with(&mut FrozenHandler::default(), req());
+    let fx = load_fixture("frozen/response-measure-frozen-ok.json");
+    // 数は 8 と 8.0 を同じとみなす。
+    fn floats(v: &Value) -> Value {
+        match v {
+            Value::Number(n) => json!(n.as_f64()),
+            Value::Array(a) => a.iter().map(floats).collect(),
+            Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), floats(v))).collect(),
+            v => v.clone(),
+        }
+    }
+    assert_eq!(floats(&r.frames[1]), floats(&fx["message"]));
+    let mut h = FrozenHandler {
+        attr: MAX_INSPECT_DOM_FRAME_BYTES / 4,
+        ..FrozenHandler::default()
+    };
+    let r = run_with(&mut h, req());
+    assert_eq!(r.frames[1]["error"]["kind"], "too_large", "{}", r.frames[1]);
 }
 
 /// `html` を base64 にした `load_frozen` の要求。

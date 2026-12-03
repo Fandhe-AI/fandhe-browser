@@ -156,6 +156,7 @@ fn hello_then_unsupported_then_shutdown() {
             "set_viewport",
             "load_frozen",
             "inspect_dom",
+            "measure_frozen",
             "shutdown",
             "screenshot.full_page",
             "screenshot.element",
@@ -4282,6 +4283,146 @@ fn cdp8_frozen_clip_crops_and_checks_bounds() {
     let r = request_with(&mut h, &mut id, "screenshot", &json!({}));
     assert_eq!(r["result"]["width"], 1280, "{}", r["error"]);
 
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+/// M-1・M-2 の fixture。`#t` は枠・余白・割合の幅を持つ赤い箱。続けて平行移動・拡大・拡大の子・描かれない要素・線の無い枠を並べる。
+/// 最初の要素の並びは html・head・script・body・img・img で、`#t` は 6 番目（0 から）。
+const MEASURE_BODY: &str = "<html><head><script>\
+Element.prototype.getBoundingClientRect = function(){ return {x:1,y:2,left:1,top:2,width:3,height:4,right:4,bottom:6}; };\
+Element.prototype.getClientRects = function(){ return []; };\
+CSSStyleDeclaration.prototype.getPropertyValue = function(){ return 'fake'; };\
+window.getComputedStyle = function(){ return {display:'block',visibility:'visible'}; };\
+</script></head><body style=\"margin:0\">\
+<img name=\"getComputedStyle\" style=\"display:none\"><img name=\"DOMRectList\" style=\"display:none\">\
+<div id=\"t\" style=\"height:40px;margin:20px 50% 0 30px;border:3px solid #f00;padding:4px;background:#f00;cursor:pointer\"></div>\
+<div style=\"height:10px;transform:translate(5px,0);cursor:url(x.png),auto\"></div>\
+<div style=\"height:10px;width:10px;transform:scale(2)\"><p style=\"margin:0\"></p></div>\
+<div style=\"display:none\"></div>\
+<div style=\"height:10px;border:5px none\"></div></body></html>";
+
+/// TASK-135・`CDP-8`・M-1（設計 `cdp-element-screenshot.md`「確認」）: `measure_frozen` の矩形は、同じ写しを撮った画像で要素の色が
+/// 占める範囲と、要素の撮影の大きさに一致する。画面の大きさが変われば矩形も変わる。並びは `inspect_dom` と同じ件数で、
+/// 見た目の値・枠の幅は決まりどおり（平行移動は測る。拡大とその子は `edges` なし。描かれない要素は矩形なし）。
+#[test]
+fn m1_measured_rect_matches_screenshot_pixels() {
+    use serde_json::json;
+    let (listener, port) = bind_loopback();
+    let (_paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/p");
+    for (vw, vh) in [(1280, 720), (800, 600)] {
+        let size = json!({"width": vw, "height": vh});
+        let r = request_with(&mut h, &mut id, "set_viewport", &size);
+        assert_eq!(r["result"], json!({}), "{r}");
+        let seq = load_frozen_html(&mut h, &mut id, &url, MEASURE_BODY);
+        let dom = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
+        let r = request_with(&mut h, &mut id, "measure_frozen", &json!({"doc_seq": seq}));
+        let (els, styles) = (&r["result"]["elements"], &r["result"]["styles"]);
+        assert_eq!(r["result"]["doc_seq"], seq, "{r}");
+        let count = |v: &serde_json::Value| v.as_array().map(Vec::len);
+        assert_eq!(count(els), count(&dom["result"]["elements"]), "{r}");
+        let style = |i: usize| &styles[els[i][0].as_u64().expect("style") as usize];
+        let nums = |v: &serde_json::Value| -> Vec<f64> {
+            let v = v.as_array().expect("array");
+            v.iter().map(|n| n.as_f64().expect("number")).collect()
+        };
+
+        let half = f64::from(vw) / 2.0;
+        let rect = nums(&els[6])[1..].to_vec();
+        assert_eq!(rect, [30.0, 20.0, half - 30.0, 54.0], "{r}");
+        assert_eq!(
+            nums(&style(6)["edges"]),
+            [
+                20.0, half, 0.0, 30.0, 3.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0
+            ]
+        );
+        assert_eq!(style(6)["display"], "block");
+        assert_eq!(style(6)["visibility"], "visible");
+        assert_eq!(style(6)["cursor"], "pointer");
+        // 平行移動は測る。`cursor: url(…)` は null。
+        assert_eq!(nums(&els[7])[1..], [5.0, 74.0, f64::from(vw), 10.0], "{r}");
+        assert_eq!(nums(&style(7)["edges"]), [0.0; 12]);
+        assert_eq!(style(7)["cursor"], json!(null));
+        for warped in [8, 9] {
+            assert_eq!(style(warped)["edges"], json!(null), "{warped}: {r}");
+            assert_eq!(count(&els[warped]), Some(5), "{warped}: {r}");
+        }
+        assert_eq!(count(&els[10]), Some(1), "{r}");
+        assert_eq!(style(10)["display"], "none");
+        assert_eq!(nums(&style(11)["edges"]), [0.0; 12], "border none");
+
+        let seq = load_frozen_html(&mut h, &mut id, &url, MEASURE_BODY);
+        let img = png_of(&shoot_frozen(&mut h, &mut id, seq, json!({})));
+        assert_eq!((img.width(), img.height()), (vw, vh));
+        let red = || img.enumerate_pixels().filter(|(_, _, p)| is_red(p.0));
+        let (x0, x1) = (red().map(|p| p.0).min(), red().map(|p| p.0).max());
+        let (y0, y1) = (red().map(|p| p.1).min(), red().map(|p| p.1).max());
+        let [x0, x1, y0, y1] = [x0, x1, y0, y1].map(|v| f64::from(v.expect("red")));
+        assert_eq!([x0, y0, x1 - x0 + 1.0, y1 - y0 + 1.0], rect[..]);
+        let seq = load_frozen_html(&mut h, &mut id, &url, MEASURE_BODY);
+        let img = png_of(&shoot_frozen(
+            &mut h,
+            &mut id,
+            seq,
+            json!({"selector": "#t"}),
+        ));
+        assert_eq!([f64::from(img.width()), f64::from(img.height())], rect[2..]);
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+}
+
+/// TASK-135・`CDP-8`・M-2（設計 `cdp-element-screenshot.md`「確認」）: ページが測る関数を上書きし、同じ名前の要素を置いても、
+/// 上書きの無い同じ形の HTML と同じ値になる。対照: `load` で描くと上書きが効く（`bounding_box` が偽の値になる）。
+/// `load` のページは `invalid_state` で残る。測定は 1 回だけで、番号違い（`stale`）・不正な params でもページを閉じる。
+#[test]
+fn m2_measure_frozen_ignores_page_overrides_and_answers_once() {
+    use serde_json::json;
+    let (port, srv, stop) = serve_http_with(MEASURE_BODY, false);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/m");
+    let r = request_with(&mut h, &mut id, "measure_frozen", &json!({"doc_seq": 0}));
+    assert_eq!(r["error"]["kind"], "not_loaded", "{r}");
+
+    let (head, rest) = MEASURE_BODY.split_once("<script>").expect("script");
+    let (_, rest) = rest.split_once("</script>").expect("script end");
+    let plain = format!("{head}<script></script>{rest}").replace("name=", "data-x=");
+    let mut results = Vec::new();
+    for html in [MEASURE_BODY, &plain] {
+        let seq = load_frozen_html(&mut h, &mut id, &url, html);
+        let params = json!({"doc_seq": seq});
+        let mut r = request_with(&mut h, &mut id, "measure_frozen", &params);
+        assert_eq!(r["result"]["doc_seq"], seq, "{r}");
+        r["result"]["doc_seq"] = json!(null);
+        results.push(r["result"].take());
+        let r = request_with(&mut h, &mut id, "measure_frozen", &params);
+        assert_eq!(r["error"]["kind"], "not_loaded", "second: {r}");
+    }
+    assert_eq!(results[0], results[1]);
+
+    for (wrong, kind) in [
+        (json!({"doc_seq": 0}), "stale"),
+        (json!({}), "invalid_params"),
+    ] {
+        let seq = load_frozen_html(&mut h, &mut id, &url, MEASURE_BODY);
+        let r = request_with(&mut h, &mut id, "measure_frozen", &wrong);
+        assert_eq!(r["error"]["kind"], kind, "{r}");
+        let r = request_with(&mut h, &mut id, "measure_frozen", &json!({"doc_seq": seq}));
+        assert_eq!(r["error"]["kind"], "not_loaded", "after {kind}: {r}");
+    }
+
+    load_page(&mut h, &mut id, &url);
+    let r = request_with(&mut h, &mut id, "measure_frozen", &json!({"doc_seq": 0}));
+    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    let r = request_with(&mut h, &mut id, "bounding_box", &json!({"selector": "#t"}));
+    assert_eq!(r["result"]["width"], 3.0, "control: {r}");
     finish_host(h, id + 1);
     let _ = stop.send(());
     let _ = srv.join();

@@ -44,8 +44,9 @@ use crate::sensitive::SensitiveElements;
 use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
     DomSnapshotResult, ErrorKind, Handler, HandlerError, InspectDomResult, LOAD_TIMEOUT_DEFAULT_MS,
-    LoadFrozenParams, LoadParams, LoadResult, MAX_URL_BYTES, Method, PageInfo, ScreenshotParams,
-    ScreenshotResult, SelectorParams, ViewportParams, VisibilityResult, is_valid_url,
+    LoadFrozenParams, LoadParams, LoadResult, MAX_URL_BYTES, Measured, Method, PageInfo,
+    ScreenshotParams, ScreenshotResult, SelectorParams, ViewportParams, VisibilityResult,
+    is_valid_url,
 };
 
 /// イベントループのポーリング間隔（ビジーループにしない）。
@@ -819,6 +820,7 @@ impl Handler for ServoHandler {
                 Method::SetViewport,
                 Method::LoadFrozen,
                 Method::InspectDom,
+                Method::MeasureFrozen,
             ]
         }
     }
@@ -832,15 +834,16 @@ impl Handler for ServoHandler {
         })
     }
 
-    /// `load_frozen` のページに答えるのは `inspect_dom` と直後の撮影だけにする（設計 `cdp-screenshot-frozen-render.md`
-    /// 「撮る流れ」の 6・9）。`inspect_dom` はページを残し（失敗したらハンドラが閉じる）、撮影は入口でページから外して
-    /// 撮った後に捨てる。検証より前に外すため、検証で断った要求・ほかの要求（`visibility` など。not_loaded になる）でも閉じる。
+    /// `load_frozen` のページに答えるのは `inspect_dom` と、直後の撮影か測定（`measure_frozen`）だけにする（設計
+    /// `cdp-screenshot-frozen-render.md`「撮る流れ」の 6・9）。`inspect_dom` はページを残し（失敗したらハンドラが閉じる）、
+    /// 撮影と測定は入口でページから外して終わった後に捨てる。検証より前に外すため、検証で断った要求・ほかの要求（`visibility` など。not_loaded になる）でも閉じる。
     fn begin_request(&mut self, method: Option<Method>) {
         if method == Some(Method::InspectDom) {
             return;
         }
         let frozen = self.page.take_if(|pg| pg.delegate.frozen.is_some());
-        self.frozen_shot = frozen.filter(|_| method == Some(Method::Screenshot));
+        self.frozen_shot =
+            frozen.filter(|_| matches!(method, Some(Method::Screenshot | Method::MeasureFrozen)));
     }
 
     /// `load_frozen` のページの要素の並びと、別の文書・開いた shadow root の数を返す（TASK-135・`CDP-8`・設計
@@ -881,6 +884,36 @@ impl Handler for ServoHandler {
                 Err(HandlerError(kind))
             }
         }
+    }
+
+    /// `load_frozen` のページの要素の位置と見た目を測る（TASK-135・`CDP-8`・設計 `cdp-element-screenshot.md`「測る口」。
+    /// スクリプトと解釈は `dom`）。撮影と同じく 1 回だけ答え、成否に関わらずそのページを閉じる。ほかのページには
+    /// `invalid_state`（閉じない）。測る前と後の文書番号が `doc_seq` と違えば `stale`。
+    fn measure_frozen(&mut self, doc_seq: u64) -> Result<Measured, HandlerError> {
+        let page = self.frozen_shot.take();
+        let (Some(page), Some(engine)) = (page, self.engine.as_ref()) else {
+            return Err(HandlerError(match self.page {
+                Some(_) => ErrorKind::NotFrozen,
+                None => ErrorKind::NotLoaded,
+            }));
+        };
+        let current = || {
+            if self.doc_seq.get() == doc_seq {
+                Ok(())
+            } else {
+                Err(HandlerError(ErrorKind::Stale))
+            }
+        };
+        current()?;
+        let deadline = Instant::now() + Duration::from_millis(DOM_SNAPSHOT_TIMEOUT_MS);
+        let value = query_rounds(
+            || (page.delegate.crashed.get(), Instant::now() >= deadline),
+            || page.evaluate(engine, dom::measure_script(), deadline),
+        )
+        .map_err(|e| HandlerError(e.kind()))?;
+        let measured = dom::parse_measured(value).map_err(|e| HandlerError(e.kind()))?;
+        current()?;
+        Ok(measured)
     }
 
     /// 主フレームの文書を `html` の写しに差し替え、ページのスクリプトを止めて描く（TASK-135・`CDP-8`。設計
@@ -1814,6 +1847,7 @@ mod tests {
                 Method::SetViewport,
                 Method::LoadFrozen,
                 Method::InspectDom,
+                Method::MeasureFrozen,
             ]
         );
     }

@@ -1,0 +1,15 @@
+{
+  "case": "measure-frozen-ok",
+  "direction": "request",
+  "method": "measure_frozen",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "method": "measure_frozen",
+    "params": {
+      "doc_seq": 3
+    }
+  },
+  "note": "doc_seq は load_frozen の結果の値"
+}

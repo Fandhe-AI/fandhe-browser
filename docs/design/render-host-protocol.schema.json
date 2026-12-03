@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Fandhe-AI/fandhe-browser/blob/main/docs/design/render-host-protocol.schema.json",
   "title": "fandhe-browser render host protocol (v1)",
-  "description": "本体（fandhe-browser-render の IPC クライアント）と Servo ホスト（別 workspace の servo-host/）の間の stdio プロトコル契約（TASK-38・PLUG-1・SEC-2・REPAIR-4。設計は docs/design/servo-host-design.md §2.1〜§2.5・§3.1）。両側は型を共有しないため、本スキーマと crates/fandhe-browser-render/tests/fixtures/protocol/ のゴールデン fixture を契約の正本とし、型・コーデックは各側（#989・#993）で実装する。トランスポートは stdio のみ（ポートを開かない）で、フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。ホストは起動直後に HelloEvent（{\"v\":1,\"event\":\"hello\",\"data\":{...}}。id を持たず応答と区別できる）を 1 回送る。要求は Request、応答は Response（result か error のどちらか一方。反対側のキーの存在は null でも禁止）。要求の id が有効な RequestId として取り出せない場合（欠落・負数・文字列・範囲外）と JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（無関係な id の応答は返さない。設計 §2.2）。暫定上限（実測後に確定。設計 §2.4）: 要求フレーム 64 KiB、応答フレーム 1 MiB、hello フレーム 16 KiB、スクリーンショット応答フレーム 24 MiB、url 2048 B、selector 1024 B、エラーメッセージ 512 B。上限は確保前に検証する（実装側の契約）。maxLength は文字数であり、UTF-8 バイト数の上限は実装が強制する。未知フィールドの方針（REPAIR-4）: 応答側（Response・result・error・Hello・HelloLimits）は additionalProperties: true で、クライアントは未知フィールドを無視する。要求側（Request・各 *Params）は additionalProperties: false で、ホストは invalid_request / invalid_params で拒否する（fail-closed）。識別面（SEC-2）: どの *Params にも UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・ビューポート・画面サイズのパラメータを置かない。例外は SetViewportParams の width・height だけで（RENDER-8・TASK-133・MS-12）、描画と撮影の大きさにだけ効き、ページから見える innerWidth・innerHeight は描画と同じ値になる（偽らない）。倍率・mobile・画面サイズ・向き・タッチは受けない。未実装メソッドは成功を装わず unsupported を返す。操作モードのメソッド（dom_snapshot・act・wait。RENDER-10・RENDER-11）は TASK-121 で確定した設計で（設計 §14）、--interactive で起動したホストだけが capabilities に載せる。ホストの実装（TASK-122・TASK-126）までは、その契約 fixture を crates/fandhe-browser-render/tests/fixtures/protocol/interactive/ に置き、スキーマとの整合だけを検証する。dom_snapshot の応答フレームの上限は 12 MiB。写しをスクリプトなしで描くメソッド（load_frozen・inspect_dom。TASK-135・CDP-8）は静的モードのホストだけが capabilities に載せ、契約 fixture は frozen/ に置く。load_frozen の要求フレームの上限は 11250348 B（load_frozen_frame_bytes）、inspect_dom の応答フレームの上限は 12 MiB（inspect_dom_frame_bytes）。ホストからの応答も untrusted として、クライアントがスキーマ相当の検証をする。url の scheme は http / https のみで、file:・data:・javascript:・about:・userinfo 付きは invalid_params で拒否する（実装側の二重検証。設計 §2.5）。Servo 内部のリダイレクト・サブリソースの制限は #1003 に委ねる。",
+  "description": "本体（fandhe-browser-render の IPC クライアント）と Servo ホスト（別 workspace の servo-host/）の間の stdio プロトコル契約（TASK-38・PLUG-1・SEC-2・REPAIR-4。設計は docs/design/servo-host-design.md §2.1〜§2.5・§3.1）。両側は型を共有しないため、本スキーマと crates/fandhe-browser-render/tests/fixtures/protocol/ のゴールデン fixture を契約の正本とし、型・コーデックは各側（#989・#993）で実装する。トランスポートは stdio のみ（ポートを開かない）で、フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。ホストは起動直後に HelloEvent（{\"v\":1,\"event\":\"hello\",\"data\":{...}}。id を持たず応答と区別できる）を 1 回送る。要求は Request、応答は Response（result か error のどちらか一方。反対側のキーの存在は null でも禁止）。要求の id が有効な RequestId として取り出せない場合（欠落・負数・文字列・範囲外）と JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（無関係な id の応答は返さない。設計 §2.2）。暫定上限（実測後に確定。設計 §2.4）: 要求フレーム 64 KiB、応答フレーム 1 MiB、hello フレーム 16 KiB、スクリーンショット応答フレーム 24 MiB、url 2048 B、selector 1024 B、エラーメッセージ 512 B。上限は確保前に検証する（実装側の契約）。maxLength は文字数であり、UTF-8 バイト数の上限は実装が強制する。未知フィールドの方針（REPAIR-4）: 応答側（Response・result・error・Hello・HelloLimits）は additionalProperties: true で、クライアントは未知フィールドを無視する。要求側（Request・各 *Params）は additionalProperties: false で、ホストは invalid_request / invalid_params で拒否する（fail-closed）。識別面（SEC-2）: どの *Params にも UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・ビューポート・画面サイズのパラメータを置かない。例外は SetViewportParams の width・height だけで（RENDER-8・TASK-133・MS-12）、描画と撮影の大きさにだけ効き、ページから見える innerWidth・innerHeight は描画と同じ値になる（偽らない）。倍率・mobile・画面サイズ・向き・タッチは受けない。未実装メソッドは成功を装わず unsupported を返す。操作モードのメソッド（dom_snapshot・act・wait。RENDER-10・RENDER-11）は TASK-121 で確定した設計で（設計 §14）、--interactive で起動したホストだけが capabilities に載せる。ホストの実装（TASK-122・TASK-126）までは、その契約 fixture を crates/fandhe-browser-render/tests/fixtures/protocol/interactive/ に置き、スキーマとの整合だけを検証する。dom_snapshot の応答フレームの上限は 12 MiB。写しをスクリプトなしで描くメソッド（load_frozen・inspect_dom・measure_frozen。TASK-135・CDP-8）は静的モードのホストだけが capabilities に載せ、契約 fixture は frozen/ に置く。load_frozen の要求フレームの上限は 11250348 B（load_frozen_frame_bytes）、inspect_dom と measure_frozen の応答フレームの上限は 12 MiB（inspect_dom_frame_bytes）。ホストからの応答も untrusted として、クライアントがスキーマ相当の検証をする。url の scheme は http / https のみで、file:・data:・javascript:・about:・userinfo 付きは invalid_params で拒否する（実装側の二重検証。設計 §2.5）。Servo 内部のリダイレクト・サブリソースの制限は #1003 に委ねる。",
   "$defs": {
     "Version": {
       "description": "プロトコル版。v1 は 1 固定。",
@@ -56,7 +56,7 @@
       }
     },
     "Error": {
-      "description": "エラー。kind は v1 のホストが返す値の集合で、クライアントは未知の kind を汎用エラーにマップする。invalid_state は操作モードのメソッドと、load_frozen で作っていないページへの inspect_dom、ページがある間に大きさの違う set_viewport（RENDER-8・TASK-133・MS-12）が返す。stale は操作モードのメソッド（dom_snapshot・act・wait。TASK-121・設計 §14.7）と、文書が変わった inspect_dom・doc_seq を指定した screenshot（TASK-135・CDP-8）が返す。not_actionable は操作モードのメソッドと、要素の screenshot（大きさ 0・写る部分なし。RENDER-9・TASK-134）が返す。too_large は操作モードのメソッドと inspect_dom（要素数・文字数・フレーム長の上限超過）、screenshot（全ページ・要素の大きさ・PNG の上限超過。RENDER-9・TASK-134）が返す。session_lost・busy 等はクライアント側の kind で、ホストは返さない。message は入力値（URL のクエリ等）・機密を含まない固定の英語で、512 文字以下。",
+      "description": "エラー。kind は v1 のホストが返す値の集合で、クライアントは未知の kind を汎用エラーにマップする。invalid_state は操作モードのメソッドと、load_frozen で作っていないページへの inspect_dom・measure_frozen、ページがある間に大きさの違う set_viewport（RENDER-8・TASK-133・MS-12）が返す。stale は操作モードのメソッド（dom_snapshot・act・wait。TASK-121・設計 §14.7）と、文書が変わった inspect_dom・measure_frozen・doc_seq を指定した screenshot（TASK-135・CDP-8）が返す。not_actionable は操作モードのメソッドと、要素の screenshot（大きさ 0・写る部分なし。RENDER-9・TASK-134）が返す。too_large は操作モードのメソッドと inspect_dom・measure_frozen（要素数・文字数・フレーム長の上限超過）、screenshot（全ページ・要素の大きさ・PNG の上限超過。RENDER-9・TASK-134）が返す。session_lost・busy 等はクライアント側の kind で、ホストは返さない。message は入力値（URL のクエリ等）・機密を含まない固定の英語で、512 文字以下。",
       "type": "object",
       "additionalProperties": true,
       "required": ["kind", "message"],
@@ -478,7 +478,7 @@
       }
     },
     "LoadFrozenParams": {
-      "description": "本体の写しをスクリプトなしで描く（TASK-135・CDP-8。設計 cdp-screenshot-frozen-render.md）。capabilities に load_frozen を載せるホストだけが受ける（静的モードのホスト）。今のページを閉じ、主フレームの文書の要求を html に差し替え、CSP の sandbox でページのスクリプトを走らせない。url は load と同じ規則。html は UTF-8 の HTML を base64（標準・パディング付き・改行なし）にした値で、復号後 8 MiB まで。この WebView からの遷移はすべて断る。inspect_dom には何度でも答え、screenshot は 1 回撮って（成否に関わらず）閉じる。それ以外の要求が来たら、処理の前に閉じる（以後は not_loaded）。",
+      "description": "本体の写しをスクリプトなしで描く（TASK-135・CDP-8。設計 cdp-screenshot-frozen-render.md）。capabilities に load_frozen を載せるホストだけが受ける（静的モードのホスト）。今のページを閉じ、主フレームの文書の要求を html に差し替え、CSP の sandbox でページのスクリプトを走らせない。url は load と同じ規則。html は UTF-8 の HTML を base64（標準・パディング付き・改行なし）にした値で、復号後 8 MiB まで。この WebView からの遷移はすべて断る。inspect_dom には何度でも答え、screenshot か measure_frozen は 1 回答えて（成否に関わらず）閉じる。それ以外の要求が来たら、処理の前に閉じる（以後は not_loaded）。",
       "type": "object",
       "additionalProperties": false,
       "required": ["url", "html"],
@@ -488,12 +488,53 @@
       }
     },
     "LoadFrozenResult": {
-      "description": "doc_seq は描いた文書の番号。inspect_dom の結果と比べ、screenshot に渡す。",
+      "description": "doc_seq は描いた文書の番号。inspect_dom の結果と比べ、screenshot・measure_frozen に渡す。",
       "type": "object",
       "additionalProperties": true,
       "required": ["doc_seq"],
       "properties": {
         "doc_seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      }
+    },
+    "MeasureFrozenParams": {
+      "description": "load_frozen で描いたページの要素の位置と見た目を 1 回だけ測る（TASK-135・CDP-8。設計 cdp-element-screenshot.md）。capabilities に measure_frozen を載せるホストだけが受ける。成否に関わらずページを閉じる。load_frozen で作っていないページは invalid_state（ページは閉じない）、ページが無ければ not_loaded。doc_seq は load_frozen の結果の値で、測る前と後の文書の番号と違えば stale。期限は inspect_dom_timeout_ms。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["doc_seq"],
+      "properties": {
+        "doc_seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      }
+    },
+    "MeasureFrozenResult": {
+      "description": "elements は inspect_dom の elements と同じ順・同じ件数で、描かれない要素は [style]、ほかは [style, x, y, width, height]。style は styles の添字、残りは getBoundingClientRect の CSS px（width・height は 0 以上）。styles は同じ値の組を 1 件にまとめ、件数は elements の件数以下。要素数 200000・フレーム長 12 MiB を超えるなら切り詰めず too_large。",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["doc_seq", "styles", "elements"],
+      "properties": {
+        "doc_seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "styles": { "type": "array", "maxItems": 200000, "items": { "$ref": "#/$defs/MeasuredStyle" } },
+        "elements": {
+          "type": "array",
+          "maxItems": 200000,
+          "items": {
+            "oneOf": [
+              { "type": "array", "minItems": 1, "maxItems": 1, "items": { "type": "integer", "minimum": 0 } },
+              { "type": "array", "minItems": 5, "maxItems": 5, "items": { "type": "number" } }
+            ]
+          }
+        }
+      }
+    },
+    "MeasuredStyle": {
+      "description": "display・visibility・cursor は getComputedStyle の値で、英小文字・ハイフン・空白の 1〜64 文字。外れる値は null。edges は margin・border・padding の順に、それぞれ上・右・下・左の幅（CSS px。border・padding は 0 以上）。描かれない要素、平行移動以外の変形（祖先の変形を含む）がかかる要素、幅が px で決まらない要素は null。",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["display", "visibility", "cursor", "edges"],
+      "properties": {
+        "display": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "const": null }] },
+        "visibility": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "const": null }] },
+        "cursor": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "const": null }] },
+        "edges": { "oneOf": [{ "type": "array", "minItems": 12, "maxItems": 12, "items": { "type": "number" } }, { "const": null }] }
       }
     },
     "InspectDomParams": {

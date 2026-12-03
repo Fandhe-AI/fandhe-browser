@@ -21,6 +21,7 @@
         "shutdown",
         "load_frozen",
         "inspect_dom",
+        "measure_frozen",
         "screenshot.full_page",
         "screenshot.element",
         "screenshot.clip"
@@ -47,5 +48,5 @@
       }
     }
   },
-  "note": "いまの静的モードのホストの hello（load_frozen・inspect_dom を載せる。TASK-135・CDP-8）。servo-host/src/server/tests.rs が実ハンドラ（ServoHandler）の hello の capabilities（集合）と limits をこれと比べる"
+  "note": "いまの静的モードのホストの hello（load_frozen・inspect_dom・measure_frozen を載せる。TASK-135・CDP-8）。servo-host/src/server/tests.rs が実ハンドラ（ServoHandler）の hello の capabilities（集合）と limits をこれと比べる"
 }
