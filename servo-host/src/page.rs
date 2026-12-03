@@ -1,30 +1,23 @@
 //! Servo ホストの WebView 生成・ナビゲーション・post-load フレーム待機と、`load` ハンドラ。
 //!
 //! 役割: `engine` が作った Servo 上で WebView を 1 枚生成し、読み込み完了と最初の描画フレームを
-//! 期限付きで待つ層（`RENDER-3`・`RENDER-4`・TASK-38.2・#231。設計 §2.2・§2.4・§2.5）。
-//! 呼び出し元は `server` のディスパッチ（[`ServoHandler`] 経由）と `main` の `--selftest`
-//! （低レベルの [`navigate`]）。スクリーンショット（TASK-38.3・#232）はこの層が保持する現在ページの
-//! 上で `WebView::take_screenshot` を期限付きで待ち、PNG 化は `screenshot` モジュールに任せる。
-//! 可視性（TASK-38.4・#233）は同じ上で `WebView::evaluate_javascript` を期限付きで待ち、
-//! スクリプト生成と結果解釈は `layout` に任せる。境界ボックスも同じ経路で取得する（#234）。
-//! 操作モード（`--interactive`。TASK-122・設計 §14）では、DOM の取得（`dom_snapshot`）も同じ経路で行い
-//! （直列化のスクリプトと結果の解釈は `dom`）、ページ識別子（起動ごとの `session` と文書番号 `doc_seq`）を持つ。
-//! `doc_seq` は `load`・URL 変更の通知・新しい文書の読み込みの開始で上げる（#1582 の判断 A）。
-//! 操作（`act`）も同じ現在ページの上で行う（TASK-126・MS-11。スクリプトは `act`、クリックの判定は
-//! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4）。`wait` はまだ実装せず capabilities に載せない（`AISNAP-18`・TASK-129・MS-11。#1652・#1653）。
+//! 期限付きで待つ層（`RENDER-3`・`RENDER-4`・TASK-38.2。設計 §2.2・§2.4・§2.5）。呼び出し元は `server` のディスパッチ
+//! （[`ServoHandler`] 経由）と `main` の `--selftest`（低レベルの [`navigate`]）。この層が保持する現在ページの上で、
+//! スクリーンショット（TASK-38.3）は `WebView::take_screenshot`、可視性・境界ボックス（TASK-38.4）は
+//! `WebView::evaluate_javascript` を期限付きで待ち、PNG 化は `screenshot`、スクリプト生成と結果解釈は `layout` に任せる。
+//! 操作モード（`--interactive`。TASK-122・設計 §14）では DOM の取得（`dom_snapshot`。直列化は `dom`）も同じ経路で行い、
+//! ページ識別子（起動ごとの `session` と文書番号 `doc_seq`）を持つ。`doc_seq` は `load`・URL 変更の通知・新しい文書の
+//! 読み込みの開始で上げる。操作（`act`）も同じ現在ページの上で行う（TASK-126・MS-11。スクリプトは `act`、クリックの判定は
+//! WebDriver の命令〔`servo-base` の受け口〕。設計 §14.4）。`wait` は未実装で capabilities に載せない（`AISNAP-18`・TASK-129・MS-11）。
 //! 静的モードの `load_frozen`（TASK-135・`CDP-8`）は、主フレームの文書を本体の写しに差し替え、CSP の `sandbox` で
 //! ページのスクリプトを止めた新しい WebView を作る（[`FrozenDoc`]。設計 `cdp-screenshot-frozen-render.md`）。
 //!
-//! 待機の方針（PoC-13 の失敗の再発防止）: 条件は「`LoadStatus::Complete` かつ受信フレーム数が 1 以上」。
-//! Complete より前に届いたフレームも数え、「Complete より後の新しいフレーム」は要求しない
-//! （静的ページでは来ないことがある）。`notify_new_frame_ready` では必ず `WebView::paint()` を呼ぶ
-//! （呼ばないとフレームが進まない。TASK-36）。JS の評価でフレームを起こす手法は使わない
-//! （ページ状態を書き換えるため）。`SoftwareRenderingContext` では `show()` を呼ばずに
-//! フレームが届く（Servo 0.7.0 の tests/common と同じ手順）。
-//!
-//! 制約: HTTP ステータスは Servo 0.7.0 の埋め込み API から取得できないため `None` を返す
-//! （固定値で成功を装わない。`REPAIR-3`・`REPAIR-4`）。標準出力へは書かず、ログに URL・タイトル・
-//! クラッシュ理由を出さない（機密を含みうる。設計 §2.1）。
+//! 待機の方針: 条件は「`LoadStatus::Complete` かつ受信フレーム数が 1 以上」。Complete より前に届いたフレームも数え、
+//! 「Complete より後の新しいフレーム」は要求しない（静的ページでは来ないことがある）。`notify_new_frame_ready` では
+//! 必ず `WebView::paint()` を呼ぶ（呼ばないとフレームが進まない。TASK-36）。JS の評価でフレームを起こす手法は使わない
+//! （ページ状態を書き換えるため）。`SoftwareRenderingContext` では `show()` を呼ばずにフレームが届く。
+//! 制約: HTTP ステータスは Servo 0.7.0 の埋め込み API から取得できないため `None` を返す（固定値で成功を装わない。
+//! `REPAIR-3`・`REPAIR-4`）。標準出力へは書かず、ログに URL・タイトル・クラッシュ理由を出さない（機密を含みうる。設計 §2.1）。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -63,7 +56,7 @@ const POST_LOAD_FRAME_WAIT_MAX: Duration = Duration::from_secs(10);
 /// Servo が組み込みのエラーページに付けるタイトル（ネットワークエラー・証明書エラー）。
 const ERROR_PAGE_TITLES: [&str; 2] = ["Error loading page", "Certificate error"];
 
-/// 操作モードの条件の確認の式（SEC-5・#1609）。`load` の後と `dom_snapshot` で同じ定数を使う。
+/// 操作モードの条件の確認の式（SEC-5）。`load` の後と `dom_snapshot` で同じ定数を使う。
 const WEBDRIVER_CHECK_SCRIPT: &str = "navigator.webdriver===true";
 
 /// ページ層の失敗。`server::ErrorKind` への対応は [`PageError::kind`] に置く。
@@ -85,9 +78,9 @@ pub(crate) enum PageError {
     /// スクリプト評価が失敗した（コンパイル・実行・シリアライズ）。
     Script,
     /// 評価の時点で主フレームの文書が無い（遷移で文書が入れ替わる途中。ページは持つ。[`eval_error`]）。
-    /// `dom_snapshot`・`visibility`・`bounding_box` は期限内で取り直し、取り直さない呼び出し元は `internal`（#1720）。
+    /// `dom_snapshot`・`visibility`・`bounding_box` は期限内で取り直し、取り直さない呼び出し元は `internal`。
     DocumentGone,
-    /// 操作モードで、主フレームの `navigator.webdriver` が `true` でない（SEC-5。ページを破棄する。#1609）。
+    /// 操作モードで、主フレームの `navigator.webdriver` が `true` でない（SEC-5。ページを破棄する）。
     WebdriverUnset,
     /// 主フレームの URL が http / https でない（`about:blank` へ移った後など。ページは持つ）。
     InvalidState,
@@ -249,7 +242,7 @@ impl WebViewDelegate for PageDelegate {
     }
 
     fn notify_url_changed(&self, _webview: WebView, _url: url::Url) {
-        // 同じ文書の中の変更（`pushState`・`replaceState`・hash）でも上げる（2026-11-18 の判断 A。#1582）。
+        // 同じ文書の中の変更（`pushState`・`replaceState`・hash）でも上げる。
         self.bump_doc_seq();
     }
 
@@ -268,7 +261,7 @@ impl WebViewDelegate for PageDelegate {
 
     fn show_embedder_control(&self, _webview: WebView, control: servo::EmbedderControl) {
         // ファイル選択は扱わない（捨てると「選ばなかった」になる）。`select` の選択肢・IME・ダイアログは既定の
-        // まま捨てる（ダイアログは 2026-11-19 の判断。#1592）。
+        // まま捨てる。
         if matches!(control, servo::EmbedderControl::FilePicker(_)) {
             self.unsupported_requested.set(true);
         }
@@ -398,7 +391,7 @@ impl CurrentPage {
         Ok(image)
     }
 
-    /// 操作モードの条件の確認（SEC-5・TASK-127・#1609 の案 2。2026-11-19 の判断）: 主フレームで
+    /// 操作モードの条件の確認（SEC-5・TASK-127）: 主フレームで
     /// `navigator.webdriver === true` でなければ [`PageError::WebdriverUnset`]。
     ///
     /// 文書の最初に走らせる定義（`engine::NAVIGATOR_WEBDRIVER_SCRIPT`）は、Servo では `head` 要素が文書に
@@ -441,7 +434,7 @@ impl CurrentPage {
 
 /// 評価の失敗の写像。文書が無い評価は [`PageError::DocumentGone`]: Servo 0.8.0 は主フレームの window が無いとき
 /// `WebViewNotReady` を返す（`script_thread.rs` の `handle_evaluate_javascript`）。`DocumentNotFound` はいまは WebDriver の
-/// 経路だけが返すが、同じ意味のため同じ扱いにする（#1720・#1722）。
+/// 経路だけが返すが、同じ意味のため同じ扱いにする。
 fn eval_error(e: JavaScriptEvaluationError) -> PageError {
     match e {
         JavaScriptEvaluationError::WebViewNotReady
@@ -540,7 +533,7 @@ pub(crate) struct ServoHandler {
     engine: Option<Engine>,
     /// 生成に失敗済み。Servo は 1 プロセス 1 回のため再試行しない（親がプロセスを作り直す）。
     engine_failed: bool,
-    /// egress プロキシの場所。`Engine` 生成時に Servo の proxy pref へ渡す（#1435）。
+    /// egress プロキシの場所。`Engine` 生成時に Servo の proxy pref へ渡す。
     proxy: Option<LoopbackProxy>,
     /// 操作モード（`--interactive`）。真のときだけ `dom_snapshot` を載せ、`load` に `page` を返す（設計 §14.1）。
     interactive: bool,
@@ -554,7 +547,7 @@ pub(crate) struct ServoHandler {
     snapshot: Option<Snapshot>,
     /// 描画と撮影の大きさ（`set_viewport`。既定は [`VIEWPORT`]）。次の `load` からも使う（`RENDER-8`・TASK-133・MS-12）。
     viewport: (u32, u32),
-    /// `sensitive` の `fill` をした要素（`AISNAP-17`・#1631）。`load` で忘れ、ページから始まる遷移では忘れない。
+    /// `sensitive` の `fill` をした要素（`AISNAP-17`）。`load` で忘れ、ページから始まる遷移では忘れない。
     sensitive: SensitiveElements,
 }
 
@@ -563,14 +556,14 @@ struct Snapshot {
     /// `act` の `snapshot` と照合する識別子。
     id: String,
     /// 取得した文書の番号。`act` は現在の番号と違えば `stale`（取得の後に遷移・URL の変更があった。
-    /// 確かめていない文書へ操作を届けない。SEC-5・#1609）。
+    /// 確かめていない文書へ操作を届けない。SEC-5）。
     doc_seq: u64,
     /// 番号の順の要素 ID（`JSValue::Element`）。`act` が照合と WebDriver の命令に使う。
     element_ids: Vec<String>,
 }
 
 /// `act` の対象の要素 ID。最新の取得の識別子が `id` で、取得した文書の番号が現在の番号 `doc_seq` のときだけ返す
-/// （取得の後に遷移・URL の変更があった取得の要素へは、現在のページ識別子と組んでも操作を届けない。SEC-5・TASK-126・MS-11・#1609）。
+/// （取得の後に遷移・URL の変更があった取得の要素へは、現在のページ識別子と組んでも操作を届けない。SEC-5・TASK-126・MS-11）。
 fn snapshot_element<'a>(
     latest: Option<&'a Snapshot>,
     id: &str,
@@ -583,9 +576,9 @@ fn snapshot_element<'a>(
 }
 
 /// `dom_snapshot` で評価する式。操作モードの条件の確認（[`WEBDRIVER_CHECK_SCRIPT`]）と直列化を同じ 1 回の評価で
-/// 行う（オーナー判断 2026-11-27・#1724）。答えは、通れば直列化の結果、通らなければ遷移の途中か（真偽値）。
+/// 行う。答えは、通れば直列化の結果、通らなければ遷移の途中か（真偽値）。
 /// 根の要素が無いことも途中に数える（Servo 0.8.0 は本文の最初の塊が届くまで、新しい文書を `readyState` が `complete`・
-/// 根の要素なしで置く。#1720）。
+/// 根の要素なしで置く）。
 fn snapshot_script() -> String {
     format!(
         "{WEBDRIVER_CHECK_SCRIPT}?{}:(document.readyState==='loading'||document.documentElement===null)",
@@ -611,7 +604,7 @@ fn checkpoint(crashed: bool, expired: bool, http: impl FnOnce() -> bool) -> Resu
 ///
 /// 返すのは「確認を通り、評価の間に文書番号が変わらなかった」答えと、その番号だけ。通っても通らなくても番号が
 /// 進んでいれば取り直す（どの文書の答えか分からない）。番号が同じで通らなければ `WebdriverUnset`。遷移の途中
-/// （`true`）と文書が消えた評価は、番号によらず期限内で取り直す（#1707）。途中かの答えはページの自己申告で、
+/// （`true`）と文書が消えた評価は、番号によらず期限内で取り直す。途中かの答えはページの自己申告で、
 /// 待つか断るかの選び分けにだけ使い、通す根拠には使わない（偽っても期限で `timeout`）。`stopped` は (停止したか, 期限を過ぎたか)。
 /// `is_http` は文書番号が前に見た時から変わったときだけ呼ぶ（Servo の `WebView::url()` は呼ぶたびに URL を複製する。
 /// URL が変われば通知が来て文書番号が進む）。Servo に依存しない形にして総当たりで試す。
@@ -645,7 +638,7 @@ fn snapshot_rounds(
 }
 
 /// `visibility`・`bounding_box` の周回: 関所（停止 > 期限）→ 評価 1 回 を、文書が無い評価（遷移の入れ替わりの途中）の
-/// 間だけ繰り返す（#1720）。他の答えはそのまま返す。読み取りだけで確認（SEC-5）をせず、通す条件を持たない（§14.3）。
+/// 間だけ繰り返す。他の答えはそのまま返す。読み取りだけで確認（SEC-5）をせず、通す条件を持たない（§14.3）。
 /// `stopped` は (停止したか, 期限を過ぎたか)。Servo に依存しない形にして単体で試す。
 fn query_rounds(
     stopped: impl Fn() -> (bool, bool),
@@ -910,7 +903,7 @@ impl Handler for ServoHandler {
         self.page.take_if(|pg| pg.delegate.frozen.is_some());
     }
 
-    /// 要求を待つ間もイベントループを回し、ページから始まる遷移・取得を進める（#1708。`AISNAP-18` の前提）。
+    /// 要求を待つ間もイベントループを回し、ページから始まる遷移・取得を進める（`AISNAP-18` の前提）。
     /// 文書が変われば文書番号が進み、次の取得・操作がそれを見る（`dom_snapshot`・`act` の照合はそのまま）。
     fn idle(&mut self) {
         if let Some(engine) = &self.engine {
@@ -921,7 +914,7 @@ impl Handler for ServoHandler {
     /// 主フレームの DOM を番号つきの HTML で返す（`RENDER-11`・TASK-122。設計 §14.3）。
     ///
     /// `page` は照合しない（いまの文書を返す。§14.2）。現在の URL が http / https でなければ
-    /// `invalid_state`（`about:blank` へ移った後など。#1581 の引き継ぎ）。
+    /// `invalid_state`（`about:blank` へ移った後など）。
     fn dom_snapshot(&mut self) -> Result<DomSnapshotResult, HandlerError> {
         // 取得が成功するまで、前の取得の要素も操作させない（`act` は `stale`。失敗の枝ごとに書かない）。
         self.snapshot = None;
@@ -1099,7 +1092,7 @@ impl Handler for ServoHandler {
         layout::parse_visibility(value).map_err(|e| HandlerError(e.kind()))
     }
 
-    /// 現在ページで `selector` の最初の一致要素の境界ボックスを返す（`RENDER-3`・TASK-38.5・#234）。
+    /// 現在ページで `selector` の最初の一致要素の境界ボックスを返す（`RENDER-3`・TASK-38.5）。
     ///
     /// 座標はビューポート相対の CSS px。描画されない要素は (0,0,0,0)（`layout` の `//!` 参照）。
     /// セレクタの検証を最初に行うため、未ロードでも不正なセレクタは `invalid_params`。
@@ -1338,7 +1331,7 @@ impl CurrentPage {
                     return Err(ErrorKind::NotActionable);
                 }
                 // 文字はまとめて送る。途中でページがフォーカスを移すと残りは移った先へ入りうる（既知の制約。
-                // 1 文字ごとに確かめる形は期限に届くため採らない。2026-11-19 の判断 B。設計 §14.4）。
+                // 1 文字ごとに確かめる形は期限に届くため採らない。設計 §14.4）。
                 for ch in text.chars() {
                     self.press(&Key::Character(ch.to_string()));
                 }
@@ -1409,7 +1402,7 @@ impl ServoHandler {
 mod tests {
     use super::*;
 
-    /// SEC-5・TASK-126・MS-11・#1609: `act` は最新の取得の識別子と、取得した文書の番号の両方が合うときだけ要素を返す（識別子が合っても、
+    /// SEC-5・TASK-126・MS-11: `act` は最新の取得の識別子と、取得した文書の番号の両方が合うときだけ要素を返す（識別子が合っても、
     /// 取得の後に番号が進んでいれば返さない）。
     #[test]
     fn sec5_snapshot_element_requires_snapshot_doc_seq() {
@@ -1452,7 +1445,7 @@ mod tests {
         }
     }
 
-    /// SEC-5・#1724: 取得の式は確認の定数で始まり、通れば直列化、通らなければ遷移の途中かを返す。定数は変えない。
+    /// SEC-5: 取得の式は確認の定数で始まり、通れば直列化、通らなければ遷移の途中かを返す。定数は変えない。
     #[test]
     fn sec5_snapshot_script_starts_with_the_check() {
         assert_eq!(WEBDRIVER_CHECK_SCRIPT, "navigator.webdriver===true");
@@ -1465,7 +1458,7 @@ mod tests {
         );
     }
 
-    /// RENDER-4・#1720: 文書が無い評価（Servo 0.8.0 は `WebViewNotReady`）は `DocumentGone`（取り直す側）。他は `Script`。
+    /// RENDER-4: 文書が無い評価（Servo 0.8.0 は `WebViewNotReady`）は `DocumentGone`（取り直す側）。他は `Script`。
     #[test]
     fn eval_error_maps_missing_document_to_document_gone() {
         use JavaScriptEvaluationError as E;
@@ -1476,7 +1469,7 @@ mod tests {
         assert_eq!(eval_error(E::EvaluationFailure(None)), PageError::Script);
     }
 
-    /// RENDER-3・RENDER-4・#1720: `visibility`・`bounding_box` は文書が無い評価だけを取り直し、消えたままなら期限で
+    /// RENDER-3・RENDER-4: `visibility`・`bounding_box` は文書が無い評価だけを取り直し、消えたままなら期限で
     /// `Timeout`、停止は `Crashed`（どちらも次の評価を出さない）。他の答えは 1 回で返す。
     #[test]
     fn query_rounds_retries_only_missing_document() {
@@ -1599,7 +1592,7 @@ mod tests {
         (r, n.get().min(rounds.len()))
     }
 
-    /// RENDER-11・SEC-5・#1724・#1707: 長さ 3 までの全部の筋書きで、成功は「最後の答えが通る・番号が同じ」ときだけで値は
+    /// RENDER-11・SEC-5: 長さ 3 までの全部の筋書きで、成功は「最後の答えが通る・番号が同じ」ときだけで値は
     /// その答えのもの、`WebdriverUnset` は「通らない・番号が同じ」ときだけ、停止は何と重なっても `Crashed`、期限の後は評価しない。
     #[test]
     fn sec5_snapshot_rounds_exhaustive() {
@@ -1629,7 +1622,7 @@ mod tests {
                 (r, Some(&Round(Fail, false, false, false))) => {
                     assert_eq!(r, Err(PageError::WebdriverUnset), "{s:?}");
                 }
-                // ページを捨てる不成立は「通らない・番号が同じ」の答えからだけ（途中・消えた では捨てない。#1707）。
+                // ページを捨てる不成立は「通らない・番号が同じ」の答えからだけ（途中・消えた では捨てない）。
                 (Err(PageError::WebdriverUnset | PageError::DocumentGone), _) => {
                     panic!("dropped without a settled failure: {s:?}")
                 }
@@ -1653,7 +1646,7 @@ mod tests {
             run(&[r(Fail, true), r(Pass, false)]),
             (Ok((JSValue::Number(1.0), 1)), 2)
         );
-        // 遷移の途中・文書が消えた は番号によらず取り直す（#1707）。消えたままなら期限で `timeout`（ページは持つ）。
+        // 遷移の途中・文書が消えた は番号によらず取り直す。消えたままなら期限で `timeout`（ページは持つ）。
         for a in [Loading, Gone] {
             for advance in [false, true] {
                 assert_eq!(
@@ -1807,7 +1800,7 @@ mod tests {
     }
 
     /// TASK-135・S-2: `load_frozen` のページは許可リストに載る遷移も断る（`meta refresh`・リンク・フォーム）。
-    /// それ以外のページは従来どおり許可リストで決める。操作モードは `load_frozen` を断る（未ロードでも Engine を作らない）。
+    /// それ以外のページは許可リストで決める。操作モードは `load_frozen` を断る（未ロードでも Engine を作らない）。
     #[test]
     fn frozen_page_denies_every_navigation() {
         for url in ["http://a/", "https://a/", "about:blank", "data:text/html,x"] {
@@ -1877,7 +1870,7 @@ mod tests {
         assert!(h.engine.is_none());
     }
 
-    /// RENDER-3（TASK-38.5・#234）: 未ロードは not_loaded、不正なセレクタは未ロードでも invalid_params。
+    /// RENDER-3（TASK-38.5）: 未ロードは not_loaded、不正なセレクタは未ロードでも invalid_params。
     #[test]
     fn bounding_box_without_page_is_rejected() {
         let mut h = ServoHandler::new(None, false);

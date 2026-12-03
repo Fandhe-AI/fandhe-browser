@@ -1,31 +1,23 @@
 //! Servo ホスト（`fandhe-browser-servo-host`）のエントリポイント。
 //!
 //! 本体の workspace から分離した別 workspace に置く子プロセス用バイナリで、Servo
-//! （MPL-2.0）を本体の依存グラフへ入れないための隔離境界（RENDER-1・TASK-38・#915・#935）。
+//! （MPL-2.0）を本体の依存グラフへ入れないための隔離境界（RENDER-1・TASK-38）。
 //!
-//! 現状の実装範囲:
+//! 実装範囲:
 //! - `--version`: 版を表示して成功終了する。
-//! - `--selftest`: Servo の初期化・小さな `data:` ページの読み込み完了・終了までを行い、
-//!   成功時のみ終了コード 0 を返す（RENDER-3・#988。設計 §1.4・§2.6・§2.7）。
-//!   ネットワークへは出ない。呼び出し元は開発者と CI のみ。Windows では結果の出力後に Servo の後始末を
-//!   通さず `process::exit` で終わる（AppContainer 内の ROUTER の panic 回避。#1413。`EXIT_BEFORE_SERVO_TEARDOWN`）。
-//! - `--stdio`: 本体 render crate から起動される stdio サーバー（#993。`server`）。`load`（#231）と
-//!   `screenshot`（PNG の base64 inline。#232）・`visibility`（JS 評価。#233。`layout`）は
-//!   `page::ServoHandler` で実装済み。`bounding_box`（JS 評価。#234）も同じ `layout` 経由で実装済み。
-//!   `--egress-proxy-port <port>`（macOS の隔離中と、隔離なしの unix 向け）・`--egress-relay-uds <path>`（Linux 向け。netns 内の
-//!   `relay` が `127.0.0.1` で待ち受けて UDS へ転送）のどちらか 1 つを足すと、Servo の proxy pref を
-//!   `http://127.0.0.1:<port>` に向ける（`args` が検証。RENDER-3・SEC-2・#1435。設計 §2.6）。
-//! - `--stdio --interactive`: 上に加えて操作モードのメソッド（`dom_snapshot`。TASK-122）を受け付ける。egress の指定が
-//!   必須（`args`。設計 §14.1）。DOM の直列化のスクリプトと結果の解釈は Servo 非依存の `dom` が担う。
+//! - `--selftest`: Servo の初期化・小さな `data:` ページの読み込み完了・終了までを行い、成功時のみ終了コード 0 を返す
+//!   （RENDER-3。設計 §1.4・§2.6・§2.7）。ネットワークへは出ない。呼び出し元は開発者と CI のみ。Windows では結果の出力後に
+//!   Servo の後始末を通さず `process::exit` で終わる（AppContainer 内の ROUTER の panic 回避。`EXIT_BEFORE_SERVO_TEARDOWN`）。
+//! - `--stdio`: 本体 render crate から起動される stdio サーバー（`server`）。`load`・`screenshot`・`visibility`・`bounding_box` を
+//!   `page::ServoHandler` で実装する。`--egress-proxy-port <port>`（macOS の隔離中と、隔離なしの unix 向け）・`--egress-relay-uds <path>`
+//!   （Linux 向け。netns 内の `relay` が `127.0.0.1` で待ち受けて UDS へ転送）のどちらか 1 つを足すと、Servo の proxy pref を
+//!   `http://127.0.0.1:<port>` に向ける（`args` が検証。RENDER-3・SEC-2。設計 §2.6）。
+//! - `--stdio --interactive`: 上に加えて操作モードのメソッド（`dom_snapshot`。TASK-122）を受け付ける。egress の指定が必須
+//!   （`args`。設計 §14.1）。DOM の直列化のスクリプトと結果の解釈は Servo 非依存の `dom` が担う。
 //! - それ以外: 標準エラーに示し、非ゼロで終了する（固定の許可リスト。SEC-2）。
 //!
-//! Servo と描画コンテキストの生成・破棄は `engine` が担う（RENDER-3・#230）。
-//!
-//! WebView の生成・読み込み・フレーム待機は `page` が担う（RENDER-3・RENDER-4・#231）。
-//!
-//! PNG エンコードと base64 化は Servo 非依存の `screenshot` が担う（RENDER-3・#232）。
-//!
-//! 可視性判定・境界ボックス取得のスクリプト生成と結果解釈は Servo 非依存の `layout` が担う（RENDER-3・#233・#234）。
+//! 分担: Servo と描画コンテキストの生成・破棄は `engine`、WebView の生成・読み込み・フレーム待機は `page`（RENDER-3・RENDER-4）、
+//! PNG エンコードと base64 化は `screenshot`、可視性・境界ボックスのスクリプトと結果解釈は `layout`（どちらも Servo 非依存）が担う。
 
 mod act;
 mod args;
@@ -56,14 +48,14 @@ const SELFTEST_URL: &str = "data:text/html,<h1>selftest</h1>";
 /// `--stdio` の終了コード: プロトコル違反（応答なしで終了した）。
 const EXIT_PROTOCOL_VIOLATION: u8 = 2;
 
-/// Servo の後始末（`Engine` の drop）を通さずに `process::exit` で終わるか（#1413）。
+/// Servo の後始末（`Engine` の drop）を通さずに `process::exit` で終わるか。
 ///
 /// Windows の AppContainer 内では、Servo の `Constellation` スレッドが終了処理（`handle_shutdown`）で
 /// `ipc-channel` の `ROUTER`（遅延初期化）を初めて参照し、`RouterProxy::new` の `ipc::channel().unwrap()`
 /// が名前付きパイプの作成拒否（`E_ACCESSDENIED`）で panic して 0xC0000409 になる。Servo・`ipc-channel`
 /// は改変できない（licensing）ため、結果を出力して flush した直後に終了して後始末を飛ばす。
 /// WebView の drop は `ROUTER` を参照しないので通す。AppContainer かどうかの判定には `unsafe` か依存が
-/// 要るため判定せず、Windows 全体に適用する（Linux・macOS は名前付きパイプを使わず従来どおり後始末する）。
+/// 要るため判定せず、Windows 全体に適用する（Linux・macOS は名前付きパイプを使わず通常どおり後始末する）。
 /// 実行時の引数や環境変数では切り替えない（固定の許可リスト。SEC-2）。
 const EXIT_BEFORE_SERVO_TEARDOWN: bool = cfg!(windows);
 
@@ -133,7 +125,7 @@ fn run_stdio(egress: Egress, interactive: bool) -> ExitCode {
             }
         },
     };
-    // Servo を作る前に stdout をフレーム専用の fd へ移す（#1597）。
+    // Servo を作る前に stdout をフレーム専用の fd へ移す。
     let frames = match frame_output() {
         Ok(w) => w,
         Err(e) => {
@@ -141,11 +133,11 @@ fn run_stdio(egress: Egress, interactive: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // `handler` が `Engine` を持つ。Windows では drop の前に `finish` で終了する（#1413）。
+    // `handler` が `Engine` を持つ。Windows では drop の前に `finish` で終了する。
     let mut handler = page::ServoHandler::new(proxy, interactive);
     // Unix: stderr はロックを持ち続けない。Servo の `alert()` は stderr をロックしてから stdout に書くため、
-    // 持ち続けるとページのスクリプトが止まる（#1597）。
-    // Windows: stdout を付け替えずロックを持ち続けるので、stderr も従来どおりロックを持つ。stderr だけ外すと、
+    // 持ち続けるとページのスクリプトが止まる。
+    // Windows: stdout を付け替えずロックを持ち続けるので、stderr も同じくロックを持つ。stderr だけ外すと、
     // スクリプトが stderr を持ったまま stdout で止まり、ログを書こうとしたホストごと止まる（時間切れで済まない）。
     #[cfg(unix)]
     let mut log = std::io::stderr();
@@ -160,7 +152,7 @@ fn run_stdio(egress: Egress, interactive: bool) -> ExitCode {
     finish(code)
 }
 
-/// フレームを書く先を用意する（#1597・設計 §2.1）。
+/// フレームを書く先を用意する（設計 §2.1）。
 ///
 /// Unix: fd 1 を複製してフレーム専用にし、fd 1 自体は `/dev/null` へ付け替える。Servo 0.7.0・0.8.0 は `alert()` の
 /// 文字列（ページ由来）を stdout へ無条件に書くため、付け替えないとフレームの流れに混ざる。捨てる先にするのは、
@@ -181,7 +173,7 @@ fn frame_output() -> std::io::Result<Box<dyn std::io::Write>> {
     }
 }
 
-/// `--selftest` の進行段階を stderr に 1 行出す（#1413）。
+/// `--selftest` の進行段階を stderr に 1 行出す。
 ///
 /// AppContainer 内の異常終了（0xC0000409）で panic メッセージが残らない場合でも、最後に出た段階から
 /// 死んだ位置を絞れるようにする。egress 隔離ハーネス（`harness/egress-isolation/`）が末尾を回収する。
@@ -191,7 +183,7 @@ fn selftest_stage(stage: &str) {
 }
 
 /// `--selftest` を実行して終了コードへ写す。`Engine` はこの関数が所有し、Windows では drop の前に
-/// `finish` で終了する（#1413。成功・失敗とも。失敗が 0xC0000409 に化けないようにする）。
+/// `finish` で終了する（成功・失敗とも。失敗が 0xC0000409 に化けないようにする）。
 fn run_selftest() -> ExitCode {
     let engine = match Engine::new(None) {
         Ok(e) => e,
@@ -237,7 +229,7 @@ fn run_selftest() -> ExitCode {
 /// `data:` ページの読み込み完了を待ち、WebView を破棄して所要時間を返す。
 ///
 /// 失敗（URL 解析・タイムアウト）は `Err`。WebView の生成と読み込み待ちは `page::navigate` を使う。
-/// WebView の drop は Servo の `ROUTER` を参照しないので Windows でも通す（#1413）。
+/// WebView の drop は Servo の `ROUTER` を参照しないので Windows でも通す。
 fn selftest_run(engine: &Engine) -> Result<Duration, String> {
     let url = ServoUrl::parse(SELFTEST_URL).map_err(|e| format!("invalid selftest url: {e}"))?;
     let start = Instant::now();

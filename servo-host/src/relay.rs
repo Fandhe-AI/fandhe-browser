@@ -2,19 +2,16 @@
 //!
 //! 役割: bwrap `--unshare-net` の netns 内では外へ出られないため、Servo の proxy pref
 //! （`http://127.0.0.1:<中継のポート>`）の宛先としてここで待ち受け、各接続を `--egress-relay-uds`
-//! で渡された UDS 1 本へ双方向に転送する（RENDER-3・SEC-2・TASK-38・#1435。設計
-//! `servo-host-egress-isolation.md` §8.1。Servo なしでの成立は #1431 の実測）。
+//! で渡された UDS 1 本へ双方向に転送する（RENDER-3・SEC-2・TASK-38。設計 `servo-host-egress-isolation.md` §8.1）。
 //! 呼び出し元は `main` の `--stdio`（`serve` の前に [`start`]）。
 //!
-//! 前提（#1444）: `--egress-relay-uds` は #1436 が `bwrap --unshare-net` で包むときだけ渡す。
-//! 隔離なしで渡すとホストの `127.0.0.1` に中継が開き、同一ホストの他プロセスから本体の
-//! プロキシへ届き得る。実行時の netns 判定は入れていない（入れる場合は別途検討）。
+//! 前提: `--egress-relay-uds` は `bwrap --unshare-net` で包むときだけ渡す。隔離なしで渡すとホストの `127.0.0.1` に
+//! 中継が開き、同一ホストの他プロセスから本体のプロキシへ届き得る。実行時の netns 判定は入れていない。
 //!
 //! 不変条件:
-//! - 宛先は UDS 1 本固定で、CONNECT の内容は解釈・改変しない。宛先の許可判定は本体のプロキシ
-//!   （#1434）の責務で、この中継は開放プロキシにならない。中継が自分で出すバイト列は、固定の 503 応答
-//!   だけ（同時接続数の上限超過、および本体プロキシへの dial の失敗・タイムアウト。転送する内容への
-//!   介入ではない。#1450）。
+//! - 宛先は UDS 1 本固定で、CONNECT の内容は解釈・改変しない。宛先の許可判定は本体のプロキシの責務で、この中継は
+//!   開放プロキシにならない。中継が自分で出すバイト列は固定の 503 応答だけ（同時接続数の上限超過、および本体プロキシへの
+//!   dial の失敗・タイムアウト。転送する内容への介入ではない）。
 //! - `127.0.0.1` にだけ bind する。外部入力経路で `unwrap`/`expect`/添字を使わない。
 //! - 同時接続数・無通信時間に上限を持つ。上限値は本体プロキシ（`fandhe_browser_render::egress_proxy`
 //!   の `MAX_CONCURRENT_CONNECTIONS`・`IDLE_TIMEOUT`・`CONNECT_TIMEOUT`）と揃える
@@ -39,12 +36,12 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// accept を止めても枠を返却するための期限。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// timeout 後も UDS 接続でブロックして残り得る dial スレッドの同時数の上限。接続枠（`active`）とは
-/// 別で、本体の `egress_proxy::MAX_RESOLVER_THREADS` と同じ考え方（#1444）。
+/// 別で、本体の `egress_proxy::MAX_RESOLVER_THREADS` と同じ考え方。
 const MAX_DIAL_THREADS: usize = 32;
 /// 503 を書く際の timeout（本体の `REJECT_WRITE_TIMEOUT` と同値の複製。値の一致は
-/// `scripts/check-egress-constants.sh` が検査する。#1450）。
+/// `scripts/check-egress-constants.sh` が検査する）。
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
-/// 上限超過、および本体プロキシへの dial の失敗・タイムアウトで返す固定の応答（RENDER-3・SEC-2・#1450）。
+/// 上限超過、および本体プロキシへの dial の失敗・タイムアウトで返す固定の応答（RENDER-3・SEC-2）。
 const UNAVAILABLE_RESPONSE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 /// 読み取りタイムアウト。アイドル判定の刻みとして使う。
@@ -109,7 +106,7 @@ impl Relay {
 }
 
 /// 既定の上限で中継を起動する。`uds` を渡す呼び出しは、`bwrap --unshare-net` 等の隔離で包む
-/// ときに限る前提（モジュール doc 参照。#1444）。
+/// ときに限る前提（モジュール doc 参照）。
 pub(crate) fn start(uds: PathBuf) -> io::Result<Relay> {
     start_with(uds, RelayLimits::default())
 }
@@ -211,7 +208,7 @@ fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Guard> {
 /// UDS へ期限つきで接続する。std の `UnixStream::connect` はブロッキングで、相手の accept
 /// キューが満杯だと戻らないため、接続は別スレッドで行い `connect_timeout` で待ちを切る。
 ///
-/// 枠は 2 種類あり、互いに独立（#1444）:
+/// 枠は 2 種類あり、互いに独立:
 /// - 接続枠（`active`）: timeout 時点で呼び出し元の `handle` が戻り、その `Guard` の drop で一度だけ
 ///   返る。dial スレッドが後で終わっても `active` には触れない（二重に返さない）。
 /// - dial スレッド枠（`dialing`）: timeout 後もブロックして残り得る dial スレッドの数を
@@ -233,7 +230,7 @@ fn connect_uds(uds: &Path, limits: RelayLimits, dialing: &Arc<AtomicUsize>) -> O
 
 /// 1 接続の転送。`accept_loop` の接続スレッドから呼ばれる。dial の失敗・タイムアウトでは固定の
 /// 503 を返して閉じる。上りスレッドの生成に失敗したときは、下りだけが滞留しないよう両端を
-/// 即座に閉じて接続枠を返す（RENDER-3・SEC-2・#1450）。
+/// 即座に閉じて接続枠を返す（RENDER-3・SEC-2）。
 fn handle(
     mut tcp: TcpStream,
     uds: &Path,
@@ -479,7 +476,7 @@ mod tests {
         false
     }
 
-    /// RENDER-3・SEC-2（#1435）: TCP→UDS の往復と半閉じの伝搬。
+    /// RENDER-3・SEC-2: TCP→UDS の往復と半閉じの伝搬。
     #[test]
     fn roundtrip_and_half_close() {
         let dir = TmpDir::new();
@@ -540,7 +537,7 @@ mod tests {
     }
 
     /// UDS 側から一方向に流れ続ける接続はアイドル時間を超えても切られない（RENDER-3・SEC-2）。
-    /// 値の根拠（#1527）: macOS runner では 100ms の送信周期が実効 150〜190ms に延び、約 0.5 秒の
+    /// 値の根拠: macOS runner では 100ms の送信周期が実効 150〜190ms に延び、約 0.5 秒の
     /// 停止も出るため、`idle_timeout` を周期の 20 倍にする。送信の総時間は sleep の下限だけで
     /// 2.4 秒あり、`idle_timeout` を必ず超える（超えなければ切断の有無を確かめたことにならない）。
     #[test]
@@ -585,7 +582,7 @@ mod tests {
         );
     }
 
-    /// RENDER-3・SEC-2（#1450）: UDS が存在しなくても panic せず固定の 503 を返して閉じ、
+    /// RENDER-3・SEC-2: UDS が存在しなくても panic せず固定の 503 を返して閉じ、
     /// `active` が 0 に戻る。
     #[test]
     fn render_3_missing_uds_returns_503() {
@@ -596,7 +593,7 @@ mod tests {
         assert!(wait_until(|| relay.active() == 0));
     }
 
-    /// RENDER-3・SEC-2（#1450）: UDS の accept キューが満杯でも接続待ちは `connect_timeout` で切れ、
+    /// RENDER-3・SEC-2: UDS の accept キューが満杯でも接続待ちは `connect_timeout` で切れ、
     /// 固定の 503 を返して枠が返却される。
     #[test]
     fn render_3_stuck_uds_connect_times_out_with_503_and_releases_slot() {
@@ -643,7 +640,7 @@ mod tests {
         assert!(wait_until(|| relay.active() == 0));
     }
 
-    /// RENDER-3・SEC-2（#1450）: 上りスレッドの生成に失敗したら、アイドル上限（300 秒）を待たず
+    /// RENDER-3・SEC-2: 上りスレッドの生成に失敗したら、アイドル上限（300 秒）を待たず
     /// 即座に両端を閉じ、接続枠を返す。
     #[test]
     fn render_3_spawn_up_failure_closes_both_ends_and_releases_slot() {
@@ -688,7 +685,7 @@ mod tests {
         assert_eq!(client.read(&mut buf).unwrap(), 0);
         let mut peer = peer_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         // macOS は相手（handle 側）が既に閉じたソケットへの setsockopt が EINVAL
-        // （InvalidInput）を返す。この許容は macOS に限る（#1468・#1469）。macOS 以外では
+        // （InvalidInput）を返す。この許容は macOS に限る。macOS 以外では
         // Ok を要求し、そこでの失敗は本物の不具合として検出する。以降の read が EOF（0）を
         // 返すことと active == 0 の検証は維持する。
         match peer.set_read_timeout(Some(Duration::from_secs(5))) {
@@ -713,7 +710,7 @@ mod tests {
         assert_eq!(l.max_dial_threads, MAX_DIAL_THREADS);
     }
 
-    /// RENDER-3・SEC-2（#1444・#1450）: dial スレッド枠が尽きたら待たずに 503 で失敗して接続枠を返し、
+    /// RENDER-3・SEC-2: dial スレッド枠が尽きたら待たずに 503 で失敗して接続枠を返し、
     /// dial スレッドが後で終わっても接続枠を二重に返さない（`active` が巻き戻らない）。
     #[test]
     fn dial_thread_cap_fails_fast_with_503_and_active_slot_is_released_once() {

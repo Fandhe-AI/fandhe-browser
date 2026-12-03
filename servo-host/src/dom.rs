@@ -1,38 +1,23 @@
 //! 操作モードの DOM の取得（`dom_snapshot`）の直列化スクリプトと結果の解釈（Servo の WebView に触れない部分）。
 //!
-//! 役割: `page::ServoHandler::dom_snapshot` が現在ページで評価する固定のスクリプトと、返ってきた
-//! `servo::JSValue` を検証済みの [`Serialized`] へ変換する処理を担う（`RENDER-11`・TASK-122。
-//! 設計 `docs/design/servo-host-design.md` §14.3・§14.4）。
+//! 役割: `page::ServoHandler::dom_snapshot` が現在ページで評価する固定のスクリプトと、返ってきた `servo::JSValue` を
+//! 検証済みの [`Serialized`] へ変換する処理を担う（`RENDER-11`・TASK-122。設計 `docs/design/servo-host-design.md` §14.3・§14.4）。
 //!
 //! 直列化の規則（スクリプト側）:
-//! - 主フレームの文書を前順に歩き、各要素の開始タグの先頭に `data-fandhe-n="<番号>"` を付ける。番号は
-//!   スクリプトの整数のカウンタから作り、ページの DOM には書き込まない。ページ自身の同名の属性は出さない
-//! - `input` の `value`（checkbox・radio を含む）と `checked`、`option` の `selected`、`textarea` の中身は現在値を書く。伏せる対象
-//!   （`type=password`、`autocomplete` のトークンが `current-password`・`new-password`・`one-time-code`・
-//!   `cc-*`）の値は書かず、数を返す（第 1 層。本体の第 2 層は TASK-125）。伏せる対象の `select` は配下の
-//!   `option` の `selected` を書かない。`type=file` の値は書かない
-//! - iframe の中身は含めない（子の文書は歩かない）。`srcdoc` と、解決後の scheme が http / https 以外の
-//!   `src`（`object` は `data`、`embed` は `src`）は書かない（`data:`・`blob:` の中身を出さない。#1581 の
-//!   引き継ぎ。相対 URL は文書の URL で解決して判定する）。shadow root の中身も含めない
-//!   （開いた shadow root を持つ要素の数を返す）。`template` の中身も含めない
-//! - 要素名の表は `Object.create(null)` で作り、`constructor` 等の名前が prototype に当たらないようにする
-//! - 空要素・生テキスト要素・`template`・`textarea` の扱いは HTML 名前空間の要素だけに適用する（SVG・MathML の
-//!   同名要素は通常の要素として子を書く）。`pre`・`textarea`・`listing` の中身が改行で始まるときは、再パースで
-//!   1 つ消えるのを補うため改行を 1 つ足す（HTML の直列化の規則）
-//! - HTML の UTF-16 の長さが上限（8 MiB）を超えた時点で打ち切り、`tooLarge` を返す（UTF-8 のバイト数は
-//!   UTF-16 の長さ以上のため、超えた時点で上限超過が確定する）。ページ由来の文字列を連結・エスケープする前に、
-//!   元の長さで残りの容量を確かめる（エスケープ後は元より短くならないため、上限を大きく超える中間の文字列を作らない）。上限内でも UTF-8 のバイト数は Rust 側で数え直す
-//! - 番号を振った要素そのものを配列で返す。Servo はこれを `JSValue::Element`（要素ごとの ID）に変換し、
-//!   ホストは番号の順に保持する（`act` が `window.webdriverElement(id)` で引き直す。TASK-126）
+//! - 主フレームを前順に歩き、各要素の開始タグの先頭に `data-fandhe-n="<番号>"` を付ける。番号はスクリプトの整数の
+//!   カウンタから作り、ページの DOM には書かない。ページ自身の同名の属性は出さない
+//! - `input`・`option`・`textarea` は現在値を書く。伏せる対象（`type=password`、`autocomplete` が `current-password`・
+//!   `new-password`・`one-time-code`・`cc-*`）は値を書かず数を返す（第 1 層。本体の第 2 層は TASK-125）。`type=file` の値も書かない
+//! - iframe・shadow root・`template` の中身は含めない（開いた shadow root を持つ要素の数は返す）。`srcdoc` と、解決後の
+//!   scheme が http / https 以外の `src`（`object` は `data`、`embed` は `src`）は書かない（`data:`・`blob:` の中身を出さない）
+//! - 要素名の表は `Object.create(null)` で作る。空要素・生テキスト要素・`template`・`textarea` の扱いは HTML 名前空間の要素だけに適用する
+//! - HTML の UTF-16 の長さが上限（8 MiB）を超えた時点で打ち切り `tooLarge` を返す。ページ由来の文字列は連結・エスケープする前に
+//!   元の長さで残りの容量を確かめる。上限内でも UTF-8 のバイト数は Rust 側で数え直す
+//! - 番号を振った要素そのものを配列で返し、ホストは番号の順に保持する（`act` が `window.webdriverElement(id)` で引き直す。TASK-126）
 //!
-//! スクリプトは即時関数で、ページのグローバルへ書き込まない。ページは prototype を書き換えて出力を
-//! 変えられるため、結果は自己申告として扱う（本体の検査が前提。§14.3）。
-//!
-//! 静的モードの `inspect_dom`（`page::ServoHandler::inspect_dom`。TASK-135・`CDP-8`・設計 `cdp-screenshot-frozen-render.md`
-//! の流れ 6・T-3）の検査スクリプトと結果の解釈もここに置く。`load_frozen` の文書ではページのスクリプトが一度も動かないが、
-//! HTML だけで作れる上書き（`<form name=childNodes>` など）に頼られないよう、木は prototype の getter を取り出して
-//! `Reflect.apply` で呼んで読む。主フレームの要素を前順に並べ（`template` の中身・shadow root の中は歩かない）、
-//! 別の文書の数（`window.length`）と開いた shadow root の数を返す。
+//! スクリプトは即時関数で、ページのグローバルへ書き込まない。ページは prototype を書き換えて出力を変えられるため、結果は自己申告として扱う
+//! （本体の検査が前提。§14.3）。静的モードの `inspect_dom`（TASK-135・`CDP-8`・設計 `cdp-screenshot-frozen-render.md` の流れ 6・T-3）の
+//! 検査スクリプトと結果の解釈もここに置く。木は prototype の getter を `Reflect.apply` で呼んで読み、別の文書の数と開いた shadow root の数を返す。
 
 use servo::JSValue;
 

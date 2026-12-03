@@ -18,7 +18,7 @@ use servo::{ServoDelegate, WebResourceLoad, WebResourceResponse};
 /// `about:blank`・`about:srcdoc` の完全一致だけ。未知の scheme・scheme なしは拒否する。
 /// `&str` の純関数にして Servo 型なしで真理値表を検証する（`Url::scheme()` 版にしない理由）。
 /// `blob:` は内側の URL の出所に関わらず許可する（blob の作成元は同じページのスクリプトで、リスク評価済み）。
-/// `data:`・`blob:` を読み込みで許す根拠は RENDER-10（2026-11-18 の判断。#1581）。主フレームの遷移は
+/// `data:`・`blob:` を読み込みで許す根拠は RENDER-10。主フレームの遷移は
 /// [`navigation_allowed`] が別に止める。
 pub(crate) fn url_allowed(url: &str) -> bool {
     navigation_allowed(url)
@@ -29,7 +29,7 @@ pub(crate) fn url_allowed(url: &str) -> bool {
 
 /// ページから始まる遷移（`request_navigation`）を許すか判定する（`RENDER-10`・TASK-120）。
 /// 許可は `http`・`https` と、`about:blank`・`about:srcdoc` の完全一致だけ。[`url_allowed`] と違い
-/// `data:`・`blob:` は許さない（主フレームの `data:`・`blob:` への遷移を止める。#1581）。
+/// `data:`・`blob:` は許さない（主フレームの `data:`・`blob:` への遷移を止める）。
 ///
 /// 検査点の範囲（TASK-117 の試作。`docs/design/servo-interactive-poc.md`）: `request_navigation` は
 /// 主フレームと iframe の script 起点の遷移（`location` 代入・フォーム送信・リンク）で呼ばれ、
