@@ -1878,6 +1878,20 @@ pub fn run(engine: &str) {
     assert_eq!(texts, vec!["1", "2", "3"]);
     assert!(out.abort().is_none());
 
+    eprintln!("case: CDP-8 / SEC-2 page scripts do not see the measured layout (#1790)");
+    let out = run_page(
+        engine,
+        "<body><script>document.body.setAttribute('data-l', [typeof getComputedStyle, \
+         typeof Element.prototype.getBoundingClientRect, typeof __fandheLayout].join())</script>",
+        &opts,
+    );
+    assert!(
+        out.html()
+            .contains("data-l=\"undefined,undefined,undefined\""),
+        "{}",
+        out.html()
+    );
+
     eprintln!("case: JS-4 exception does not stop following scripts");
     let html = format!(
         "<body>{}<script>throw new Error('boom')</script>{}</body>",

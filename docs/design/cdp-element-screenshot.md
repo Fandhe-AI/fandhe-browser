@@ -12,14 +12,15 @@
 ## 前提
 
 - 実測値を CDP の操作側へ返すには、AGENTS.md「CDP の stealth 系メソッド登録」（P0）に例外が要る。
-  決定は `docs/decisions/2026-12-03-element-rect-exception.md`（#1851）。**AGENTS.md に例外が写るまで、値を外へ返す PR（F 以降）は入れない**
+  決定は `docs/decisions/2026-12-03-element-rect-exception.md`（#1851）。**AGENTS.md に例外が写るまでは、画面の大きさの指定が無いときだけ値を返し、
+  `Emulation.setDeviceMetricsOverride` で受け付けた大きさがあるときは測らずに断る**
 - 撮影の守り（AGENTS.md「撮影の守りの範囲」）は変えない。撮影を断る文書は、測定も断る
 - 測るのは静的モードの確定文書の写しだけ。操作モードの文書は断る（今の撮影と同じ）
 
 ## 流れ
 
 1. Playwright が isolated world で `getComputedStyle`・`getBoundingClientRect` を呼ぶ
-2. core は、今の世代・画面の大きさの測定値を覚えていれば、それで答える。無ければ写しを測る（次の節）
+2. core は、今の確定結果・画面の大きさの測定値を覚えていれば、それで答える。無ければ写しを測る（次の節）
 3. Playwright が `requestAnimationFrame` で要素が動いていないかを見る。1 コマごとに写しを測り直し、覚えた値を置き換えてから呼び出す
 4. `DOM.scrollIntoViewIfNeeded` は、要素が表示範囲に収まるときだけ成功にする
 5. `DOM.getBoxModel` は実測値から 4 つの四角形を返す。`scrollX`・`scrollY` は 0（写しは位置 0 から描く）
@@ -89,7 +90,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 ```
 
 - `FrozenLayout` は、要素の並び（`FrozenDom` と同じ順）と、`measure_frozen` の応答を検証した値を持つ
-- 覚えるのは最後の 1 件だけ。世代と画面の大きさが両方同じときだけ使う。使うたびに、伏せた世代と操作モードでないことを確かめ直す
+- 覚えるのは最後の 1 件だけ。確定結果そのもの（同じ番号の世代でも別の状態なら別物）と画面の大きさが両方同じときだけ使う。使うたびに、伏せた世代と操作モードでないことを確かめ直す
 - 同時に来た同じ測定は 1 本にまとめ、後から来た側は結果を待つ（isolated world の評価は 1 本のスレッドで直列のため、待ちは全セッションを止める）
 
 ## ページ内の API（F・G）
@@ -98,7 +99,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 - 値は要素ごとに返す。全要素をまとめて JS へ渡すと、20,000 要素で応答の上限を超えた（試作）
 - 評価環境の DOM と `FrozenLayout` の並びを比べ、合わなければ例外にする（`noscript` の読み方が違うため）。評価環境の DOM を変えた後も、変える前の値を返さず例外にする
 - `createTreeWalker` は足さない。Playwright は撮影の準備でこれを使って `style` を差し込むため、足すと上の「DOM を変えた後」に当たる見込み（読解。未実測）
-- 最初の呼び出しは測定を**最大 3 秒**待つ。**この 3 秒は案で、未検証**。評価の期限 5 秒に収めるための値で、過ぎたら例外にし、測定は続けて次の呼び出しで使う。例外の後に Playwright がやり直すかは F で確かめる
+- 最初の呼び出しは測定を**最大 3 秒**待つ。**この 3 秒は案で、未検証**。評価の期限 5 秒に収めるための値で、過ぎたら例外にし、測定は続けて次の呼び出しで使う。Playwright は例外をやり直さず、その操作を失敗にする（playwright-core 1.63.0 の読解。未実測）
 - `requestAnimationFrame` は評価の期限の外で進める。コマ数の上限・間隔・1 回の呼び出し全体の期限を置く（値は G で測って決める）
 
 ## 断るもの・制約
@@ -121,7 +122,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 | C | 本書 | `docs/design/` | A と並行 |
 | D | ホスト: `measure_frozen`・スキーマ・契約 fixture | `servo-host/`・`docs/design/render-host-protocol.schema.json` | C の後。E と並行 |
 | E | 本体: `measure_frozen` の型・`frozen_layout` と守り | core・render | C の後。D と並行 |
-| F | isolated world の矩形と見た目の API | core | B と E の後。G と並行 |
+| F | isolated world の矩形と見た目の API | core | E の後。G と並行 |
 | G | `requestAnimationFrame` のコマ | cdp | B と E の後。F と並行 |
 | H | `DOM.getBoxModel`・`DOM.scrollIntoViewIfNeeded`・接続試験・対応表 | cdp・`harness/playwright-connect/` | F・G の後 |
 

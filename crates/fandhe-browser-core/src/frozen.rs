@@ -98,7 +98,7 @@ fn check_document(document: &Document) -> Result<Vec<NodeId>, RenderError> {
 }
 
 /// ホストの `inspect_dom` と同じ形（名前空間 URI・localName・属性の修飾名と値）にする。
-fn frozen_element(document: &Document, id: NodeId) -> FrozenElement {
+pub(crate) fn frozen_element(document: &Document, id: NodeId) -> FrozenElement {
     let namespace = document
         .namespace_url(id)
         .filter(|ns| !ns.is_empty())

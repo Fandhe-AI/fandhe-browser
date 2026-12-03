@@ -37,8 +37,11 @@ use crate::page_runner::MAX_SCRIPT_ERROR_MESSAGE_BYTES;
 use crate::parse::{ParseOptions, parse_document};
 use crate::state::{NavigationGeneration, NavigationResult, NavigationScope};
 
+mod layout;
 #[cfg(test)]
 mod tests;
+
+pub use layout::IsolatedLayout;
 
 /// 生きているコンテキスト数の既定上限（全体。`JS-6`）。
 pub const DEFAULT_MAX_LIVE_SCRIPT_CONTEXTS: usize = 16;
@@ -553,6 +556,8 @@ struct EvalJob {
     document: Arc<NavigationResult>,
     source: String,
     opts: ScriptEvalOptions,
+    /// isolated world の評価だけが持つ。
+    layout: Option<IsolatedLayout>,
     state: Arc<JobState>,
     ticket: JobTicket,
 }
@@ -843,6 +848,32 @@ impl ScriptContextHandle {
         source: impl AsRef<str>,
         opts: &ScriptEvalOptions,
     ) -> ScriptEvalFuture {
+        self.submit(key, document, source.as_ref(), opts, None)
+    }
+
+    /// [`Self::evaluate`] に、写しの実測値を返す `getBoundingClientRect`・`getComputedStyle` を足した環境で評価する
+    /// （`CDP-8`・#1790。設計 `docs/design/cdp-element-screenshot.md`「ページ内の API」）。
+    ///
+    /// cdp の isolated world のキーでだけ呼ぶ。main world のキーで呼ばない（`SEC-2`）。`layout` も `key` が未作成のときだけ使う。
+    pub fn evaluate_isolated(
+        &self,
+        key: ScriptContextKey,
+        document: Arc<NavigationResult>,
+        source: impl AsRef<str>,
+        opts: &ScriptEvalOptions,
+        layout: IsolatedLayout,
+    ) -> ScriptEvalFuture {
+        self.submit(key, document, source.as_ref(), opts, Some(layout))
+    }
+
+    fn submit(
+        &self,
+        key: ScriptContextKey,
+        document: Arc<NavigationResult>,
+        source: &str,
+        opts: &ScriptEvalOptions,
+        layout: Option<IsolatedLayout>,
+    ) -> ScriptEvalFuture {
         let Some(inner) = self.inner.as_ref() else {
             return ScriptEvalFuture::ready(Err(ScriptContextError::Unavailable {
                 reason: UnavailableReason::Disabled,
@@ -850,7 +881,6 @@ impl ScriptContextHandle {
         };
         // 長さを先に検査し、受理するソースだけを所有 String へコピーする（巨大入力の二重確保を避ける。
         // `JS-6`）。
-        let source = source.as_ref();
         if source.len() > MAX_SCRIPT_CONTEXT_SOURCE_BYTES {
             return ScriptEvalFuture::ready(Err(ScriptContextError::LimitExceeded {
                 limit: ScriptContextLimit::SourceBytes {
@@ -889,6 +919,7 @@ impl ScriptContextHandle {
             document,
             source,
             opts: *opts,
+            layout,
             state: Arc::clone(&state),
             ticket: JobTicket {
                 state: Arc::clone(&state),
@@ -1114,6 +1145,7 @@ fn worker_main(shared: &Arc<Shared>, config: &WorkerConfig, generation: u64) {
             document,
             source,
             opts,
+            layout,
             state,
             ticket,
             ..
@@ -1129,6 +1161,7 @@ fn worker_main(shared: &Arc<Shared>, config: &WorkerConfig, generation: u64) {
                     &document,
                     &source,
                     &opts,
+                    layout,
                 )
             } else {
                 Err(ScriptContextError::NotFound)
@@ -1149,9 +1182,10 @@ fn handle_evaluate(
     contexts: &mut CtxTable,
     key: ScriptContextKey,
     incarnation: u64,
-    document: &NavigationResult,
+    document: &Arc<NavigationResult>,
     source: &str,
     opts: &ScriptEvalOptions,
+    layout: Option<IsolatedLayout>,
 ) -> EvalResult {
     if !contexts.contains_key(&key) {
         if contexts.len() >= config.max_live {
@@ -1169,7 +1203,7 @@ fn handle_evaluate(
                 },
             });
         }
-        let ctx = build_context(config, incarnation, document, opts)?;
+        let ctx = build_context(config, incarnation, document, opts, layout)?;
         contexts.insert(key, ctx);
         sync_live(shared, contexts);
     }
@@ -1193,8 +1227,9 @@ fn handle_evaluate(
 fn build_context(
     config: &WorkerConfig,
     incarnation: u64,
-    document: &NavigationResult,
+    document: &Arc<NavigationResult>,
     opts: &ScriptEvalOptions,
+    layout: Option<IsolatedLayout>,
 ) -> Result<Ctx, ScriptContextError> {
     let unavailable = |reason| ScriptContextError::Unavailable { reason };
     let mut runtime =
@@ -1211,7 +1246,13 @@ fn build_context(
         .set_ready_state(DocumentReadyState::Complete)
         .map_err(|_| unavailable(UnavailableReason::ContextInit))?;
     let shim_opts = EvaluateOptions::default().with_timeout(opts.timeout);
-    match runtime.install_dom_shim_with_options(&bridge, &shim_opts) {
+    let installed = runtime
+        .install_dom_shim_with_options(&bridge, &shim_opts)
+        .and_then(|_| match layout {
+            Some(layout) => layout.install(&mut runtime, &bridge, document, &shim_opts),
+            None => Ok(()),
+        });
+    match installed {
         Ok(_) => Ok(Ctx {
             runtime,
             _bridge: bridge,
