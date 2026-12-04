@@ -1,0 +1,28 @@
+{
+  "case": "screenshot-scroll-selector",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "screenshot",
+    "params": {
+      "doc_seq": 3,
+      "scroll": [
+        0,
+        1200
+      ],
+      "selector": "#a"
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "位置と要素は同時に指定できない"
+}

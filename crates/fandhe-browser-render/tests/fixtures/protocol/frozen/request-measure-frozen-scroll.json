@@ -1,0 +1,19 @@
+{
+  "case": "measure-frozen-scroll",
+  "direction": "request",
+  "method": "measure_frozen",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "method": "measure_frozen",
+    "params": {
+      "doc_seq": 3,
+      "scroll": [
+        0,
+        1200
+      ]
+    }
+  },
+  "note": "測る前に写しを動かす"
+}

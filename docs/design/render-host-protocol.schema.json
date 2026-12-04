@@ -108,7 +108,7 @@
           }
         },
         "capabilities": {
-          "description": "ホストが実装しているメソッド名と、その後に続くメソッドの拡張（`<method>.<feature>`。`screenshot.full_page` は全ページ、`screenshot.element` は要素、`screenshot.clip` は範囲の撮影。RENDER-9・TASK-134・TASK-135）。クライアントは知らない名前を無視する。",
+          "description": "ホストが実装しているメソッド名と、その後に続くメソッドの拡張（`<method>.<feature>`。`screenshot.full_page` は全ページ、`screenshot.element` は要素、`screenshot.clip` は範囲の撮影、`screenshot.scroll`・`measure_frozen.scroll` は写しを動かしてからの撮影と測定。RENDER-9・TASK-134・TASK-135）。クライアントは知らない名前を無視する。",
           "type": "array",
           "maxItems": 32,
           "items": { "type": "string", "maxLength": 64 }
@@ -210,6 +210,13 @@
             "height": { "type": "number", "minimum": 0 }
           }
         },
+        "scroll": {
+          "description": "撮る前に写しを動かす位置 [x, y]（CSS px）。load_frozen のページだけが受け、load のページは invalid_state。capabilities に screenshot.scroll を載せるホストだけが受ける。full_page: true・selector とは同時に指定できない。clip は動かした後の表示範囲の左上からの値で、表示範囲の下へはみ出すなら invalid_params。実際の位置が要求と違えば画像を返さず stale（TASK-135・CDP-8。設計 cdp-element-screenshot.md「ホストへの要求」）。",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+        },
         "doc_seq": {
           "description": "撮る文書の番号（load_frozen の結果）。load_frozen のページの撮影では必須で、無ければ invalid_params。ホストは撮る前と後に今の文書の番号と比べ、違えば画像を返さず stale（TASK-135・CDP-8。設計 cdp-screenshot-frozen-render.md の T-7）。",
           "type": "integer",
@@ -222,10 +229,15 @@
         "properties": { "full_page": { "const": true } }
       },
       "oneOf": [
-        { "not": { "required": ["clip"] } },
+        { "properties": { "clip": { "not": {} }, "scroll": { "not": {} } } },
         {
           "required": ["clip"],
           "properties": { "full_page": { "const": false } },
+          "not": { "required": ["selector"] }
+        },
+        {
+          "required": ["scroll"],
+          "properties": { "clip": { "not": {} }, "full_page": { "const": false } },
           "not": { "required": ["selector"] }
         }
       ]
@@ -502,7 +514,14 @@
       "additionalProperties": false,
       "required": ["doc_seq"],
       "properties": {
-        "doc_seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+        "doc_seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "scroll": {
+          "description": "測る前に写しを動かす位置 [x, y]（CSS px）。capabilities に measure_frozen.scroll を載せるホストだけが受ける。",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+        }
       }
     },
     "MeasureFrozenResult": {
@@ -512,6 +531,13 @@
       "required": ["doc_seq", "styles", "elements"],
       "properties": {
         "doc_seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "scroll": {
+          "description": "動かした後に読んだ実際の位置 [x, y]（CSS px）。要求に scroll があるときだけ返す。",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number", "minimum": 0 }
+        },
         "styles": { "type": "array", "maxItems": 200000, "items": { "$ref": "#/$defs/MeasuredStyle" } },
         "elements": {
           "type": "array",

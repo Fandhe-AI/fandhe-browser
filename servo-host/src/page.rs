@@ -364,6 +364,25 @@ impl CurrentPage {
         self.capture_clip(engine, viewport, (b.x, b.y, b.width, b.height), deadline)
     }
 
+    /// 写しを `to` へ動かし（`None` なら動かさず）、実際の位置が `want` でなければ `stale`（#1874・`CDP-8`）。
+    fn check_scroll(
+        &self,
+        engine: &Engine,
+        to: Option<[u64; 2]>,
+        want: [u64; 2],
+        deadline: Instant,
+    ) -> Result<(), HandlerError> {
+        let value = self
+            .evaluate(engine, dom::scroll_script(to), deadline)
+            .map_err(|e| HandlerError(e.kind()))?;
+        let got = dom::parse_scroll(&value).map_err(|e| HandlerError(e.kind()))?;
+        if got == want.map(|n| n as f64) {
+            Ok(())
+        } else {
+            Err(HandlerError(ErrorKind::Stale))
+        }
+    }
+
     /// 範囲 `rect`（ビューポート相対の CSS px）を撮る。丸め・はみ出し・上限は [`screenshot::element_clip`]。ページの値は
     /// 読まないため、画像の大きさは `rect` と描画の大きさだけで決まる。
     fn capture_clip(
@@ -792,11 +811,20 @@ impl ServoHandler {
 
 impl Handler for ServoHandler {
     fn features(&self) -> &'static [&'static str] {
-        use crate::server::{SCREENSHOT_CLIP, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE};
+        use crate::server::{
+            MEASURE_FROZEN_SCROLL, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE,
+            SCREENSHOT_SCROLL,
+        };
         if self.interactive {
             &[SCREENSHOT_FULL_PAGE, SCREENSHOT_ELEMENT]
         } else {
-            &[SCREENSHOT_FULL_PAGE, SCREENSHOT_ELEMENT, SCREENSHOT_CLIP]
+            &[
+                SCREENSHOT_FULL_PAGE,
+                SCREENSHOT_ELEMENT,
+                SCREENSHOT_CLIP,
+                SCREENSHOT_SCROLL,
+                MEASURE_FROZEN_SCROLL,
+            ]
         }
     }
 
@@ -888,8 +916,12 @@ impl Handler for ServoHandler {
 
     /// `load_frozen` のページの要素の位置と見た目を測る（TASK-135・`CDP-8`・設計 `cdp-element-screenshot.md`「測る口」。
     /// スクリプトと解釈は `dom`）。撮影と同じく 1 回だけ答え、成否に関わらずそのページを閉じる。ほかのページには
-    /// `invalid_state`（閉じない）。測る前と後の文書番号が `doc_seq` と違えば `stale`。
-    fn measure_frozen(&mut self, doc_seq: u64) -> Result<Measured, HandlerError> {
+    /// `invalid_state`（閉じない）。測る前と後の文書番号が `doc_seq` と違えば `stale`。`scroll` があれば動かしてから測る。
+    fn measure_frozen(
+        &mut self,
+        doc_seq: u64,
+        scroll: Option<[u64; 2]>,
+    ) -> Result<Measured, HandlerError> {
         let page = self.frozen_shot.take();
         let (Some(page), Some(engine)) = (page, self.engine.as_ref()) else {
             return Err(HandlerError(match self.page {
@@ -908,10 +940,14 @@ impl Handler for ServoHandler {
         let deadline = Instant::now() + Duration::from_millis(DOM_SNAPSHOT_TIMEOUT_MS);
         let value = query_rounds(
             || (page.delegate.crashed.get(), Instant::now() >= deadline),
-            || page.evaluate(engine, dom::measure_script(), deadline),
+            || page.evaluate(engine, dom::measure_script(scroll), deadline),
         )
         .map_err(|e| HandlerError(e.kind()))?;
-        let measured = dom::parse_measured(value).map_err(|e| HandlerError(e.kind()))?;
+        let measured = match scroll {
+            Some(_) => dom::parse_scrolled_measured(value),
+            None => dom::parse_measured(value),
+        }
+        .map_err(|e| HandlerError(e.kind()))?;
         current()?;
         Ok(measured)
     }
@@ -1106,8 +1142,8 @@ impl Handler for ServoHandler {
         if frozen.is_some() && p.doc_seq.is_none() {
             return Err(HandlerError(ErrorKind::InvalidParams));
         }
-        // 範囲の撮影は、スクリプトを止めた写しだけで受ける（CDP-8）。
-        if frozen.is_none() && p.clip.is_some() {
+        // 範囲の撮影と動かしてからの撮影は、スクリプトを止めた写しだけで受ける（CDP-8）。
+        if frozen.is_none() && (p.clip.is_some() || p.scroll.is_some()) {
             return Err(HandlerError(ErrorKind::NotFrozen));
         }
         let start = self.doc_seq.get();
@@ -1115,6 +1151,14 @@ impl Handler for ServoHandler {
             return Err(HandlerError(ErrorKind::Stale));
         }
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
+        if let Some(to) = p.scroll {
+            // 描画先を伸ばすと動ける範囲が縮んで位置がずれるため、表示範囲に収まる範囲だけ撮る。
+            let (_, vh) = self.viewport;
+            if p.clip.is_some_and(|(_, y, _, h)| y + h > f64::from(vh)) {
+                return Err(HandlerError(ErrorKind::InvalidParams));
+            }
+            page.check_scroll(engine, Some(to), to, deadline)?;
+        }
         let captured = match (script, p.clip) {
             (Some(script), _) => page.capture_element(engine, self.viewport, script, deadline),
             (None, Some(rect)) => page.capture_clip(engine, self.viewport, rect, deadline),
@@ -1126,6 +1170,10 @@ impl Handler for ServoHandler {
             self.page = None;
         }
         let image = captured.map_err(|e| HandlerError(e.kind()))?;
+        // 撮る間に配置が変わって位置がずれた画像は返さない。
+        if let (Some(page), Some(to)) = (&frozen, p.scroll) {
+            page.check_scroll(engine, None, to, deadline)?;
+        }
         // 撮る間もイベントループが回る。撮った後に番号が進んでいれば、どの文書の画像か決まらないため返さない。
         if p.doc_seq.is_some() && self.doc_seq.get() != start {
             return Err(HandlerError(ErrorKind::Stale));
@@ -1815,6 +1863,7 @@ mod tests {
                 full_page,
                 selector: selector.map(str::to_owned),
                 clip: None,
+                scroll: None,
                 doc_seq: None,
             })
             .err()

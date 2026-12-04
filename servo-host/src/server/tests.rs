@@ -1243,7 +1243,12 @@ impl Handler for FrozenHandler {
         })
     }
     /// 契約 fixture `frozen/response-measure-frozen-ok` の値。`attr` が 0 でなければ、その件数の要素を足す。
-    fn measure_frozen(&mut self, _doc_seq: u64) -> Result<Measured, HandlerError> {
+    /// `scroll` があれば、0.5px 手前で止まったことにする。
+    fn measure_frozen(
+        &mut self,
+        _doc_seq: u64,
+        scroll: Option<[u64; 2]>,
+    ) -> Result<Measured, HandlerError> {
         let style = |display: &str, cursor: Option<&str>, edges| MeasuredStyle {
             display: Some(display.to_owned()),
             visibility: Some("visible".to_owned()),
@@ -1266,6 +1271,7 @@ impl Handler for FrozenHandler {
                 style("inline-block", None, None),
             ],
             elements,
+            scroll: scroll.map(|[x, y]| [x as f64, y as f64 - 0.5]),
         })
     }
     fn discard_snapshot(&mut self) {
@@ -1435,9 +1441,6 @@ fn oversized_inspect_dom_is_too_large_and_discarded() {
 /// 上限を超えたら切り詰めず `too_large` にする。
 #[test]
 fn measure_frozen_response_matches_fixture_and_is_not_truncated() {
-    let req = || jframe(&json!({"v":1,"id":3,"method":"measure_frozen","params":{"doc_seq":3}}));
-    let r = run_with(&mut FrozenHandler::default(), req());
-    let fx = load_fixture("frozen/response-measure-frozen-ok.json");
     // 数は 8 と 8.0 を同じとみなす。
     fn floats(v: &Value) -> Value {
         match v {
@@ -1447,12 +1450,18 @@ fn measure_frozen_response_matches_fixture_and_is_not_truncated() {
             v => v.clone(),
         }
     }
-    assert_eq!(floats(&r.frames[1]), floats(&fx["message"]));
+    for case in ["ok", "scroll"] {
+        let req = load_fixture(&format!("frozen/request-measure-frozen-{case}.json"));
+        let res = load_fixture(&format!("frozen/response-measure-frozen-{case}.json"));
+        let r = run_with(&mut FrozenHandler::default(), jframe(&req["message"]));
+        assert_eq!(floats(&r.frames[1]), floats(&res["message"]), "{case}");
+    }
     let mut h = FrozenHandler {
         attr: MAX_INSPECT_DOM_FRAME_BYTES / 4,
         ..FrozenHandler::default()
     };
-    let r = run_with(&mut h, req());
+    let req = json!({"v":1,"id":3,"method":"measure_frozen","params":{"doc_seq":3}});
+    let r = run_with(&mut h, jframe(&req));
     assert_eq!(r.frames[1]["error"]["kind"], "too_large", "{}", r.frames[1]);
 }
 

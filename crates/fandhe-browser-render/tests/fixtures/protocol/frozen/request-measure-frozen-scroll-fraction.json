@@ -1,0 +1,27 @@
+{
+  "case": "measure-frozen-scroll-fraction",
+  "direction": "request",
+  "method": "measure_frozen",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "method": "measure_frozen",
+    "params": {
+      "doc_seq": 3,
+      "scroll": [
+        0,
+        0.5
+      ]
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 3,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "位置は整数"
+}
