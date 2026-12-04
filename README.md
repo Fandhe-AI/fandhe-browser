@@ -109,6 +109,38 @@ fandhe-browser screenshot https://example.com example.png
 - 外部サイトを描画するなら、設定ファイルに `[rendering]` の `egress_isolation = "required"` を書き、絶対パスを `FANDHE_BROWSER_CONFIG` で渡すことを勧めます。既定の `best-effort` は隔離できないと警告だけ出して動きます
 - 同梱の Servo は LTS ではない月次版 `=0.8.0` で、セキュリティ修正が戻りません（TASK-38・#1300）。信頼できないページの描画には注意してください
 
+### 操作モードのログインを残す
+
+操作モード（クリックと入力ができるモード）でしたログインを、許したサイトだけプロファイルに残せます（`PROF-7`・TASK-139・MS-11。公開済みの 0.1.2 には入っていません）。**既定では何も残りません。**
+
+設定ファイルで操作モードとサイトを許し、`--profile-dir` を付けて起動します。描画ホストの導入も必要です。
+
+```toml
+[profile]
+login_origins = ["https://example.com"]
+
+[rendering]
+interactive = true
+```
+
+```bash
+FANDHE_BROWSER_CONFIG=/絶対パス/fandhe-browser.toml fandhe-browser launch --profile-dir ./profile
+```
+
+`POST /ai/navigate` に `"mode": "interactive"` を付けてログインのページを開き、`POST /ai/act` で入力とクリックをします。`GET /ai/snapshot` でログイン後のページになったことを確かめてから、保存を頼みます（確かめる前は `stale` になることがあります）。`generation` には `/ai/navigate` の応答の値を入れます。
+
+```bash
+curl -H 'Content-Type: application/json' http://127.0.0.1:9333/ai/login/save \
+  -d '{"origin": "https://example.com", "generation": 1}'
+```
+
+- 応答の `saved` は、起動し直しても残る数です。`memory_only` は期限の無い Cookie の数で、サーバーを止めると消えます
+- 保存した後は、同じ `--profile-dir` の静的モードと CDP（既定のブラウザコンテキスト）がログイン後のページを読めます。CLI の単発コマンドは、サーバーを止めてから使います（`screenshot` には効きません）。操作モードを開き直したときは、ログインからやり直します
+- 消すときは `POST /ai/login/clear` に `{"origin": "https://example.com"}` を送ります。`login_origins` から外しただけでは消えません。サイトの側のログインは終わらないため、終えるにはサイトでログアウトしてください
+- Windows、描画ホストの通信を隔離できない環境（bubblewrap が使えない Linux など）、`--profile-dir` を付けない起動では使えません
+
+保存できないログインの形は[設計文書](docs/design/interactive-login-persistence.md)の「断るもの・制約」にあります。
+
 ## クイックスタート
 
 以下はソースからビルド・テストする手順です。

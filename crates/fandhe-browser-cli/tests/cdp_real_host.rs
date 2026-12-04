@@ -1,4 +1,5 @@
-//! CDP の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・MS-3・#1811 と、`CDP-8`・`SEC-2`・TASK-135・MS-12・#1874）。
+//! CDP・AI API の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・MS-3・#1811 と、`CDP-8`・`SEC-2`・TASK-135・MS-12・#1874
+//! と、`PROF-7`・TASK-139・MS-11・#1622）。
 //!
 //! cdp は render に依存できないため、両方に依存する cli に置く。ホストバイナリが要るため `test = false` で、`servo-host-ubuntu` が
 //! 明示実行する。`FANDHE_BROWSER_RENDER_HOST` が無ければ失敗する（飛ばさない）。JS ワーカーの役を兼ねるため独自の `main` を持つ。
@@ -7,6 +8,10 @@
 mod context_server;
 #[path = "../../fandhe-browser-cdp/tests/script_harness/fixture.rs"]
 mod fixture;
+#[path = "../../fandhe-browser-render/tests/support/interactive_host.rs"]
+mod interactive_host;
+#[path = "cdp_real_host/login.rs"]
+mod login;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -43,6 +48,8 @@ fn main() -> ExitCode {
     ));
     println!("case: CDP-8 elements outside the viewport");
     rt.block_on(cdp8_elements_outside_the_viewport(Cdp::new(&dir)));
+    println!("case: PROF-7 saved login");
+    rt.block_on(login::prof7_login_is_kept_until_cleared(&dir.join("login")));
     let _ = std::fs::remove_dir_all(&dir);
     println!("cdp_real_host: all cases passed");
     ExitCode::SUCCESS

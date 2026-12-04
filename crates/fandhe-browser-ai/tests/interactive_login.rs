@@ -290,10 +290,23 @@ async fn prof_7_login_host_failures_are_reported_without_values() {
         (Ok(large), 409, "cookies_too_large"),
         (Err(RenderError::Unsupported), 409, "unsupported"),
         (Err(RenderError::Internal(MARK.into())), 502, "login_failed"),
+        (
+            Err(RenderError::RenderingDisabled),
+            409,
+            "rendering_disabled",
+        ),
+        (Err(RenderError::SessionLost), 409, "session_lost"),
     ] {
+        assert!(s.app().navigation().latest().is_some(), "{want}");
         *host.answer.lock().unwrap() = Some(answer);
         let got = code(&s, SAVE, &json!({"origin": A, "generation": g})).await;
         assert_eq!(got, (status, want.into()));
     }
+    // ホストが失われたら、`/ai/act` と同じくページを無効にし、次はホストへ頼まない。
+    assert!(s.app().navigation().latest().is_none());
+    let asked = host.asked.load(Ordering::SeqCst);
+    let got = code(&s, SAVE, &json!({"origin": A, "generation": g})).await;
+    assert_eq!(got, (409, "session_lost".into()));
+    assert_eq!(host.asked.load(Ordering::SeqCst), asked);
     assert!(!saved_file(&dir).contains("keep"));
 }
