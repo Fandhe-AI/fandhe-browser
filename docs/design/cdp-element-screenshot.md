@@ -1,7 +1,7 @@
 # CDP の要素の撮影（`locator.screenshot()`）の設計（TASK-135）
 
 **対象**: TASK-135 / `CDP-8` / `RENDER-8` / `RENDER-9` / `SEC-2` / MS-12
-**状態**: 実装済み。画面の大きさの指定が無いとき（`viewport: null`）も、あるとき（既定の Playwright）も撮れる。画面の外の要素は、写しを動かして撮る（Mac で確認。Ubuntu は未実施。#1874）
+**状態**: 実装済み。画面の大きさの指定が無いとき（`viewport: null`）も、あるとき（既定の Playwright）も撮れる。画面の外の要素は、写しを動かして撮る（Mac と画面の無い Ubuntu で確認。#1874）
 **関連**: #1790・[cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md)（撮影の土台。以下「撮影の設計」）
 
 ## 目的
