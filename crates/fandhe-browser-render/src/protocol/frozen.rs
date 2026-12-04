@@ -220,6 +220,7 @@ pub(super) fn parse_inspect_dom(
 #[non_exhaustive]
 pub struct MeasureFrozenParams {
     pub(super) doc_seq: u64,
+    pub(super) scroll: Option<[u32; 2]>,
 }
 
 impl MeasureFrozenParams {
@@ -228,7 +229,17 @@ impl MeasureFrozenParams {
         if doc_seq > MAX_REQUEST_ID {
             return Err(ProtocolError::InvalidParams("doc_seq out of range"));
         }
-        Ok(Self { doc_seq })
+        Ok(Self {
+            doc_seq,
+            scroll: None,
+        })
+    }
+
+    /// 写しを動かしてから測る位置（CSS px）。`None` ならキーを送らない。
+    #[must_use]
+    pub fn with_scroll(mut self, scroll: Option<[u32; 2]>) -> Self {
+        self.scroll = scroll;
+        self
     }
 }
 
@@ -240,6 +251,8 @@ pub struct MeasureFrozenResult {
     pub(crate) styles: Vec<FrozenStyle>,
     /// 要素ごとの（`styles` の添字, 矩形）。添字は検証済み。
     pub(crate) boxes: Vec<(usize, Option<BoundingBox>)>,
+    /// 測ったときの実際の位置。要求に `scroll` があるときだけ返る（有無の照合は [`crate::host_process`]）。
+    pub(crate) scroll: Option<[f64; 2]>,
 }
 
 impl fmt::Debug for MeasureFrozenResult {
@@ -334,10 +347,16 @@ pub(super) fn parse_measure_frozen(
         };
         boxes.push((style, rect));
     }
+    let scroll = match obj.get("scroll") {
+        None => None,
+        Some(Value::Array(a)) => Some(lengths::<2>(a, 0)?),
+        _ => return Err(bad("invalid scroll")),
+    };
     Ok(MeasureFrozenResult {
         doc_seq: doc_seq_field(obj)?,
         styles,
         boxes,
+        scroll,
     })
 }
 
@@ -440,7 +459,11 @@ mod tests {
             r.styles[0].edges,
             Some([8.0, 8.0, 8.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
         );
-        assert_eq!(r.styles[1].edges, None);
+        assert_eq!((&r.styles[1].edges, r.scroll), (&None, None));
+        let mut scrolled = measured();
+        scrolled["scroll"] = serde_json::json!([0, 1199.5]);
+        let scrolled = parse_measure_frozen(scrolled.as_object().unwrap()).unwrap();
+        assert_eq!(scrolled.scroll, Some([0.0, 1199.5]));
         assert_eq!(
             format!("{r:?}"),
             "MeasureFrozenResult { doc_seq: 3, elements: 2, .. }"
@@ -515,6 +538,22 @@ mod tests {
             ("/styles/0/edges/11", json!(-1)),
         ] {
             assert!(patched(pointer, value.clone()).is_err(), "{pointer}");
+        }
+        // 測った位置（`CDP-8`・#1874）。
+        for scroll in [
+            json!(null),
+            json!(0),
+            json!([0]),
+            json!([0, 1, 2]),
+            json!([0, -1]),
+            json!([0, "1"]),
+        ] {
+            let mut v = measured();
+            v["scroll"] = scroll.clone();
+            assert!(
+                parse_measure_frozen(v.as_object().unwrap()).is_err(),
+                "{scroll}"
+            );
         }
         // 必須の項目が無い。
         for key in ["display", "visibility", "cursor", "edges"] {

@@ -765,6 +765,48 @@ fn sec2_real_host_measured_rect_matches_screenshot() {
     }
 }
 
+/// 画面の外に赤い要素（最後の要素。上端 2000・高さ 50）がある長いページ。
+const LONG_BODY: &str = "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>long</title>\
+<style>body{margin:0;height:3000px}div{position:absolute;left:20px;top:2000px;width:100px;height:50px;background:#f00}</style></head>\
+<body><div></div></body></html>";
+
+/// `SEC-2`・`CDP-8`・#1874: CDP が受ける大きさのそれぞれで、写しを動かした後の矩形が返り、同じ位置で撮った画像の
+/// その範囲だけが要素の画素になる。
+#[test]
+fn sec2_real_host_scrolled_rect_matches_screenshot() {
+    let srv = Server::start(false);
+    let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
+    let r: &dyn Renderer = &concrete;
+    let mut check = |dom: &_| fandhe_browser_core::frozen::check_copy(LONG_BODY, dom);
+    for (width, height) in [(1280, 720), (800, 600)] {
+        r.set_viewport(width, height).expect("viewport");
+        let capture = FrozenCapture::new(srv.url("/long"), LONG_BODY, FrozenArea::Viewport)
+            .with_viewport(Some((width, height)))
+            .with_scroll([0, 1900]);
+        let layout = r.measure_frozen(&capture, &mut check).expect("measure");
+        let rect = layout.rect(layout.elements().len() - 1).expect("rect");
+        let expected = [20.0, 100.0, 100.0, 50.0];
+        assert_eq!([rect.x, rect.y, rect.width, rect.height], expected);
+
+        let shot = r
+            .capture_frozen_screenshot(&capture, &mut check)
+            .expect("shot");
+        assert_eq!((shot.width, shot.height), (width, height));
+        for ((x, y), color) in [
+            ((20, 100), [255, 0, 0, 255]),
+            ((119, 149), [255, 0, 0, 255]),
+            ((19, 99), [255; 4]),
+            ((120, 150), [255; 4]),
+        ] {
+            assert_eq!(png_pixel(&shot.data, x, y), color, "{x},{y}");
+        }
+        // 動かせる範囲の外では撮らない。
+        let beyond = capture.with_scroll([0, 2900]);
+        let shot = r.capture_frozen_screenshot(&beyond, &mut check);
+        assert!(matches!(shot, Err(RenderError::Stale)));
+    }
+}
+
 /// `PROF-7`・TASK-116・#1811: 撮影はブラウザコンテキストごとに分かれる。同じコンテキストの続けての撮影だけが、前の撮影の
 /// Cookie とキャッシュを使う。
 #[test]

@@ -89,7 +89,7 @@ pub(crate) enum PageError {
     InvalidState,
     /// 全ページ撮影の大きさが上限を超えた（描画先を伸ばす前に断る。切り詰めない。`RENDER-9`）。
     TooLarge,
-    /// 要素の撮影を要素の側の理由で断った（一致なし・大きさ 0・上限超え等。kind をそのまま返す。`RENDER-9`・TASK-134）。
+    /// 要素か写しの位置の理由で撮影を断った（一致なし・大きさ 0・上限超え・位置のずれ等。kind をそのまま返す。`RENDER-9`・TASK-134）。
     Element(ErrorKind),
 }
 
@@ -366,23 +366,15 @@ impl CurrentPage {
         self.capture_clip(engine, viewport, (b.x, b.y, b.width, b.height), deadline)
     }
 
-    /// 写しを `to` へ動かし（`None` なら動かさず）、実際の位置が `want` でなければ `stale`（#1874・`CDP-8`）。
-    fn check_scroll(
+    /// 写しを `to` へ動かし（`None` なら動かさず）、実際の位置を返す（#1874・`CDP-8`）。
+    fn scroll(
         &self,
         engine: &Engine,
         to: Option<[u64; 2]>,
-        want: [u64; 2],
         deadline: Instant,
-    ) -> Result<(), HandlerError> {
-        let value = self
-            .evaluate(engine, dom::scroll_script(to), deadline)
-            .map_err(|e| HandlerError(e.kind()))?;
-        let got = dom::parse_scroll(&value).map_err(|e| HandlerError(e.kind()))?;
-        if got == want.map(|n| n as f64) {
-            Ok(())
-        } else {
-            Err(HandlerError(ErrorKind::Stale))
-        }
+    ) -> Result<[f64; 2], PageError> {
+        let value = self.evaluate(engine, dom::scroll_script(to), deadline)?;
+        dom::parse_scroll(&value).map_err(|e| PageError::Element(e.kind()))
     }
 
     /// 範囲 `rect`（ビューポート相対の CSS px）を撮る。丸め・はみ出し・上限は [`screenshot::element_clip`]。ページの値は
@@ -1218,29 +1210,26 @@ impl Handler for ServoHandler {
             return Err(HandlerError(ErrorKind::Stale));
         }
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
-        if let Some(to) = p.scroll {
-            // 描画先を伸ばすと動ける範囲が縮んで位置がずれるため、表示範囲に収まる範囲だけ撮る。
-            let (_, vh) = self.viewport;
-            if p.clip.is_some_and(|(_, y, _, h)| y + h > f64::from(vh)) {
-                return Err(HandlerError(ErrorKind::InvalidParams));
-            }
-            page.check_scroll(engine, Some(to), to, deadline)?;
+        // 描画先を伸ばすと動ける範囲が縮んで位置がずれるため、動かしたときは表示範囲に収まる範囲だけ撮る。
+        let vh = f64::from(self.viewport.1);
+        if p.scroll.is_some() && p.clip.is_some_and(|(_, y, _, h)| y + h > vh) {
+            return Err(HandlerError(ErrorKind::InvalidParams));
         }
-        let captured = match (script, p.clip) {
+        let capture = || match (script, p.clip) {
             (Some(script), _) => page.capture_element(engine, self.viewport, script, deadline),
             (None, Some(rect)) => page.capture_clip(engine, self.viewport, rect, deadline),
             (None, None) if p.full_page => page.capture_full_page(engine, self.viewport, deadline),
             (None, None) => page.capture(engine, deadline),
+        };
+        let captured = match p.scroll {
+            Some(to) => capture_at(to, |to| page.scroll(engine, to, deadline), capture),
+            None => capture(),
         };
         // クラッシュしたページは保持しない（以後は not_loaded になる。`run_query` と同じ）。
         if matches!(captured, Err(PageError::Crashed)) {
             self.page = None;
         }
         let image = captured.map_err(|e| HandlerError(e.kind()))?;
-        // 撮る間に配置が変わって位置がずれた画像は返さない。
-        if let (Some(page), Some(to)) = (&frozen, p.scroll) {
-            page.check_scroll(engine, None, to, deadline)?;
-        }
         // 撮る間もイベントループが回る。撮った後に番号が進んでいれば、どの文書の画像か決まらないため返さない。
         if p.doc_seq.is_some() && self.doc_seq.get() != start {
             return Err(HandlerError(ErrorKind::Stale));
@@ -1268,6 +1257,23 @@ impl Handler for ServoHandler {
         let value = self.run_query(script)?;
         layout::parse_bounding_box(value).map_err(|e| HandlerError(e.kind()))
     }
+}
+
+/// `to` へ動かしてから撮る。撮る前か撮った後の実際の位置が `to` と違えば、画像を返さず `stale`（撮る間に配置が変わって
+/// 位置がずれうる。#1874・`CDP-8`）。`scroll` は [`CurrentPage::scroll`]。
+fn capture_at<T>(
+    to: [u64; 2],
+    scroll: impl Fn(Option<[u64; 2]>) -> Result<[f64; 2], PageError>,
+    capture: impl FnOnce() -> Result<T, PageError>,
+) -> Result<T, PageError> {
+    let check = |target| match scroll(target)? == to.map(|n| n as f64) {
+        true => Ok(()),
+        false => Err(PageError::Element(ErrorKind::Stale)),
+    };
+    check(Some(to))?;
+    let image = capture()?;
+    check(None)?;
+    Ok(image)
 }
 
 /// 入力イベントの処理が済んでから、遷移の要求の通知を受け取るために回す時間。
@@ -1586,6 +1592,29 @@ mod tests {
         assert_eq!(snapshot_element(Some(&snap), "s0", 3, 1), None);
         assert_eq!(snapshot_element(Some(&snap), "s1", 3, 2), None);
         assert_eq!(snapshot_element(None, "s1", 3, 0), None);
+    }
+
+    /// `CDP-8`・#1874: 撮る前と撮った後の両方の位置が求めたとおりのときだけ画像を返す。動かせなければ撮らない。
+    #[test]
+    fn cdp8_capture_at_returns_the_image_only_at_the_requested_position() {
+        for (before, after, want) in [
+            (1200.0, 1200.0, Ok("image")),
+            (1200.0, 1199.0, Err(ErrorKind::Stale)),
+            (1199.5, 1200.0, Err(ErrorKind::Stale)),
+        ] {
+            let shot = Cell::new(false);
+            let scroll = |to: Option<[u64; 2]>| {
+                // 動かすのは撮る前の 1 回だけ。
+                assert_eq!(to, (!shot.get()).then_some([0, 1200]));
+                Ok([0.0, if shot.get() { after } else { before }])
+            };
+            let capture = || {
+                shot.set(true);
+                Ok("image")
+            };
+            let got = capture_at([0, 1200], scroll, capture).map_err(|e| e.kind());
+            assert_eq!((got, shot.get()), (want, before == 1200.0));
+        }
     }
 
     /// RENDER-4: ページ層のエラーはプロトコルの kind へ固定で対応する。

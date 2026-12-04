@@ -788,6 +788,53 @@ fn t_measure_frozen_refusals() {
     }
 }
 
+/// S-4（`CDP-8`・#1874）: 写しの位置は、0 でなければ `measure_frozen` と `screenshot` の両方に載せ、測った位置を返す。
+/// 片方でも動かせない旧ホストには何も送らず、0 なら今までと同じ要求を送る。応答の位置の有無が要求と違えばホストを捨てる。
+#[cfg(unix)]
+fn t_frozen_scroll() {
+    let capture = |area, y| FrozenCapture::new(URL_A, FROZEN_HTML, area).with_scroll([0, y]);
+    let measure = |r: &dyn Renderer, y| r.measure_frozen(&capture(VIEW, y), &mut |_| Ok(()));
+    let shoot = |r: &dyn Renderer, y| {
+        r.capture_frozen_screenshot(&capture(CLIP, y), &mut |_| Ok(()))
+            .map(|_| ())
+    };
+
+    let root = Root::new("b-scroll", "frozen-scroll");
+    let r = renderer(&root, base_timeouts(), false);
+    measure(&r, 1200).expect("measure");
+    shoot(&r, 1200).expect("shot");
+    let sent = log(&root);
+    assert!(
+        sent.contains("measure_frozen {\"doc_seq\":42,\"scroll\":[0,1200]}\n"),
+        "{sent}"
+    );
+    assert!(sent.ends_with(" scroll=[0,1200]\n"), "{sent}");
+
+    for scenario in [
+        "frozen",
+        "frozen-scroll-no-shot",
+        "frozen-scroll-no-measure",
+    ] {
+        let root = Root::new("b-scroll-old", scenario);
+        let r = renderer(&root, base_timeouts(), false);
+        assert_eq!(variant(&measure(&r, 1).expect_err("old")), "Unsupported");
+        assert_eq!(variant(&shoot(&r, 1).expect_err("old")), "Unsupported");
+        assert_eq!(log(&root), "", "{scenario}: nothing sent");
+        measure(&r, 0).expect("measure");
+        shoot(&r, 0).expect("shot");
+        assert!(!log(&root).contains("scroll"), "{scenario}");
+    }
+
+    for (scenario, y) in [("frozen-scroll-dropped", 1), ("frozen-scroll-extra", 0)] {
+        let root = Root::new("b-scroll-bad", scenario);
+        let r = renderer(&root, base_timeouts(), false);
+        let e = measure(&r, y).expect_err("mismatch");
+        assert_eq!(variant(&e), "ProtocolMismatch", "{scenario}");
+        r.load(&PageRef::new(URL_A)).expect("load");
+        assert_eq!(count(&root.0, "spawns"), 2, "{scenario}: host discarded");
+    }
+}
+
 /// 写しを測る。`reject` なら `check` は断る（`InvalidState`）。
 #[cfg(unix)]
 fn measure(r: &dyn Renderer, area: FrozenArea, reject: bool) -> Result<FrozenLayout, RenderError> {
@@ -857,6 +904,7 @@ fn main() {
         ("frozen_failures", t_frozen_failures),
         ("measure_frozen_order", t_measure_frozen_order),
         ("measure_frozen_refusals", t_measure_frozen_refusals),
+        ("frozen_scroll", t_frozen_scroll),
         (
             "frozen_context_restarts_host",
             t_frozen_context_restarts_host,

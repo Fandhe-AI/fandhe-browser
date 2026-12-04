@@ -194,6 +194,9 @@ pub struct FrozenCapture {
     /// 写しがどのブラウザコンテキストのものか（`None` は既定）。描画実装は、これが前の描画と違えば
     /// ホストを起動し直す（`PROF-7`・TASK-116・MS-3）。
     pub context: Option<String>,
+    /// 写しを動かしてから撮る・測る位置（CSS px。`CDP-8`・#1874）。実際の位置が違えば、描画実装は撮らずに
+    /// [`RenderError::Stale`]、測定は実際の位置を [`FrozenLayout::with_scroll`] で返す。[`FrozenArea::FullPage`] では 0。
+    pub scroll: [u32; 2],
 }
 
 impl FrozenCapture {
@@ -205,6 +208,7 @@ impl FrozenCapture {
             area,
             viewport: None,
             context: None,
+            scroll: [0, 0],
         }
     }
 
@@ -221,6 +225,13 @@ impl FrozenCapture {
         self.context = context;
         self
     }
+
+    /// 写しを動かす位置を渡す（[`Self::scroll`]）。
+    #[must_use]
+    pub fn with_scroll(mut self, scroll: [u32; 2]) -> Self {
+        self.scroll = scroll;
+        self
+    }
 }
 
 impl std::fmt::Debug for FrozenCapture {
@@ -231,6 +242,7 @@ impl std::fmt::Debug for FrozenCapture {
             .field("area", &self.area)
             .field("viewport", &self.viewport)
             .field("context", &self.context)
+            .field("scroll", &self.scroll)
             .finish()
     }
 }
@@ -351,6 +363,7 @@ pub struct FrozenLayout {
     styles: Vec<FrozenStyle>,
     boxes: Vec<(usize, Option<BoundingBox>)>,
     viewport: (u32, u32),
+    scroll: [f64; 2],
 }
 
 impl FrozenLayout {
@@ -366,7 +379,15 @@ impl FrozenLayout {
             styles,
             boxes,
             viewport: (0, 0),
+            scroll: [0.0; 2],
         }
+    }
+
+    /// 測ったときの写しの実際の位置を持たせる（既定は 0。`CDP-8`・#1874）。0 以上の有限の数であることは呼び出し元が検証する。
+    #[must_use]
+    pub fn with_scroll(mut self, scroll: [f64; 2]) -> Self {
+        self.scroll = scroll;
+        self
     }
 
     /// 測ったときの画面の大きさを持たせる（[`Self::in_viewport`] が使う）。
@@ -400,6 +421,33 @@ impl FrozenLayout {
                 && r.x + r.width <= f64::from(width)
                 && r.y + r.height <= f64::from(height),
         )
+    }
+
+    /// 測ったときの写しの位置。小数なら `None`（`clip` が整数で、別の範囲になるため覚えない）。
+    pub(crate) fn scroll(&self) -> Option<[u32; 2]> {
+        let at = self.scroll.map(|n| n as u32);
+        (at.map(f64::from) == self.scroll).then_some(at)
+    }
+
+    /// 画面の大きさ `viewport`・写しの位置 `scroll` で測った値か。
+    pub(crate) fn measured_at(&self, viewport: (u32, u32), scroll: [u32; 2]) -> bool {
+        self.viewport == viewport && self.scroll() == Some(scroll)
+    }
+
+    /// `index` 番目の要素を画面の中央へ出す写しの位置。収まっている・画面より大きい・描かれない・もうその位置にある
+    /// 要素は `None`（動かさない）。
+    pub(crate) fn centering(&self, index: usize) -> Option<[u32; 2]> {
+        let r = self.rect(index)?;
+        let (width, height) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
+        if self.in_viewport(index)? || r.width > width || r.height > height {
+            return None;
+        }
+        // 負の値は 0 になる（`as` は範囲の端に丸める）。
+        let to = [
+            (self.scroll[0] + r.x + (r.width - width) / 2.0).round() as u32,
+            (self.scroll[1] + r.y + (r.height - height) / 2.0).round() as u32,
+        ];
+        (Some(to) != self.scroll()).then_some(to)
     }
 }
 
@@ -1159,6 +1207,27 @@ mod tests {
         assert::<Box<dyn Renderer>>();
     }
 
+    /// `CDP-8`・#1874: 収まらない要素の中央が画面の中央に来る、0 以上の整数の位置を返す。動かしても変わらない・画面より大きい
+    /// 要素は動かさない。
+    #[test]
+    fn cdp8_centering_position() {
+        for (scroll, [x, y, w, h], want) in [
+            ([0.0, 0.0], [1200.0, 900.0, 100.0, 50.0], Some([750, 525])),
+            ([5.0, 300.5], [10.0, 900.0, 100.0, 50.0], Some([0, 826])),
+            ([5.0, 300.0], [10.0, -200.0, 100.0, 50.0], Some([0, 0])),
+            ([0.0, 0.0], [10.0, -20.0, 100.0, 50.0], None),
+            ([0.0, 0.0], [900.0, 750.0, 100.0, 50.0], None),
+            ([0.0, 0.0], [0.0, 900.0, 1001.0, 50.0], None),
+            ([0.0, 0.0], [0.0, 900.0, 100.0, 801.0], None),
+        ] {
+            let rect = Some(BoundingBox::new(x, y, w, h));
+            let layout = FrozenLayout::new(Vec::new(), Vec::new(), vec![(0, rect)])
+                .with_scroll(scroll)
+                .at_viewport((1000, 800));
+            assert_eq!(layout.centering(0), want, "{scroll:?} {x},{y} {w}x{h}");
+        }
+    }
+
     /// テスト専用のモック実装。本番の既定実装（`RenderingDisabled` を返す実装）は
     /// [`DisabledRenderer`]（TASK-33.3・issue #47）として本モジュール上部に実装済み。
     /// `MockRenderer` は成功パス・`ElementNotFound` 等の可変な戻り値を検証するための
@@ -1634,7 +1703,7 @@ mod tests {
         // HTML は Debug に出さない。
         assert_eq!(
             format!("{capture:?}"),
-            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, area: Viewport, viewport: None, context: None }"#
+            r#"FrozenCapture { url: "https://example.com/", html_bytes: 8, area: Viewport, viewport: None, context: None, scroll: [0, 0] }"#
         );
     }
 

@@ -1157,11 +1157,11 @@ fn t_context_change_restarts_host() {
     let mut h = root.host(base_timeouts());
     let frozen = || LoadFrozenParams::new("https://example.com/", "<p>a</p>").expect("params");
     let capture = |h: &mut HostProcess| {
-        let shot = h.capture_frozen(frozen(), FrozenArea::Viewport, |_| Ok::<_, ()>(()));
+        let shot = h.capture_frozen(frozen(), FrozenArea::Viewport, None, |_| Ok::<_, ()>(()));
         shot.expect("capture_frozen").expect("check");
     };
     let measure = |h: &mut HostProcess| {
-        let m = h.measure_frozen(frozen(), |_| Ok::<_, ()>(()));
+        let m = h.measure_frozen(frozen(), None, |_| Ok::<_, ()>(()));
         m.expect("measure_frozen").expect("check");
     };
     let load = |h: &mut HostProcess| {
