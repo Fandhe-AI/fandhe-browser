@@ -1720,9 +1720,9 @@ fn t_renderer_page_cookies() {
     assert!(matches!(r.page_cookies(), Err(RenderError::NotInteractive)));
     let loaded = r.load_interactive(&page).expect("load_interactive");
     let c = r.page_cookies().expect("page_cookies");
-    assert_eq!(c.page().session(), loaded.page().session());
-    assert_eq!((c.page().doc_seq(), c.url()), (1, "https://example.com/"));
-    assert_eq!(c.cookies(), ["k0=mark-v; Path=/", "k1=mark-v; Path=/"]);
+    assert_eq!(c.page.session(), loaded.page().session());
+    assert_eq!((c.page.doc_seq(), &*c.url), (1, "https://example.com/"));
+    assert_eq!(c.cookies, ["k0=mark-v; Path=/", "k1=mark-v; Path=/"]);
 
     let rejected = || RenderError::Internal("cookies url rejected".into());
     for (scenario, want, host_kept) in [

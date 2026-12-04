@@ -20,6 +20,7 @@ use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::render::RenderError;
 
 /// `Set-Cookie` 1 行の上限（名前と値 4096 バイト・属性 1024 バイト）。超えた Cookie は覚えない。
 const MAX_SET_COOKIE_BYTES: usize = 4096 + 1024;
@@ -38,9 +39,67 @@ const MAX_FILE_BYTES: usize = MAX_ORIGINS * MAX_SAVED_ORIGIN_BYTES;
 #[derive(Default)]
 pub(crate) struct CookieJar {
     stores: Vec<(String, CookieStore)>,
+    /// 結果を覚えてよい要求の目印（[`Self::mark`]）。入れ替え・消去で、そのオリジンの分を外す。
+    marks: Vec<(String, Weak<()>)>,
     /// 保存先へ書く処理と、その進み具合。`None` ならメモリだけ。
     file: Option<(Arc<WriteFile>, Arc<Saving>)>,
 }
+
+/// ログインの保存（[`crate::state::AppState::save_interactive_login`]）で残した Cookie の数（`PROF-7`・TASK-139・MS-11）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SavedLogin {
+    /// ファイルに残した数。
+    pub saved: usize,
+    /// 期限が無く、メモリだけに残した数。
+    pub memory_only: usize,
+}
+
+/// ログインの消去（[`crate::state::AppState::clear_saved_login`]）で消した Cookie の数（`PROF-7`・TASK-139・MS-11）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClearedLogin {
+    /// 消した数。メモリだけにあった分を含む。
+    pub cleared: usize,
+}
+
+/// ログインの保存・消去の失敗（`PROF-7`・TASK-139・MS-11）。Cookie の値を含まない。
+///
+/// [`LoginError::NotWritten`] のほかは、何も変えていない。
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LoginError {
+    /// 許していないオリジン、またはオリジンの正規の表記でない。
+    NotAllowed,
+    /// Cookie をファイルに保存しない構成（`--profile-dir` なし・Windows）。
+    NotPersistent,
+    /// 描画層の失敗。待つ間にページか、保存済みの Cookie（入れ替え・消去）が変わったら [`RenderError::Stale`]。
+    Render(RenderError),
+    /// 今のページのオリジンが、頼まれたものと違う。
+    OriginMismatch,
+    /// 保存できる Cookie が無い。
+    NoCookies,
+    /// 件数・長さ・大きさの上限を超えた。
+    TooLarge,
+    /// メモリは変えたが、ファイルに書き終わっていない。もう一度呼べばやり直す。
+    NotWritten(Error),
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAllowed => f.write_str("origin is not allowed"),
+            Self::NotPersistent => f.write_str("cookies are not saved to a profile"),
+            Self::Render(e) => e.fmt(f),
+            Self::OriginMismatch => f.write_str("current page has a different origin"),
+            Self::NoCookies => f.write_str("page has no cookies to save"),
+            Self::TooLarge => f.write_str("cookies exceed the size limit"),
+            Self::NotWritten(e) => write!(f, "cookies are not written to the profile: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LoginError {}
 
 /// ファイルの中身を置き換える処理。
 pub(crate) type WriteFile = dyn Fn(&str) -> io::Result<()> + Send + Sync;
@@ -244,30 +303,7 @@ impl CookieJar {
     fn to_toml(&self) -> String {
         let mut file = String::new();
         for (origin, store) in &self.stores {
-            let mut cookie: Vec<_> = store
-                .iter_unexpired()
-                .filter_map(|cookie| {
-                    let CookieExpiration::AtUtc(expires) = cookie.expires else {
-                        return None;
-                    };
-                    let mut raw = RawCookie::clone(cookie);
-                    raw.unset_path();
-                    // 残すと、読み込むたびに期限が延びる。
-                    raw.set_max_age(None);
-                    raw.set_expires(expires);
-                    Some(SavedCookie {
-                        origin: origin.clone(),
-                        path: cookie.path.to_string(),
-                        set_cookie: raw.to_string(),
-                    })
-                })
-                .collect();
-            if cookie.is_empty() {
-                continue;
-            }
-            // 変わったかを中身で比べるため、並びを決める。
-            cookie.sort();
-            let text = toml::to_string(&CookieFile { cookie }).unwrap_or_default();
+            let (_, text) = origin_toml(origin, store);
             if text.len() <= MAX_SAVED_ORIGIN_BYTES {
                 file.push_str(&text);
             }
@@ -309,12 +345,82 @@ impl CookieJar {
         }
     }
 
+    /// ファイルに保存するか。
+    pub(crate) fn is_saved(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// `url` のオリジンの Cookie を、操作モードのページの `set_cookies` に入れ替える（`PROF-7`・TASK-139・MS-11）。
+    ///
+    /// エラーなら何も変えない。ファイルへは [`Self::save`] で書く。送れない・`url` に合わない Cookie は写さない。
+    pub(crate) fn replace(
+        &mut self,
+        set_cookies: &[String],
+        url: &Url,
+    ) -> std::result::Result<SavedLogin, LoginError> {
+        if set_cookies.len() > MAX_COOKIES_PER_ORIGIN
+            || set_cookies.iter().any(|c| c.len() > MAX_SET_COOKIE_BYTES)
+        {
+            return Err(LoginError::TooLarge);
+        }
+        let mut store = CookieStore::default();
+        // 名前と `Path` が同じなら後から入れたものが残るため、逆順に入れて先のものを残す。
+        for text in set_cookies.iter().rev() {
+            insert_copied(&mut store, text, url);
+        }
+        let origin = url.origin().ascii_serialization();
+        let (saved, text) = origin_toml(&origin, &store);
+        let all = store.iter_unexpired().count();
+        if all == 0 {
+            return Err(LoginError::NoCookies);
+        }
+        if text.len() > MAX_SAVED_ORIGIN_BYTES {
+            return Err(LoginError::TooLarge);
+        }
+        self.clear(&origin);
+        self.put(url, store);
+        Ok(SavedLogin {
+            saved,
+            memory_only: all.saturating_sub(saved),
+        })
+    }
+
+    /// `origin` の Cookie を消し、消した数を返す。ファイルからは [`Self::save`] で消す。
+    ///
+    /// 先に送った要求の応答が後から届いても、書き戻さない。
+    pub(crate) fn clear(&mut self, origin: &str) -> usize {
+        self.marks.retain(|(key, _)| key != origin);
+        let index = self.stores.iter().position(|(key, _)| key == origin);
+        index.map_or(0, |i| self.stores.remove(i).1.iter_unexpired().count())
+    }
+
+    /// `origin` へ要求を送る前に取り、結果を覚えるまで持つ目印。
+    pub(crate) fn mark(&mut self, origin: &str) -> Arc<()> {
+        self.marks.retain(|(_, mark)| mark.strong_count() > 0);
+        let mark = Arc::new(());
+        self.marks.push((origin.to_owned(), Arc::downgrade(&mark)));
+        mark
+    }
+
+    /// `mark` を取った後に、そのオリジンの入れ替え・消去が無いか。あれば、結果を覚えてはいけない。
+    pub(crate) fn is_current(&self, mark: &Arc<()>) -> bool {
+        self.marks
+            .iter()
+            .any(|(_, m)| m.as_ptr() == Arc::as_ptr(mark))
+    }
+
     /// `url` からの応答の `Set-Cookie` を覚える。不正・上限超過の Cookie は黙って捨てる。
+    /// `mark` を取った後に入れ替え・消去があれば、全部捨てる。
     ///
     /// ファイルへの書き込みは待たない。書き終わりを待つなら、戻り値の [`Saving::wait`] を使う。
     /// `Set-Cookie` が無くても、前の保存に失敗していれば保存し直す（待たせないため、戻り値は `None`）。
-    pub(crate) fn store(&mut self, headers: &HeaderMap, url: &Url) -> Option<Arc<Saving>> {
-        if !headers.contains_key(SET_COOKIE) {
+    pub(crate) fn store(
+        &mut self,
+        headers: &HeaderMap,
+        url: &Url,
+        mark: &Arc<()>,
+    ) -> Option<Arc<Saving>> {
+        if !headers.contains_key(SET_COOKIE) || !self.is_current(mark) {
             let (_, saving) = self.file.as_ref()?;
             let failed = saving.state().failed.is_some();
             if failed {
@@ -367,6 +473,65 @@ impl CookieJar {
         }
         self.stores
             .push((url.origin().ascii_serialization(), store));
+    }
+}
+
+/// 1 オリジンの保存する中身と、その件数。期限のある Cookie だけで、期限切れは含めない。
+fn origin_toml(origin: &str, store: &CookieStore) -> (usize, String) {
+    let mut cookie: Vec<_> = store
+        .iter_unexpired()
+        .filter_map(|cookie| {
+            let CookieExpiration::AtUtc(expires) = cookie.expires else {
+                return None;
+            };
+            let mut raw = RawCookie::clone(cookie);
+            raw.unset_path();
+            // 残すと、読み込むたびに期限が延びる。
+            raw.set_max_age(None);
+            raw.set_expires(expires);
+            Some(SavedCookie {
+                origin: origin.to_owned(),
+                path: cookie.path.to_string(),
+                set_cookie: raw.to_string(),
+            })
+        })
+        .collect();
+    if cookie.is_empty() {
+        return (0, String::new());
+    }
+    // 変わったかを中身で比べるため、並びを決める。
+    cookie.sort();
+    let count = cookie.len();
+    (
+        count,
+        toml::to_string(&CookieFile { cookie }).unwrap_or_default(),
+    )
+}
+
+/// 操作モードのページの Cookie を 1 件写す。`url` へ送れないものは写さない。
+fn insert_copied(store: &mut CookieStore, text: &str, url: &Url) {
+    let Ok(mut raw) = RawCookie::parse(text) else {
+        return;
+    };
+    // `Path` の中の `;` は属性の区切りと見分けられず、読み直すと送る範囲が広がる。
+    if raw.to_string() != text {
+        return;
+    }
+    raw.unset_domain();
+    // 期限は絶対時刻の `Expires` だけを使う。`Max-Age` は、写すたびに期限が延びる。
+    raw.set_max_age(None);
+    let name = raw.name().to_ascii_lowercase();
+    let secure = raw.secure() == Some(true);
+    if (name.starts_with("__secure-") && !secure)
+        || (name.starts_with("__host-") && !(secure && raw.path() == Some("/")))
+    {
+        return;
+    }
+    // 1 件でもヘッダに書けないと、そのオリジンの Cookie が全部送られない。
+    let pair = format!("{}={}", raw.name(), raw.value());
+    let matches = Cookie::try_from_raw_cookie(&raw, url).is_ok_and(|c| c.matches(url));
+    if matches && HeaderValue::from_str(&pair).is_ok() {
+        insert_raw(store, raw, url);
     }
 }
 
@@ -440,7 +605,8 @@ mod tests {
         for value in set_cookies {
             headers.append(SET_COOKIE, HeaderValue::from_str(value).expect("header"));
         }
-        jar.store(&headers, &url(from))
+        let mark = jar.mark(&url(from).origin().ascii_serialization());
+        jar.store(&headers, &url(from), &mark)
     }
 
     fn sent(jar: &mut CookieJar, to: &str) -> Option<String> {
@@ -568,6 +734,60 @@ mod tests {
         let mut jar = jar_with(&["sid=secret-value"], "https://e.test/");
         let header = jar.header(&url("https://e.test/"), false).expect("header");
         assert_eq!(format!("{header:?}"), "Sensitive");
+    }
+
+    /// `PROF-7`（TASK-139・MS-11）: 操作モードの Cookie は、今のオリジンに縛って前の分と入れ替える。
+    #[test]
+    fn prof_7_replace_binds_cookies_to_origin() {
+        let root = TempRoot::new("replace");
+        let mut jar = root.open();
+        let e = "https://app.e.test/in/x";
+        set(&mut jar, &["old=1; Max-Age=3600"], e);
+        let expires = "Expires=Fri, 31 Dec 2094 00:00:00 GMT";
+        let cookies = [
+            format!(
+                "sid=first; HttpOnly; SameSite=Strict; Secure; Path=/; Domain=app.e.test; Max-Age=9; {expires}"
+            ),
+            format!("sid=second; Path=/; Domain=e.test; {expires}"),
+            format!("wide=1; Path=/; Domain=e.test; {expires}"),
+            "age=1; Path=/; Max-Age=3600".to_owned(),
+            "__Secure-a=1; Path=/".to_owned(),
+            "__Host-b=1; Secure; Path=/in".to_owned(),
+            "elsewhere=1; Path=/other".to_owned(),
+            "bad=\u{1}; Path=/".to_owned(),
+            "split=1; SameSite=Strict; Secure; Path=/;SameSite=Lax".to_owned(),
+        ];
+        let in_flight = jar.mark("https://app.e.test");
+        let saved = jar.replace(&cookies, &url(e)).expect("replaced");
+        assert!(!jar.is_current(&in_flight));
+        assert_eq!((saved.saved, saved.memory_only), (2, 1));
+        assert_eq!(
+            sent(&mut jar, e).as_deref(),
+            Some("age=1; sid=first; wide=1")
+        );
+        for other in ["https://e.test/in/x", "https://x.app.e.test/in/x"] {
+            assert_eq!(sent(&mut jar, other), None, "{other}");
+        }
+        jar.save().expect("saving").wait(LONG).expect("saved");
+        let text = root.text();
+        assert_eq!(text.matches("[[cookie]]").count(), 2);
+        assert!(text.contains("sid=first; HttpOnly; SameSite=Strict; Secure; Expires="));
+    }
+
+    /// `PROF-7`（TASK-139・MS-11）: 保存できる大きさを超えたら、一部だけを残さず全体を断る。
+    #[test]
+    fn prof_7_replace_refuses_oversized_login() {
+        let e = "https://e.test/";
+        let mut jar = jar_with(&["old=1"], e);
+        let cookies: Vec<_> = (0..11)
+            .map(|i| {
+                let value = "x".repeat(4000);
+                format!("c{i}={value}; Expires=Fri, 31 Dec 2094 00:00:00 GMT")
+            })
+            .collect();
+        let refused = jar.replace(&cookies, &url(e));
+        assert!(matches!(refused, Err(LoginError::TooLarge)));
+        assert_eq!(sent(&mut jar, e).as_deref(), Some("old=1"));
     }
 
     /// 試験ごとのプロファイルの置き場所（drop で消す）。

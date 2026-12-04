@@ -19,16 +19,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
 use fandhe_browser_profile::Profile;
+use reqwest::Url;
 
-use crate::fetch::{FetchOptions, Fetcher};
+use crate::cookie_jar::CookieJar;
+pub use crate::cookie_jar::{ClearedLogin, LoginError, SavedLogin};
+use crate::fetch::{FetchOptions, Fetcher, UrlOrigin, url_origin};
 use crate::interactive::{
     HostDomSnapshot, InteractiveDocument, InteractivePageId, InteractiveSync,
 };
 use crate::page_actor::PageScriptHandle;
 use crate::render::{
     ActOutcome, ActRequest, BoundingBox, DisabledRenderer, ElementRef, ElementVisibility,
-    FrozenArea, FrozenCapture, FrozenDom, FrozenLayout, InteractivePageLoad, PageRef, RenderError,
-    Renderer, Screenshot, ScreenshotOptions, WaitOutcome, WaitRequest,
+    FrozenArea, FrozenCapture, FrozenDom, FrozenLayout, InteractivePageLoad, PageCookies, PageRef,
+    RenderError, Renderer, Screenshot, ScreenshotOptions, WaitOutcome, WaitRequest,
 };
 use crate::script_context::ScriptContextHandle;
 
@@ -1431,6 +1434,8 @@ pub struct AppState {
     interactive_allowed: bool,
     profile: Arc<Profile>,
     profile_fetcher: Option<Fetcher>,
+    /// 操作モードのログインを保存してよいオリジン（既定は空。`PROF-7`・TASK-139・MS-11）。起動した後は変えない。
+    login_origins: Vec<String>,
     render: Arc<RenderGate>,
     page_scripts: PageScriptHandle,
     script_contexts: ScriptContextHandle,
@@ -1466,6 +1471,7 @@ impl AppState {
             interactive_allowed: false,
             profile,
             profile_fetcher: None,
+            login_origins: Vec::new(),
             render,
             // 既定は無効（スレッドも子プロセスも作らない。`JS-1`）。有効化は `with_page_scripts`。
             page_scripts: PageScriptHandle::disabled(),
@@ -1834,6 +1840,86 @@ impl AppState {
             })
     }
 
+    /// 操作モードの今のページのログイン（Cookie）を、プロファイルの `origin` の分と入れ替えて保存する
+    /// （`PROF-7`・TASK-139・MS-11。設計 `docs/design/interactive-login-persistence.md`）。
+    ///
+    /// ファイルに書き終わるまで、呼び出し元のスレッドを止める。許すオリジンを設定する口はまだ無く、
+    /// 今は常に [`LoginError::NotAllowed`]。
+    pub fn save_interactive_login(
+        &self,
+        generation: NavigationGeneration,
+        origin: &str,
+    ) -> Result<SavedLogin, LoginError> {
+        if !self.login_origins.iter().any(|allowed| allowed == origin) {
+            return Err(LoginError::NotAllowed);
+        }
+        let mark = self.saved_jar()?.mark(origin);
+        let got = self
+            .render
+            .with_interactive(&self.navigation, generation, None, |r| r.page_cookies());
+        let saved = self.settle_login(generation, origin, &mark, got)?;
+        self.login_written(saved)
+    }
+
+    /// ホストに頼んだ後の、ただ 1 つの出口。頼んだときから変わっていないかを確かめ、同じロックの中で入れ替える。
+    ///
+    /// 変わっていれば、ほかのエラーより先に返す。
+    fn settle_login(
+        &self,
+        generation: NavigationGeneration,
+        origin: &str,
+        mark: &Arc<()>,
+        got: Result<PageCookies, RenderError>,
+    ) -> Result<SavedLogin, LoginError> {
+        self.navigation.reserve(|current, latest| {
+            let mut jar = self.saved_jar()?;
+            if current != generation || !jar.is_current(mark) {
+                return Err(LoginError::Render(RenderError::Stale));
+            }
+            let document = latest
+                .and_then(|l| l.interactive())
+                .ok_or(LoginError::Render(RenderError::NotInteractive))?;
+            let got = got.map_err(LoginError::Render)?;
+            if got.page != *document.page() {
+                return Err(LoginError::Render(RenderError::Stale));
+            }
+            let url = Url::parse(&got.url)
+                .ok()
+                .filter(|_| is_origin(&got.url, origin))
+                .ok_or(LoginError::OriginMismatch)?;
+            jar.replace(&got.cookies, &url)
+        })
+    }
+
+    /// プロファイルに保存した `origin` の Cookie を消し、消した数を返す（`PROF-7`・TASK-139・MS-11）。
+    ///
+    /// 許すオリジンの一覧と、操作モードのページの有無によらない。ファイルに書き終わるまで、呼び出し元の
+    /// スレッドを止める。サイトの側のログインは終わらない。
+    pub fn clear_saved_login(&self, origin: &str) -> Result<ClearedLogin, LoginError> {
+        if !is_origin(origin, origin) {
+            return Err(LoginError::NotAllowed);
+        }
+        let cleared = self.saved_jar()?.clear(origin);
+        self.login_written(ClearedLogin { cleared })
+    }
+
+    /// ファイルに保存する Cookie の保管。保存しない構成なら [`LoginError::NotPersistent`]。
+    fn saved_jar(&self) -> Result<MutexGuard<'_, CookieJar>, LoginError> {
+        let fetcher = self.profile_fetcher.as_ref();
+        fetcher
+            .and_then(Fetcher::saved_jar)
+            .ok_or(LoginError::NotPersistent)
+    }
+
+    /// Cookie をファイルに書き終えたら `done` を返す。
+    fn login_written<T>(&self, done: T) -> Result<T, LoginError> {
+        let fetcher = self.profile_fetcher.as_ref();
+        fetcher
+            .map_or(Ok(()), Fetcher::save_cookies_blocking)
+            .map_err(LoginError::NotWritten)?;
+        Ok(done)
+    }
+
     /// 操作モードが許されているか（設定キー `[rendering] interactive`。`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11）。
     pub fn interactive_allowed(&self) -> bool {
         self.interactive_allowed
@@ -1859,6 +1945,11 @@ impl fmt::Debug for AppState {
             )
             .finish_non_exhaustive()
     }
+}
+
+/// `url` のオリジンが、正規の表記の `origin` か。不透明なオリジンは、どれとも一致しない。
+fn is_origin(url: &str, origin: &str) -> bool {
+    url_origin(url) == UrlOrigin::Tuple(origin.to_owned())
 }
 
 #[cfg(test)]
@@ -2156,7 +2247,11 @@ mod tests {
         scrolls: Mutex<Vec<[u32; 2]>>,
         /// 長いページ（[`LONG_HTML`]）を装うときの、縦に動かせる上限。
         long: Mutex<Option<f64>>,
+        /// 次の `page_cookies` の応答を作る（途中でページが移った場合の再現にも使う）。
+        page_cookies: Mutex<Option<Box<CookiesHook>>>,
     }
+
+    type CookiesHook = dyn FnOnce() -> Result<PageCookies, RenderError> + Send;
 
     impl CountingRenderer {
         fn new() -> Arc<Self> {
@@ -2180,6 +2275,7 @@ mod tests {
                 during_viewport: Mutex::new(None),
                 scrolls: Mutex::new(Vec::new()),
                 long: Mutex::new(None),
+                page_cookies: Mutex::new(None),
             })
         }
         fn measures(&self) -> usize {
@@ -2279,6 +2375,9 @@ mod tests {
                 "snap",
             )
             .unwrap())
+        }
+        fn page_cookies(&self) -> Result<PageCookies, RenderError> {
+            self.page_cookies.lock().unwrap().take().expect("asked")()
         }
         fn release_interactive(&self) {
             self.releases.fetch_add(1, Ordering::SeqCst);
@@ -2391,6 +2490,205 @@ mod tests {
                 }
             }
         })
+    }
+
+    const A: &str = "https://a.example";
+    #[cfg(not(windows))]
+    const MARK: &str = "mark-v";
+
+    /// 操作モードのログインを `A` と b.example で保存できる、操作モードのページを開いた状態。
+    #[cfg(not(windows))]
+    fn login_app(name: &str) -> (DirGuard, Arc<AppState>, Arc<CountingRenderer>) {
+        let r = CountingRenderer::new();
+        let (dir, app) = interactive_app(Arc::clone(&r), name);
+        let mut app = app
+            .with_profile_cookies(FetchOptions::new(), || {})
+            .unwrap();
+        app.login_origins = vec![A.to_owned(), "https://b.example".to_owned()];
+        commit_interactive_page(&app);
+        (dir, Arc::new(app), r)
+    }
+
+    #[cfg(not(windows))]
+    fn cookies(doc_seq: u64, url: &str, cookies: &[&str]) -> PageCookies {
+        let page = InteractivePageId::new("s", doc_seq).unwrap();
+        let cookies = cookies.iter().map(|c| (*c).to_owned()).collect();
+        PageCookies::new(page, url, cookies)
+    }
+
+    #[cfg(not(windows))]
+    fn answer(
+        r: &CountingRenderer,
+        f: impl FnOnce() -> Result<PageCookies, RenderError> + Send + 'static,
+    ) {
+        *r.page_cookies.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// プロファイルから `url` へ送る Cookie。
+    #[cfg(not(windows))]
+    fn profile_cookie(app: &AppState, url: &str) -> Option<String> {
+        let mut jar = app.profile_fetcher.as_ref().unwrap().saved_jar().unwrap();
+        let value = jar.header(&Url::parse(url).unwrap(), false)?;
+        Some(value.to_str().unwrap().to_owned())
+    }
+
+    /// `PROF-7`（TASK-139・MS-11）: 頼んだときだけ保存し、ほかのプロファイルへは渡らない。消すとそのオリジンの分だけが消え、
+    /// 書けなければエラーになり、やり直せる。
+    #[cfg(not(windows))]
+    #[test]
+    fn prof_7_interactive_login_is_saved_and_cleared_on_request() {
+        let (dir, app, r) = login_app("login-save");
+        let (_other_dir, other, _) = login_app("login-save-other");
+        let path = dir.0.join("cookies/cookies.toml");
+        let file = || std::fs::read_to_string(&path).unwrap();
+        let g = app.navigation.current_generation();
+        assert_eq!(profile_cookie(&app, "https://a.example/"), None);
+
+        let keep = format!("keep={MARK}; Expires=Fri, 31 Dec 2094 00:00:00 GMT");
+        answer(&r, move || {
+            Ok(cookies(0, "https://a.example/x", &[&keep, "session=1"]))
+        });
+        let saved = app.save_interactive_login(g, A).unwrap();
+        assert_eq!((saved.saved, saved.memory_only), (1, 1));
+        let sent = profile_cookie(&app, "https://a.example/x");
+        assert_eq!(sent.as_deref(), Some("keep=mark-v; session=1"));
+        assert!(file().contains(MARK) && !file().contains("session"));
+        assert_eq!(profile_cookie(&other, "https://a.example/x"), None);
+
+        let b = "b=1; Expires=Fri, 31 Dec 2094 00:00:00 GMT";
+        answer(&r, move || Ok(cookies(0, "https://b.example/", &[b])));
+        app.save_interactive_login(g, "https://b.example").unwrap();
+
+        // 頼んだ後に消したら、後から届いたものを書き戻さない。
+        let clearing = Arc::clone(&app);
+        answer(&r, move || {
+            let done = clearing.clear_saved_login("https://b.example").unwrap();
+            assert_eq!(done.cleared, 1);
+            Ok(cookies(0, "https://b.example/", &[b]))
+        });
+        let e = app
+            .save_interactive_login(g, "https://b.example")
+            .unwrap_err();
+        assert!(matches!(e, LoginError::Render(RenderError::Stale)), "{e:?}");
+        assert_eq!(profile_cookie(&app, "https://b.example/"), None);
+        answer(&r, move || Ok(cookies(0, "https://b.example/", &[b])));
+        app.save_interactive_login(g, "https://b.example").unwrap();
+
+        // 消すのは、操作モードのページが無くてもできる。
+        commit_static_page(&app, "<p>a</p>");
+        let moved = dir.0.join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let failed = app.clear_saved_login(A).unwrap_err();
+        assert!(matches!(failed, LoginError::NotWritten(_)), "{failed:?}");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+        assert!(file().contains(MARK));
+        app.clear_saved_login(A).unwrap();
+        assert!(!file().contains(MARK) && file().contains("b=1"));
+        assert_eq!(profile_cookie(&app, "https://a.example/x"), None);
+        let sent = profile_cookie(&app, "https://b.example/");
+        assert_eq!(sent.as_deref(), Some("b=1"));
+        for bad in [
+            "null",
+            "*",
+            "https://a.example/",
+            "about:blank",
+            "a.example",
+        ] {
+            let e = app.clear_saved_login(bad).unwrap_err();
+            assert!(matches!(e, LoginError::NotAllowed), "{bad}");
+        }
+    }
+
+    /// `PROF-7`（TASK-139・MS-11）: 断ったときは保存済みの Cookie を変えず、エラーに値を出さない。ページの違いは、
+    /// 描画層のエラーより先に返す。
+    #[cfg(not(windows))]
+    #[test]
+    fn prof_7_refused_interactive_login_changes_nothing() {
+        type Make = fn(Arc<AppState>) -> Result<PageCookies, RenderError>;
+        const OK: &[&str] = &["sid=mark-v"];
+        let url = "https://a.example/";
+        let cases: [(&str, Make); 12] = [
+            ("Render(Stale)", |app| {
+                app.navigation().begin_interactive_navigation().unwrap();
+                Ok(cookies(0, "https://a.example/", OK))
+            }),
+            ("Render(Stale)", |app| {
+                commit_static_page(&app, "<p>a</p>");
+                Err(RenderError::HostUnavailable)
+            }),
+            ("Render(Stale)", |_| {
+                Ok(cookies(1, "https://a.example/", OK))
+            }),
+            ("Render(Unsupported)", |_| Err(RenderError::Unsupported)),
+            ("OriginMismatch", |_| {
+                Ok(cookies(0, "https://b.example/", OK))
+            }),
+            ("OriginMismatch", |_| {
+                Ok(cookies(0, "http://a.example/", OK))
+            }),
+            ("OriginMismatch", |_| {
+                Ok(cookies(0, "https://a.example:8443/", OK))
+            }),
+            ("OriginMismatch", |_| Ok(cookies(0, "about:blank", OK))),
+            ("NoCookies", |_| Ok(cookies(0, "https://a.example/", &[]))),
+            ("NoCookies", |_| {
+                let other_path = ["sid=mark-v; Path=/other"];
+                Ok(cookies(0, "https://a.example/", &other_path))
+            }),
+            ("TooLarge", |_| {
+                Ok(cookies(0, "https://a.example/", &["sid=mark-v"; 51]))
+            }),
+            ("TooLarge", |_| {
+                let long = format!("sid=mark-v{}", "x".repeat(5120));
+                Ok(cookies(0, "https://a.example/", &[&long]))
+            }),
+        ];
+        for (i, (want, make)) in cases.into_iter().enumerate() {
+            let (_dir, app, r) = login_app(&format!("login-refuse-{i}"));
+            let g = app.navigation.current_generation();
+            answer(&r, || Ok(cookies(0, "https://a.example/", &["old=1"])));
+            app.save_interactive_login(g, A).unwrap();
+            let moving = Arc::clone(&app);
+            answer(&r, move || make(moving));
+            let e = app.save_interactive_login(g, A).unwrap_err();
+            assert_eq!(format!("{e:?}"), want, "{i}");
+            assert!(!e.to_string().contains(MARK), "{i}");
+            assert_eq!(profile_cookie(&app, url).as_deref(), Some("old=1"), "{i}");
+        }
+        let debug = format!("{:?}", cookies(0, url, OK));
+        assert_eq!(debug, "PageCookies { cookies_len: 1, .. }");
+    }
+
+    /// `PROF-7`・`REPAIR-3`（TASK-139・MS-11）: 許していないオリジン・保存しない構成・操作モードでないページは、
+    /// 描画層へ送る前に断る。
+    #[test]
+    fn prof_7_interactive_login_is_refused_before_asking_host() {
+        let r = CountingRenderer::new();
+        let (_dir, mut app) = interactive_app(Arc::clone(&r), "login-before");
+        let g = commit_interactive_page(&app);
+        let save = |app: &AppState, g| {
+            let e = app.save_interactive_login(g, A).unwrap_err();
+            format!("{e:?}")
+        };
+        // `page_cookies` は、応答を用意していないと panic する。
+        assert_eq!(save(&app, g), "NotAllowed");
+        app.login_origins = vec![A.to_owned()];
+        assert_eq!(save(&app, g), "NotPersistent");
+        let e = app.clear_saved_login(A).unwrap_err();
+        assert!(matches!(e, LoginError::NotPersistent));
+
+        let app = app
+            .with_profile_cookies(FetchOptions::new(), || {})
+            .unwrap();
+        if cfg!(windows) {
+            assert_eq!(save(&app, g), "NotPersistent");
+            return;
+        }
+        let static_page = commit_static_page(&app, "<p>a</p>");
+        assert_eq!(save(&app, g), "Render(Stale)");
+        assert_eq!(save(&app, static_page), "Render(NotInteractive)");
     }
 
     /// 静的なページを確定させる（写しの撮影の試験用）。
