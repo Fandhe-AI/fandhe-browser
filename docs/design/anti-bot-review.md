@@ -84,6 +84,13 @@ SEC-3 は「本項は実測対象の選定基準であり、ブラウザ本体�
 - 測る口も撮影と同じ予約の中で同じ検査を通し、撮影を断る文書では値を返さない
 - 受理する 2 つの引数それぞれで、実測値が撮影画像の実寸と一致することを実 Servo の回帰テストで固定する
 
+補足（2026-12-04 オーナー判断。[決定記録](../decisions/2026-12-04-scroll-position-exception.md)・#1874・`CDP-8`・`RENDER-9`・TASK-135・MS-12）: 画面の外の要素を撮るため、直前の補足をすべて満たす実装に限り、写しを実際に動かして測ったスクロール位置も返してよい。
+
+- 返す先は CDP の isolated world の `scrollX`・`scrollY` と、`Page.getLayoutMetrics` の `pageX`・`pageY` に限る。main world とページのスクリプトから読める経路、`visualViewport` の幅・高さ、`Page.getLayoutMetrics` の大きさ、`scrollWidth`・`scrollHeight` は例外に含めない
+- 位置を変える口は `DOM.scrollIntoViewIfNeeded` だけ。動かした後に測り直した矩形が表示範囲に収まるときだけ成功を返して位置を覚える（測り直しと撮影は、覚えた位置を写しに再現するだけ）。要求しただけの位置・計算で作った位置は返さない。この口で本体の文書・操作モードの文書は動かさない
+- 確定文書か画面の大きさが変わるか、撮影を断る状態になれば 0 に戻す。動かす前に測った矩形は返さない
+- 受理する 2 つの引数それぞれで、動かした後に測った矩形の大きさと場所が撮影画像の実寸と画素に一致することと、main world の評価から位置が読めないことを、実 Servo の回帰テストで固定する
+
 補足（#1325・2026-10-30 オーナー判断）: `Page.addScriptToEvaluateOnNewDocument` は空 `source` に加え、`//# sourceURL=<ASCII 印字可能 1 文字以上>` の 1 行（256 バイト以下）だけの `source`（Puppeteer の `newPage()` が送る `//# sourceURL=pptr:internal`）も no-op で受理してよい。実行経路は無く値も保持しない。実行内容を 1 文字でも含む `source`（改行・LS/PS・空白・非 ASCII・旧形式 `//@`・長さ超過を含む）は `-32602` のまま。受理する形を広げる変更は改めて SEC-2 の観点でレビューする。
 
 ## Servo ホストのページの操作（TASK-118・SEC-2・SEC-5）
