@@ -1,0 +1,13 @@
+{
+  "case": "page-cookies-ok",
+  "direction": "request",
+  "method": "page_cookies",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "page_cookies",
+    "params": {}
+  },
+  "note": "params は空（今のページの URL だけが対象。PROF-7・TASK-139）"
+}

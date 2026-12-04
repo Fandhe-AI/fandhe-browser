@@ -1,0 +1,23 @@
+{
+  "case": "page-cookies-with-url",
+  "direction": "request",
+  "method": "page_cookies",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "page_cookies",
+    "params": {
+      "url": "https://example.com/"
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "URL を選べない（PROF-7）"
+}

@@ -31,7 +31,7 @@ const METHODS: [&str; 6] = [
     "shutdown",
 ];
 /// 操作モードのメソッド（設計 §14。fixture は `interactive/`）。
-const INTERACTIVE_METHODS: [&str; 3] = ["dom_snapshot", "act", "wait"];
+const INTERACTIVE_METHODS: [&str; 4] = ["dom_snapshot", "act", "wait", "page_cookies"];
 /// 写しを描くメソッド（TASK-135・`CDP-8`。fixture は `frozen/`）。
 const FROZEN_METHODS: [&str; 3] = ["load_frozen", "inspect_dom", "measure_frozen"];
 /// v1 の後に足した kind（操作モードのメソッド〔設計 §14.7〕と、`inspect_dom`・`screenshot` が返す）。
