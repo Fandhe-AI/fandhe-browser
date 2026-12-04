@@ -3,7 +3,8 @@
 //!
 //! Playwright の `locator.screenshot()` が撮る前に送る。答えは Servo ホストで写しを測った値から作り、測れない要素は断る。
 //! - 値は撮影に使う写しのもの。評価環境で変えた DOM は、撮影と同じく反映しない（`REPAIR-3`）。
-//! - 未実装（`REPAIR-3`）: スクロール。`scrollIntoViewIfNeeded` は、要素が表示範囲に収まるときだけ成功する。
+//! - `scrollIntoViewIfNeeded` は、画面の外の要素なら写しを動かす（#1874）。動かした後に測った矩形が表示範囲に収まるときだけ
+//!   成功し、本体の文書は動かさない。位置を返してよい先は AGENTS.md の例外が決める
 
 use std::sync::Arc;
 
@@ -37,15 +38,20 @@ impl CommandHandler for ElementBox {
             let limits = EvalLimits::default();
             let (_, located, order) = node_order(&ctx, context_id, handle, &limits).await?;
             let (layout, doc) = (located.layout(ctx.state), Arc::clone(&located.doc));
-            let (layout, index) = run_blocking(move || layout.measure_element(&doc, order))
-                .await
-                .ok_or(CdpError::SERVER_ERROR)?
-                .map_err(|e| match e {
-                    RenderError::ElementNotFound => CdpError::NO_LAYOUT_OBJECT,
-                    _ => CdpError::ELEMENT_BOX_UNAVAILABLE,
-                })?;
+            let what = *self;
+            let (layout, index) = run_blocking(move || match what {
+                Self::Model => layout.measure_element(&doc, order),
+                Self::ScrollIntoView => layout.scroll_into_view(&doc, order),
+            })
+            .await
+            .ok_or(CdpError::SERVER_ERROR)?
+            .map_err(|e| match e {
+                RenderError::ElementNotFound => CdpError::NO_LAYOUT_OBJECT,
+                // 測る間に文書・画面の大きさ・位置が変わったとき（`Stale`）も、やり直さずに断る。
+                _ => CdpError::ELEMENT_BOX_UNAVAILABLE,
+            })?;
             let rect = layout.rect(index).ok_or(CdpError::NO_LAYOUT_OBJECT)?;
-            let result = match self {
+            let result = match what {
                 Self::Model => {
                     let edges = layout.style(index).and_then(|s| s.edges);
                     box_model(rect, edges.ok_or(CdpError::ELEMENT_BOX_UNAVAILABLE)?)

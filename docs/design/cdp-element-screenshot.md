@@ -1,7 +1,7 @@
 # CDP の要素の撮影（`locator.screenshot()`）の設計（TASK-135）
 
 **対象**: TASK-135 / `CDP-8` / `RENDER-8` / `RENDER-9` / `SEC-2` / MS-12
-**状態**: 実装済み。画面の大きさの指定が無いとき（`viewport: null`）も、あるとき（既定の Playwright）も撮れる。画面の外の要素は、写しを動かして測る・撮る所まで。CDP の口が未実装で、まだ撮れない（#1874）
+**状態**: 実装済み。画面の大きさの指定が無いとき（`viewport: null`）も、あるとき（既定の Playwright）も撮れる。画面の外の要素は、写しを動かして撮る（Mac で確認。Ubuntu は未実施。#1874）
 **関連**: #1790・[cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md)（撮影の土台。以下「撮影の設計」）
 
 ## 目的
@@ -22,9 +22,9 @@
 1. Playwright が isolated world で `getComputedStyle`・`getBoundingClientRect` を呼ぶ
 2. core は、今の確定結果・画面の大きさの測定値を覚えていれば、それで答える。無ければ写しを測る（次の節）
 3. Playwright が `requestAnimationFrame` で要素が動いていないかを見る。1 コマごとに写しを測り直し、覚えた値を置き換えてから呼び出す
-4. `DOM.scrollIntoViewIfNeeded` は、要素が表示範囲（測ったときの画面の大きさ）に収まるときだけ成功にする。測った値は返さない
-5. `DOM.getBoxModel` は実測値から 4 つの四角形を返す。`scrollX`・`scrollY` は 0（写しは位置 0 から描く）
-6. `Page.captureScreenshot` の `clip` で撮る。この口は実装済みで変えない
+4. `DOM.scrollIntoViewIfNeeded` は、要素が表示範囲（測ったときの画面の大きさ）に収まるときだけ成功にする。収まらなければ写しを動かす（「画面の外の要素」）。測った値は返さない
+5. `DOM.getBoxModel` は実測値から 4 つの四角形を返す。`scrollX`・`scrollY` は写しの位置（動かしていなければ 0）
+6. `Page.captureScreenshot` の `clip` で撮る
 
 ## 測る口
 
@@ -107,14 +107,14 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 
 | 場合 | 扱い |
 | ---- | ---- |
-| 表示範囲の外にある・はみ出す要素 | `DOM.scrollIntoViewIfNeeded` を断る。動かさずに成功を返さない。動かして撮る形は「画面の外の要素」（未実装） |
+| 表示範囲の外にある・はみ出す要素 | 写しを動かしても収まらなければ `DOM.scrollIntoViewIfNeeded` を断る（「画面の外の要素」）。動かさずに成功を返さない |
 | `edges` が `null` の要素 | `DOM.getBoxModel` を断る。測れない値を作らない |
 | 撮影を断る文書（伏せる対象の入力欄・iframe など） | 測定も断る |
 | 画像が遅いページ | 測定が 3 秒を超えると、最初の呼び出しは失敗する（試作では 8 秒遅れる画像で 8.2 秒） |
 | 測定と撮影の間のずれ | 別の描画なので、画像などの取り直しで矩形と画素がずれることがある。受け入れる |
 | 画面の大きさが測定と撮影の間で変わる | 測った値は使い回さず、次の読み取りで測り直す。`clip` が新しい大きさに収まらなければ撮影を断る。収まれば、新しい大きさで描いた画像の同じ範囲が撮れる（別の接続が変えたとき） |
 
-## 画面の外の要素（CDP の口は未実装。#1874）
+## 画面の外の要素（#1874）
 
 `DOM.scrollIntoViewIfNeeded` で写しを実際に動かし、測り直してから撮る。位置を返すには AGENTS.md の例外が要る。
 条件は[決定記録](../decisions/2026-12-04-scroll-position-exception.md)が正で、1 つでも外す変更は P0 になる。
@@ -164,6 +164,8 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 | 内側だけスクロールする枠の中の要素 | 枠は動かさない。ページを動かしても収まらなければ断る |
 | `position: fixed` などで、動かしても画面の外にある要素 | 断る |
 | ページの高さが小数で、末尾の要素が 1px 未満はみ出す | 断る。実 Servo の文章だけのページ 20 個のうち 4 個で起きた |
+| 既定の browser context に複数のタブがある | 撮影と `Page.getLayoutMetrics` は、最後に開いたページのもの（ターゲットごとに撮り分けない今の制約と同じ）。受け入れる |
+| 測る間に文書・画面の大きさ・位置が変わる | やり直さずに断る |
 | 測定と撮影の間に、別の接続が同じ文書を動かすか、画面の大きさを変える | `clip` が新しい位置に収まらなければ断る。収まれば別の場所が写ることがある。受け入れる |
 
 ### PR の切り方と確認
@@ -206,7 +208,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 | M-4 | E | 覚えた値を、世代・画面の大きさが変わった後と、伏せた世代・操作モードになった後に返さない |
 | M-5 | E | 件数・添字・数値・文字列の決まりから外れる応答を断る |
 | M-6 | F | main world の評価とページのスクリプトから、API が見えない |
-| M-7 | H | 実 Playwright の `locator.screenshot()` が `viewport: null` と既定の画面サイズの両方で通り、画像が要素の大きさになる。表示範囲の外の要素は失敗する |
+| M-7 | H | 実 Playwright の `locator.screenshot()` が `viewport: null` と既定の画面サイズの両方で通り、画像が要素の大きさになる。画面より大きい要素は失敗する |
 | M-8 | H | **画面の無い Ubuntu**（`xos-measure.yml` の `suite=playwright-screenshot` に要素の撮影を足す）で、Playwright から要素だけを撮れる。確かめるまで #1790 は閉じない |
 
 ## 試作で分かったこと

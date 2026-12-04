@@ -16,7 +16,7 @@
 //!   （`REPAIR-3`）。`setUserAgentOverride` 等は `-32601`（`SEC-2`・`CDP-6`）。`setDeviceMetricsOverride`（既定の 2 組だけ。TASK-133・`RENDER-8`）・
 //!   `clearDeviceMetricsOverride`・`setTouchEmulationEnabled`（`enabled:false` だけ）は描画層（Servo ホスト）へ渡し、
 //!   ホストが無ければ `-32601`（決定記録 `docs/decisions/2026-11-25-device-metrics-exception.md`）
-//! - `Page.captureScreenshot`（表示範囲と `fullPage`。PNG のみ。TASK-135・`CDP-8`・`RENDER-9`・MS-12）・`Page.getLayoutMetrics`（位置 0・倍率 1 の定数）:
+//! - `Page.captureScreenshot`（表示範囲と `fullPage`。PNG のみ。TASK-135・`CDP-8`・`RENDER-9`・MS-12）・`Page.getLayoutMetrics`（写しの位置と倍率 1）:
 //!   受ける引数は実測の形だけで、画像を変える値は黙って無視せず断る
 
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use std::sync::Arc;
 use fandhe_browser_core::base64;
 use fandhe_browser_core::blocking::run_blocking;
 use fandhe_browser_core::render::{DEFAULT_VIEWPORT, FrozenArea, RenderError};
+use fandhe_browser_core::state::NavigationState;
 use serde_json::{Value, json};
 
 use crate::conn_state::{
@@ -1238,15 +1239,14 @@ pub(crate) fn require_host_session(ctx: &CommandContext<'_>) -> Result<TargetId,
 ///
 /// - `format` は `"png"`、`optimizeForSpeed` は `false`、`fromSurface` は `true` だけ（どれも省略可。`quality` は受けない）
 /// - `clip` は次の 2 つだけ
-///   - 今の表示範囲に収まる、等倍で整数の範囲（大きさは 1 以上）。はみ出す・小数の範囲は、描画層が切る・丸めると
-///     画像の大きさが要求と食い違うため断る。収まる範囲は `captureBeyondViewport` で画像が
-///     変わらないため、どちらの値でも受ける（Puppeteer は `true` を付ける）
+///   - 等倍で整数の範囲（大きさは 1 以上）。文書の座標のまま返し、今の表示範囲に収まるかは core が撮るときに見る。
+///     収まる範囲は `captureBeyondViewport` で画像が変わらないため、どちらの値でも受ける（Puppeteer は `true` を付ける）
 ///   - 大きさが `null` のもの（`{x:0,y:0,width:null,height:null,scale:1}`）は、`captureBeyondViewport:false` のときだけ
 ///     ページ全体。Playwright の `fullPage` が送る（本体の JS はレイアウトの大きさを持たず、文書の `scrollWidth` などから測る大きさが `null` になる）
 /// - `captureBeyondViewport:true` は `clip` なしのときページ全体（Puppeteer の `fullPage`）
 ///
 /// 大きさは変えない（`set_viewport` を呼ばない。`SEC-2`）。
-fn screenshot_area(params: &Value, viewport: (u32, u32)) -> Option<FrozenArea> {
+fn screenshot_area(params: &Value) -> Option<FrozenArea> {
     let mut beyond = false;
     let mut clip = None;
     for (k, v) in params.as_object()? {
@@ -1275,28 +1275,35 @@ fn screenshot_area(params: &Value, viewport: (u32, u32)) -> Option<FrozenArea> {
     if *clip != json!({"x": x, "y": y, "width": width, "height": height, "scale": 1})
         || width == 0
         || height == 0
-        || x.checked_add(width)? > viewport.0
-        || y.checked_add(height)? > viewport.1
     {
         return None;
     }
-    // 表示範囲そのものは `clip` なしで撮る（`screenshot.clip` の無い旧ホストでも撮れる）。
-    Some(if (width, height) == viewport {
-        FrozenArea::Viewport
-    } else {
-        FrozenArea::Clip {
-            x,
-            y,
-            width,
-            height,
-        }
+    Some(FrozenArea::Clip {
+        x,
+        y,
+        width,
+        height,
     })
+}
+
+/// 撮影が対象にする状態。既定の browser context は共有の状態（`None`）、ほかは自分のターゲットの状態（`PROF-7`・`RENDER-8`）。
+/// まだ文書の無いターゲットは、文書の無い状態を返す。
+fn shot_navigation(
+    ctx: &CommandContext<'_>,
+    target: &TargetId,
+) -> Result<Option<Arc<NavigationState>>, CdpError> {
+    let context = ctx
+        .state
+        .registry()
+        .render_context(target)
+        .map_err(|_| CdpError::INVALID_PARAMS)?;
+    Ok(context.map(|_| ctx.state.navigations().get(target).unwrap_or_default()))
 }
 
 /// `Page.captureScreenshot`: 今の確定文書を PNG で撮り `{data: <base64>}` を返す（TASK-135・`CDP-8`・`RENDER-9`。
 /// 設計 `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 1・10）。
 ///
-/// 撮影は core の [`fandhe_browser_core::state::AppState::capture_frozen_screenshot`]（描画ゲートの 1 回の予約の中で、
+/// 撮影は core の [`fandhe_browser_core::state::AppState::capture_frozen_screenshot_of`]（描画ゲートの 1 回の予約の中で、
 /// 伏せた世代・操作モード・伏せる対象の欄や別の文書を含む文書を断り、写しをページのスクリプトを走らせずに描いて撮る）を
 /// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。既定の browser context の
 /// セッションはプロファイルの今のページを撮り、ターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。
@@ -1317,23 +1324,13 @@ impl CommandHandler for PageCaptureScreenshot {
             let target = require_host_session(&ctx)?;
             let app = Arc::clone(ctx.state.app_state());
             let viewport = app.renderer().viewport().ok_or(CdpError::SERVER_ERROR)?;
-            let area = screenshot_area(params, viewport).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
-            let registry = ctx.state.registry();
-            let context = registry
-                .render_context(&target)
-                .map_err(|_| CdpError::INVALID_PARAMS)?;
-            let own = match context {
-                None => None,
-                Some(_) => {
-                    let nav = ctx.state.navigations().get(&target);
-                    Some(nav.ok_or(CdpError::NO_DOCUMENT)?)
-                }
-            };
+            let area = screenshot_area(params).ok_or(CdpError::UNSUPPORTED_PARAMS)?;
+            let own = shot_navigation(&ctx, &target)?;
             // 照合した大きさを渡し、描画層が撮影に使う大きさと同じロックの中で比べさせる（違えば撮らない。
             // 別の接続の `Emulation.setDeviceMetricsOverride` が間に挟まっても `clip` と違う画像を返さない）。
-            let shot = run_blocking(move || match &own {
-                Some(nav) => app.capture_frozen_screenshot_of(nav, area, Some(viewport)),
-                None => app.capture_frozen_screenshot(area, Some(viewport)),
+            let shot = run_blocking(move || {
+                let nav = own.as_deref().unwrap_or(app.navigation());
+                app.capture_frozen_screenshot_of(nav, area, Some(viewport))
             })
             .await
             .ok_or(CdpError::SERVER_ERROR)?;
@@ -1344,18 +1341,19 @@ impl CommandHandler for PageCaptureScreenshot {
                 }
                 Err(RenderError::RenderingDisabled) => Err(CdpError::METHOD_NOT_FOUND),
                 Err(RenderError::PageNotLoaded) => Err(CdpError::NO_DOCUMENT),
+                // 表示範囲からはみ出す `clip`。
+                Err(RenderError::InvalidParams) => Err(CdpError::UNSUPPORTED_PARAMS),
                 Err(_) => Err(CdpError::SERVER_ERROR),
             }
         })
     }
 }
 
-/// `Page.getLayoutMetrics`: 引数なし（`{}`）だけ受け、表示範囲の位置 0・倍率 1 の定数を返す（TASK-135・`CDP-8`。
+/// `Page.getLayoutMetrics`: 引数なし（`{}`）だけ受け、撮影と同じ写しの位置と、倍率 1 の定数を返す（TASK-135・`CDP-8`・#1874。
 /// Playwright が表示範囲の撮影の前に `visualViewport` の `pageX`・`pageY`・`scale` を読む）。
 ///
-/// 簡易実装（`REPAIR-3`）: 静的モードではページの位置が動かない前提で、位置は 0・倍率は 1 固定（ホストから
-/// スクロール位置を読めない）。`Emulation.setDeviceMetricsOverride` で受理した大きさは応答へ写さないため、
-/// `clientWidth`・`clientHeight` とページの大きさ（`contentSize`・`cssContentSize`）は返さない（`SEC-2`・`CDP-6`。
+/// 位置は [`fandhe_browser_core::state::AppState::frozen_scroll_of`] の値で、動かしていなければ 0。大きさ（`clientWidth`・
+/// `clientHeight`・`contentSize`・`cssContentSize`）は、受理した画面の大きさを写さないため返さない（`SEC-2`・`CDP-6`。
 /// AGENTS.md「CDP の stealth 系メソッド登録」）。
 pub(crate) struct PageGetLayoutMetrics;
 
@@ -1366,12 +1364,22 @@ impl CommandHandler for PageGetLayoutMetrics {
         params: &'a Value,
     ) -> BoxFuture<'a, Result<HandlerOutput, CdpError>> {
         Box::pin(async move {
-            require_host_session(&ctx)?;
+            let target = require_host_session(&ctx)?;
             if !params.as_object().is_some_and(serde_json::Map::is_empty) {
                 return Err(CdpError::UNSUPPORTED_PARAMS);
             }
-            let layout = json!({"pageX": 0, "pageY": 0});
-            let visual = json!({"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0,
+            let (own, app) = (
+                shot_navigation(&ctx, &target)?,
+                Arc::clone(ctx.state.app_state()),
+            );
+            let [x, y] = run_blocking(move || {
+                app.frozen_scroll_of(own.as_deref().unwrap_or(app.navigation()))
+            })
+            .await
+            .and_then(Result::ok)
+            .ok_or(CdpError::SERVER_ERROR)?;
+            let layout = json!({"pageX": x, "pageY": y});
+            let visual = json!({"offsetX": 0, "offsetY": 0, "pageX": x, "pageY": y,
                 "scale": 1, "zoom": 1});
             Ok(HandlerOutput::result(json!({
                 "layoutViewport": layout, "visualViewport": visual,
@@ -5316,9 +5324,9 @@ mod tests {
             assert_eq!(r.script_shots.load(Ordering::SeqCst), 0);
         }
 
-        /// `CDP-8`・`SEC-2`・`CDP-6`: `getLayoutMetrics` は位置 0・倍率 1 の定数だけを返し、
+        /// `CDP-8`・`SEC-2`・`CDP-6`: 写しを動かしていなければ、`getLayoutMetrics` は位置 0・倍率 1 だけを返し、
         /// `Emulation.setDeviceMetricsOverride` で受理した大きさ（1280x720・800x600）を応答へ写さない
-        /// （AGENTS.md「CDP の stealth 系メソッド登録」）。静的モードではページの位置が動かない前提の簡易実装（`REPAIR-3`）。
+        /// （AGENTS.md「CDP の stealth 系メソッド登録」）。動かした後は `runtime_evaluate_cases.rs` の `scrolled_boxes`。
         #[tokio::test]
         async fn cdp8_layout_metrics_returns_constants_without_accepted_viewport() {
             let dir = TempDir::new();

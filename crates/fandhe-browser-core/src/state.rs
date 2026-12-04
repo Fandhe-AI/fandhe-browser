@@ -398,12 +398,13 @@ impl NavigationState {
     ///
     /// 後から新しい navigate が始まっていれば [`StateError::Superseded`] を、
     /// 未開始の世代 0 なら [`StateError::NotStarted`] を返し、状態は書き換えない。
+    /// `Arc` で渡してよいのは、同じブラウザコンテキストの状態が持つ確定結果だけ（写しの位置を共有する。`PROF-7`・`CDP-8`）。
     pub fn commit_navigation(
         &self,
         generation: NavigationGeneration,
-        result: NavigationResult,
+        result: impl Into<Arc<NavigationResult>>,
     ) -> Result<(), StateError> {
-        self.replace_if_current(generation, Arc::new(result), false)
+        self.replace_if_current(generation, result.into(), false)
     }
 
     /// `about:blank`（URL は `about:blank`・HTML は空）へ遷移済みの結果を同時に保存する。世代の
@@ -736,7 +737,7 @@ struct RenderGate {
 ///
 /// 文書は確定結果そのものの同一性で見る（世代の番号は [`NavigationState`] ごとに重なるため、番号だけでは別の
 /// ブラウザコンテキストの値を返しうる）。`Weak` は確保した場所を残すため、別の結果が同じ位置に来ない。
-/// 前提: 確定結果は 1 つの [`NavigationState`] にしか入らない（文書が決まれば、描いたコンテキストも決まる。`PROF-7`）。
+/// 前提: 確定結果は同じブラウザコンテキストの [`NavigationState`] にしか入らない（文書が決まれば、描いたコンテキストも決まる。`PROF-7`）。
 struct LayoutKey {
     document: Weak<NavigationResult>,
     viewport: (u32, u32),
@@ -1083,6 +1084,11 @@ impl RenderGate {
         .map(|(layout, _)| layout)
     }
 
+    /// [`AppState::frozen_moved_of`] の本体。撮影を断る文書と、大きさが分からないときは動いていない。
+    fn frozen_moved(&self, nav: &NavigationState) -> bool {
+        self.layout_key(nav).is_ok_and(|k| k.scroll != [0, 0])
+    }
+
     /// [`AppState::set_viewport`] の本体。位置を覚える側（[`Self::scroll_frozen`]）と同じロックの中で、大きさを変えて位置を消す。
     fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
         let mut all = self.scrolled.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1167,6 +1173,12 @@ impl RenderGate {
                         (None, FrozenArea::FullPage) => [0, 0],
                         (None, _) => key.scroll,
                     };
+                    // 描く位置と同じ値で直す。予約の前に直すと、間に位置が変わったとき別の範囲が写る。
+                    let area = match viewport {
+                        Some(v) => area.in_viewport(scroll, v),
+                        None => Some(area),
+                    }
+                    .ok_or(RenderError::InvalidParams)?;
                     let capture = FrozenCapture::new(latest.url(), latest.html(), area)
                         .with_viewport(viewport)
                         .with_context(context)
@@ -1642,6 +1654,7 @@ impl AppState {
     /// [`Self::capture_frozen_screenshot`] と同じ撮影を、共有の状態ではなく `nav` の確定文書で行う
     /// （既定以外の browser context のページ。`PROF-7`・TASK-116・MS-3）。
     ///
+    /// - 大きさを指定した撮影の [`FrozenArea::Clip`] は文書の座標。表示範囲からはみ出せば [`RenderError::InvalidParams`]（`CDP-8`・#1874）
     /// - `nav` のブラウザコンテキストで描く。[`NavigationState::in_context`] で作った状態でなければ [`RenderError::NotCapturable`]
     /// - 共有の状態の操作モードのページがホストに残っている間は、それを閉じずに [`RenderError::NotCapturable`] で断る
     pub fn capture_frozen_screenshot_of(
@@ -1672,6 +1685,24 @@ impl AppState {
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
         self.render.frozen_layout(nav, refresh)
+    }
+
+    /// `nav` の文書の写しの位置を返す（`Page.getLayoutMetrics` 用。`CDP-8`・#1874）。渡してよい先は AGENTS.md の例外が
+    /// 決める（`SEC-2`）。
+    ///
+    /// 動かしていなければ測らずに 0（測れない文書・旧ホストの撮影は位置 0 のまま）。動かしていれば実測値だけを返し、
+    /// 測れなければ 0 にせずエラーにする。同期でブロックしうる。
+    pub fn frozen_scroll_of(&self, nav: &NavigationState) -> Result<[u32; 2], RenderError> {
+        if !self.frozen_moved_of(nav) {
+            return Ok([0, 0]);
+        }
+        let layout = self.frozen_layout_of(nav, false)?;
+        layout.scroll().ok_or(RenderError::Stale)
+    }
+
+    /// `nav` の文書の写しを動かしてあるか。測らない。
+    pub(crate) fn frozen_moved_of(&self, nav: &NavigationState) -> bool {
+        self.render.frozen_moved(nav)
     }
 
     /// 要素を画面へ出すために写しを動かす（[`RenderGate::scroll_frozen`]。呼び出し元は [`crate::script_context`]）。

@@ -97,11 +97,12 @@ name = "cdp_client_real_host"
 path = "../../harness/playwright-connect/real_host.rs"
 required-features = ["fandhe-browser-cdp/test-support"]
 
-# CDP の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・#1811）。render の `real_host` と同じく
+# CDP の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・#1811・`CDP-8`・#1874）。JS ワーカーの役を兼ねるため独自 `main`。render の `real_host` と同じく
 # 既定の `cargo test` から外し、`servo-host-ubuntu` が明示実行する。
 [[test]]
 name = "cdp_real_host"
 test = false
+harness = false
 required-features = ["fandhe-browser-cdp/test-support"]
 
 # `cargo install fandhe-browser-cli` はワークスペースのルート manifest を読まず、パッケージ内の
