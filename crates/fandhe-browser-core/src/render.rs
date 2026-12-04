@@ -429,6 +429,11 @@ impl FrozenLayout {
         (at.map(f64::from) == self.scroll).then_some(at)
     }
 
+    /// 画面の大きさ `viewport`・写しの位置 `scroll` で測った値か。
+    pub(crate) fn measured_at(&self, viewport: (u32, u32), scroll: [u32; 2]) -> bool {
+        self.viewport == viewport && self.scroll() == Some(scroll)
+    }
+
     /// `index` 番目の要素を画面の中央へ出す写しの位置。収まっている・画面より大きい・描かれない・もうその位置にある
     /// 要素は `None`（動かさない）。
     pub(crate) fn centering(&self, index: usize) -> Option<[u32; 2]> {

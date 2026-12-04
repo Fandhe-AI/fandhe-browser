@@ -721,7 +721,7 @@ struct RenderGate {
     /// 最後に測った写しの要素の値（[`Self::frozen_layout`]。短時間だけ取る）。
     layout: Mutex<Option<(LayoutKey, Arc<FrozenLayout>)>>,
     /// 写しを動かした位置。文書ごとに 1 件で、無い文書は 0（`CDP-8`・#1874。短時間だけ取る）。覚えるのは描画ゲートの中だけ。
-    /// 持ったまま、描画ゲートと [`NavigationState`] のロックを取らない。
+    /// ロックの順は [`NavigationState`]・`scrolled`・`layout`。持ったまま、描画ゲートと [`NavigationState`] のロックを取らない。
     scrolled: Mutex<Vec<LayoutKey>>,
     /// 画面の大きさが変わった回数。`scrolled` のロックの中で増やす。測る間に変わって元に戻ったことも見分ける。
     resized: AtomicU64,
@@ -749,6 +749,17 @@ impl LayoutKey {
             && self.viewport == other.viewport
             && self.scroll == other.scroll
     }
+}
+
+/// `all` から `document` を `viewport` で描くときの位置を返す。無ければ 0。
+fn scroll_of(
+    all: &[LayoutKey],
+    document: &Weak<NavigationResult>,
+    viewport: (u32, u32),
+) -> [u32; 2] {
+    all.iter()
+        .find(|k| k.document.ptr_eq(document) && k.viewport == viewport)
+        .map_or([0, 0], |k| k.scroll)
 }
 
 /// 写しを撮る・測ってよい確定文書を返す（TASK-135・`CDP-8`）。[`NavigationState::reserve`] の中で呼ぶ。
@@ -1003,12 +1014,14 @@ impl RenderGate {
 
     /// `document` の写しを `to` へ動かして測り、`index` 番目の要素が収まれば、実際の位置と実測値を覚えて返す（`CDP-8`・#1874）。
     ///
-    /// 収まらない・実際の位置が小数・動かせない旧ホストなら `None` で、位置も覚えた値も変えない。
-    /// `document` が今の確定文書でない・測る間に文書か画面の大きさが変わったら [`RenderError::Stale`]。
+    /// - 前提: `from` は動かす前の実測値。今の画面の大きさと位置で測ったものでなければ [`RenderError::Stale`]
+    /// - 収まらない・実際の位置が小数・動かせない旧ホストなら `None` で、位置も覚えた値も変えない（`from` がまだ使える）
+    /// - `document` が今の確定文書でない・測る間に文書か画面の大きさか位置が変わったら、測定の成否によらず [`RenderError::Stale`]
     fn scroll_frozen(
         &self,
         nav: &NavigationState,
         document: &Arc<NavigationResult>,
+        from: &FrozenLayout,
         index: usize,
         to: [u32; 2],
     ) -> Result<Option<Arc<FrozenLayout>>, RenderError> {
@@ -1017,68 +1030,60 @@ impl RenderGate {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let resized = self.resized.load(Ordering::SeqCst);
-        let mut key = self.layout_key(nav)?;
-        if !key.document.ptr_eq(&Arc::downgrade(document)) {
+        let key = self.layout_key(nav)?;
+        if !key.document.ptr_eq(&Arc::downgrade(document))
+            || !from.measured_at(key.viewport, key.scroll)
+        {
             return Err(RenderError::Stale);
         }
-        let moved = self.with_frozen(
+        self.with_frozen(
             nav,
             FrozenArea::Viewport,
             Some(key.viewport),
             Some(to),
             |renderer, capture, check| {
-                let layout = renderer
-                    .measure_frozen(capture, check)?
-                    .at_viewport(key.viewport);
-                let at = match layout.scroll() {
-                    Some(at) if layout.in_viewport(index) == Some(true) => at,
-                    _ => return Ok(None),
-                };
-                // 最後の確認と同じロックの中で覚える。この後に断る確認を置かない。
+                let measured = renderer.measure_frozen(capture, check);
+                // 測った後の出口は、失敗も含めてすべてこの確認を通す。覚えるのも同じロックの中で、後に断る確認を置かない。
                 nav.reserve(|generation, latest| {
                     if !Arc::ptr_eq(&frozen_source(nav, generation, latest)?, document) {
                         return Err(RenderError::Stale);
                     }
-                    self.remember_scroll(&key, at, resized)
-                })?;
-                Ok(Some((at, Arc::new(layout))))
+                    let mut all = self.scrolled.lock().unwrap_or_else(PoisonError::into_inner);
+                    if self.resized.load(Ordering::SeqCst) != resized
+                        || self.renderer.viewport() != Some(key.viewport)
+                        || scroll_of(&all, &key.document, key.viewport) != key.scroll
+                    {
+                        return Err(RenderError::Stale);
+                    }
+                    let layout = match measured {
+                        Ok(l) => l.at_viewport(key.viewport),
+                        Err(RenderError::Unsupported) => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    let scroll = match layout.scroll() {
+                        Some(at) if layout.in_viewport(index) == Some(true) => at,
+                        _ => return Ok(None),
+                    };
+                    let moved = || LayoutKey {
+                        document: Weak::clone(&key.document),
+                        viewport: key.viewport,
+                        scroll,
+                    };
+                    all.retain(|k| {
+                        k.document.strong_count() > 0 && !k.document.ptr_eq(&key.document)
+                    });
+                    all.push(moved());
+                    let layout = Arc::new(layout);
+                    *self.layout.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((moved(), Arc::clone(&layout)));
+                    Ok(Some(layout))
+                })
             },
-        );
-        let (at, layout) = match moved {
-            Ok((Some(moved), _)) => moved,
-            Ok((None, _)) | Err(RenderError::Unsupported) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        key.scroll = at;
-        *self.layout.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((key, Arc::clone(&layout)));
-        Ok(Some(layout))
+        )
+        .map(|(layout, _)| layout)
     }
 
-    /// `key` の文書と画面の大きさの位置を `scroll` に置き換える。描画ゲートの中で呼ぶ（撮影を断る状態になった後に覚えないため）。
-    /// 画面の大きさが `resized` を読んだ後に変わっていれば、覚えずに [`RenderError::Stale`]。
-    fn remember_scroll(
-        &self,
-        key: &LayoutKey,
-        scroll: [u32; 2],
-        resized: u64,
-    ) -> Result<(), RenderError> {
-        let mut all = self.scrolled.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.resized.load(Ordering::SeqCst) != resized
-            || self.renderer.viewport() != Some(key.viewport)
-        {
-            return Err(RenderError::Stale);
-        }
-        all.retain(|k| k.document.strong_count() > 0 && !k.document.ptr_eq(&key.document));
-        all.push(LayoutKey {
-            document: Weak::clone(&key.document),
-            viewport: key.viewport,
-            scroll,
-        });
-        Ok(())
-    }
-
-    /// [`AppState::set_viewport`] の本体。位置を覚える側（[`Self::remember_scroll`]）と同じロックの中で、大きさを変えて位置を消す。
+    /// [`AppState::set_viewport`] の本体。位置を覚える側（[`Self::scroll_frozen`]）と同じロックの中で、大きさを変えて位置を消す。
     fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
         let mut all = self.scrolled.lock().unwrap_or_else(PoisonError::into_inner);
         let before = self.renderer.viewport();
@@ -1102,14 +1107,10 @@ impl RenderGate {
     fn key_of(&self, document: &Arc<NavigationResult>, viewport: (u32, u32)) -> LayoutKey {
         let document = Arc::downgrade(document);
         let all = self.scrolled.lock().unwrap_or_else(PoisonError::into_inner);
-        let scroll = all
-            .iter()
-            .find(|k| k.document.ptr_eq(&document) && k.viewport == viewport)
-            .map_or([0, 0], |k| k.scroll);
         LayoutKey {
+            scroll: scroll_of(&all, &document, viewport),
             document,
             viewport,
-            scroll,
         }
     }
 
@@ -1678,10 +1679,11 @@ impl AppState {
         &self,
         nav: &NavigationState,
         document: &Arc<NavigationResult>,
+        from: &FrozenLayout,
         index: usize,
         to: [u32; 2],
     ) -> Result<Option<Arc<FrozenLayout>>, RenderError> {
-        self.render.scroll_frozen(nav, document, index, to)
+        self.render.scroll_frozen(nav, document, from, index, to)
     }
 
     /// 現在のページ上の要素の可視性を判定する（`RENDER-1`・`RENDER-3`・TASK-38）。
@@ -2272,12 +2274,13 @@ mod tests {
             capture: &FrozenCapture,
             check: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
         ) -> Result<FrozenLayout, RenderError> {
-            let dom = self.check_frozen(capture, check)?;
-            let n = self.measures.fetch_add(1, Ordering::SeqCst);
+            let dom = self.check_frozen(capture, check);
             let hook = self.during_measure.lock().unwrap().take();
             if let Some(f) = hook {
                 f();
             }
+            let dom = dom?;
+            let n = self.measures.fetch_add(1, Ordering::SeqCst);
             // 1 つ目の要素の x に、何回目の測定かを入れる。
             let mut boxes = vec![(0, None); dom.elements.len()];
             boxes[0].1 = Some(BoundingBox::new(n as f64, 0.0, 1.0, 1.0));
@@ -2856,24 +2859,88 @@ mod tests {
         }
         assert_eq!(p.measured_at(), [0, 0]);
 
-        let changes: [fn(&LongPage); 3] = [
-            LongPage::commit,
-            |p| p.app.set_viewport(800, 600).unwrap(),
-            |p| {
-                p.app.set_viewport(800, 600).unwrap();
-                p.app.set_viewport(1280, 800).unwrap();
-            },
+        assert!(p.scroll_to(6).unwrap());
+        *p.r.frozen_error.lock().unwrap() = Some(RenderError::Unsupported);
+        assert!(!p.scroll_to(5).unwrap());
+        assert_eq!(p.measured_at(), CENTERED, "not from zero");
+    }
+
+    /// S-3・S-4（`CDP-8`・#1874）: 動かす間に文書か画面の大きさが変わったら（元の大きさに戻っても）、測った結果が何でも
+    /// [`RenderError::Stale`] で、位置は 0。伏せた世代になったら [`RenderError::Redacted`]。
+    #[test]
+    fn cdp8_scroll_into_view_is_refused_when_the_page_changes_while_measuring() {
+        type Failure = fn() -> Option<RenderError>;
+        let outcomes: [(&str, f64, Failure); 5] = [
+            ("fits", 3e3, || None),
+            ("does not fit", 1000.0, || None),
+            ("fraction", 1600.5, || None),
+            ("unsupported", 3e3, || Some(RenderError::Unsupported)),
+            ("timeout", 3e3, || Some(RenderError::Timeout)),
         ];
-        for change in changes {
-            let p = Arc::new(LongPage::new("scroll-change"));
-            p.app.frozen_layout_of(&p.nav, false).unwrap();
-            let p2 = Arc::clone(&p);
-            *p.r.during_measure.lock().unwrap() = Some(Box::new(move || change(&p2)));
-            assert!(matches!(p.scroll_to(6), Err(RenderError::Stale)));
-            // 描画層だけを元の大きさに戻す（`AppState::set_viewport` が位置を消すのに頼らない）。
-            p.r.set_viewport(1280, 800).unwrap();
-            assert_eq!(p.measured_at(), [0, 0]);
+        type Change = fn(&LongPage);
+        let changes: [(&str, Change, &str); 4] = [
+            ("document", LongPage::commit, "Err(Stale)"),
+            (
+                "resized",
+                |p| p.app.set_viewport(800, 600).unwrap(),
+                "Err(Stale)",
+            ),
+            (
+                "resized and back",
+                |p| {
+                    p.app.set_viewport(800, 600).unwrap();
+                    p.app.set_viewport(1280, 800).unwrap();
+                },
+                "Err(Stale)",
+            ),
+            (
+                "redacted",
+                |p| p.nav.mark_redact_all(p.nav.current_generation()).unwrap(),
+                "Err(Redacted)",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (outcome, max, error) in outcomes {
+            for (name, change, want) in changes {
+                // 位置が 0 のときと、動かした後（画面の外は 5 番）。
+                for order in [6, 5] {
+                    let p = Arc::new(LongPage::new("scroll-change"));
+                    if order == 5 {
+                        assert!(p.scroll_to(6).unwrap());
+                    }
+                    p.app.frozen_layout_of(&p.nav, false).unwrap();
+                    *p.r.long.lock().unwrap() = Some(max);
+                    *p.r.frozen_error.lock().unwrap() = error();
+                    let p2 = Arc::clone(&p);
+                    *p.r.during_measure.lock().unwrap() = Some(Box::new(move || change(&p2)));
+                    let got = format!("{:?}", p.scroll_to(order));
+                    // 描画層だけを元の大きさに戻す（`AppState::set_viewport` が位置を消すのに頼らない）。
+                    p.r.set_viewport(1280, 800).unwrap();
+                    if got != want || (want == "Err(Stale)" && p.measured_at() != [0, 0]) {
+                        wrong.push(format!("{outcome} / {name} / {order}: {got}"));
+                    }
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// S-3（`CDP-8`・#1874）: 動かす前の値を測った後に位置が 0 に戻っていたら、その値をもとに動かさない。
+    #[test]
+    fn cdp8_scroll_into_view_refuses_a_value_of_another_position() {
+        let p = LongPage::new("scroll-from");
+        assert!(p.scroll_to(6).unwrap());
+        let document = p.nav.latest().unwrap();
+        let (from, index) = crate::script_context::IsolatedLayout::new(&p.app, Arc::clone(&p.nav))
+            .measure_element(&document, 5)
+            .unwrap();
+        p.app.set_viewport(800, 600).unwrap();
+        p.app.set_viewport(1280, 800).unwrap();
+        *p.r.frozen_error.lock().unwrap() = Some(RenderError::Unsupported);
+        let moved = p
+            .app
+            .scroll_frozen_of(&p.nav, &document, &from, index, [0, 0]);
+        assert!(matches!(moved, Err(RenderError::Stale)), "{moved:?}");
     }
 
     /// `AISNAP-17`・`RENDER-9`・#1624: 操作モードで機密の入力の印がある世代は撮影せず、ホストへ送らずに
