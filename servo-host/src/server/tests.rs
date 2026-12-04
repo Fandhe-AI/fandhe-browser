@@ -25,6 +25,8 @@ struct FakeHandler {
     html: String,
     /// `idle` のたびに、それまでの `load` の回数を送る（待つ間の経路の試験だけが設定する。#1708）。
     idle_tx: Option<mpsc::Sender<usize>>,
+    /// `page_cookies` が返す Cookie。
+    cookies: Vec<String>,
 }
 
 impl FakeHandler {
@@ -38,6 +40,7 @@ impl FakeHandler {
                 interactive: false,
                 html: "<html data-fandhe-n=\"0\"></html>".to_owned(),
                 idle_tx: None,
+                cookies: Vec::new(),
             },
             calls,
         )
@@ -62,6 +65,7 @@ impl Handler for FakeHandler {
                 Method::SetViewport,
                 Method::DomSnapshot,
                 Method::Act,
+                Method::PageCookies,
                 Method::Wait,
                 Method::Shutdown,
             ]
@@ -121,6 +125,14 @@ impl Handler for FakeHandler {
         Ok(ActResult {
             page: page_info(),
             navigated: false,
+        })
+    }
+    fn page_cookies(&mut self) -> Result<PageCookiesResult, HandlerError> {
+        self.record("page_cookies")?;
+        Ok(PageCookiesResult {
+            page: page_info(),
+            url: "https://example.com/".to_owned(),
+            cookies: self.cookies.clone(),
         })
     }
     fn wait(&mut self, _p: &WaitParams) -> Result<WaitResult, HandlerError> {
@@ -905,6 +917,69 @@ fn interactive_byte_limits_count_utf8_bytes() {
     assert_eq!(calls.borrow().clone(), vec!["act", "act", "act"]);
 }
 
+/// `PROF-7`・TASK-139: 操作モードでないホストは page_cookies を unsupported で返し、ハンドラを呼ばない。
+#[test]
+fn prof7_page_cookies_is_unsupported_without_interactive() {
+    let (r, calls) = run(jframe(&json!({"v":1,"id":5,"method":"page_cookies"})));
+    assert_eq!(
+        r.frames[1],
+        json!({"v":1,"id":5,"error":{"kind":"unsupported","message":"Method is not supported."}})
+    );
+    assert!(calls.is_empty());
+}
+
+/// `PROF-7`・TASK-139: Cookie は順を変えずに応答だけに載せ、ログと `Debug` に値を出さない。
+#[test]
+fn prof7_page_cookies_keep_order_and_stay_out_of_logs() {
+    let (mut h, _) = interactive();
+    h.cookies = vec!["k=marker-b; HttpOnly".into(), "k=marker-a".into()];
+    let debug = format!("{:?}", h.page_cookies());
+    assert!(debug.contains("cookies: 2"), "{debug}");
+    assert!(!debug.contains("marker"), "{debug}");
+    let r = run_with(
+        &mut h,
+        jframe(&json!({"v":1,"id":1,"method":"page_cookies"})),
+    );
+    assert_eq!(
+        r.frames[1]["result"],
+        json!({
+            "page": {"session":"0123456789abcdef0123456789abcdef","doc_seq":3},
+            "url": "https://example.com/",
+            "cookies": ["k=marker-b; HttpOnly", "k=marker-a"]
+        })
+    );
+    assert!(r.log.contains("method=page_cookies"), "{}", r.log);
+    assert!(!r.log.contains("marker"), "{}", r.log);
+}
+
+/// `PROF-7`・TASK-139: 件数・1 件の長さ・フレームの上限を超えたら、切り詰めずに値を含まない too_large。
+#[test]
+fn prof7_page_cookies_over_limits_are_too_large() {
+    let line = |n: usize| format!("k={}", "m".repeat(n - 2));
+    for (cookies, ok) in [
+        (vec![line(8192); 50], true),
+        (vec!["k=m".to_owned(); 51], false),
+        (vec![line(8193)], false),
+        // 制御文字は JSON で 6 バイトに増える。
+        (vec!["\u{1}".repeat(8192); 50], false),
+    ] {
+        let (mut h, _) = interactive();
+        h.cookies = cookies;
+        let r = run_with(
+            &mut h,
+            jframe(&json!({"v":1,"id":1,"method":"page_cookies"})),
+        );
+        if ok {
+            assert_eq!(r.frames[1]["result"]["cookies"], json!(h.cookies));
+        } else {
+            assert_eq!(
+                r.frames[1],
+                json!({"v":1,"id":1,"error":{"kind":"too_large","message":"Result exceeds the size limit."}})
+            );
+        }
+    }
+}
+
 /// RENDER-11・TASK-122: 操作モードのホストは dom_snapshot を載せ、上限を申告し、結果をスキーマの形で返す。
 #[test]
 fn interactive_host_serves_dom_snapshot() {
@@ -981,7 +1056,7 @@ fn interactive_request_fixtures_match_host_behavior() {
     for e in std::fs::read_dir(&dir).unwrap() {
         let path = e.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        let Some(method) = ["dom-snapshot", "act", "wait"]
+        let Some(method) = ["dom-snapshot", "act", "wait", "page-cookies"]
             .into_iter()
             .find(|m| name.starts_with(&format!("request-{m}-")))
         else {
@@ -1018,6 +1093,7 @@ fn interactive_request_fixtures_match_host_behavior() {
     assert!(seen.get("dom-snapshot") >= Some(&2), "{seen:?}");
     assert!(seen.get("act") >= Some(&10), "{seen:?}");
     assert!(seen.get("wait") >= Some(&3), "{seen:?}");
+    assert!(seen.get("page-cookies") >= Some(&2), "{seen:?}");
 }
 
 /// TASK-126: 操作モードのホストの hello は、fixture `hello-interactive-ok` と同じ capabilities・limits を申告する。

@@ -118,6 +118,8 @@ pub(crate) enum Request {
     DomSnapshot,
     Act(ActParams),
     Wait(WaitParams),
+    /// params を持たない（呼び出し元に URL を選ばせない。`PROF-7`）。
+    PageCookies,
     LoadFrozen(LoadFrozenParams),
     /// params を持たない（`load_frozen` のページの番号は結果の `doc_seq` で返す）。
     InspectDom,
@@ -267,12 +269,13 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
             let (doc_seq, scroll) = doc_seq.zip(parse_scroll(p)).ok_or(invalid)?;
             Ok(Request::MeasureFrozen { doc_seq, scroll })
         }
-        Method::DomSnapshot | Method::InspectDom | Method::Shutdown => {
+        Method::DomSnapshot | Method::PageCookies | Method::InspectDom | Method::Shutdown => {
             if !p.is_empty() {
                 return Err(invalid);
             }
             Ok(match method {
                 Method::DomSnapshot => Request::DomSnapshot,
+                Method::PageCookies => Request::PageCookies,
                 Method::InspectDom => Request::InspectDom,
                 _ => Request::Shutdown,
             })

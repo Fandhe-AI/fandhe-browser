@@ -25,10 +25,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use servo::{
-    InputEvent, InputEventId, InputEventResult, JSValue, JavaScriptEvaluationError, Key, KeyState,
-    KeyboardEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
-    RgbaImage, ScreenshotCaptureError, ServoUrl, WebDriverCommandMsg, WebDriverScriptCommand,
-    WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint,
+    CookieSource, InputEvent, InputEventId, InputEventResult, JSValue, JavaScriptEvaluationError,
+    Key, KeyState, KeyboardEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseMoveEvent, RgbaImage, ScreenshotCaptureError, ServoUrl, WebDriverCommandMsg,
+    WebDriverScriptCommand, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewPoint,
 };
 use servo_base::generic_channel::{TryReceiveError, channel, oneshot};
 use servo_base::id::BrowsingContextId;
@@ -44,7 +45,8 @@ use crate::sensitive::SensitiveElements;
 use crate::server::{
     ACT_TIMEOUT_MS, ActParams, ActResult, Action, BoundingBoxResult, DOM_SNAPSHOT_TIMEOUT_MS,
     DomSnapshotResult, ErrorKind, Handler, HandlerError, InspectDomResult, LOAD_TIMEOUT_DEFAULT_MS,
-    LoadFrozenParams, LoadParams, LoadResult, MAX_URL_BYTES, Measured, Method, PageInfo,
+    LoadFrozenParams, LoadParams, LoadResult, MAX_PAGE_COOKIE_BYTES, MAX_PAGE_COOKIES,
+    MAX_URL_BYTES, Measured, Method, PageCookiesResult, PageInfo, QUERY_TIMEOUT_MS,
     ScreenshotParams, ScreenshotResult, SelectorParams, ViewportParams, VisibilityResult,
     is_valid_url,
 };
@@ -453,6 +455,19 @@ impl CurrentPage {
         )?;
         result.map_err(eval_error)
     }
+
+    /// 今の URL。http / https でなければ `invalid_state`、長すぎれば `too_large`。
+    fn http_url(&self) -> Result<url::Url, ErrorKind> {
+        let url = self
+            .webview
+            .url()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .ok_or(ErrorKind::InvalidState)?;
+        if url.as_str().len() > MAX_URL_BYTES {
+            return Err(ErrorKind::TooLarge);
+        }
+        Ok(url)
+    }
 }
 
 /// 評価の失敗の写像。文書が無い評価は [`PageError::DocumentGone`]: Servo 0.8.0 は主フレームの window が無いとき
@@ -620,6 +635,19 @@ fn checkpoint(crashed: bool, expired: bool, http: impl FnOnce() -> bool) -> Resu
         Err(PageError::InvalidState)
     } else {
         Ok(())
+    }
+}
+
+/// `page_cookies` の待ちの結果を、応答とページを閉じるかに分ける。`waited` の中の `None` は上限超え、`same_doc` は
+/// 待つ前と後で文書番号が同じか（違えば別のページの Cookie として渡さない。`PROF-7`）。
+fn cookies_outcome<T>(
+    waited: Result<Option<T>, PageError>,
+    same_doc: bool,
+) -> (Result<T, ErrorKind>, bool) {
+    match waited {
+        Err(e) => (Err(e.kind()), e == PageError::Crashed),
+        Ok(_) if !same_doc => (Err(ErrorKind::Stale), false),
+        Ok(cookies) => (cookies.ok_or(ErrorKind::TooLarge), false),
     }
 }
 
@@ -830,6 +858,7 @@ impl Handler for ServoHandler {
                 Method::SetViewport,
                 Method::DomSnapshot,
                 Method::Act,
+                Method::PageCookies,
             ]
         } else {
             &[
@@ -1020,15 +1049,7 @@ impl Handler for ServoHandler {
         };
         let s = dom::parse_serialized(value).map_err(|e| HandlerError(e.kind()))?;
         // 周回の後はイベントループを回していないため、URL は答えと同じ文書のもの。長さを確かめてから文字列にする。
-        let url = page
-            .webview
-            .url()
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .ok_or(HandlerError(ErrorKind::InvalidState))?;
-        if url.as_str().len() > MAX_URL_BYTES {
-            return Err(HandlerError(ErrorKind::TooLarge));
-        }
-        let url = String::from(url);
+        let url = String::from(page.http_url().map_err(HandlerError)?);
         self.snapshot_seq = self.snapshot_seq.saturating_add(1);
         let id = format!("s{}", self.snapshot_seq);
         let element_count = s.element_ids.len() as u64;
@@ -1052,6 +1073,52 @@ impl Handler for ServoHandler {
             redacted: s.redacted,
             sensitive,
         })
+    }
+
+    /// 今のページの URL へ送られる Cookie を返す（`HttpOnly` も含む。`PROF-7`・TASK-139）。値はログ・エラーに出さない。
+    /// 待つ間に文書番号が変わったら `stale`（別のページの Cookie として渡さない）。
+    fn page_cookies(&mut self) -> Result<PageCookiesResult, HandlerError> {
+        let (Some(page), Some(engine)) = (self.page.as_ref(), self.engine.as_ref()) else {
+            return Err(HandlerError(ErrorKind::NotLoaded));
+        };
+        let info = self.page_info();
+        let url = page.http_url().map_err(HandlerError)?;
+        let slot: Rc<Cell<Option<Option<Vec<String>>>>> = Rc::default();
+        let writer = slot.clone();
+        engine.servo().site_data_manager().cookies_for_url_async(
+            url.clone(),
+            CookieSource::HTTP,
+            move |cookies| {
+                // 文字列に写す前に上限を見る（`Path` などを足した後の長さはサーバーが見る）。
+                let fits = cookies.len() <= MAX_PAGE_COOKIES
+                    && cookies
+                        .iter()
+                        .all(|c| c.name().len() + c.value().len() <= MAX_PAGE_COOKIE_BYTES);
+                writer.set(Some(
+                    fits.then(|| cookies.iter().map(|c| c.to_string()).collect()),
+                ));
+            },
+        );
+        let waited = wait_until(
+            Instant::now() + Duration::from_millis(QUERY_TIMEOUT_MS),
+            || slot.take(),
+            || page.delegate.crashed.get(),
+            || {
+                engine.servo().spin_event_loop();
+                std::thread::sleep(POLL_INTERVAL);
+            },
+        );
+        let (result, close) = cookies_outcome(waited, self.doc_seq.get() == info.doc_seq);
+        if close {
+            self.page = None;
+        }
+        result
+            .map(|cookies| PageCookiesResult {
+                page: info,
+                url: String::from(url),
+                cookies,
+            })
+            .map_err(HandlerError)
     }
 
     /// 要素を操作する（`RENDER-10`・TASK-126。設計 §14.4）。
@@ -1848,6 +1915,36 @@ mod tests {
             (retried.0, looked.get()),
             (Ok((JSValue::Number(1.0), 1)), 2)
         );
+    }
+
+    /// `PROF-7`・TASK-139: 文書が変わった答え・上限超え・時間切れ・クラッシュでは Cookie を返さない。
+    #[test]
+    fn prof7_cookies_outcome_table() {
+        let crashed = (Err(ErrorKind::LoadFailed), true);
+        for (waited, same_doc, want) in [
+            (Ok(Some(1)), true, (Ok(1), false)),
+            (Ok(Some(1)), false, (Err(ErrorKind::Stale), false)),
+            (Ok(None), true, (Err(ErrorKind::TooLarge), false)),
+            (Ok(None), false, (Err(ErrorKind::Stale), false)),
+            (
+                Err(PageError::Timeout),
+                true,
+                (Err(ErrorKind::Timeout), false),
+            ),
+            (
+                Err(PageError::Timeout),
+                false,
+                (Err(ErrorKind::Timeout), false),
+            ),
+            (Err(PageError::Crashed), true, crashed),
+            (Err(PageError::Crashed), false, crashed),
+        ] {
+            assert_eq!(
+                cookies_outcome(waited, same_doc),
+                want,
+                "{waited:?} {same_doc}"
+            );
+        }
     }
 
     /// RENDER-4: 来ないフレーム・コールバックを待ち続けず、期限で Timeout を返す。

@@ -31,8 +31,9 @@ pub use frozen::{
 pub use interactive::{
     ActExpect, ActParams, ActResult, Action, DomSnapshotResult, MAX_DOM_SNAPSHOT_HTML_BYTES,
     MAX_EXPECT_ATTR_BYTES, MAX_EXPECT_TAG_BYTES, MAX_FILL_TEXT_BYTES, MAX_KEY_BYTES, MAX_NODE,
-    MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES, MAX_SESSION_BYTES, MAX_WAIT_TIMEOUT_MS, PageInfo,
-    SensitiveNodes, WaitCondition, WaitParams, WaitResult,
+    MAX_PAGE_COOKIE_BYTES, MAX_PAGE_COOKIES, MAX_SELECT_VALUE_BYTES, MAX_SELECT_VALUES,
+    MAX_SESSION_BYTES, MAX_WAIT_TIMEOUT_MS, PageCookiesResult, PageInfo, SensitiveNodes,
+    WaitCondition, WaitParams, WaitResult,
 };
 
 /// 本クライアントが話すプロトコル版（`v`）。
@@ -164,6 +165,8 @@ pub enum Method {
     Act,
     /// 条件の成立を待つ（操作モード。AISNAP-18）。
     Wait,
+    /// 今のページの Cookie の取得（操作モード。`PROF-7`・TASK-139）。
+    PageCookies,
     /// 本体の写しをスクリプトなしで描く（TASK-135・`CDP-8`）。
     LoadFrozen,
     /// `load_frozen` で描いた文書の要素の並び（TASK-135・`CDP-8`）。
@@ -184,6 +187,7 @@ impl Method {
             Self::BoundingBox => "bounding_box",
             Self::SetViewport => "set_viewport",
             Self::DomSnapshot => "dom_snapshot",
+            Self::PageCookies => "page_cookies",
             Self::Act => "act",
             Self::Wait => "wait",
             Self::LoadFrozen => "load_frozen",
@@ -495,6 +499,8 @@ pub enum Request {
     SetViewport(ViewportParams),
     /// DOM の取得（params なし。`page` を照合しない。設計 §14.2）。
     DomSnapshot,
+    /// 今のページの Cookie の取得（params なし。URL は選べない）。
+    PageCookies,
     /// 要素への操作。
     Act(ActParams),
     /// 条件の成立を待つ。
@@ -519,6 +525,7 @@ impl Request {
             Self::BoundingBox(_) => Method::BoundingBox,
             Self::SetViewport(_) => Method::SetViewport,
             Self::DomSnapshot => Method::DomSnapshot,
+            Self::PageCookies => Method::PageCookies,
             Self::Act(_) => Method::Act,
             Self::Wait(_) => Method::Wait,
             Self::LoadFrozen(_) => Method::LoadFrozen,
@@ -574,7 +581,7 @@ impl Request {
                     json!({ "width": p.width, "height": p.height }),
                 );
             }
-            Self::DomSnapshot => {
+            Self::DomSnapshot | Self::PageCookies => {
                 obj.insert("params".into(), json!({}));
             }
             Self::Act(p) => {
@@ -747,6 +754,8 @@ pub enum MethodResult {
     SetViewport(SetViewportResult),
     /// `dom_snapshot` の結果。
     DomSnapshot(DomSnapshotResult),
+    /// `page_cookies` の結果。
+    PageCookies(PageCookiesResult),
     /// `act` の結果。
     Act(ActResult),
     /// `wait` の結果。
@@ -1062,6 +1071,9 @@ fn parse_result(v: &Value, method: Method) -> Result<MethodResult, ProtocolError
             }))
         }
         Method::DomSnapshot => Ok(MethodResult::DomSnapshot(interactive::parse_dom_snapshot(
+            obj,
+        )?)),
+        Method::PageCookies => Ok(MethodResult::PageCookies(interactive::parse_page_cookies(
             obj,
         )?)),
         Method::Act => Ok(MethodResult::Act(interactive::parse_act(obj)?)),

@@ -663,6 +663,7 @@ fn request_within_limits(
         | Request::SetViewport(_)
         | Request::Shutdown
         | Request::DomSnapshot
+        | Request::PageCookies
         | Request::Act(_)
         | Request::Wait(_)
         | Request::InspectDom
@@ -868,6 +869,7 @@ impl HostProcess {
             Request::Load(_)
                 | Request::Shutdown
                 | Request::DomSnapshot
+                | Request::PageCookies
                 | Request::Act(_)
                 | Request::Wait(_)
                 | Request::LoadFrozen(_)
@@ -1089,7 +1091,7 @@ impl HostProcess {
         }
     }
 
-    /// 操作モードの要求（`dom_snapshot`・`act`）を、読み込み済みのページに送る（TASK-123・MS-10・設計 §14）。`wait` は送らずに
+    /// 操作モードの要求（`dom_snapshot`・`act`・`page_cookies`）を、読み込み済みのページに送る（TASK-123・MS-10・設計 §14）。`wait` は送らずに
     /// [`HostProcessError::MethodUnsupported`]（main の旧ホストも同じプロトコル v1 で `wait` を申告し、遷移元の読み込みの
     /// 完了を遷移先の完了と取り違えるため、`hello` だけでは直した版と区別できない。`load_complete` を入れるときに版の区別と一緒に戻す。設計 §14.5）。
     /// 読み取りだけの描画要求（`screenshot`・`visibility`・`bounding_box`）も同じページへ送る（TASK-127。
@@ -1098,7 +1100,7 @@ impl HostProcess {
     /// ホストを起動せず、ページを読み直さない。ページを読み込んだホストが居なくなっていれば
     /// [`HostProcessError::SessionLost`]。時間切れ・クラッシュ・プロトコル違反はホストを破棄して
     /// `SessionLost` にする（`timeout` は返さない。`AISNAP-17`）。ホストが `dom_snapshot`・`act` に
-    /// `timeout` を返したときも同じく破棄する。読み取りだけの描画要求の `timeout` は、ホストが応答できているため破棄しない。
+    /// `timeout` を返したときも同じく破棄する。読み取りだけの描画要求と `page_cookies` の `timeout` は、ホストが応答できているため破棄しない。
     /// `act`・`wait` の成功の応答の `page` が要求と合わない（別のセッション・要求より古い文書番号）ときも、ページを
     /// 確かめられないホストへ後続の要求を送らないよう破棄して `SessionLost` にする。`wait` は上のとおり送らないため、
     /// いま照合が効くのは `act` だけ（`wait` の照合は送信を再開したときの契約）。
@@ -1110,6 +1112,7 @@ impl HostProcess {
         if !matches!(
             method,
             Method::DomSnapshot
+                | Method::PageCookies
                 | Method::Act
                 | Method::Wait
                 | Method::Screenshot
@@ -1253,7 +1256,7 @@ impl HostProcess {
             ),
             Request::Act(_) => (t.act.saturating_add(t.interactive_grace), TimeoutPhase::Act),
             // ホストの期限（`query_timeout_ms`。既定と同じ 5 s）より長く待つ。
-            Request::SetViewport(_) => (
+            Request::SetViewport(_) | Request::PageCookies => (
                 t.element_query.saturating_add(t.load_grace),
                 TimeoutPhase::ElementQuery,
             ),
@@ -2303,17 +2306,19 @@ mod tests {
         assert_eq!(response_frame_limit(Method::DomSnapshot), 12 * 1024 * 1024);
     }
 
-    /// RENDER-8・TASK-133: `set_viewport` はホストの期限（5 s）に猶予 2 s を足して待つ。
+    /// RENDER-8・TASK-133・`PROF-7`・TASK-139: `set_viewport`・`page_cookies` はホストの期限（5 s）に猶予 2 s を足して待つ。
     #[test]
     fn render8_set_viewport_deadline_exceeds_host() {
         let exe = std::env::current_exe().unwrap();
         let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
         let h = HostProcess::new(HostProcessConfig::new(bin));
         let v = ViewportParams::new(800, 600).unwrap();
-        assert_eq!(
-            h.wait_for(&Request::SetViewport(v)),
-            (Duration::from_secs(7), TimeoutPhase::ElementQuery)
-        );
+        for request in [Request::SetViewport(v), Request::PageCookies] {
+            assert_eq!(
+                h.wait_for(&request),
+                (Duration::from_secs(7), TimeoutPhase::ElementQuery)
+            );
+        }
     }
 
     /// RENDER-9・TASK-134: 撮影はホストの期限（20 s）の後の符号化の分だけ長く待つ。

@@ -36,9 +36,9 @@ use fandhe_browser_core::render::{
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
     ActExpect, ActParams, Action, BoundingBoxParams, HostErrorKind, InspectDomResult,
-    LoadFrozenParams, LoadParams, MAX_LOAD_FROZEN_HTML_BYTES, MethodResult, PageInfo, Request,
-    ScreenshotParams, ScreenshotResult, ViewportParams, VisibilityParams, WaitCondition,
-    WaitParams,
+    LoadFrozenParams, LoadParams, MAX_LOAD_FROZEN_HTML_BYTES, MethodResult, PageCookiesResult,
+    PageInfo, Request, ScreenshotParams, ScreenshotResult, ViewportParams, VisibilityParams,
+    WaitCondition, WaitParams,
 };
 
 /// PNG ファイルの先頭 8 バイト。
@@ -115,6 +115,29 @@ impl HostRenderer {
             inner.interactive.monitored_pid(),
             inner.interactive.workdir_path()?,
         ))
+    }
+
+    /// 操作モードの今のページの Cookie を取得する（`PROF-7`・TASK-139）。保存・照合は呼び出し側。
+    ///
+    /// - 前提: `page()`・`url()` を、保存してよいページと照らしてから使う
+    /// - エラー: `page_cookies` を載せない古いホストには送らず [`RenderError::Unsupported`]
+    pub fn page_cookies(&self) -> Result<PageCookiesResult, RenderError> {
+        let mut inner = self.lock()?;
+        if !inner.interactive_loaded {
+            return Err(RenderError::NotInteractive);
+        }
+        let result = inner
+            .interactive
+            .call_interactive(Request::PageCookies)
+            .map_err(map_host_error);
+        let MethodResult::PageCookies(c) = result? else {
+            return Err(RenderError::ProtocolMismatch);
+        };
+        // 検査した値と渡す値を同じにするため、正規化で変わる URL も断る。
+        match validate_final_url(c.url(), self.allow_private_network_access) {
+            Ok(url) if url == c.url() => Ok(c),
+            _ => Err(internal("cookies url rejected")),
+        }
     }
 
     /// 設定から作る。ホストは最初の `load` で起動する。

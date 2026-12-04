@@ -100,6 +100,11 @@ pub(crate) const MAX_NODE: u64 = 199_999;
 /// `snapshot` の識別子の上限（バイト）。
 pub(crate) const MAX_SNAPSHOT_ID_BYTES: usize = 64;
 
+/// `page_cookies` の件数の上限（`PROF-7`）。超えたら切り詰めずに `too_large`。
+pub(crate) const MAX_PAGE_COOKIES: usize = 50;
+/// `page_cookies` の 1 件の上限（バイト）。
+pub(crate) const MAX_PAGE_COOKIE_BYTES: usize = 8192;
+
 /// 要求を待つ間に [`Handler::idle`] を呼ぶ間隔（受信の待ちの上限。#1708）。
 const IDLE_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -122,6 +127,8 @@ pub(crate) enum Method {
     Act,
     /// 操作モードだけ（設計 §14.5。TASK-126）。
     Wait,
+    /// 操作モードだけ（設計 `interactive-login-persistence.md`。`PROF-7`・TASK-139）。
+    PageCookies,
     /// 本体の写しの HTML をスクリプトを止めて描く（静的モードだけ。TASK-135・`CDP-8`・設計 `cdp-screenshot-frozen-render.md`）。
     LoadFrozen,
     /// `load_frozen` のページの要素の並びと、別の文書・shadow root の数（静的モードだけ。設計 `cdp-screenshot-frozen-render.md` の流れ 6）。
@@ -142,6 +149,7 @@ impl Method {
             Self::DomSnapshot => "dom_snapshot",
             Self::Act => "act",
             Self::Wait => "wait",
+            Self::PageCookies => "page_cookies",
             Self::LoadFrozen => "load_frozen",
             Self::InspectDom => "inspect_dom",
             Self::MeasureFrozen => "measure_frozen",
@@ -160,6 +168,7 @@ impl Method {
             Self::DomSnapshot,
             Self::Act,
             Self::Wait,
+            Self::PageCookies,
             Self::LoadFrozen,
             Self::InspectDom,
             Self::MeasureFrozen,
@@ -277,6 +286,24 @@ pub(crate) struct DomSnapshotResult {
     pub redacted: u64,
     /// `sensitive` の `fill` をした要素の、この取得での番号（`AISNAP-17`・#1631）。
     pub sensitive: SensitiveReport,
+}
+
+/// `page_cookies` の結果（`PROF-7`・TASK-139）。
+pub(crate) struct PageCookiesResult {
+    pub page: PageInfo,
+    /// Cookie を取り出した URL。
+    pub url: String,
+    /// `Set-Cookie` の値の形。順は Servo が返したまま。
+    pub cookies: Vec<String>,
+}
+
+/// Cookie の値を出さない（`PROF-7`）。
+impl std::fmt::Debug for PageCookiesResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageCookiesResult")
+            .field("cookies", &self.cookies.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `inspect_dom` の結果（設計 `cdp-screenshot-frozen-render.md` の流れ 6・T-3）。`doc_seq` は読んだ文書の番号。
@@ -413,6 +440,10 @@ pub(crate) trait Handler {
     }
     /// 操作（操作モードだけ。設計 §14.4）。既定は `unsupported`。
     fn act(&mut self, _p: &ActParams) -> Result<ActResult, HandlerError> {
+        Err(HandlerError(ErrorKind::Unsupported))
+    }
+    /// 今のページの Cookie を返す（操作モードだけ。`PROF-7`・TASK-139）。既定は `unsupported`。
+    fn page_cookies(&mut self) -> Result<PageCookiesResult, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
     /// 本体の写しを、ページのスクリプトを止めた新しい WebView に描く（TASK-135・設計 `cdp-screenshot-frozen-render.md`）。
@@ -715,6 +746,14 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
             .act(p)
             .map(|r| json!({ "page": r.page.to_json(), "navigated": r.navigated })),
         Request::Wait(p) => h.wait(p).map(|r| json!({ "page": r.page.to_json() })),
+        Request::PageCookies => h.page_cookies().and_then(|r| {
+            if r.cookies.len() > MAX_PAGE_COOKIES
+                || r.cookies.iter().any(|c| c.len() > MAX_PAGE_COOKIE_BYTES)
+            {
+                return Err(HandlerError(ErrorKind::TooLarge));
+            }
+            Ok(json!({ "page": r.page.to_json(), "url": r.url, "cookies": r.cookies }))
+        }),
         Request::LoadFrozen(p) => h.load_frozen(p).map(|doc_seq| json!({ "doc_seq": doc_seq })),
         Request::InspectDom => h.inspect_dom().map(|r| {
             let elements: Vec<Value> = r
@@ -892,6 +931,7 @@ fn serve_inner<R: Read + Send + 'static, W: Write, H: Handler>(
             log_line(log, format_args!("response exceeded size limit"));
             let replaced = if [
                 Method::DomSnapshot,
+                Method::PageCookies,
                 Method::InspectDom,
                 Method::MeasureFrozen,
             ]

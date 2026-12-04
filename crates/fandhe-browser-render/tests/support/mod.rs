@@ -226,6 +226,10 @@ pub fn fake_host() -> ! {
                 }
                 caps.push(json!(m));
             }
+            // `ick-*` だけが `page_cookies` を載せる（ほかは古いホストを装う。`PROF-7`・TASK-139）。
+            if scenario.starts_with("ick-") {
+                caps.push(json!("page_cookies"));
+            }
         }
         hello["data"]["limits"]["dom_snapshot_frame_bytes"] = json!(12_582_912);
     }
@@ -462,6 +466,28 @@ pub fn fake_host() -> ! {
             // `navigator.webdriver` の確認の失敗（SEC-5・#1609）を装う（TASK-127）。
             ("int-unsupported", "load") if interactive => {
                 send_error(&mut stdout, id, "unsupported");
+                continue;
+            }
+            // `ick-many` は件数の上限を超え、`ick-ui` は URL に userinfo を入れ、`ick-raw` は正規化前の URL を返す。申告しないホストに届いたら終わる。
+            (sc, "page_cookies") => {
+                let (url, n) = match sc {
+                    "ick-ok" => ("https://example.com/", 2),
+                    "ick-many" => ("https://example.com/", 51),
+                    "ick-ui" => ("https://u:mark-p@example.com/", 1),
+                    "ick-raw" => ("https://EXAMPLE.com/mark-p", 1),
+                    "ick-timeout" => {
+                        send_error(&mut stdout, id, "timeout");
+                        continue;
+                    }
+                    _ => std::process::exit(3),
+                };
+                let cookies: Vec<_> = (0..n).map(|i| format!("k{i}=mark-v; Path=/")).collect();
+                let page = page_of(count(&root, "loads"));
+                send(
+                    &mut stdout,
+                    id,
+                    json!({"page": page, "url": url, "cookies": cookies}),
+                );
                 continue;
             }
             // 現在の URL に userinfo を入れて返す（本体が拒否すること。TASK-127）。

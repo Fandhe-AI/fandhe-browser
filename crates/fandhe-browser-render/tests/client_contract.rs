@@ -601,6 +601,7 @@ fn interactive_method(env: &Value) -> Method {
         Some("dom_snapshot") => Method::DomSnapshot,
         Some("act") => Method::Act,
         Some("wait") => Method::Wait,
+        Some("page_cookies") => Method::PageCookies,
         Some("load") => Method::Load,
         // error 応答の fixture は method を持たない。kind の解釈はメソッドによらない。
         _ => Method::DomSnapshot,
@@ -619,6 +620,7 @@ fn render10_interactive_requests_match_fixtures() {
     };
     let cases: Vec<(&str, Request)> = vec![
         ("request-dom-snapshot-ok", Request::DomSnapshot),
+        ("request-page-cookies-ok", Request::PageCookies),
         (
             "request-act-click-ok",
             act(
