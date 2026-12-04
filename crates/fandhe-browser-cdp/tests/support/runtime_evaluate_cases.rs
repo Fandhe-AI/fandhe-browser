@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use fandhe_browser_cdp::test_support::RuntimeDispatcher;
 use fandhe_browser_cdp::{BrowserContextId, CdpState, SessionId, TargetId, TargetKind};
 use fandhe_browser_core::render::{
-    BoundingBox, DisabledRenderer, ElementRef, ElementVisibility, FrozenCapture, FrozenDom,
-    FrozenElement, FrozenLayout, FrozenStyle, RenderError, Renderer, Screenshot, ScreenshotOptions,
+    BoundingBox, DisabledRenderer, ElementRef, ElementVisibility, FrozenArea, FrozenCapture,
+    FrozenDom, FrozenElement, FrozenLayout, FrozenStyle, ImageFormat, RenderError, Renderer,
+    Screenshot, ScreenshotOptions,
 };
 use fandhe_browser_core::{AppState, Config, ScriptContextHandle};
 use fandhe_browser_profile::Profile;
@@ -303,6 +304,8 @@ pub fn run(engine: &str) {
     rt.block_on(animation_frames(engine));
     eprintln!("case: element boxes (#1790)");
     rt.block_on(element_boxes(engine));
+    eprintln!("case: elements outside the viewport (#1874)");
+    rt.block_on(scrolled_boxes(engine));
     eprintln!("case: DOM.describeNode / DOM.resolveNode");
     rt.block_on(dom_node(engine));
 }
@@ -2062,7 +2065,13 @@ async fn sibling_combinator_selector(engine: &str) {
 }
 
 /// 写しを測った文書の URL と browser context を記録する描画層。`size` は今の画面の大きさ、`fail` なら測定に失敗する。実測値は [`BOX_HTML`] のもの。
+/// `scrolls` なら写しを動かせる（`false` は動かせない旧ホストと同じく、位置 0 の値を返す）。
 struct FrameRenderer {
+    scrolls: bool,
+    /// 次に写しを動かして測る間に、画面の大きさをこれに変える。
+    resize: Mutex<Option<(u32, u32)>>,
+    /// 撮影の範囲と写しの位置。
+    shots: Mutex<Vec<(FrozenArea, [u32; 2])>>,
     size: Mutex<(u32, u32)>,
     fail: Mutex<bool>,
     measured: Mutex<Vec<(String, Option<String>)>>,
@@ -2078,6 +2087,15 @@ impl Renderer for FrameRenderer {
     fn bounding_box(&self, e: &ElementRef) -> Result<BoundingBox, RenderError> {
         DisabledRenderer.bounding_box(e)
     }
+    fn capture_frozen_screenshot(
+        &self,
+        capture: &FrozenCapture,
+        _: &mut dyn FnMut(&FrozenDom) -> Result<(), RenderError>,
+    ) -> Result<Screenshot, RenderError> {
+        let shot = (capture.area, capture.scroll);
+        self.shots.lock().expect("shots").push(shot);
+        Ok(Screenshot::new(ImageFormat::Png, 1, 1, vec![0]))
+    }
     fn measure_frozen(
         &self,
         capture: &FrozenCapture,
@@ -2090,10 +2108,17 @@ impl Renderer for FrameRenderer {
         if *self.fail.lock().expect("fail") {
             return Err(RenderError::Unsupported);
         }
+        let scroll = if self.scrolls { capture.scroll } else { [0, 0] };
+        if scroll != [0, 0]
+            && let Some(size) = self.resize.lock().expect("resize").take()
+        {
+            *self.size.lock().expect("size") = size;
+        }
+        let [x, y] = scroll.map(f64::from);
         let names = ["html", "head", "body", "p", "b", "i", "u", "s"];
         let ns = || Some("http://www.w3.org/1999/xhtml".to_owned());
         let style = |edges| FrozenStyle::new(Some("block".to_owned()), None, None, edges);
-        let at = |y, h| Some(BoundingBox::new(10.0, y, 100.0, h));
+        let at = |top: f64, h| Some(BoundingBox::new(10.0 - x, top - y, 100.0, h));
         Ok(FrozenLayout::new(
             names
                 .map(|n| FrozenElement::new(ns(), n, Vec::new()))
@@ -2114,7 +2139,8 @@ impl Renderer for FrameRenderer {
                 (1, at(750.0, 50.0)),
                 (1, None),
             ],
-        ))
+        )
+        .with_scroll([x, y]))
     }
     fn supports_viewport(&self) -> bool {
         true
@@ -2125,8 +2151,11 @@ impl Renderer for FrameRenderer {
 }
 
 impl FrameRenderer {
-    fn new() -> Arc<Self> {
+    fn new(scrolls: bool) -> Arc<Self> {
         Arc::new(Self {
+            scrolls,
+            resize: Mutex::new(None),
+            shots: Mutex::new(Vec::new()),
             size: Mutex::new((1280, 800)),
             fail: Mutex::new(false),
             measured: Mutex::new(Vec::new()),
@@ -2139,7 +2168,7 @@ const BOX_HTML: &str = "<p>a</p><b>b</b><i>c</i><u>d</u><s>e</s>";
 
 /// 要素の位置と大きさ（`CDP-8`・`SEC-2`・#1790）: 測る API は isolated world だけにあり、`DOM.getBoxModel`・
 /// `DOM.scrollIntoViewIfNeeded` はどちらの world のハンドルでも答える。大きさの指定があれば、その大きさで
-/// 測り直して答える。main world に口が無いことと、画面の大きさを表す値がどちらの world にも無いことは変わらない。
+/// 測り直して答える。写しを動かせない旧ホストでは、はみ出す要素を断る。main world に口が無いことと、画面の大きさを表す値がどちらの world にも無いことは変わらない。
 async fn element_boxes(engine: &str) {
     const TYPES: &str = "[typeof document.body.getBoundingClientRect, typeof getComputedStyle, \
         typeof scrollX, typeof scrollY, typeof document.body.isConnected].join()";
@@ -2157,7 +2186,7 @@ async fn element_boxes(engine: &str) {
     }
 
     let cfg = Config::from_toml_str(&format!("[js]\nengine = \"{engine}\"\n")).expect("config");
-    let r = FrameRenderer::new();
+    let r = FrameRenderer::new(false);
     let mut c = Cdp::with_renderer(
         ScriptContextHandle::new(cfg.js()),
         RuntimeDispatcher::new().expect("dispatcher"),
@@ -2242,8 +2271,9 @@ async fn element_boxes(engine: &str) {
     const SCREEN: &str = "[typeof innerWidth, typeof innerHeight, typeof screen].join()";
     let fits = c.handle(&p, ctx, "document.querySelector('p')").await;
     let below = c.handle(&p, main, "document.querySelector('u')").await;
-    assert_eq!(r.measured.lock().expect("measured").len(), 1);
-    for (size, measures) in [((1280, 720), 2), ((800, 600), 3)] {
+    // 断った `b` の分は、動かして測ろうとした 1 回ずつ。
+    assert_eq!(r.measured.lock().expect("measured").len(), 3);
+    for (size, measures) in [((1280, 720), 5), ((800, 600), 7)] {
         *r.size.lock().expect("size") = size;
         let f = c.eval(&p, ctx, RECT, true).await;
         assert_eq!(ro(&f)["value"], "10,20,100,50.5,block", "{f}");
@@ -2274,7 +2304,108 @@ async fn element_boxes(engine: &str) {
     assert_eq!(ro(&f)["value"], "10,20,100,50.5,block", "{f}");
     let measured = r.measured.lock().expect("measured").clone();
     let contexts: Vec<_> = measured.iter().map(|(_, c)| c.as_deref()).collect();
-    assert_eq!(contexts, [None, None, None, Some(other.as_str())]);
+    assert_eq!(contexts[..7], [None; 7]);
+    assert_eq!(contexts[7..], [Some(other.as_str())]);
+}
+
+/// 画面の外の要素（`CDP-8`・`SEC-2`・`PROF-7`・#1874）: `DOM.scrollIntoViewIfNeeded` が写しを動かし、位置は isolated world の
+/// `scrollX`・`scrollY` と `Page.getLayoutMetrics` の `pageX`・`pageY` だけに出る。`clip` は文書の座標で受ける。
+/// 収まらない要素では動かさない。既定とほかの browser context のどちらでも同じ。
+async fn scrolled_boxes(engine: &str) {
+    const SCROLL: &str = "DOM.scrollIntoViewIfNeeded";
+    // `b` の矩形の上端と、写しの位置。
+    const TOP: &str =
+        "[document.querySelector('b').getBoundingClientRect().y, scrollX, scrollY].join()";
+    const READERS: &str = "['scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'visualViewport', \
+        'innerHeight'].map(n => typeof globalThis[n]).concat(typeof document.body.getBoundingClientRect, \
+        typeof document.body.scrollTop, typeof document.documentElement.scrollTop).join()";
+    let cfg = Config::from_toml_str(&format!("[js]\nengine = \"{engine}\"\n")).expect("config");
+    let r = FrameRenderer::new(true);
+    let mut c = Cdp::with_renderer(
+        ScriptContextHandle::new(cfg.js()),
+        RuntimeDispatcher::new().expect("dispatcher"),
+        r.clone(),
+    )
+    .with_html(BOX_HTML);
+    let metrics = |y: u32| {
+        json!({
+            "layoutViewport": {"pageX": 0, "pageY": y},
+            "visualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": y, "scale": 1, "zoom": 1},
+            "cssLayoutViewport": {"pageX": 0, "pageY": y},
+            "cssVisualViewport": {"offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": y, "scale": 1, "zoom": 1},
+        })
+    };
+    let clip = |y: u32| {
+        json!({"format": "png", "captureBeyondViewport": false,
+            "clip": {"x": 10, "y": y, "width": 100, "height": 50, "scale": 1}})
+    };
+    let default = c.st.registry().default_browser_context();
+    let other = c.st.registry().create_browser_context().expect("context");
+    for context in [default, other] {
+        let p = c.page_in(&context).await;
+        c.navigate(&p).await;
+        let ctx = c.isolated(&p, "u").await;
+        let main = json!({"expression": "document.querySelector('b')"});
+        let f = c.call(&p, "Runtime.evaluate", main).await.pop().unwrap();
+        let b = ro(&f)["objectId"].as_str().expect("objectId").to_owned();
+        let main: u64 = b.split('.').next().unwrap().parse().expect("context");
+        let hidden = c.eval(&p, main, READERS, true).await;
+        let f = c.eval(&p, ctx, TOP, true).await;
+        assert_eq!(ro(&f)["value"], "750,0,0", "{f}");
+        let f = c.call(&p, "Page.getLayoutMetrics", json!({})).await;
+        assert_eq!(f[0]["result"], metrics(0), "{f:?}");
+
+        // 測る間に画面の大きさが変わったら、やり直さずに断る。位置は変わらない。
+        *r.resize.lock().expect("resize") = Some((1280, 720));
+        let f = c.call(&p, SCROLL, json!({"objectId": b})).await;
+        assert!(
+            is_err(&f[0], -32000, "Could not compute box model."),
+            "{f:?}"
+        );
+        *r.size.lock().expect("size") = (1280, 800);
+        let f = c.call(&p, "Page.getLayoutMetrics", json!({})).await;
+        assert_eq!(f[0]["result"], metrics(0), "{f:?}");
+
+        let f = c.call(&p, SCROLL, json!({"objectId": b})).await;
+        assert_eq!(f[0]["result"], json!({}), "{f:?}");
+        let i = c.handle(&p, ctx, "document.querySelector('i')").await;
+        let f = c.call(&p, SCROLL, json!({"objectId": i})).await;
+        let outside = "element does not fit in the viewport and scrolling is not supported";
+        assert!(is_err(&f[0], -32000, outside), "{f:?}");
+        // 動かす前の矩形（上端 750）は、どの口からも返らない。
+        let f = c.eval(&p, ctx, TOP, true).await;
+        assert_eq!(ro(&f)["value"], "375,0,375", "{f}");
+        let f = c.call(&p, "DOM.getBoxModel", json!({"objectId": b})).await;
+        assert_eq!(f[0]["result"]["model"]["border"][1], 375.0, "{f:?}");
+        let f = c.call(&p, "Page.getLayoutMetrics", json!({})).await;
+        assert_eq!(f[0]["result"], metrics(375), "{f:?}");
+        // main world で読めるものは、動かす前と変わらない。
+        let f = c.eval(&p, main, READERS, true).await;
+        assert_eq!(ro(&f)["value"], ro(&hidden)["value"], "{f}");
+        assert!(!f.to_string().contains("number"), "{f}");
+
+        let f = c.call(&p, "Page.captureScreenshot", clip(750)).await;
+        assert_eq!(f[0]["result"]["data"], "AA==", "{f:?}");
+        let area = FrozenArea::Clip {
+            x: 10,
+            y: 375,
+            width: 100,
+            height: 50,
+        };
+        let shots = std::mem::take(&mut *r.shots.lock().expect("shots"));
+        assert_eq!(shots, [(area, [0, 375])]);
+        for y in [374, 1126] {
+            let f = c.call(&p, "Page.captureScreenshot", clip(y)).await;
+            assert!(is_err(&f[0], -32602, "unsupported params"), "{y} {f:?}");
+        }
+
+        // 上の要素へ戻る。
+        let top = c.handle(&p, ctx, "document.querySelector('p')").await;
+        let f = c.call(&p, SCROLL, json!({"objectId": top})).await;
+        assert_eq!(f[0]["result"], json!({}), "{f:?}");
+        let f = c.eval(&p, ctx, TOP, true).await;
+        assert_eq!(ro(&f)["value"], "750,0,0", "{f}");
+    }
 }
 
 /// isolated world の `requestAnimationFrame`（`CDP-8`・`SEC-2`・`REPAIR-3`・#1790）: 1 コマごとに写しを測り直して呼ぶ。
@@ -2287,7 +2418,7 @@ async fn animation_frames(engine: &str) {
     assert_eq!(ro(&f)["value"], "undefined undefined", "{f}");
 
     let cfg = Config::from_toml_str(&format!("[js]\nengine = \"{engine}\"\n")).expect("config");
-    let r = FrameRenderer::new();
+    let r = FrameRenderer::new(false);
     let count = || r.measured.lock().expect("measured").len();
     let mut c = Cdp::with_renderer(
         ScriptContextHandle::new(cfg.js()),

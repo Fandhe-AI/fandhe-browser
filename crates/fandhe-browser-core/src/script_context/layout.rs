@@ -146,12 +146,19 @@ impl LayoutHost {
         }
     }
 
-    /// `(文書順番号, "rect" | "style")` を受け、値を改行でつないで返す。
+    /// `(文書順番号, "rect" | "style")` か `(0, "scroll")` を受け、値を改行でつないで返す。
     pub(super) fn call(&mut self, args: &[JsValue]) -> Result<JsValue, JsEngineError> {
         let fail = |m: &str| JsEngineError::EvaluationFailed(m.to_owned());
         let [JsValue::Number(order), JsValue::String(what)] = args else {
             return Err(fail("invalid layout arguments"));
         };
+        // 写しの位置は要素によらない。評価環境で DOM を変えた後も、撮影と同じ位置を返す。
+        if what == "scroll" {
+            return match self.scroll() {
+                Ok([x, y]) => Ok(JsValue::String(format!("{x}\n{y}"))),
+                Err(e) => Err(fail(&format!("scroll position is unavailable: {e}"))),
+            };
+        }
         if self.bridge.tree_changed()? {
             return Err(fail("layout is unavailable after the DOM was changed"));
         }
@@ -182,6 +189,15 @@ impl LayoutHost {
                 .join("\n")
         };
         Ok(JsValue::String(values))
+    }
+
+    /// 写しの位置。扱いは [`AppState::frozen_scroll_of`] と同じで、測るときは [`Self::measure`] で待つ。
+    fn scroll(&mut self) -> Result<[u32; 2], RenderError> {
+        let app = self.source.app.upgrade();
+        if !app.is_some_and(|a| a.frozen_moved_of(&self.source.nav)) {
+            return Ok([0, 0]);
+        }
+        self.measure()?.scroll().ok_or(RenderError::Stale)
     }
 
     /// 別スレッドで測り、`wait` まで待つ。過ぎたら [`RenderError::Timeout`] にし、測定は続けて次の呼び出しで使う。

@@ -51,7 +51,7 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 - 実 Playwright: `make test-playwright-connect`（`--features test-support` 付きで実行。`playwright-core` を `mktemp -d` へ一時導入。
   `scripts/versions.sh` の `PLAYWRIGHT_VERSION` / `PLAYWRIGHT_INTEGRITY`、`verify-install.mjs` で検証）
 - 実 Playwright と実 Servo ホスト（#1806・`CDP-8`・`RENDER-9`）: 次のコマンドで表示範囲（`viewport.png`）・`fullPage`（`full-page.png`）・`clip`（`clip.png`）を撮る。
-  その前に、`viewport: null` と既定の `newPage` のそれぞれで要素だけを撮り（`element-no-viewport-*.png`・`element-default-*.png`）、要素の大きさと比べる。表示範囲の外の要素が失敗することも確かめる。
+  その前に、`viewport: null` と既定の `newPage` のそれぞれで要素だけを撮り（`element-no-viewport-*.png`・`element-default-*.png`）、要素の大きさと比べる。画面の外の要素（`element-*-outside.png`。#1874）も含み、画面より大きい要素が失敗することも確かめる。
   `fullPage` は実際の文書の高さと比べる。画素は検査しないため、PNG は人が見る。画面のない Ubuntu では `xos-measure.yml` の
   `suite=playwright-screenshot` が同じコマンドを実行する
 

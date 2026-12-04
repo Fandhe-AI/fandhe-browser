@@ -1459,20 +1459,16 @@ jobs:
             echo "error: real_host ran ${passed:-0} tests (expected >= 4)" >&2
             exit 1
           fi
-      # CDP の要求から実ホストまでの通し（PROF-7・#1811）。JS エンジンは使わないため、既定 feature（V8）を外してビルドする。
+      # CDP の要求から実ホストまでの通し（PROF-7・#1811・CDP-8・#1874）。libtest を使わず、1 件でも落ちれば失敗で終わる。
       - name: "[cdp-real-host] clippy と実ホスト結合テスト"
         if: ${{ !cancelled() }}
         env:
           FANDHE_BROWSER_RENDER_HOST: ${{ github.workspace }}/servo-host/target/debug/fandhe-browser-servo-host
         run: |
           set -euo pipefail
-          args=(-p fandhe-browser-cli --locked --no-default-features
-            --features fandhe-browser-cdp/test-support --test cdp_real_host)
+          args=(-p fandhe-browser-cli --locked --features fandhe-browser-cdp/test-support --test cdp_real_host)
           cargo clippy "${args[@]}" -- -D warnings
-          log="$RUNNER_TEMP/cdp_real_host.log"
-          cargo test "${args[@]}" 2>&1 | tee "$log"
-          # 0 件実行で通さない（fail-closed）
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
+          cargo test "${args[@]}"
       - name: "[render-isolation] 自己テスト（合成データによる Servo 系検出の証跡確認）"
         if: ${{ !cancelled() }}
         run: bash scripts/check-render-isolation.sh --self-test

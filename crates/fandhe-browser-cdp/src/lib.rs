@@ -89,7 +89,7 @@ pub mod test_support {
     /// `Page.createIsolatedWorld`・`Runtime.enable`・`Runtime.evaluate`・`Runtime.releaseObject`・
     /// `Runtime.callFunctionOn` と、ID 空間の往復（#1348）を確かめる `DOM.getDocument`・`DOM.querySelector`・
     /// `DOM.describeNode`・`DOM.resolveNode` と、`DOM.getBoxModel`・`DOM.scrollIntoViewIfNeeded`・
-    /// `Page.captureScreenshot` を持つ。
+    /// `Page.captureScreenshot`・`Page.getLayoutMetrics`・`Emulation.setDeviceMetricsOverride` を持つ。
     /// `sessionId` 付きのリクエスト（`text` の JSON に含める）をそのまま処理する。
     pub struct RuntimeDispatcher(Dispatcher);
 
@@ -150,6 +150,14 @@ pub mod test_support {
                 (
                     "Page.captureScreenshot",
                     Box::new(crate::playwright_compat::PageCaptureScreenshot),
+                ),
+                (
+                    "Page.getLayoutMetrics",
+                    Box::new(crate::playwright_compat::PageGetLayoutMetrics),
+                ),
+                (
+                    "Emulation.setDeviceMetricsOverride",
+                    Box::new(crate::playwright_compat::EmulationSetDeviceMetricsOverride),
                 ),
             ])
             .map_err(|_| Error::InvalidInput {

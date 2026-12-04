@@ -910,7 +910,7 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | 命令 | 受ける引数 | 応答 |
 | ---- | ---------- | ---- |
 | `Page.captureScreenshot` | `format: "png"`・`optimizeForSpeed: false`・`fromSurface: true`・`captureBeyondViewport`・`clip`（どれも省略可） | PNG の base64（`data`） |
-| `Page.getLayoutMetrics` | なし（`{}` だけ） | 位置 0・倍率 1 の定数。画面とページの大きさは返さない（`SEC-2`） |
+| `Page.getLayoutMetrics` | なし（`{}` だけ） | 写しの位置（動かしていなければ 0）と、倍率 1 の定数。画面とページの大きさは返さない（`SEC-2`） |
 
 `Page.captureScreenshot` が撮る範囲:
 
@@ -918,7 +918,7 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | ------ | ----------------------- | -------- |
 | なし | `false`・省略 | 表示範囲 |
 | なし | `true` | ページ全体（Puppeteer の `fullPage`） |
-| 表示範囲に収まる、等倍・整数の範囲 | どちらでも | その範囲 |
+| 表示範囲に収まる、等倍・整数の範囲（文書の座標） | どちらでも | その範囲 |
 | `x`・`y` が 0、大きさが `null`、等倍 | `false`・省略 | ページ全体（Playwright の `fullPage`） |
 
 受けないとき（画像は返さない）:
@@ -944,6 +944,7 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | Playwright の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Playwright の `locator.screenshot()`（`viewport: null`・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 成功（1088×36・1280×400） |
 | Playwright の `locator.screenshot()`（既定の画面サイズ 1280×720・表示範囲に収まる要素） | 成功（1088×36・1280×400） | 成功（1088×36・1280×400） |
+| Playwright の `locator.screenshot()`（画面の外の要素・両方の画面サイズ） | 成功（1280×400。2026-12-04） | 未実施 |
 | Puppeteer の `page.screenshot()`（表示範囲） | 成功（800×600） | 成功（800×600） |
 | Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 成功（800×2000） |
 | Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
@@ -951,7 +952,7 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
 `locator.screenshot()` は、今の画面の大きさで要素を測って撮る（`SEC-2`）。大きさは全ページで 1 つのため、既定の `newPage` の後は
-`viewport: null` のページも 1280×720 になる。表示範囲の外・はみ出す要素はスクロールせずに断る。流れは [cdp-element-screenshot.md](./cdp-element-screenshot.md)。
+`viewport: null` のページも 1280×720 になる。画面の外の要素は写しを動かして撮り、画面より大きい要素は断る（#1874）。流れは [cdp-element-screenshot.md](./cdp-element-screenshot.md)。
 Puppeteer の「未対応」は走らせてエラーになったもの。理由と代わりの書き方（`page.screenshot({ clip })`）は [puppeteer-compat.md](./puppeteer-compat.md#要素の撮影が未対応の理由1875)。
 
 走らせた命令:
