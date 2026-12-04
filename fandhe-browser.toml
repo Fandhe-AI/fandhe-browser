@@ -11,6 +11,13 @@
 # root = "profiles"
 # 分離強度。現在受理される値は "data-directory"（既定）のみ。
 isolation = "data-directory"
+# 操作モードでしたログインを、プロファイルに保存してよいサイト。既定は空で、どのサイトも保存しない。
+# 保存するのは POST /ai/login/save で頼んだときだけ。消すのは POST /ai/login/clear（この一覧から外した後も使える）。
+# 値は http・https のオリジンで、完全に一致したものだけを許す。末尾の "/"・パス・ワイルドカード・既定のポートを
+# 書くと設定エラーになる。--profile-dir を付けて起動したときだけ保存できる（Windows は未対応）。
+# 保存したログインは、同じプロファイルを使う静的モード・CDP・CLI からも使われる。
+# PROF-7・SEC-2・TASK-139・MS-11。
+# login_origins = ["https://example.com"]
 
 [js]
 # JS エンジン。"v8" または "boa"。省略時は同梱エンジンから v8、boa の順で選ぶ。

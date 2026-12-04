@@ -24,6 +24,7 @@ pub mod api;
 pub mod compress_table;
 pub mod data_leaf;
 pub mod interactive;
+mod login;
 pub mod navigate;
 pub mod plugin_api;
 pub mod retention;

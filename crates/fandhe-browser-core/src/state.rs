@@ -1506,6 +1506,14 @@ impl AppState {
         self
     }
 
+    /// 操作モードのログインを保存してよいオリジンを決める（設定キー `[profile] login_origins` の値。既定は空。
+    /// `PROF-7`・TASK-139・MS-11）。cli の起動が設定から渡す。
+    #[must_use]
+    pub fn with_login_origins(mut self, origins: &[String]) -> Self {
+        self.login_origins = origins.to_vec();
+        self
+    }
+
     /// 操作モードを許す（テストの入口。TASK-124）。[`Self::with_interactive`] の `true` と同じ。
     ///
     /// `cfg(test)` か feature `test-support`（結合テスト専用。ai 等の dev-dependencies だけが有効にする）のときだけ
@@ -1843,8 +1851,7 @@ impl AppState {
     /// 操作モードの今のページのログイン（Cookie）を、プロファイルの `origin` の分と入れ替えて保存する
     /// （`PROF-7`・TASK-139・MS-11。設計 `docs/design/interactive-login-persistence.md`）。
     ///
-    /// ファイルに書き終わるまで、呼び出し元のスレッドを止める。許すオリジンを設定する口はまだ無く、
-    /// 今は常に [`LoginError::NotAllowed`]。
+    /// ファイルに書き終わるまで、呼び出し元のスレッドを止める。[`Self::with_login_origins`] に無いオリジンは断る。
     pub fn save_interactive_login(
         &self,
         generation: NavigationGeneration,
@@ -2501,10 +2508,10 @@ mod tests {
     fn login_app(name: &str) -> (DirGuard, Arc<AppState>, Arc<CountingRenderer>) {
         let r = CountingRenderer::new();
         let (dir, app) = interactive_app(Arc::clone(&r), name);
-        let mut app = app
+        let app = app
             .with_profile_cookies(FetchOptions::new(), || {})
-            .unwrap();
-        app.login_origins = vec![A.to_owned(), "https://b.example".to_owned()];
+            .unwrap()
+            .with_login_origins(&[A.to_owned(), "https://b.example".to_owned()]);
         commit_interactive_page(&app);
         (dir, Arc::new(app), r)
     }
