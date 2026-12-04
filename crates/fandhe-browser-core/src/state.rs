@@ -22,7 +22,7 @@ use fandhe_browser_profile::Profile;
 use reqwest::Url;
 
 use crate::cookie_jar::CookieJar;
-pub use crate::cookie_jar::{LoginError, SavedLogin};
+pub use crate::cookie_jar::{ClearedLogin, LoginError, SavedLogin};
 use crate::fetch::{FetchOptions, Fetcher, UrlOrigin, url_origin};
 use crate::interactive::{
     HostDomSnapshot, InteractiveDocument, InteractivePageId, InteractiveSync,
@@ -1422,7 +1422,7 @@ pub struct AppState {
     interactive_allowed: bool,
     profile: Arc<Profile>,
     profile_fetcher: Option<Fetcher>,
-    /// 操作モードのログインを保存してよいオリジン（既定は空。`PROF-7`・TASK-139）。起動した後は変えない。
+    /// 操作モードのログインを保存してよいオリジン（既定は空。`PROF-7`・TASK-139・MS-11）。起動した後は変えない。
     login_origins: Vec<String>,
     render: Arc<RenderGate>,
     page_scripts: PageScriptHandle,
@@ -1810,7 +1810,7 @@ impl AppState {
     }
 
     /// 操作モードの今のページのログイン（Cookie）を、プロファイルの `origin` の分と入れ替えて保存する
-    /// （`PROF-7`・TASK-139。設計 `docs/design/interactive-login-persistence.md`）。
+    /// （`PROF-7`・TASK-139・MS-11。設計 `docs/design/interactive-login-persistence.md`）。
     ///
     /// ファイルに書き終わるまで、呼び出し元のスレッドを止める。許すオリジンを設定する口はまだ無く、
     /// 今は常に [`LoginError::NotAllowed`]。
@@ -1860,16 +1860,16 @@ impl AppState {
         })
     }
 
-    /// プロファイルに保存した `origin` の Cookie を消し、消した数を返す（`PROF-7`・TASK-139）。
+    /// プロファイルに保存した `origin` の Cookie を消し、消した数を返す（`PROF-7`・TASK-139・MS-11）。
     ///
     /// 許すオリジンの一覧と、操作モードのページの有無によらない。ファイルに書き終わるまで、呼び出し元の
     /// スレッドを止める。サイトの側のログインは終わらない。
-    pub fn clear_saved_login(&self, origin: &str) -> Result<usize, LoginError> {
+    pub fn clear_saved_login(&self, origin: &str) -> Result<ClearedLogin, LoginError> {
         if !is_origin(origin, origin) {
             return Err(LoginError::NotAllowed);
         }
         let cleared = self.saved_jar()?.clear(origin);
-        self.login_written(cleared)
+        self.login_written(ClearedLogin { cleared })
     }
 
     /// ファイルに保存する Cookie の保管。保存しない構成なら [`LoginError::NotPersistent`]。
@@ -2501,7 +2501,7 @@ mod tests {
         Some(value.to_str().unwrap().to_owned())
     }
 
-    /// `PROF-7`（TASK-139）: 頼んだときだけ保存し、ほかのプロファイルへは渡らない。消すとそのオリジンの分だけが消え、
+    /// `PROF-7`（TASK-139・MS-11）: 頼んだときだけ保存し、ほかのプロファイルへは渡らない。消すとそのオリジンの分だけが消え、
     /// 書けなければエラーになり、やり直せる。
     #[cfg(not(windows))]
     #[test]
@@ -2531,7 +2531,8 @@ mod tests {
         // 頼んだ後に消したら、後から届いたものを書き戻さない。
         let clearing = Arc::clone(&app);
         answer(&r, move || {
-            clearing.clear_saved_login("https://b.example").unwrap();
+            let done = clearing.clear_saved_login("https://b.example").unwrap();
+            assert_eq!(done.cleared, 1);
             Ok(cookies(0, "https://b.example/", &[b]))
         });
         let e = app
@@ -2569,7 +2570,7 @@ mod tests {
         }
     }
 
-    /// `PROF-7`（TASK-139）: 断ったときは保存済みの Cookie を変えず、エラーに値を出さない。ページの違いは、
+    /// `PROF-7`（TASK-139・MS-11）: 断ったときは保存済みの Cookie を変えず、エラーに値を出さない。ページの違いは、
     /// 描画層のエラーより先に返す。
     #[cfg(not(windows))]
     #[test]
@@ -2629,7 +2630,7 @@ mod tests {
         assert_eq!(debug, "PageCookies { cookies_len: 1, .. }");
     }
 
-    /// `PROF-7`・`REPAIR-3`（TASK-139）: 許していないオリジン・保存しない構成・操作モードでないページは、
+    /// `PROF-7`・`REPAIR-3`（TASK-139・MS-11）: 許していないオリジン・保存しない構成・操作モードでないページは、
     /// 描画層へ送る前に断る。
     #[test]
     fn prof_7_interactive_login_is_refused_before_asking_host() {

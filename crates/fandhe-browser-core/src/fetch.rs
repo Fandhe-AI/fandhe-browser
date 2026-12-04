@@ -750,13 +750,13 @@ impl Fetcher {
         })
     }
 
-    /// Cookie をファイルに保存する取得器なら、その保管（`PROF-7`・TASK-139）。
+    /// Cookie をファイルに保存する取得器なら、その保管（`PROF-7`・TASK-139・MS-11）。
     pub(crate) fn saved_jar(&self) -> Option<std::sync::MutexGuard<'_, CookieJar>> {
         let jar = self.cookies.as_ref()?.jar();
         jar.is_saved().then_some(jar)
     }
 
-    /// [`Fetcher::save_cookies`] の、呼び出し元のスレッドを止める版（`PROF-7`・TASK-139）。
+    /// [`Fetcher::save_cookies`] の、呼び出し元のスレッドを止める版（`PROF-7`・TASK-139・MS-11）。
     pub(crate) fn save_cookies_blocking(&self) -> Result<()> {
         let saving = self.cookies.as_ref().and_then(|s| s.jar().save());
         saving.map_or(Ok(()), |saving| saving.wait(self.options.timeout))
@@ -1397,7 +1397,7 @@ mod tests {
         url
     }
 
-    /// `PROF-7`（TASK-139）: 消去の前に送った要求の応答は Cookie を書き戻さず、後に送った要求（リダイレクトを含む）は残す。
+    /// `PROF-7`（TASK-139・MS-11）: 消去の前に送った要求の応答は Cookie を書き戻さず、後に送った要求（リダイレクトを含む）は残す。
     #[tokio::test]
     async fn prof_7_cleared_cookie_is_not_restored_by_response_in_flight() {
         use std::io::{Read, Write};

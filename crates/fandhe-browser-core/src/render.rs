@@ -93,7 +93,7 @@ pub trait Renderer: Send + Sync {
         Err(RenderError::NotInteractive)
     }
 
-    /// 操作モードの今のページの Cookie を取得する（`PROF-7`・TASK-139）。照合と保存は
+    /// 操作モードの今のページの Cookie を取得する（`PROF-7`・TASK-139・MS-11）。照合と保存は
     /// [`crate::state::AppState::save_interactive_login`]。
     ///
     /// 既定実装と、要求に対応しない古いホストは [`RenderError::Unsupported`]。
@@ -1041,7 +1041,7 @@ impl BoundingBox {
     }
 }
 
-/// 操作モードの今のページの Cookie（`PROF-7`・TASK-139）。ホストの応答なので、使う前に照合と検査をする。
+/// 操作モードの今のページの Cookie（`PROF-7`・TASK-139・MS-11）。ホストの応答なので、使う前に照合と検査をする。
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct PageCookies {

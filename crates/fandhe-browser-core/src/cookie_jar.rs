@@ -45,7 +45,7 @@ pub(crate) struct CookieJar {
     file: Option<(Arc<WriteFile>, Arc<Saving>)>,
 }
 
-/// ログインの保存（[`crate::state::AppState::save_interactive_login`]）で残した Cookie の数（`PROF-7`・TASK-139）。
+/// ログインの保存（[`crate::state::AppState::save_interactive_login`]）で残した Cookie の数（`PROF-7`・TASK-139・MS-11）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SavedLogin {
@@ -55,7 +55,15 @@ pub struct SavedLogin {
     pub memory_only: usize,
 }
 
-/// ログインの保存・消去の失敗（`PROF-7`・TASK-139）。Cookie の値を含まない。
+/// ログインの消去（[`crate::state::AppState::clear_saved_login`]）で消した Cookie の数（`PROF-7`・TASK-139・MS-11）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClearedLogin {
+    /// 消した数。メモリだけにあった分を含む。
+    pub cleared: usize,
+}
+
+/// ログインの保存・消去の失敗（`PROF-7`・TASK-139・MS-11）。Cookie の値を含まない。
 ///
 /// [`LoginError::NotWritten`] のほかは、何も変えていない。
 #[derive(Debug)]
@@ -342,7 +350,7 @@ impl CookieJar {
         self.file.is_some()
     }
 
-    /// `url` のオリジンの Cookie を、操作モードのページの `set_cookies` に入れ替える（TASK-139）。
+    /// `url` のオリジンの Cookie を、操作モードのページの `set_cookies` に入れ替える（`PROF-7`・TASK-139・MS-11）。
     ///
     /// エラーなら何も変えない。ファイルへは [`Self::save`] で書く。送れない・`url` に合わない Cookie は写さない。
     pub(crate) fn replace(
@@ -728,7 +736,7 @@ mod tests {
         assert_eq!(format!("{header:?}"), "Sensitive");
     }
 
-    /// `PROF-7`（TASK-139）: 操作モードの Cookie は、今のオリジンに縛って前の分と入れ替える。
+    /// `PROF-7`（TASK-139・MS-11）: 操作モードの Cookie は、今のオリジンに縛って前の分と入れ替える。
     #[test]
     fn prof_7_replace_binds_cookies_to_origin() {
         let root = TempRoot::new("replace");
@@ -766,7 +774,7 @@ mod tests {
         assert!(text.contains("sid=first; HttpOnly; SameSite=Strict; Secure; Expires="));
     }
 
-    /// `PROF-7`（TASK-139）: 保存できる大きさを超えたら、一部だけを残さず全体を断る。
+    /// `PROF-7`（TASK-139・MS-11）: 保存できる大きさを超えたら、一部だけを残さず全体を断る。
     #[test]
     fn prof_7_replace_refuses_oversized_login() {
         let e = "https://e.test/";
