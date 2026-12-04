@@ -750,6 +750,18 @@ impl Fetcher {
         })
     }
 
+    /// Cookie をファイルに保存する取得器なら、その保管（`PROF-7`・TASK-139）。
+    pub(crate) fn saved_jar(&self) -> Option<std::sync::MutexGuard<'_, CookieJar>> {
+        let jar = self.cookies.as_ref()?.jar();
+        jar.is_saved().then_some(jar)
+    }
+
+    /// [`Fetcher::save_cookies`] の、呼び出し元のスレッドを止める版（`PROF-7`・TASK-139）。
+    pub(crate) fn save_cookies_blocking(&self) -> Result<()> {
+        let saving = self.cookies.as_ref().and_then(|s| s.jar().save());
+        saving.map_or(Ok(()), |saving| saving.wait(self.options.timeout))
+    }
+
     /// Cookie の保存に失敗したときに `hook` を呼ぶ（`PROF-7`・TASK-116・MS-3）。失敗が続く間は最初の 1 回だけ。
     pub(crate) fn on_cookie_save_failure(&self, hook: Arc<SaveFailureHook>) {
         if let Some(session) = &self.cookies {
@@ -988,6 +1000,7 @@ impl Fetcher {
                 });
             }
             let mut request = session.client.get(url.clone()).timeout(remaining);
+            let mark = session.jar().mark(&url.origin().ascii_serialization());
             if let Some(cookie) = session.jar().header(&url, cross_origin) {
                 request = request.header(COOKIE, cookie);
             }
@@ -995,7 +1008,7 @@ impl Fetcher {
                 .send()
                 .await
                 .map_err(|source| map_reqwest_error(source, &self.options))?;
-            let stored = session.jar().store(response.headers(), &url);
+            let stored = session.jar().store(response.headers(), &url, &mark);
             *saving = stored.or(saving.take());
 
             let Some(mut next) = redirect_target(&response, &url) else {
@@ -1382,6 +1395,37 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
         url
+    }
+
+    /// `PROF-7`（TASK-139）: 消去の前に送った要求の応答は Cookie を書き戻さず、後に送った要求（リダイレクトを含む）は残す。
+    #[tokio::test]
+    async fn prof_7_cleared_cookie_is_not_restored_by_response_in_flight() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let fetcher = Arc::new(saving_fetcher(Duration::from_secs(30), |_| Ok(())));
+        let (clearing, cleared) = (Arc::clone(&fetcher), origin.clone());
+        let server = std::thread::spawn(move || {
+            for head in [
+                "302 Found\r\nLocation: /next\r\nSet-Cookie: before=1",
+                "200 OK\r\nSet-Cookie: after=1",
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.read(&mut [0; 4096]);
+                if head.contains("before") {
+                    clearing.saved_jar().expect("saved").clear(&cleared);
+                }
+                let response =
+                    format!("HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        fetcher.get(&origin).await.expect("response");
+        server.join().expect("server");
+        let url = reqwest::Url::parse(&origin).expect("url");
+        let sent = fetcher.saved_jar().expect("saved").header(&url, false);
+        assert_eq!(sent.expect("cookie"), "after=1");
     }
 
     /// Cookie を `write` で保存する取得器。

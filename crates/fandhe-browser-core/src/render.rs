@@ -93,6 +93,14 @@ pub trait Renderer: Send + Sync {
         Err(RenderError::NotInteractive)
     }
 
+    /// 操作モードの今のページの Cookie を取得する（`PROF-7`・TASK-139）。照合と保存は
+    /// [`crate::state::AppState::save_interactive_login`]。
+    ///
+    /// 既定実装と、要求に対応しない古いホストは [`RenderError::Unsupported`]。
+    fn page_cookies(&self) -> Result<PageCookies, RenderError> {
+        Err(RenderError::Unsupported)
+    }
+
     /// 操作モードのページとホストを捨てる（TASK-130 の指摘 S-1・`AISNAP-16`・`AISNAP-20`・MS-11・#1638）。確定結果が操作モードでなくなったときに
     /// [`crate::state::AppState`] の描画ゲートから呼ばれる。既定実装は何もしない（操作モードを持たない実装）。
     fn release_interactive(&self) {}
@@ -1030,6 +1038,38 @@ impl BoundingBox {
             width,
             height,
         }
+    }
+}
+
+/// 操作モードの今のページの Cookie（`PROF-7`・TASK-139）。ホストの応答なので、使う前に照合と検査をする。
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct PageCookies {
+    /// Cookie を取得したページ。
+    pub page: InteractivePageId,
+    /// 取得に使った URL。
+    pub url: String,
+    /// `Set-Cookie` の形の値。秘密情報。
+    pub cookies: Vec<String>,
+}
+
+impl PageCookies {
+    /// 検査はしない。
+    pub fn new(page: InteractivePageId, url: &str, cookies: Vec<String>) -> Self {
+        Self {
+            page,
+            url: url.to_owned(),
+            cookies,
+        }
+    }
+}
+
+impl std::fmt::Debug for PageCookies {
+    /// Cookie の値と URL を出さない。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageCookies")
+            .field("cookies_len", &self.cookies.len())
+            .finish_non_exhaustive()
     }
 }
 
