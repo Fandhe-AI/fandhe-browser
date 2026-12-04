@@ -145,7 +145,7 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
   はみ出す・小数の `clip` は断る。ホストが切る・丸めると画像の大きさが要求と食い違うため（Playwright は表示範囲へ切り詰めてから送る。
   Puppeteer は切り詰めず、`captureBeyondViewport: true` を付けて送る）
 - 位置: 写しの URL から fragment を外して読み込み、位置 0 から描く。`autofocus` によるスクロールは sandbox が止める。
-  `Page.getLayoutMetrics` は位置 0・倍率 1 の定数だけを返す（#1756 のまま。受けた大きさを応答に写さない。AGENTS.md「CDP の stealth 系メソッド登録」）
+  `Page.getLayoutMetrics` は写しの位置と倍率 1 だけを返す（位置は [cdp-element-screenshot.md](./cdp-element-screenshot.md) の「画面の外の要素」。受けた大きさを応答に写さない。AGENTS.md「CDP の stealth 系メソッド登録」）
 - 上限: `RENDER-9` の上限（寸法・総画素数）を伸ばす前に検査する（今のホストのまま）
 
 ## 試験の方針
@@ -185,5 +185,5 @@ PR 1・2 はホストの中で閉じ、本体からはまだ呼ばれない。PR
 - 操作モードの文書の撮影（ページのスクリプトが動いている文書を、止めて描き直すと画素が今の画面と変わる。別に設計する）
 - CLI の `screenshot`・`POST /ai/screenshot` を本書の流れへ移すかの決定（別の issue で決める）
 - 要素の撮影（`DOM.getBoxModel`。Playwright はその前に本体の JS に無い `getComputedStyle` などを呼ぶ）、JPEG・WebP、
-  `Page.getLayoutMetrics` の大きさとスクロール位置（#1756 の「やらないこと」のまま）
+  `Page.getLayoutMetrics` の大きさ（#1756 の「やらないこと」のまま）
 - 伏せる対象の値だけを消して撮る形（AGENTS.md は欄がある文書を断ると決めている）

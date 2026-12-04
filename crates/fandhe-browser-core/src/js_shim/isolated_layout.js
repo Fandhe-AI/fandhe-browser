@@ -64,7 +64,14 @@
         enumerable: true
     });
 
-    // 写しは位置 0 から描く。
-    define(global, 'scrollX', 0);
-    define(global, 'scrollY', 0);
+    // 写しを動かした位置（動かす口は `DOM.scrollIntoViewIfNeeded` だけ）。
+    ['scrollX', 'scrollY'].forEach(function (name, axis) {
+        Object.defineProperty(global, name, {
+            get: function () {
+                return Number(native(0, 'scroll').split('\n')[axis]);
+            },
+            configurable: true,
+            enumerable: true
+        });
+    });
 })(globalThis);

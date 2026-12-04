@@ -1,18 +1,25 @@
-//! CDP の `Page.captureScreenshot` から実 Servo ホストまでを通し、撮影がブラウザコンテキストごとに分かれることを確かめる
-//! （`PROF-7`・TASK-116・MS-3・#1811）。
+//! CDP の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・MS-3・#1811 と、`CDP-8`・`SEC-2`・TASK-135・MS-12・#1874）。
 //!
 //! cdp は render に依存できないため、両方に依存する cli に置く。ホストバイナリが要るため `test = false` で、`servo-host-ubuntu` が
-//! 明示実行する。`FANDHE_BROWSER_RENDER_HOST` が無ければ失敗する（飛ばさない）。
+//! 明示実行する。`FANDHE_BROWSER_RENDER_HOST` が無ければ失敗する（飛ばさない）。JS ワーカーの役を兼ねるため独自の `main` を持つ。
 
 #[path = "../../fandhe-browser-render/tests/support/context_server.rs"]
 mod context_server;
+#[path = "../../fandhe-browser-cdp/tests/script_harness/fixture.rs"]
+mod fixture;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fandhe_browser_cdp::test_support::RuntimeDispatcher;
-use fandhe_browser_cdp::{BrowserContextId, CdpState, TargetKind};
-use fandhe_browser_core::AppState;
+use fandhe_browser_cdp::{BrowserContextId, CdpState, SessionId, TargetId, TargetKind};
+use fandhe_browser_core::render::FrozenArea;
+use fandhe_browser_core::{
+    AppState, Config, PageScriptExecutor, PageScriptHandle, ScriptContextHandle, base64,
+};
 use fandhe_browser_profile::Profile;
 use fandhe_browser_render::host_process::{
     HOST_BINARY_ENV, HostProcessConfig, HostTimeouts, resolve_host_binary,
@@ -20,27 +27,99 @@ use fandhe_browser_render::host_process::{
 use fandhe_browser_render::host_renderer::{HostRenderer, HostRendererConfig};
 use serde_json::{Value, json};
 
-#[tokio::test]
-async fn prof7_cdp_screenshots_are_separate_per_browser_context() {
-    let host = std::env::var_os(HOST_BINARY_ENV);
-    let host = resolve_host_binary(None, host.as_deref(), None).expect("host binary");
-    // ビルド直後の最初の起動は遅いことがあるため、起動の期限を延ばす。
-    let timeouts = HostTimeouts::default().with_handshake(Duration::from_secs(60));
-    let renderer = HostRenderer::new(
-        HostRendererConfig::new(HostProcessConfig::new(host).with_timeouts(timeouts))
-            .with_allow_private_network_access(true),
-    );
+fn main() -> ExitCode {
+    if let Some(code) = fandhe_browser_core::run_js_worker_if_requested() {
+        return code;
+    }
     let dir = fandhe_browser_profile::test_base_dir()
         .join(format!("fandhe-cdp-real-host-{}", std::process::id()));
-    let profile = Arc::new(Profile::open(&dir).expect("profile"));
-    let state = Arc::new(CdpState::new(Arc::new(AppState::new(
-        profile,
-        Arc::new(renderer),
-    ))));
-    let cdp = RuntimeDispatcher::new().expect("dispatcher");
-    let srv = context_server::ContextServer::start();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    println!("case: PROF-7 separate browser contexts");
+    rt.block_on(prof7_cdp_screenshots_are_separate_per_browser_context(
+        Cdp::new(&dir),
+    ));
+    println!("case: CDP-8 elements outside the viewport");
+    rt.block_on(cdp8_elements_outside_the_viewport(Cdp::new(&dir)));
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("cdp_real_host: all cases passed");
+    ExitCode::SUCCESS
+}
 
-    let registry = state.registry();
+struct TokioExecutor;
+
+impl PageScriptExecutor for TokioExecutor {
+    fn block_on<'a>(&self, future: Pin<Box<dyn Future<Output = ()> + 'a>>) -> std::io::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(future);
+        Ok(())
+    }
+}
+
+/// 実 Servo ホストにつながる CDP の状態。
+struct Cdp {
+    state: Arc<CdpState>,
+    dispatcher: RuntimeDispatcher,
+}
+
+impl Cdp {
+    fn new(profile: &std::path::Path) -> Self {
+        let host = std::env::var_os(HOST_BINARY_ENV);
+        let host = resolve_host_binary(None, host.as_deref(), None).expect("host binary");
+        // ビルド直後の最初の起動は遅いことがあるため、起動の期限を延ばす。
+        let timeouts = HostTimeouts::default().with_handshake(Duration::from_secs(60));
+        let renderer = HostRenderer::new(
+            HostRendererConfig::new(HostProcessConfig::new(host).with_timeouts(timeouts))
+                .with_allow_private_network_access(true),
+        );
+        let profile = Arc::new(Profile::open(profile).expect("profile"));
+        let config = Config::from_toml_str("[js]\nexecute_page_scripts = true\n").expect("config");
+        let app = AppState::new(profile, Arc::new(renderer))
+            .with_script_contexts(ScriptContextHandle::new(config.js()))
+            .with_page_scripts(PageScriptHandle::new(config.js(), Arc::new(TokioExecutor)));
+        Self {
+            state: Arc::new(CdpState::new(Arc::new(app))),
+            dispatcher: RuntimeDispatcher::new().expect("dispatcher"),
+        }
+    }
+
+    fn page(&self, context: &BrowserContextId) -> (TargetId, SessionId) {
+        let registry = self.state.registry();
+        let target = registry
+            .create_target_in(context, TargetKind::Page, "about:blank")
+            .expect("target");
+        let session = registry.attach(&target).expect("attach");
+        (target, session)
+    }
+
+    /// 応答を返す。
+    async fn call(&self, session: &SessionId, method: &str, params: Value) -> Value {
+        let request =
+            json!({"id": 1, "method": method, "sessionId": session.as_str(), "params": params});
+        self.dispatcher
+            .dispatch(&self.state, &request.to_string())
+            .await
+            .iter()
+            .map(|f| serde_json::from_str::<Value>(f).expect("json"))
+            .find(|f| f["id"] == 1)
+            .expect("response")
+    }
+
+    /// 応答の `result`（成功を要求する）。
+    async fn ok(&self, session: &SessionId, method: &str, params: Value) -> Value {
+        let mut response = self.call(session, method, params).await;
+        assert!(response["error"].is_null(), "{method}: {response}");
+        response["result"].take()
+    }
+}
+
+async fn prof7_cdp_screenshots_are_separate_per_browser_context(cdp: Cdp) {
+    let srv = context_server::ContextServer::start();
+    let registry = cdp.state.registry();
     let default = registry.default_browser_context();
     let [a, b] = [(); 2].map(|()| registry.create_browser_context().expect("context"));
     let steps: [(&BrowserContextId, bool); 6] = [
@@ -51,26 +130,134 @@ async fn prof7_cdp_screenshots_are_separate_per_browser_context() {
         (&default, true),
         (&a, false),
     ];
-    for (i, (context, reused)) in steps.into_iter().enumerate() {
-        let target = registry
-            .create_target_in(context, TargetKind::Page, "about:blank")
-            .expect("target");
-        let session = registry.attach(&target).expect("attach");
-        for (method, params) in [
-            ("Page.navigate", json!({"url": srv.url()})),
-            ("Page.captureScreenshot", json!({"format": "png"})),
-        ] {
-            let request =
-                json!({"id": 1, "method": method, "sessionId": session.as_str(), "params": params});
-            let frames = cdp.dispatch(&state, &request.to_string()).await;
-            let response = frames
-                .iter()
-                .map(|f| serde_json::from_str::<Value>(f).expect("json"))
-                .find(|f| f["id"] == 1)
-                .expect("response");
-            assert!(response["error"].is_null(), "{i} {method}: {response}");
-        }
+    for (context, reused) in steps {
+        let (_, session) = cdp.page(context);
+        let url = json!({"url": srv.url()});
+        cdp.ok(&session, "Page.navigate", url).await;
+        let png = json!({"format": "png"});
+        cdp.ok(&session, "Page.captureScreenshot", png).await;
         srv.assert_requests(reused);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 100x50 の赤い要素を、画面の中（`.ref`）・下・右・`fixed`・`sticky` に置いたページ。`#big` は画面より大きく、`#off` は動かしても
+/// 画面に入らない。スクリプトは、読める口の型を `#seen` に書き、位置が変わったら赤い要素の色を変える。
+const PAGE: &str = "<!doctype html><html><head><title>scroll</title><style>\
+body{margin:0;width:4000px;height:4000px}\
+.r{position:absolute;width:100px;height:50px;background:#f00}\
+</style></head><body><div class=\"r ref\" style=\"left:300px;top:100px\"></div>\
+<div class=r id=down style=\"left:20px;top:2000px\"></div>\
+<div class=r id=side style=\"left:2500px;top:1000px\"></div>\
+<div class=r id=fixed style=\"position:fixed;left:500px;top:200px\"></div>\
+<div style=\"position:absolute;left:700px;top:1500px;height:2000px\">\
+<div class=r id=sticky style=\"position:sticky;top:30px\"></div></div>\
+<div class=r id=big style=\"left:3500px;top:1000px;height:900px\"></div>\
+<div class=r id=off style=\"position:fixed;left:20px;top:3000px\"></div><p id=seen></p>\
+<script>document.querySelector('#seen').textContent = \
+['scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'visualViewport'].map(n => typeof globalThis[n]).join();\
+</script><script>onscroll = () => document.querySelectorAll('.r').forEach(e => e.style.background = '#00f');</script>\
+</body></html>";
+
+/// `CDP-8`・`SEC-2`・#1874: 受理する 2 つの引数のそれぞれで、写しを動かした後に測った矩形が、撮影画像の実寸と画素に一致する。
+/// 位置は main world の評価とページのスクリプトから読めない。動かしても収まらない要素は断る。
+async fn cdp8_elements_outside_the_viewport(cdp: Cdp) {
+    const SCROLL: &str = "DOM.scrollIntoViewIfNeeded";
+    const UNREADABLE: &str = "undefined,undefined,undefined,undefined,undefined";
+    let srv = fixture::start_fixture_server(vec![fixture::FixtureRoute::html("/", PAGE)]);
+    let (target, session) = cdp.page(&cdp.state.registry().default_browser_context());
+    let evaluate = async |context: Option<&Value>, expression: &str, by_value: bool| {
+        let mut params = json!({"expression": expression, "returnByValue": by_value});
+        if let Some(context) = context {
+            params["contextId"] = context.clone();
+        }
+        let mut result = cdp.ok(&session, "Runtime.evaluate", params).await;
+        assert!(result["exceptionDetails"].is_null(), "{result}");
+        result["result"].take()
+    };
+    let angle = |kind: &str| json!({"angle": 0, "type": kind});
+    let playwright = json!({"mobile": false, "width": 1280, "height": 720, "screenWidth": 1280, "screenHeight": 720,
+        "deviceScaleFactor": 1, "screenOrientation": angle("landscapePrimary")});
+    let puppeteer = json!({"mobile": false, "width": 800, "height": 600, "deviceScaleFactor": 1,
+        "screenOrientation": angle("portraitPrimary")});
+    for (metrics, (width, height)) in [(playwright, (1280, 720)), (puppeteer, (800, 600))] {
+        let app = cdp.state.app_state();
+        cdp.ok(&session, "Emulation.setDeviceMetricsOverride", metrics)
+            .await;
+        let url = json!({"url": srv.url("/")});
+        cdp.ok(&session, "Page.navigate", url).await;
+        // 画面の中の赤い要素。100x50 がすべて赤の PNG になる。
+        let area = FrozenArea::Clip {
+            x: 300,
+            y: 100,
+            width: 100,
+            height: 50,
+        };
+        let red = app
+            .capture_frozen_screenshot(area, Some((width, height)))
+            .expect("red")
+            .screenshot;
+        assert_eq!((red.width, red.height), (100, 50));
+        let red = base64::encode(&red.data).expect("base64");
+
+        let world = json!({"frameId": target.as_str(), "worldName": "u"});
+        let world = cdp.ok(&session, "Page.createIsolatedWorld", world).await;
+        let world = &world["executionContextId"];
+        for (id, [x, y], moves) in [
+            ("down", [20, 2000], true),
+            ("side", [2500, 1000], true),
+            ("sticky", [700, 1500], true),
+            // 今の画面に入っているため、動かさない。
+            ("fixed", [500, 200], false),
+        ] {
+            let case = format!("{width}x{height} {id}");
+            let before = evaluate(Some(world), "[scrollX, scrollY]", true).await;
+            let element = format!("document.querySelector('#{id}')");
+            let node = evaluate(Some(world), &element, false).await;
+            let node = json!({"objectId": node["objectId"]});
+            assert_eq!(cdp.ok(&session, SCROLL, node).await, json!({}), "{case}");
+            // Playwright と同じく、矩形に位置を足して文書の座標にする。
+            let rect = format!(
+                "(r => [r.x, r.y, r.width, r.height, scrollX, scrollY])({element}.getBoundingClientRect())"
+            );
+            let rect = evaluate(Some(world), &rect, true).await;
+            let [left, top, w, h, sx, sy] =
+                [0, 1, 2, 3, 4, 5].map(|i| rect["value"][i].as_i64().expect("integer"));
+            assert_eq!([w, h], [100, 50], "{case}");
+            assert!(left >= 0 && left + w <= width.into(), "{case} {rect}");
+            assert!(top >= 0 && top + h <= height.into(), "{case} {rect}");
+            assert_eq!(before["value"] != json!([sx, sy]), moves, "{case} {before}");
+            let base = if moves { [0, 0] } else { [sx, sy] };
+            assert_eq!([left + sx, top + sy], [x + base[0], y + base[1]], "{case}");
+            let metrics = cdp.ok(&session, "Page.getLayoutMetrics", json!({})).await;
+            let visual = &metrics["cssVisualViewport"];
+            assert_eq!([&visual["pageX"], &visual["pageY"]], [sx, sy], "{case}");
+
+            let shot = async |x: i64| {
+                let clip = json!({"x": x, "y": top + sy, "width": w, "height": h, "scale": 1});
+                let params = json!({"format": "png", "clip": clip, "captureBeyondViewport": false});
+                cdp.ok(&session, "Page.captureScreenshot", params).await["data"].take()
+            };
+            assert_eq!(shot(left + sx).await, red, "{case}");
+            assert_ne!(shot(left + sx + 1).await, red, "{case}");
+
+            let types = "['scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'visualViewport']\
+                .map(n => typeof globalThis[n]).join()";
+            let seen = "document.querySelector('#seen').textContent";
+            for expression in [types, seen] {
+                let value = evaluate(None, expression, true).await;
+                assert_eq!(value["value"], UNREADABLE, "{case} {expression}");
+            }
+        }
+        let before = cdp.ok(&session, "Page.getLayoutMetrics", json!({})).await;
+        for id in ["big", "off"] {
+            let node = format!("document.querySelector('#{id}')");
+            let node = evaluate(Some(world), &node, false).await;
+            let node = json!({"objectId": node["objectId"]});
+            let response = cdp.call(&session, SCROLL, node).await;
+            let message = "element does not fit in the viewport and scrolling is not supported";
+            assert_eq!(response["error"]["message"], message, "{id}");
+        }
+        let after = cdp.ok(&session, "Page.getLayoutMetrics", json!({})).await;
+        assert_eq!(before, after);
+    }
 }

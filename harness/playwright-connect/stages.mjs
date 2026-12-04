@@ -74,26 +74,26 @@ async function withTimeout(promise, ms) {
   }
 }
 
-// real_host.html の要素と、撮れる大きさ（どれも、下の 2 つの画面の大きさに収まる）。
+// real_host.html の要素と、撮れる大きさ。outside（y 1600〜2000）だけが下の 2 つの画面の外にある。続く header で、上へ戻ることも確かめる。
 // ページは行の高さを px で決まる値にしてある（書体で変わると位置が端数になり、撮れる大きさが 1px 増える）。
 export const ELEMENT_EXPECT = [
   { name: "target", selector: "#target", width: 1088, height: 36 },
+  { name: "outside", selector: "#end", width: 1280, height: 400 },
   { name: "header", selector: "header", width: 1280, height: 400 },
   { name: "heading", selector: "h2", width: 1088, height: 36 },
 ];
 
-// newPage の画面の大きさの指定と、その表示範囲に収まらない最初の section（1 つ目は y 400〜800）。画面の大きさは全ページで
-// 1 つのため、指定しない方（1280x800）を先に撮る。
+// newPage の画面の大きさの指定。画面の大きさは全ページで 1 つのため、指定しない方（1280x800）を先に撮る。
 export const ELEMENT_PAGES = [
-  { name: "no-viewport", options: { viewport: null }, outside: 1 },
-  { name: "default", options: {}, outside: 0 },
+  { name: "no-viewport", options: { viewport: null } },
+  { name: "default", options: {} },
 ];
 
-// どちらの newPage でも、locator.screenshot() が要素の大きさの PNG を返し、表示範囲の外の要素は失敗することを確かめる
-// （CDP-8・#1790）。
+// どちらの newPage でも、locator.screenshot() が要素の大きさの PNG を返し、画面より大きい要素は失敗することを確かめる
+// （CDP-8・#1790・#1874）。
 export async function shootElements({ chromium, endpoint, fixtureUrl, timeout, onShot = () => {} }) {
   const browser = await chromium.connectOverCDP(endpoint, { noDefaults: true, timeout });
-  for (const { name: pageName, options, outside } of ELEMENT_PAGES) {
+  for (const { name: pageName, options } of ELEMENT_PAGES) {
     const context = await browser.newContext({ acceptDownloads: false, ...options });
     const page = await context.newPage();
     await page.goto(fixtureUrl, { timeout });
@@ -102,9 +102,9 @@ export async function shootElements({ chromium, endpoint, fixtureUrl, timeout, o
       onShot(`element-${pageName}-${name}`, png);
       checkPng(png, size);
     }
-    const result = await page.locator("section").nth(outside).screenshot({ timeout }).catch(toError);
+    const result = await page.locator("body").first().screenshot({ timeout }).catch(toError);
     if (!result.message?.includes("element does not fit in the viewport")) {
-      throw stageError("ScreenshotMismatch", `element outside the viewport: ${result.message ?? "captured"}`);
+      throw stageError("ScreenshotMismatch", `element larger than the viewport: ${result.message ?? "captured"}`);
     }
   }
 }

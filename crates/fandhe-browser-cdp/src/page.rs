@@ -543,7 +543,7 @@ impl Drop for BrowserFlight<'_> {
             && let Ok(g) = self.app_nav.begin_navigation()
             && self
                 .app_nav
-                .commit_navigation(g, NavigationResult::new(m.result.url(), m.result.html()))
+                .commit_navigation(g, Arc::clone(&m.result))
                 .is_ok()
         {
             p.mirrored = Some((m.target, g));
@@ -709,12 +709,7 @@ impl CommandHandler for PageNavigate {
                                                 result: Arc::clone(r),
                                             });
                                         } else if let Ok(g) = app_nav.begin_navigation()
-                                            && app_nav
-                                                .commit_navigation(
-                                                    g,
-                                                    NavigationResult::new(r.url(), r.html()),
-                                                )
-                                                .is_ok()
+                                            && app_nav.commit_navigation(g, Arc::clone(r)).is_ok()
                                         {
                                             published.mirrored = Some((tid.clone(), g));
                                         }

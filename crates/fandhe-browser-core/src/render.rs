@@ -176,6 +176,36 @@ pub enum FrozenArea {
     },
 }
 
+impl FrozenArea {
+    /// 文書の座標の範囲を、写しを `scroll` へ動かした表示範囲の座標に直す（`CDP-8`・#1874）。はみ出すなら `None`。
+    pub(crate) fn in_viewport(self, scroll: [u32; 2], viewport: (u32, u32)) -> Option<Self> {
+        let Self::Clip {
+            x,
+            y,
+            width,
+            height,
+        } = self
+        else {
+            return Some(self);
+        };
+        let (x, y) = (x.checked_sub(scroll[0])?, y.checked_sub(scroll[1])?);
+        if x.checked_add(width)? > viewport.0 || y.checked_add(height)? > viewport.1 {
+            return None;
+        }
+        // 表示範囲そのものは `clip` なしで撮る（`screenshot.clip` の無い旧ホストでも撮れる）。
+        Some(if (width, height) == viewport {
+            Self::Viewport
+        } else {
+            Self::Clip {
+                x,
+                y,
+                width,
+                height,
+            }
+        })
+    }
+}
+
 /// [`Renderer::capture_frozen_screenshot`] の要求（TASK-135・`CDP-8`）。`html` は本体の確定文書の写し（UTF-8）で、
 /// 大きさの上限（8 MiB。`RENDER-11`）は描画実装が送る前に検証する。`Debug` に HTML を出さない（ページの内容をログへ出さない）。
 #[non_exhaustive]
