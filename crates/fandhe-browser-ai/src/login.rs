@@ -129,7 +129,15 @@ pub(crate) fn save(state: &AiState, body: &[u8]) -> Result<Value, Failure> {
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
     };
     let generation = check_current(state, generation)?;
-    let ok = state.app().save_interactive_login(generation, &origin)?;
+    let app = state.app();
+    let ok = app
+        .save_interactive_login(generation, &origin)
+        .inspect_err(|e| {
+            if matches!(e, LoginError::Render(RenderError::SessionLost)) {
+                // ホストが失われた。`/ai/act` と同じく、古い内容を今のページと取り違えないよう確定結果を無効にする。
+                let _ = app.navigation().invalidate_interactive(generation);
+            }
+        })?;
     Ok(json!({ "ok": true, "saved": ok.saved, "memory_only": ok.memory_only }))
 }
 
