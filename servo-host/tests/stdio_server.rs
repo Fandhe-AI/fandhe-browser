@@ -4430,8 +4430,8 @@ fn m2_measure_frozen_ignores_page_overrides_and_answers_once() {
     let _ = srv.join();
 }
 
-/// 画面の外の印 `#t`（赤。最後の要素）を、位置 `[x, y]` へ動かして測る・撮る形。`scrollTo` などの上書きと、同じ名前の要素・
-/// なめらかなスクロールの指定も置く。
+/// 画面の外の印 `#t`（赤。最後の要素）を、位置 `[x, y]` へ動かして測る・撮る形。`scrollTo` などの上書き（sandbox が
+/// 外れたら落ちる）と、同じ名前の要素・なめらかなスクロールの指定も置く。
 const SCROLL_HEAD: &str = "<html style=\"scroll-behavior:smooth\"><head><script>\
 window.scrollTo = function(){}; Window.prototype.scrollTo = function(){};\
 Object.defineProperty(window, 'scrollX', {get: function(){ return 7; }});\
