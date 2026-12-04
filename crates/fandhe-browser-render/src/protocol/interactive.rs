@@ -1,4 +1,4 @@
-//! 操作モードのメソッド（`dom_snapshot`・`act`・`wait`）のクライアント側型（RENDER-10・RENDER-11・
+//! 操作モードのメソッド（`dom_snapshot`・`act`・`wait`・`page_cookies`）のクライアント側型（RENDER-10・RENDER-11・
 //! TASK-123。設計 `docs/design/servo-host-design.md` §14）。
 //!
 //! 親モジュール [`crate::protocol`] と同じ方針で、要求は検証付きコンストラクタでだけ作り、応答は
@@ -35,6 +35,10 @@ pub const MAX_SELECT_VALUE_BYTES: usize = 512;
 pub const MAX_KEY_BYTES: usize = 32;
 /// `wait` の `timeout_ms` の上限（`AISNAP-18`）。
 pub const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
+/// `page_cookies` の件数の上限（`PROF-7`・TASK-139）。
+pub const MAX_PAGE_COOKIES: usize = 50;
+/// `page_cookies` の 1 件の上限。
+pub const MAX_PAGE_COOKIE_BYTES: usize = 8192;
 
 const MAX_COUNT: u64 = MAX_REQUEST_ID;
 
@@ -526,16 +530,82 @@ fn count_field(obj: &Map<String, Value>, key: &str) -> Result<u64, ProtocolError
     })
 }
 
-/// `dom_snapshot` の結果を検証する。`url` は長さと scheme（http / https）も見る（確定条件 4）。
-pub(super) fn parse_dom_snapshot(
+/// `page_cookies` の結果（`PROF-7`・TASK-139）。`cookies` は `Set-Cookie` の値の形で、ホストの並びのまま渡す。
+///
+/// 使う側の前提:
+/// - 期限は `Expires` で読む（`Max-Age` は設定した時点の秒数のまま）
+/// - `Domain` は host-only の Cookie にも付くため信じない
+/// - 同じ名前が複数あれば先のものが優先
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PageCookiesResult {
+    page: PageInfo,
+    url: String,
+    cookies: Vec<String>,
+}
+
+impl fmt::Debug for PageCookiesResult {
+    /// Cookie の値と URL を出さない（OWASP A02）。
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageCookiesResult")
+            .field("page", &self.page)
+            .field("url_len", &self.url.len())
+            .field("cookies_len", &self.cookies.len())
+            .finish()
+    }
+}
+
+impl PageCookiesResult {
+    /// 取得した時点のページ識別子。
+    pub fn page(&self) -> &PageInfo {
+        &self.page
+    }
+    /// Cookie を読んだページの URL（http / https・2048 バイト以下に検証済み）。
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+    /// Cookie（50 件・1 件 8192 バイト以下に検証済み。中身の構文は見ていない）。
+    pub fn cookies(&self) -> &[String] {
+        &self.cookies
+    }
+}
+
+/// `page_cookies` の結果を検証する。上限を超えた応答は切り詰めず、応答ごと断る。
+pub(super) fn parse_page_cookies(
     obj: &Map<String, Value>,
-) -> Result<DomSnapshotResult, ProtocolError> {
+) -> Result<PageCookiesResult, ProtocolError> {
     let page = PageInfo::from_json(obj.get("page").ok_or(bad("page missing"))?)?;
+    let url = http_url_field(obj)?.to_owned();
+    let cookies = obj
+        .get("cookies")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() <= MAX_PAGE_COOKIES)
+        .ok_or(bad("invalid cookies"))?
+        .iter()
+        .map(|c| match c.as_str() {
+            Some(s) if !s.is_empty() && s.len() <= MAX_PAGE_COOKIE_BYTES => Ok(s.to_owned()),
+            _ => Err(bad("invalid cookies")),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(PageCookiesResult { page, url, cookies })
+}
+
+/// 現在の URL。長さと scheme（http / https）を見る（確定条件 4）。
+fn http_url_field(obj: &Map<String, Value>) -> Result<&str, ProtocolError> {
     let url = str_field(obj, "url", MAX_URL_BYTES, "invalid url")?;
     let lower: String = url.chars().take(8).collect::<String>().to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(bad("url scheme must be http or https"));
     }
+    Ok(url)
+}
+
+/// `dom_snapshot` の結果を検証する。
+pub(super) fn parse_dom_snapshot(
+    obj: &Map<String, Value>,
+) -> Result<DomSnapshotResult, ProtocolError> {
+    let page = PageInfo::from_json(obj.get("page").ok_or(bad("page missing"))?)?;
+    let url = http_url_field(obj)?;
     let html = str_field(obj, "html", MAX_DOM_SNAPSHOT_HTML_BYTES, "invalid html")?;
     let snapshot = str_field(obj, "snapshot", MAX_SESSION_BYTES, "invalid snapshot")?;
     if snapshot.is_empty() {
@@ -713,6 +783,41 @@ mod tests {
             assert!(parse(&b).is_err(), "{k}");
         }
     }
+
+    /// `PROF-7`・TASK-139: `page_cookies` は順も中身もそのまま渡し、上限を超えた応答は断る。値は `Debug`・エラーに出さない。
+    #[test]
+    fn prof7_page_cookies_result_validation() {
+        let parse = |url: &str, cookies: Value| {
+            let v = json!({"page": page().to_json(), "url": url, "cookies": cookies});
+            parse_page_cookies(v.as_object().unwrap())
+        };
+        let url = "https://example.com/mark-url";
+        let sent = ["k=mark-1; Max-Age=60; Domain=example.com", "k=mark-2"];
+        let r = parse(url, json!(sent)).unwrap();
+        assert_eq!((r.page(), r.url()), (&page(), url));
+        assert_eq!(r.cookies(), sent);
+        assert!(!format!("{r:?}").contains("mark-"), "{r:?}");
+        assert_eq!(parse(url, json!([])).unwrap().cookies().len(), 0);
+
+        let max = "m".repeat(MAX_PAGE_COOKIE_BYTES);
+        let r = parse(url, json!(vec![&max; MAX_PAGE_COOKIES])).unwrap();
+        assert_eq!(r.cookies().len(), 50);
+        for (url, cookies) in [
+            (url, json!(vec!["mark-v"; MAX_PAGE_COOKIES + 1])),
+            (url, json!([format!("mark-{max}")])),
+            (url, json!(["k=mark-v", ""])),
+            (url, json!(["k=mark-v", 1])),
+            (url, json!("k=mark-v")),
+            (url, Value::Null),
+            ("file:///mark-url", json!(["k=mark-v"])),
+        ] {
+            let e = parse(url, cookies).unwrap_err();
+            assert!(!format!("{e:?} {e}").contains("mark-"), "{e:?}");
+        }
+        let no_page = json!({"url": url, "cookies": []});
+        assert!(parse_page_cookies(no_page.as_object().unwrap()).is_err());
+    }
+
     /// AISNAP-17・#1631: `sensitive` は無ければ `None`（古いホスト）。番号は昇順・`element_count` 未満・数は `remembered` 以下。
     #[test]
     fn aisnap17_dom_snapshot_sensitive_validation() {

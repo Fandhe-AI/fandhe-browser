@@ -1708,6 +1708,41 @@ fn reaped(pid: u32) -> bool {
     proc_stat(pid).is_empty()
 }
 
+/// `PROF-7`・TASK-139: `page_cookies` は載せるホストにだけ送り、結果をそのまま渡す。上限を超えた応答・userinfo つき・正規化前の URL は断り、
+/// 値をエラーに出さない。載せない古いホストには送らず（偽ホストは届けば終わる）、ページを保つ。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_renderer_page_cookies() {
+    use fandhe_browser_core::render::{PageRef, RenderError, Renderer};
+    let Some((_root, r)) = interactive_renderer("rck-ok", "ick-ok") else {
+        return;
+    };
+    let page = PageRef::new("https://example.com/a");
+    assert!(matches!(r.page_cookies(), Err(RenderError::NotInteractive)));
+    let loaded = r.load_interactive(&page).expect("load_interactive");
+    let c = r.page_cookies().expect("page_cookies");
+    assert_eq!(c.page().session(), loaded.page().session());
+    assert_eq!((c.page().doc_seq(), c.url()), (1, "https://example.com/"));
+    assert_eq!(c.cookies(), ["k0=mark-v; Path=/", "k1=mark-v; Path=/"]);
+
+    let rejected = || RenderError::Internal("cookies url rejected".into());
+    for (scenario, want, host_kept) in [
+        ("int-ok", RenderError::Unsupported, true),
+        ("ick-timeout", RenderError::Timeout, true),
+        ("ick-many", RenderError::SessionLost, false),
+        ("ick-ui", rejected(), true),
+        ("ick-raw", rejected(), true),
+    ] {
+        let Some((_root, r)) = interactive_renderer(&format!("r{scenario}"), scenario) else {
+            return;
+        };
+        r.load_interactive(&page).expect("load_interactive");
+        let got = format!("{:?}", r.page_cookies().expect_err(scenario));
+        assert_eq!(got, format!("{want:?}"), "{scenario}");
+        assert!(!got.contains("mark-"), "{scenario}: {got}");
+        assert_eq!(r.dom_snapshot().is_ok(), host_kept, "{scenario}");
+    }
+}
+
 /// TASK-127: ホストの `unsupported`（`navigator.webdriver` の確認の失敗。SEC-5）は `RenderError::Unsupported`。
 /// `dom_snapshot` の URL も最終 URL と同じ検査にかけ、userinfo を含めば拒否する。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2068,6 +2103,7 @@ fn main() {
             "interactive_unadvertised_render_request_is_unsupported",
             t_interactive_unadvertised_render_request_is_unsupported,
         ));
+        tests.push(("renderer_page_cookies", t_renderer_page_cookies));
         tests.push((
             "interactive_full_page_not_sent_to_old_host",
             t_interactive_full_page_not_sent_to_old_host,
