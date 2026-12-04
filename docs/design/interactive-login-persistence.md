@@ -1,7 +1,7 @@
 # 操作モードのログインの保存の設計（TASK-139）
 
 **対象**: TASK-139 / `PROF-7` / `RENDER-10` / `SEC-2` / MS-11
-**状態**: 案 B を採用（2026-12-04、オーナー判断）。設定キーと保存・消去の入口まで実装済み。実ホストの通し試験は未実施
+**状態**: 案 B を採用（2026-12-04、オーナー判断）。実装済み。使い方は [README](../../README.md#操作モードのログインを残す)
 **関連**: #1622・#1811・[interactive-security-review.md](./interactive-security-review.md)（観点 4）・
 [servo-host-design.md](./servo-host-design.md)
 
@@ -89,3 +89,6 @@
 | Cookie の値が応答・ログ・エラーに出ない | `PROF-7` |
 | ログイン → 保存 → 静的モードで読む、が起動し直した後も通る | `PROF-7` |
 | 使えない環境では、明示のエラーになる | `REPAIR-3` |
+
+実ホストの通しは `cdp_real_host`（CI の `servo-host-ubuntu`）で確かめる。相手がループバックのため、`/ai/navigate` の操作モードの経路・
+`HostRenderer`・egress の隔離は通らない。
