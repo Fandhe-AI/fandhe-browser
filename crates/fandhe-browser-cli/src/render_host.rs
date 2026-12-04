@@ -247,6 +247,7 @@ mod tests {
             fandhe_browser_core::ScriptContextHandle::disabled(),
             renderer,
             false,
+            &[],
         )
         .unwrap();
         commit_page(&app);
@@ -318,6 +319,7 @@ mod tests {
             fandhe_browser_core::ScriptContextHandle::disabled(),
             renderer,
             false,
+            &[],
         )
         .unwrap();
         commit_page(&app);

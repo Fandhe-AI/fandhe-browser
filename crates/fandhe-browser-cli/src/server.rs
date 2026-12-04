@@ -193,6 +193,7 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
         ScriptContextHandle::disabled(),
         Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
         false,
+        &[],
     )
 }
 
@@ -213,13 +214,15 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
 /// `interactive` は設定キー `[rendering] interactive`（操作モードを許すか。既定 false。`AISNAP-16`・`AISNAP-21`・
 /// TASK-131・MS-11）。
 ///
-/// プロファイルを明示したときだけ、Cookie を保存・送出する（`PROF-7`・TASK-116・MS-3）。
+/// プロファイルを明示したときだけ、Cookie を保存・送出する（`PROF-7`・TASK-116・MS-3）。`login_origins` は設定キー
+/// `[profile] login_origins`（操作モードのログインを保存してよいオリジン。`PROF-7`・TASK-139・MS-11）。
 pub(crate) fn open_app_state_with(
     store: &dyn ProfileStore,
     page_scripts: PageScriptHandle,
     script_contexts: ScriptContextHandle,
     renderer: Arc<dyn Renderer>,
     interactive: bool,
+    login_origins: &[String],
 ) -> Result<Arc<AppState>, StartupError> {
     let source = store
         .resolve_root()
@@ -229,7 +232,8 @@ pub(crate) fn open_app_state_with(
     let app = AppState::new(Arc::new(profile), renderer)
         .with_page_scripts(page_scripts)
         .with_script_contexts(script_contexts)
-        .with_interactive(interactive);
+        .with_interactive(interactive)
+        .with_login_origins(login_origins);
     if source != RootSource::Explicit {
         return Ok(Arc::new(app));
     }
@@ -264,6 +268,7 @@ pub(crate) fn open_app_state_from_config(
         ScriptContextHandle::new(config.js()),
         renderer,
         config.rendering().interactive(),
+        config.profile().login_origins(),
     )
 }
 
@@ -618,6 +623,7 @@ pub(crate) mod tests {
                 ScriptContextHandle::disabled(),
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
                 false,
+                &[],
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -646,6 +652,7 @@ pub(crate) mod tests {
                 handle,
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
                 false,
+                &[],
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -1179,6 +1186,31 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_eq!(app.interactive_allowed(), want, "{toml:?}");
+        }
+    }
+
+    /// `PROF-7`・`SEC-2`・TASK-139・MS-11: 設定キー `[profile] login_origins` の値が、本番の `run` と同じ
+    /// [`open_app_state_from_config`] を通って、ログインを保存してよいサイトになる（省略なら、どこも許さない）。
+    #[test]
+    fn prof_7_login_origins_follow_config() {
+        use fandhe_browser_core::state::LoginError;
+        for (toml, allowed) in [
+            ("", false),
+            ("[profile]\nlogin_origins = [\"https://a.example\"]\n", true),
+        ] {
+            let config = fandhe_browser_core::Config::from_toml_str(toml).unwrap();
+            let dir = support::TempDir::new();
+            let app = open_app_state_from_config(
+                &support::FixedStore(dir.path.clone()),
+                &config,
+                Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+            )
+            .unwrap();
+            let g = app.navigation().current_generation();
+            let e = app
+                .save_interactive_login(g, "https://a.example")
+                .unwrap_err();
+            assert_eq!(!matches!(e, LoginError::NotAllowed), allowed, "{toml:?}");
         }
     }
 

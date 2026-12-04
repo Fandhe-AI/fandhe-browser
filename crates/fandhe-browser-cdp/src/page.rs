@@ -1926,6 +1926,15 @@ mod tests {
         use crate::protocol::{DispatchOutcome, Dispatcher};
         use crate::server::CdpState;
         use fandhe_browser_core::AppState;
+        #[cfg(not(windows))]
+        use fandhe_browser_core::interactive::{
+            HostDomSnapshot, InteractivePageId, build_interactive_document,
+        };
+        #[cfg(not(windows))]
+        use fandhe_browser_core::render::{
+            BoundingBox, ElementRef, ElementVisibility, PageCookies, RenderError, Renderer,
+            Screenshot, ScreenshotOptions,
+        };
         use fandhe_browser_profile::Profile;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2157,6 +2166,58 @@ mod tests {
                 let latest = st.app_state().navigation().latest().unwrap();
                 assert_eq!((latest.url(), latest.html()), (&*url, want));
             }
+        }
+
+        /// `url` の操作モードのページと、その Cookie を返す描画層。
+        #[cfg(not(windows))]
+        struct LoginRenderer(String);
+
+        #[cfg(not(windows))]
+        impl Renderer for LoginRenderer {
+            fn capture_screenshot(&self, _: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn bounding_box(&self, _: &ElementRef) -> Result<BoundingBox, RenderError> {
+                Err(RenderError::RenderingDisabled)
+            }
+            fn page_cookies(&self) -> Result<PageCookies, RenderError> {
+                let page = InteractivePageId::new("s", 1).unwrap();
+                Ok(PageCookies::new(page, &self.0, vec!["sid=dummy".into()]))
+            }
+        }
+
+        /// `PROF-7`・TASK-139・MS-11: 操作モードから保存したログインは、既定の browser context だけで使う。
+        #[cfg(not(windows))]
+        #[tokio::test]
+        async fn prof_7_saved_interactive_login_is_for_default_context_only() {
+            let dir = TempDir::new();
+            let base = serve_cookie_echo();
+            let url = format!("{base}/");
+            let profile = Arc::new(Profile::open(&dir.0).unwrap());
+            let options = FetchOptions::new().with_allow_private_network_access(true);
+            let app = AppState::new(profile, Arc::new(LoginRenderer(url.clone())))
+                .with_interactive(true)
+                .with_login_origins(std::slice::from_ref(&base))
+                .with_profile_cookies(options, || {})
+                .unwrap();
+            let g = app.navigation().begin_interactive_navigation().unwrap();
+            let page = InteractivePageId::new("s", 1).unwrap();
+            let html = r#"<html data-fandhe-n="0"></html>"#.to_owned();
+            let snap = HostDomSnapshot::new(page, &url, html, 8, "s").unwrap();
+            app.commit_interactive(g, build_interactive_document(snap).unwrap())
+                .unwrap();
+            let saved = app.save_interactive_login(g, &base).unwrap();
+            assert_eq!((saved.saved, saved.memory_only), (0, 1));
+
+            let st = Arc::new(CdpState::new(Arc::new(app)));
+            let d = cookie_dispatcher();
+            let default = st.registry().default_browser_context();
+            let other = st.registry().create_browser_context().unwrap();
+            assert_eq!(open_in(&d, &st, &other, &base).await, "-");
+            assert_eq!(open_in(&d, &st, &default, &base).await, "sid=dummy");
         }
 
         /// `PROF-7`・TASK-116・MS-3: 期限のある Cookie は、プロファイルを開き直した後も付く（Windows では保存しない）。

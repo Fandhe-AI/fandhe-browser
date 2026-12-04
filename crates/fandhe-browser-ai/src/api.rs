@@ -15,6 +15,7 @@
 //!   移して待つ（[`fandhe_browser_core::blocking`]。current_thread のサーバーで直接呼ぶと全要求が止まる。TASK-127）
 //! - `POST /ai/navigate`（TASK-127・`AISNAP-16`・TASK-131・MS-11）の検査と失敗の写像は [`crate::navigate`]。前段の検査は register と同じ
 //!   （Host → `Origin` 付きは 403 → JSON でなければ 415）。未ナビゲート時は 409 `no_navigation`（TASK-19.2・`AISNAP-14`）。結合テストは cli の `server.rs`（TASK-19.4）
+//! - `POST /ai/login/save`・`/ai/login/clear`（`PROF-7`・TASK-139・MS-11）の本体は `login` モジュール。前段の検査は navigate と同じ
 //! - プラグイン: `AiState`（TASK-92.2）が登録を保持する。`GET /ai/plugins`（TASK-92.4）は申告値（`runtime`・`language`。PLUG-6・TASK-98.1）を
 //!   そのまま返すだけで接続・権限付与は意味せず、ページングは無い（上限 `MAX_PLUGINS`。正式スキーマは TASK-92.5）。register（TASK-92.3）は申告値の保持のみでプロセスの起動・接続・権限付与は行わず、状態を変更する POST のため cross-site 登録を防ぐ目的で
 //!   `Origin` 付きを一律拒否し JSON を必須とする（CORS 許可ヘッダは付けない）。パースは [`ParseOptions::default`] の上限に従い（深さは `MAX_TREE_DEPTH` 以下）、巨大文書ではその間要求処理を占有する
@@ -32,6 +33,7 @@ use serde_json::{Map, Value, json};
 
 use crate::act::{ActError, act};
 use crate::interactive::{SyncFailure, sync_interactive};
+use crate::login::{self, MAX_LOGIN_BODY_BYTES};
 use crate::navigate::{NavigateError, navigate_interactive, navigate_static_mode, parse};
 use crate::plugin_api::AiState;
 #[cfg(feature = "plugin-registry")]
@@ -85,8 +87,7 @@ pub fn router(app: Arc<AppState>) -> Router {
     router_with_state(Arc::new(AiState::new(app)))
 }
 
-/// ai 固有状態 [`AiState`] を使うルータを返す（`GET /ai/snapshot`・`GET /ai/plugins`・
-/// `POST /ai/plugins/register`）。
+/// ai 固有状態 [`AiState`] を使う `/ai/*` のルータを返す。
 ///
 /// snapshot・plugins は Host 検証のみ行う読み取り専用 GET で、CORS 許可ヘッダは付けない。
 /// `/ai/plugins` は `PLUG-2`・TASK-92.4・Issue #356、register は TASK-92.3・Issue #355。
@@ -100,11 +101,12 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
     let navigate_state = Arc::clone(&state);
     let act_state = Arc::clone(&state);
     let wait_state = Arc::clone(&state);
+    let login_state = Arc::clone(&state);
     #[cfg(feature = "plugin-registry")]
     let plugins_state = Arc::clone(&state);
     #[cfg(feature = "plugin-registry")]
     let register_state = state;
-    let router = Router::new()
+    let mut router = Router::new()
         .route_async("GET", "/ai/snapshot", move |head, _body| {
             // DNS rebinding 対策: cdp の `/json/*` と同じ Host 検証（core の `host` モジュール）を
             // 応答前に行い、不正な Host には snapshot（直近ページの URL・内容）を渡さない。
@@ -216,6 +218,35 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
                 }
             }
         });
+    for (path, handle) in [
+        ("/ai/login/save", login::save as login::Handler),
+        ("/ai/login/clear", login::clear),
+    ] {
+        let state = Arc::clone(&login_state);
+        router = router.route_async("POST", path, move |head, body| {
+            // 前段の検査は navigate と同じ（`PROF-7`・`SEC-4`・TASK-139・MS-11）。断る要求の本文は複製しない。
+            let pre = post_precheck(head).and_then(|()| {
+                if body.len() > MAX_LOGIN_BODY_BYTES {
+                    Err(login_error_response(login::INVALID_PARAMS))
+                } else {
+                    Ok(body.to_vec())
+                }
+            });
+            let state = Arc::clone(&state);
+            async move {
+                let body = match pre {
+                    Ok(b) => b,
+                    Err(r) => return r,
+                };
+                match run_blocking(move || handle(&state, &body)).await {
+                    Some(Ok(ok)) => Response::new(200, ok.to_string().into_bytes())
+                        .with_content_type(JSON_CONTENT_TYPE),
+                    Some(Err(e)) => login_error_response(e),
+                    None => internal_error_response(),
+                }
+            }
+        });
+    }
     #[cfg(feature = "plugin-registry")]
     let router = router
         .route("GET", "/ai/plugins", move |head, _body| {
@@ -411,6 +442,11 @@ fn act_error_response(e: ActError) -> Response {
 fn wait_error_response(e: WaitError) -> Response {
     let (status, code) = e.status_and_code();
     fixed_error_response(status, code, &e.to_string())
+}
+
+/// `POST /ai/login/*` の失敗の応答（本文は `{"code","message"}`）。
+fn login_error_response(login::Failure(status, code, message): login::Failure) -> Response {
+    fixed_error_response(status, code, message)
 }
 
 /// ブロッキングの処理を動かせなかった（スレッドを作れない・処理の panic）。

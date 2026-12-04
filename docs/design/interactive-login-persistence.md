@@ -1,7 +1,7 @@
 # 操作モードのログインの保存の設計（TASK-139）
 
 **対象**: TASK-139 / `PROF-7` / `RENDER-10` / `SEC-2` / MS-11
-**状態**: 案 B を採用（2026-12-04、オーナー判断）。未実装
+**状態**: 案 B を採用（2026-12-04、オーナー判断）。設定キーと保存・消去の入口まで実装済み。実ホストの通し試験は未実施
 **関連**: #1622・#1811・[interactive-security-review.md](./interactive-security-review.md)（観点 4）・
 [servo-host-design.md](./servo-host-design.md)
 
@@ -38,6 +38,16 @@
 
 保存したログインは、消すか期限が切れるまでプロファイルに残り、同じプロファイルの静的モード・CDP・cli からも使われる。
 このため、消す入口も同じ PR で作る。
+
+設定と入口は次のとおり。
+
+| 何を | 形 |
+| --- | --- |
+| 許すサイト | 設定ファイルの `[profile] login_origins`（既定は空） |
+| 保存 | `POST /ai/login/save` に `{"origin", "generation"}` → `{"ok", "saved", "memory_only"}` |
+| 消去 | `POST /ai/login/clear` に `{"origin"}` → `{"ok", "cleared"}` |
+
+`saved` はファイルに残した Cookie の数、`memory_only` はサーバーが動いている間だけ残る数。
 
 ## 断るもの・制約
 

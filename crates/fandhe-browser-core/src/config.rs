@@ -2,7 +2,7 @@
 //!
 //! - 呼び出し: cli が `FANDHE_BROWSER_CONFIG` 指定時だけ [`Config::load`] で読む（TASK-30.5。暫定で `profile.root` は cli 側が拒否）。将来は
 //!   [`ProfileConfig`] を `fandhe-browser-profile::Profile::open`（TASK-50）へ渡す。全項目の例はリポジトリ直下の `fandhe-browser.toml`。
-//! - セクション（TASK-91）: `[profile]`（`root`・`isolation`。TASK-91.1）・`[js]`（`engine`〔TASK-91.2〕・`execute_page_scripts`〔TASK-112〕・`execute_modules`）・`[rendering]`
+//! - セクション（TASK-91）: `[profile]`（`root`・`isolation`。TASK-91.1。`login_origins`。`PROF-7`・TASK-139・MS-11）・`[js]`（`engine`〔TASK-91.2〕・`execute_page_scripts`〔TASK-112〕・`execute_modules`）・`[rendering]`
 //!   （`enabled`〔TASK-91.3〕・`egress_isolation` = `best-effort`（既定）/ `required`〔`RENDER-3`・TASK-38〕・`interactive` 既定 `false`〔`AISNAP-16`・`AISNAP-21`・TASK-131・MS-11〕）。
 //! - 未知キー・セクションは `deny_unknown_fields` で [`ConfigError::Syntax`]（黙って無視しない fail-closed。security.md「不安全な設計」）。公開型は serde/toml の型を持たず、
 //!   非公開の `RawConfig`/`RawProfile` から [`Config::from_toml_str`] 内で検証して変換する。
@@ -20,6 +20,7 @@
 //! - リソース上限: [`MAX_CONFIG_BYTES`] で読み込みサイズを事前検証する（security.md「不安全な設計」: 巨大ファイルによる DoS を防ぐ）。
 
 use crate::error::{Error, Result};
+use crate::fetch::{UrlOrigin, url_origin};
 pub use fandhe_browser_js::{EngineKind, bundled_engines};
 use serde::Deserialize;
 use std::fs::File;
@@ -478,6 +479,7 @@ fn format_engine_list(engines: &[EngineKind]) -> String {
 pub struct ProfileConfig {
     root: Option<PathBuf>,
     isolation: IsolationStrength,
+    login_origins: Vec<String>,
 }
 
 impl ProfileConfig {
@@ -492,6 +494,12 @@ impl ProfileConfig {
     /// プロファイルの分離強度。
     pub fn isolation(&self) -> IsolationStrength {
         self.isolation
+    }
+
+    /// 操作モードのログインをプロファイルに保存してよいオリジン（既定は空。`PROF-7`・`SEC-2`・TASK-139・MS-11）。
+    /// http・https のオリジンの正規の表記だけが入る。
+    pub fn login_origins(&self) -> &[String] {
+        &self.login_origins
     }
 
     fn from_raw(raw: RawProfile, allow_absolute_root: bool) -> Result<ProfileConfig> {
@@ -573,8 +581,34 @@ impl ProfileConfig {
             None => IsolationStrength::default(),
         };
 
-        Ok(ProfileConfig { root, isolation })
+        // 利用者名・パスワードを含む URL かもしれないため、型違いもここで断り、値を出さない。
+        let login_origins = raw
+            .login_origins
+            .map_or(Ok(Vec::new()), toml::Value::try_into::<Vec<String>>)
+            .ok()
+            .filter(|list| list.iter().all(|o| is_login_origin(o)))
+            .ok_or_else(|| {
+                Error::from(ConfigError::InvalidValue {
+                    key: "profile.login_origins",
+                    message: "profile.login_origins must list exact http(s) origins, \
+                              such as \"https://example.com\" (no path, no wildcard)"
+                        .to_string(),
+                })
+            })?;
+
+        Ok(ProfileConfig {
+            root,
+            isolation,
+            login_origins,
+        })
     }
+}
+
+/// `value` が http・https のオリジンの正規の表記か。`*` は URL のホストとしては通るため、別に断る。
+fn is_login_origin(value: &str) -> bool {
+    (value.starts_with("http://") || value.starts_with("https://"))
+        && !value.contains('*')
+        && url_origin(value) == UrlOrigin::Tuple(value.to_owned())
 }
 
 /// プロファイルの分離強度（ビヘイビア `PROF-6`）。
@@ -828,6 +862,7 @@ struct RawJs {
 struct RawProfile {
     root: Option<String>,
     isolation: Option<String>,
+    login_origins: Option<toml::Value>,
 }
 
 /// [`config`](self) モジュールが返すエラー（[`Error::Config`] の payload）。
@@ -1390,6 +1425,50 @@ mod tests {
         ] {
             let err = Config::from_toml_str(bad).expect_err("構文エラー");
             assert!(matches!(err, Error::Config(ConfigError::Syntax { .. })));
+        }
+    }
+
+    /// `PROF-7`・`SEC-2`（TASK-139・MS-11）: ログインを保存してよいサイトは既定で空。オリジンの正規の表記でない値は
+    /// 起動エラーになり、エラーに値を出さない。
+    #[test]
+    fn prof_7_login_origins_accept_only_exact_http_origins() {
+        let parse = |v: &str| Config::from_toml_str(&format!("[profile]\nlogin_origins = {v}\n"));
+        assert!(Config::default().profile().login_origins().is_empty());
+        let ok = parse(r#"["https://a.example", "http://127.0.0.1:8080"]"#).unwrap();
+        assert_eq!(
+            ok.profile().login_origins(),
+            ["https://a.example", "http://127.0.0.1:8080"]
+        );
+        for bad in [
+            "",
+            "*",
+            "null",
+            "a.example",
+            "https://*.example",
+            "https://a.example/",
+            "https://a.example/secret",
+            "https://user:secret@a.example",
+            "https://A.example",
+            "https://a.example:443",
+            "ws://a.example",
+            "file:///secret",
+        ] {
+            // 配列の要素と、配列でない値の両方。
+            for value in [
+                format!("[\"https://a.example\", {bad:?}]"),
+                format!("{bad:?}"),
+            ] {
+                let err = parse(&value).unwrap_err();
+                assert!(
+                    matches!(
+                        &err,
+                        Error::Config(ConfigError::InvalidValue { key, .. })
+                            if *key == "profile.login_origins"
+                    ),
+                    "{bad}"
+                );
+                assert!(!format!("{err} {err:?}").contains("secret"), "{bad}");
+            }
         }
     }
 
