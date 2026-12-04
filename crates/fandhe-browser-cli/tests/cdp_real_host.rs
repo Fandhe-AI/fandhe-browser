@@ -223,8 +223,8 @@ async fn cdp8_elements_outside_the_viewport(cdp: Cdp) {
             let [left, top, w, h, sx, sy] =
                 [0, 1, 2, 3, 4, 5].map(|i| rect["value"][i].as_i64().expect("integer"));
             assert_eq!([w, h], [100, 50], "{case}");
-            assert!(left >= 0 && left + w <= width.into(), "{case} {rect}");
-            assert!(top >= 0 && top + h <= height.into(), "{case} {rect}");
+            assert!(left >= 0 && left + w <= i64::from(width), "{case} {rect}");
+            assert!(top >= 0 && top + h <= i64::from(height), "{case} {rect}");
             assert_eq!(before["value"] != json!([sx, sy]), moves, "{case} {before}");
             let base = if moves { [0, 0] } else { [sx, sy] };
             assert_eq!([left + sx, top + sy], [x + base[0], y + base[1]], "{case}");
