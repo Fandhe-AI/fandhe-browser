@@ -246,6 +246,17 @@ pub fn fake_host() -> ! {
         if scenario != "frozen-no-clip" {
             caps.push(json!("screenshot.clip"));
         }
+        // `frozen-scroll*` は写しを動かせるホスト（#1874）。`-no-shot`・`-no-measure` は片方の拡張名を載せない。
+        if scenario.starts_with("frozen-scroll") {
+            for (name, without) in [
+                ("screenshot.scroll", "frozen-scroll-no-shot"),
+                ("measure_frozen.scroll", "frozen-scroll-no-measure"),
+            ] {
+                if scenario != without {
+                    caps.push(json!(name));
+                }
+            }
+        }
         if scenario == "frozen-no-full-page" {
             caps.retain(|c| c != "screenshot.full_page");
         }
@@ -292,11 +303,12 @@ pub fn fake_host() -> ! {
             "screenshot" => match (params["selector"].as_str(), params["doc_seq"].as_u64()) {
                 (Some(sel), _) => format!("screenshot selector={sel}"),
                 (None, Some(seq)) => {
-                    let clip = params.get("clip").map(|c| format!(" clip={c}"));
+                    let extra = |key| params.get(key).map(|v| format!(" {key}={v}"));
                     format!(
-                        "screenshot doc_seq={seq} full_page={}{}",
+                        "screenshot doc_seq={seq} full_page={}{}{}",
                         params["full_page"],
-                        clip.unwrap_or_default()
+                        extra("clip").unwrap_or_default(),
+                        extra("scroll").unwrap_or_default()
                     )
                 }
                 (None, None) => format!("screenshot full_page={}", params["full_page"]),
@@ -536,7 +548,15 @@ pub fn fake_host() -> ! {
                     elements.pop();
                 }
                 let seq = seq.map(|s| s + u64::from(scenario == "frozen-measure-seq"));
-                let result = json!({"doc_seq": seq, "styles": [style], "elements": elements});
+                let mut result = json!({"doc_seq": seq, "styles": [style], "elements": elements});
+                // `-dropped` は求めた位置を返さず、`-extra` は求めていない位置を返す（どちらも決まりの外）。
+                if let Some(scroll) = params.get("scroll") {
+                    if scenario != "frozen-scroll-dropped" {
+                        result["scroll"] = scroll.clone();
+                    }
+                } else if scenario == "frozen-scroll-extra" {
+                    result["scroll"] = json!([0, 0]);
+                }
                 send(&mut stdout, id, result);
             }
             "screenshot" if params["doc_seq"].is_u64() => {

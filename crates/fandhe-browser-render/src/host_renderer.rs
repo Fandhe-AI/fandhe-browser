@@ -348,6 +348,11 @@ fn selector_of(element: &ElementRef) -> Result<&str, RenderError> {
     }
 }
 
+/// ホストへ送る位置。0 は送らない（写しは位置 0 から描かれるため、旧ホストでも同じ結果になる。`CDP-8`・#1874）。
+fn host_scroll(capture: &FrozenCapture) -> Option<[u32; 2]> {
+    (capture.scroll != [0, 0]).then_some(capture.scroll)
+}
+
 /// `inspect_dom` の結果を core の型へ写し替える（TASK-135・`CDP-8`）。
 fn frozen_dom(dom: InspectDomResult) -> FrozenDom {
     let (frames, shadow_roots) = (dom.frames(), dom.shadow_roots());
@@ -426,7 +431,9 @@ impl Renderer for HostRenderer {
         let (mut inner, params) = self.prepare_frozen(capture)?;
         let shot = inner
             .process
-            .capture_frozen(params, capture.area, |dom| check(&frozen_dom(dom)))
+            .capture_frozen(params, capture.area, host_scroll(capture), |dom| {
+                check(&frozen_dom(dom))
+            })
             .map_err(map_host_error)??;
         decode_png(&shot)
     }
@@ -445,14 +452,18 @@ impl Renderer for HostRenderer {
         let mut elements = Vec::new();
         let measured = inner
             .process
-            .measure_frozen(params, |dom| {
+            .measure_frozen(params, host_scroll(capture), |dom| {
                 let dom = frozen_dom(dom);
                 check(&dom)?;
                 elements = dom.elements;
                 Ok::<_, RenderError>(())
             })
             .map_err(map_host_error)??;
-        Ok(FrozenLayout::new(elements, measured.styles, measured.boxes))
+        let layout = FrozenLayout::new(elements, measured.styles, measured.boxes);
+        Ok(match measured.scroll {
+            Some(at) => layout.with_scroll(at),
+            None => layout,
+        })
     }
 
     fn element_visibility(&self, element: &ElementRef) -> Result<ElementVisibility, RenderError> {

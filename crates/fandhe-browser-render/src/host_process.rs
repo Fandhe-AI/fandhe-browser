@@ -68,9 +68,9 @@ use crate::egress_proxy::{
 use crate::protocol::{
     Hello, HelloLimits, HostError, HostErrorKind, InspectDomResult, LoadFrozenParams, LoadParams,
     LoadResult, MAX_LOAD_FROZEN_HTML_BYTES, MAX_LOAD_TIMEOUT_MS, MAX_SELECTOR_BYTES, MAX_URL_BYTES,
-    MeasureFrozenParams, MeasureFrozenResult, Method, MethodResult, PROTOCOL_VERSION,
-    ProtocolError, Request, RequestId, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE,
-    ScreenshotParams, ScreenshotResult, ViewportParams,
+    MEASURE_FROZEN_SCROLL, MeasureFrozenParams, MeasureFrozenResult, Method, MethodResult,
+    PROTOCOL_VERSION, ProtocolError, Request, RequestId, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT,
+    SCREENSHOT_FULL_PAGE, SCREENSHOT_SCROLL, ScreenshotParams, ScreenshotResult, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -88,6 +88,8 @@ use workdir::WorkDir;
 
 /// ホストへ渡す固定の起動引数。stdio サーバーモードに入る契約。
 pub const HOST_ARGS: &[&str] = &["--stdio"];
+/// 写しを動かす要求（`scroll`）を送ってよいホストが載せる拡張名。動かして測れても撮れないホストには送らない（`CDP-8`・#1874）。
+const SCROLL_FEATURES: [&str; 2] = [MEASURE_FROZEN_SCROLL, SCREENSHOT_SCROLL];
 /// 子プロセスの RSS 上限の既定値（2 GiB。暫定。Servo の実測は TASK-82）。
 pub const DEFAULT_RSS_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -934,11 +936,13 @@ impl HostProcess {
     /// `load_frozen` → `inspect_dom` → `check` → `screenshot { doc_seq }` を続けて送り、間に他の要求を挟まない
     /// （呼び出し側が `&mut self` を持つ間に完結する）。`check` が `Err` なら撮らずに `Ok(Err(_))` を返す。
     /// 旧ホストと読み込み済みの記録の扱いは [`Self::inspect_frozen`]（全ページは `screenshot.full_page`、範囲は
-    /// `screenshot.clip` も要る）。
+    /// `screenshot.clip` も要る）。`scroll` は写しを動かしてから撮る位置（`screenshot.scroll`・
+    /// `measure_frozen.scroll` の両方が要る）。
     pub fn capture_frozen<E>(
         &mut self,
         page: LoadFrozenParams,
         area: FrozenArea,
+        scroll: Option<[u32; 2]>,
         check: impl FnOnce(InspectDomResult) -> Result<(), E>,
     ) -> Result<Result<ScreenshotResult, E>, HostProcessError> {
         let feature = match area {
@@ -946,12 +950,13 @@ impl HostProcess {
             FrozenArea::FullPage => Some(SCREENSHOT_FULL_PAGE),
             FrozenArea::Clip { .. } => Some(SCREENSHOT_CLIP),
         };
-        let doc_seq = match self.inspect_frozen(page, feature, check)? {
+        let doc_seq = match self.inspect_frozen(page, feature, scroll.is_some(), check)? {
             Ok(doc_seq) => doc_seq,
             Err(e) => return Ok(Err(e)),
         };
         let shot = ScreenshotParams::frozen(doc_seq, area)
-            .map_err(|_| HostProcessError::InvalidRequest)?;
+            .map_err(|_| HostProcessError::InvalidRequest)?
+            .with_scroll(scroll);
         let request = Request::Screenshot(shot);
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase)? {
@@ -964,14 +969,16 @@ impl HostProcess {
     /// `docs/design/cdp-element-screenshot.md`「測る口」）。
     ///
     /// [`Self::capture_frozen`] の最後を `measure_frozen { doc_seq }` に替えたもの。測った文書の番号か要素の件数が
-    /// `inspect_dom` と違えば、ホストの契約違反としてホストを破棄する。
+    /// `inspect_dom` と違うか、`scroll` の有無が要求と応答で違えば、ホストの契約違反としてホストを破棄する。
     pub fn measure_frozen<E>(
         &mut self,
         page: LoadFrozenParams,
+        scroll: Option<[u32; 2]>,
         check: impl FnOnce(InspectDomResult) -> Result<(), E>,
     ) -> Result<Result<MeasureFrozenResult, E>, HostProcessError> {
         let mut elements = 0;
-        let inspected = self.inspect_frozen(page, Some(Method::MeasureFrozen.as_str()), |dom| {
+        let feature = Some(Method::MeasureFrozen.as_str());
+        let inspected = self.inspect_frozen(page, feature, scroll.is_some(), |dom| {
             elements = dom.elements().len();
             check(dom)
         })?;
@@ -979,17 +986,22 @@ impl HostProcess {
             Ok(doc_seq) => doc_seq,
             Err(e) => return Ok(Err(e)),
         };
-        let params =
-            MeasureFrozenParams::new(doc_seq).map_err(|_| HostProcessError::InvalidRequest)?;
+        let params = MeasureFrozenParams::new(doc_seq)
+            .map_err(|_| HostProcessError::InvalidRequest)?
+            .with_scroll(scroll);
         let request = Request::MeasureFrozen(params);
         let (wait, phase) = self.wait_for(&request);
         match self.exchange(&request, wait, phase)? {
-            MethodResult::MeasureFrozen(m) if m.doc_seq == doc_seq && m.boxes.len() == elements => {
+            MethodResult::MeasureFrozen(m)
+                if m.doc_seq == doc_seq
+                    && m.boxes.len() == elements
+                    && m.scroll.is_some() == scroll.is_some() =>
+            {
                 Ok(Ok(m))
             }
             MethodResult::MeasureFrozen(_) => {
                 Err(self.discard(HostProcessError::ProtocolViolation(
-                    ProtocolError::InvalidMessage("measure_frozen does not match inspect_dom"),
+                    ProtocolError::InvalidMessage("measure_frozen does not match the request"),
                 )))
             }
             _ => Err(self.unexpected_result()),
@@ -998,8 +1010,8 @@ impl HostProcess {
 
     /// 写しの撮影と測定の前段（`load_frozen` → `inspect_dom` → `check`）。`Ok(Ok(_))` は検査を通った文書の番号。
     ///
-    /// - `load_frozen`・`inspect_dom`・`feature` のどれかを `hello` の `capabilities` に載せないホストには何も送らず
-    ///   [`HostProcessError::MethodUnsupported`]
+    /// - `load_frozen`・`inspect_dom`・`feature`（`scroll` なら [`SCROLL_FEATURES`] も）のどれかを `hello` の
+    ///   `capabilities` に載せないホストには何も送らず [`HostProcessError::MethodUnsupported`]
     /// - `load_frozen` を送った時点でホストは今のページを閉じるため、送った後はどう終わっても読み込み済みの記録を
     ///   捨てる（次の [`Self::call_on_page`] が読み直す）。写しのページは、次の要求の後か処理の前にホストが閉じる
     /// - `inspect_dom` の `doc_seq` が `load_frozen` の結果と違えば、契約違反としてホストを破棄する
@@ -1007,6 +1019,7 @@ impl HostProcess {
         &mut self,
         page: LoadFrozenParams,
         feature: Option<&str>,
+        scroll: bool,
         check: impl FnOnce(InspectDomResult) -> Result<(), E>,
     ) -> Result<Result<u64, E>, HostProcessError> {
         if self.config.interactive {
@@ -1017,6 +1030,7 @@ impl HostProcess {
         if !self.advertises(Method::LoadFrozen)
             || !self.advertises(Method::InspectDom)
             || feature.is_some_and(|f| !self.advertises_name(f))
+            || (scroll && !SCROLL_FEATURES.iter().all(|f| self.advertises_name(f)))
         {
             return Err(HostProcessError::MethodUnsupported);
         }

@@ -1,7 +1,7 @@
 # CDP の要素の撮影（`locator.screenshot()`）の設計（TASK-135）
 
 **対象**: TASK-135 / `CDP-8` / `RENDER-8` / `RENDER-9` / `SEC-2` / MS-12
-**状態**: 実装済み。画面の大きさの指定が無いとき（`viewport: null`）も、あるとき（既定の Playwright）も撮れる。画面の外の要素は契約だけで、未実装（#1874）
+**状態**: 実装済み。画面の大きさの指定が無いとき（`viewport: null`）も、あるとき（既定の Playwright）も撮れる。画面の外の要素は、写しを動かして測る・撮る所まで。CDP の口が未実装で、まだ撮れない（#1874）
 **関連**: #1790・[cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md)（撮影の土台。以下「撮影の設計」）
 
 ## 目的
@@ -114,7 +114,7 @@ pub fn frozen_layout(&self, refresh: bool) -> Result<Arc<FrozenLayout>, RenderEr
 | 測定と撮影の間のずれ | 別の描画なので、画像などの取り直しで矩形と画素がずれることがある。受け入れる |
 | 画面の大きさが測定と撮影の間で変わる | 測った値は使い回さず、次の読み取りで測り直す。`clip` が新しい大きさに収まらなければ撮影を断る。収まれば、新しい大きさで描いた画像の同じ範囲が撮れる（別の接続が変えたとき） |
 
-## 画面の外の要素（未実装。#1874）
+## 画面の外の要素（CDP の口は未実装。#1874）
 
 `DOM.scrollIntoViewIfNeeded` で写しを実際に動かし、測り直してから撮る。位置を返すには AGENTS.md の例外が要る。
 条件は[決定記録](../decisions/2026-12-04-scroll-position-exception.md)が正で、1 つでも外す変更は P0 になる。

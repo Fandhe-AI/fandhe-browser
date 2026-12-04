@@ -298,6 +298,10 @@ pub const SCREENSHOT_ELEMENT: &str = "screenshot.element";
 /// `hello.capabilities` に載る、範囲の撮影（`screenshot` の `clip`）の拡張名（TASK-135・`CDP-8`）。
 /// 載せないホスト（旧ホスト）へは範囲の撮影を送らない。
 pub const SCREENSHOT_CLIP: &str = "screenshot.clip";
+/// `hello.capabilities` に載る、写しを動かして撮る・測る拡張名（`CDP-8`・#1874）。両方がそろったホストにだけ `scroll` を送る。
+pub const SCREENSHOT_SCROLL: &str = "screenshot.scroll";
+/// [`SCREENSHOT_SCROLL`] と組で使う、測る側の拡張名。
+pub const MEASURE_FROZEN_SCROLL: &str = "measure_frozen.scroll";
 
 /// `screenshot` のパラメータ。描画の大きさは持たない（[`ViewportParams`] で決めた大きさで描く。RENDER-8・TASK-133・MS-12）。
 /// 範囲は表示範囲・ページ全体・要素・座標の範囲のどれか 1 つ（RENDER-9・TASK-134・TASK-135）。
@@ -309,6 +313,7 @@ pub struct ScreenshotParams {
     doc_seq: Option<u64>,
     /// x・y・幅・高さ（CSS px）。
     clip: Option<[u32; 4]>,
+    scroll: Option<[u32; 2]>,
 }
 
 impl ScreenshotParams {
@@ -319,6 +324,7 @@ impl ScreenshotParams {
             selector: None,
             doc_seq: None,
             clip: None,
+            scroll: None,
         }
     }
 
@@ -342,7 +348,15 @@ impl ScreenshotParams {
             selector: None,
             doc_seq: Some(doc_seq),
             clip,
+            scroll: None,
         })
+    }
+
+    /// 写しを動かしてから撮る位置（CSS px）。`None` ならキーを送らず、ホストは写しの位置 0 で撮る。
+    #[must_use]
+    pub fn with_scroll(mut self, scroll: Option<[u32; 2]>) -> Self {
+        self.scroll = scroll;
+        self
     }
 
     /// 最初の一致要素を撮る（セレクタは 1..=1024 バイトを検証する。JS 評価文字列へ連結しない）。
@@ -353,6 +367,7 @@ impl ScreenshotParams {
             selector: Some(selector.to_owned()),
             doc_seq: None,
             clip: None,
+            scroll: None,
         })
     }
 
@@ -542,6 +557,9 @@ impl Request {
                 if let Some([x, y, width, height]) = p.clip {
                     params["clip"] = json!({ "x": x, "y": y, "width": width, "height": height });
                 }
+                if let Some(scroll) = p.scroll {
+                    params["scroll"] = json!(scroll);
+                }
                 obj.insert("params".into(), params);
             }
             Self::Visibility(p) => {
@@ -572,7 +590,11 @@ impl Request {
                 );
             }
             Self::MeasureFrozen(p) => {
-                obj.insert("params".into(), json!({ "doc_seq": p.doc_seq }));
+                let mut params = json!({ "doc_seq": p.doc_seq });
+                if let Some(scroll) = p.scroll {
+                    params["scroll"] = json!(scroll);
+                }
+                obj.insert("params".into(), params);
             }
             // `params` を省く（fixture `frozen/request-inspect-dom-ok` の形）。
             Self::InspectDom | Self::Shutdown => {}

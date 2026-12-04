@@ -81,6 +81,25 @@ impl IsolatedLayout {
         Ok((layout, index))
     }
 
+    /// [`Self::measure_element`] と同じで、要素が画面からはみ出していれば、写しを動かして測り直した値を返す
+    /// （`DOM.scrollIntoViewIfNeeded` 用。`CDP-8`・#1874。設計「画面の外の要素」）。
+    ///
+    /// - 呼び出し元は、返した値の [`FrozenLayout::in_viewport`] が `Some(true)` のときだけ成功にする。ほかは位置が変わっていない
+    /// - 覚えた位置は、その後の測定と写しの撮影に効く。位置を返してよい先は AGENTS.md の例外が決める（`SEC-2`）
+    pub fn scroll_into_view(
+        &self,
+        document: &Arc<NavigationResult>,
+        order: u64,
+    ) -> Result<(Arc<FrozenLayout>, usize), RenderError> {
+        let (layout, index) = self.measure_element(document, order)?;
+        let Some(to) = layout.centering(index) else {
+            return Ok((layout, index));
+        };
+        let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
+        let moved = app.scroll_frozen_of(&self.nav, document, index, to)?;
+        Ok((moved.unwrap_or(layout), index))
+    }
+
     /// 評価環境に API を足す。
     pub(super) fn install(
         self,

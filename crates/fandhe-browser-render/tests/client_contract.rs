@@ -500,7 +500,11 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
             "ScreenshotParams",
         ),
         (
-            Request::Screenshot(ScreenshotParams::frozen(3, FROZEN_CLIP).expect("p")),
+            Request::Screenshot(
+                ScreenshotParams::frozen(3, FROZEN_CLIP)
+                    .expect("p")
+                    .with_scroll(FROZEN_SCROLL),
+            ),
             "ScreenshotParams",
         ),
         (
@@ -541,12 +545,7 @@ fn sec2_encoded_params_match_schema_and_have_no_identity_keys() {
         assert!(forbidden.iter().all(|f| !keys.contains(*f)), "{def}");
     }
     for (def, keys) in emitted {
-        let mut expected = props(def);
-        if def == "ScreenshotParams" {
-            // 写しを動かす位置はホストだけが持ち、本体はまだ送らない（#1874）。
-            assert!(expected.remove("scroll"));
-        }
-        assert_eq!(keys, expected, "{def}");
+        assert_eq!(keys, props(def), "{def}");
     }
     assert!(Request::Shutdown.to_json(id).get("params").is_none());
     // `InspectDomParams` は properties を持たず、追加のキーを許さない。
@@ -790,6 +789,9 @@ const FROZEN_CLIP: FrozenArea = FrozenArea::Clip {
     height: 50,
 };
 
+/// fixture `request-*-scroll` の位置。
+const FROZEN_SCROLL: Option<[u32; 2]> = Some([0, 1200]);
+
 fn frozen(name: &str) -> Value {
     let p = dir().join("frozen").join(format!("{name}.json"));
     serde_json::from_str(&std::fs::read_to_string(p).expect("fixture")).expect("fixture json")
@@ -821,6 +823,22 @@ fn cdp8_frozen_requests_match_fixtures() {
         (
             "request-measure-frozen-ok",
             Request::MeasureFrozen(MeasureFrozenParams::new(3).unwrap()),
+        ),
+        (
+            "request-measure-frozen-scroll",
+            Request::MeasureFrozen(
+                MeasureFrozenParams::new(3)
+                    .unwrap()
+                    .with_scroll(FROZEN_SCROLL),
+            ),
+        ),
+        (
+            "request-screenshot-scroll",
+            Request::Screenshot(
+                ScreenshotParams::frozen(3, FROZEN_CLIP)
+                    .unwrap()
+                    .with_scroll(FROZEN_SCROLL),
+            ),
         ),
     ];
     for (name, req) in cases {
@@ -906,6 +924,7 @@ fn cdp8_frozen_responses_match_fixtures() {
         other => panic!("{other:?}"),
     }
     assert!(decode("response-measure-frozen-bad-element", Method::MeasureFrozen).is_err());
+    assert!(decode("response-measure-frozen-scroll", Method::MeasureFrozen).is_ok());
     for (name, kind) in [
         ("response-error-not-frozen", HostErrorKind::InvalidState),
         ("response-error-screenshot-stale", HostErrorKind::Stale),

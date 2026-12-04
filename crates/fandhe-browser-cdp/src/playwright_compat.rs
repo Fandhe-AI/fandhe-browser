@@ -1156,7 +1156,7 @@ fn apply_viewport(
 ) -> Result<HandlerOutput, CdpError> {
     require_host_session(&ctx)?;
     let (w, h) = size.ok_or(CdpError::UNSUPPORTED_PARAMS)?;
-    match ctx.state.app_state().renderer().set_viewport(w, h) {
+    match ctx.state.app_state().set_viewport(w, h) {
         Ok(()) => Ok(HandlerOutput::result(json!({}))),
         Err(RenderError::RenderingDisabled) => Err(CdpError::METHOD_NOT_FOUND),
         Err(_) => Err(CdpError::SERVER_ERROR),
