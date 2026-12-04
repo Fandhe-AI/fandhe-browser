@@ -2319,6 +2319,10 @@ fn interactive_dom_snapshot_follows_document_changes() {
                 r["error"]["message"],
                 "Current document is not an http(s) page."
             );
+            // Cookie も同じく断る（`PROF-7`）。
+            id += 1;
+            let r = request(&mut h, id, "page_cookies");
+            assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
             break;
         }
         assert!(
@@ -2762,6 +2766,7 @@ fn interactive_page(url: &str, proxy: u16) -> (Host, u64, serde_json::Value) {
             "shutdown",
             "dom_snapshot",
             "act",
+            "page_cookies",
             "screenshot.full_page",
             "screenshot.element"
         ]
@@ -3395,6 +3400,63 @@ fn interactive_cookies_do_not_outlive_the_host() {
     scan(&root, &marker, &mut hits);
     let _ = std::fs::remove_dir_all(&root);
     assert!(hits.is_empty(), "cookie value persisted: {hits:?}");
+}
+
+/// `PROF-7`・TASK-139: 今のページの URL へ送られる Cookie だけを、属性と順を保って返す。値は stderr に出ない。
+#[test]
+fn prof7_page_cookies_return_only_the_current_page() {
+    const PAGE: &str = "text/html\r\nSet-Cookie: s=marker-root; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict\r\n\
+Set-Cookie: s=marker-app; Path=/app\r\nSet-Cookie: o=marker-other; Path=/other";
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    for path in ["/app/a", "/b"] {
+        m.insert(path.to_owned(), (PAGE, b"<!doctype html><p>x".to_vec()));
+    }
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, _hello) = spawn_interactive(proxy);
+    let r = request(&mut h, 1, "page_cookies");
+    assert_eq!(r["error"]["kind"], "not_loaded", "{r}");
+
+    let mut id = 2;
+    for (path, values) in [
+        ("/app/a", &["s=marker-app", "s=marker-root"][..]),
+        ("/b", &["s=marker-root"][..]),
+    ] {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        h.send(&load_req(id, &url, 20_000));
+        let loaded: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
+        let r = request(&mut h, id + 1, "page_cookies");
+        assert_eq!(r["result"]["url"], url, "{r}");
+        assert_eq!(
+            r["result"]["page"]["session"], loaded["result"]["page"]["session"],
+            "{r}"
+        );
+        assert!(r["result"]["page"]["doc_seq"].is_u64(), "{r}");
+        let cookies: Vec<&str> = r["result"]["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        let got: Vec<&str> = cookies
+            .iter()
+            .map(|c| c.split(';').next().unwrap())
+            .collect();
+        assert_eq!(got, values, "{r}");
+        let root: Vec<&str> = cookies.last().unwrap().split("; ").collect();
+        for attr in ["HttpOnly", "SameSite=Strict", "Path=/"] {
+            assert!(root.contains(&attr), "{attr}: {root:?}");
+        }
+        assert!(root.iter().any(|a| a.starts_with("Expires=")), "{root:?}");
+        id += 2;
+    }
+    h.send(&format!(r#"{{"v":1,"id":{id},"method":"shutdown"}}"#));
+    let _ = h.recv();
+    let (code, _, stderr) = h.finish();
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(stderr.contains("method=page_cookies"), "{stderr}");
+    assert!(!stderr.contains("marker-"), "{stderr}");
 }
 
 /// RENDER-10・TASK-126: クリックで遷移したら `navigated` が真になり、`page` の `doc_seq` が進む。

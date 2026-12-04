@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Fandhe-AI/fandhe-browser/blob/main/docs/design/render-host-protocol.schema.json",
   "title": "fandhe-browser render host protocol (v1)",
-  "description": "本体（fandhe-browser-render の IPC クライアント）と Servo ホスト（別 workspace の servo-host/）の間の stdio プロトコル契約（TASK-38・PLUG-1・SEC-2・REPAIR-4。設計は docs/design/servo-host-design.md §2.1〜§2.5・§3.1）。両側は型を共有しないため、本スキーマと crates/fandhe-browser-render/tests/fixtures/protocol/ のゴールデン fixture を契約の正本とし、型・コーデックは各側（#989・#993）で実装する。トランスポートは stdio のみ（ポートを開かない）で、フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。ホストは起動直後に HelloEvent（{\"v\":1,\"event\":\"hello\",\"data\":{...}}。id を持たず応答と区別できる）を 1 回送る。要求は Request、応答は Response（result か error のどちらか一方。反対側のキーの存在は null でも禁止）。要求の id が有効な RequestId として取り出せない場合（欠落・負数・文字列・範囲外）と JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（無関係な id の応答は返さない。設計 §2.2）。暫定上限（実測後に確定。設計 §2.4）: 要求フレーム 64 KiB、応答フレーム 1 MiB、hello フレーム 16 KiB、スクリーンショット応答フレーム 24 MiB、url 2048 B、selector 1024 B、エラーメッセージ 512 B。上限は確保前に検証する（実装側の契約）。maxLength は文字数であり、UTF-8 バイト数の上限は実装が強制する。未知フィールドの方針（REPAIR-4）: 応答側（Response・result・error・Hello・HelloLimits）は additionalProperties: true で、クライアントは未知フィールドを無視する。要求側（Request・各 *Params）は additionalProperties: false で、ホストは invalid_request / invalid_params で拒否する（fail-closed）。識別面（SEC-2）: どの *Params にも UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・ビューポート・画面サイズのパラメータを置かない。例外は SetViewportParams の width・height だけで（RENDER-8・TASK-133・MS-12）、描画と撮影の大きさにだけ効き、ページから見える innerWidth・innerHeight は描画と同じ値になる（偽らない）。倍率・mobile・画面サイズ・向き・タッチは受けない。未実装メソッドは成功を装わず unsupported を返す。操作モードのメソッド（dom_snapshot・act・wait。RENDER-10・RENDER-11）は TASK-121 で確定した設計で（設計 §14）、--interactive で起動したホストだけが capabilities に載せる。ホストの実装（TASK-122・TASK-126）までは、その契約 fixture を crates/fandhe-browser-render/tests/fixtures/protocol/interactive/ に置き、スキーマとの整合だけを検証する。dom_snapshot の応答フレームの上限は 12 MiB。写しをスクリプトなしで描くメソッド（load_frozen・inspect_dom・measure_frozen。TASK-135・CDP-8）は静的モードのホストだけが capabilities に載せ、契約 fixture は frozen/ に置く。load_frozen の要求フレームの上限は 11250348 B（load_frozen_frame_bytes）、inspect_dom と measure_frozen の応答フレームの上限は 12 MiB（inspect_dom_frame_bytes）。ホストからの応答も untrusted として、クライアントがスキーマ相当の検証をする。url の scheme は http / https のみで、file:・data:・javascript:・about:・userinfo 付きは invalid_params で拒否する（実装側の二重検証。設計 §2.5）。Servo 内部のリダイレクト・サブリソースの制限は #1003 に委ねる。",
+  "description": "本体（fandhe-browser-render の IPC クライアント）と Servo ホスト（別 workspace の servo-host/）の間の stdio プロトコル契約（TASK-38・PLUG-1・SEC-2・REPAIR-4。設計は docs/design/servo-host-design.md §2.1〜§2.5・§3.1）。両側は型を共有しないため、本スキーマと crates/fandhe-browser-render/tests/fixtures/protocol/ のゴールデン fixture を契約の正本とし、型・コーデックは各側（#989・#993）で実装する。トランスポートは stdio のみ（ポートを開かない）で、フレームは u32 LE の長さ接頭辞 + UTF-8 JSON。ホストは起動直後に HelloEvent（{\"v\":1,\"event\":\"hello\",\"data\":{...}}。id を持たず応答と区別できる）を 1 回送る。要求は Request、応答は Response（result か error のどちらか一方。反対側のキーの存在は null でも禁止）。要求の id が有効な RequestId として取り出せない場合（欠落・負数・文字列・範囲外）と JSON として解釈できない場合、ホストは応答を返さずプロトコル違反として接続を閉じる（無関係な id の応答は返さない。設計 §2.2）。暫定上限（実測後に確定。設計 §2.4）: 要求フレーム 64 KiB、応答フレーム 1 MiB、hello フレーム 16 KiB、スクリーンショット応答フレーム 24 MiB、url 2048 B、selector 1024 B、エラーメッセージ 512 B。上限は確保前に検証する（実装側の契約）。maxLength は文字数であり、UTF-8 バイト数の上限は実装が強制する。未知フィールドの方針（REPAIR-4）: 応答側（Response・result・error・Hello・HelloLimits）は additionalProperties: true で、クライアントは未知フィールドを無視する。要求側（Request・各 *Params）は additionalProperties: false で、ホストは invalid_request / invalid_params で拒否する（fail-closed）。識別面（SEC-2）: どの *Params にも UA・ヘッダ・Cookie・locale・タイムゾーン・TLS・proxy・ビューポート・画面サイズのパラメータを置かない。例外は SetViewportParams の width・height だけで（RENDER-8・TASK-133・MS-12）、描画と撮影の大きさにだけ効き、ページから見える innerWidth・innerHeight は描画と同じ値になる（偽らない）。倍率・mobile・画面サイズ・向き・タッチは受けない。未実装メソッドは成功を装わず unsupported を返す。操作モードのメソッド（dom_snapshot・act・wait。RENDER-10・RENDER-11。page_cookies は PROF-7・TASK-139）は TASK-121 で確定した設計で（設計 §14）、--interactive で起動したホストだけが capabilities に載せる。ホストの実装（TASK-122・TASK-126）までは、その契約 fixture を crates/fandhe-browser-render/tests/fixtures/protocol/interactive/ に置き、スキーマとの整合だけを検証する。dom_snapshot の応答フレームの上限は 12 MiB。写しをスクリプトなしで描くメソッド（load_frozen・inspect_dom・measure_frozen。TASK-135・CDP-8）は静的モードのホストだけが capabilities に載せ、契約 fixture は frozen/ に置く。load_frozen の要求フレームの上限は 11250348 B（load_frozen_frame_bytes）、inspect_dom と measure_frozen の応答フレームの上限は 12 MiB（inspect_dom_frame_bytes）。ホストからの応答も untrusted として、クライアントがスキーマ相当の検証をする。url の scheme は http / https のみで、file:・data:・javascript:・about:・userinfo 付きは invalid_params で拒否する（実装側の二重検証。設計 §2.5）。Servo 内部のリダイレクト・サブリソースの制限は #1003 に委ねる。",
   "$defs": {
     "Version": {
       "description": "プロトコル版。v1 は 1 固定。",
@@ -487,6 +487,27 @@
       "required": ["page"],
       "properties": {
         "page": { "$ref": "#/$defs/PageInfo" }
+      }
+    },
+    "PageCookiesParams": {
+      "description": "今のページの Cookie の取得（PROF-7・TASK-139。設計 interactive-login-persistence.md）。操作モードだけ。params を持たず、URL を選べない。Cookie をホストへ渡す口は無い（SEC-2）。",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "PageCookiesResult": {
+      "description": "url は取り出しに使った今のページの URL、page はそのページの識別子。待つ間に文書が変わったら stale、http / https でなければ invalid_state、上限を超えたら切り詰めずに too_large。maxLength は文字数で、1 件のバイト数の上限（8192）は実装が強制する。",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["page", "url", "cookies"],
+      "properties": {
+        "page": { "$ref": "#/$defs/PageInfo" },
+        "url": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "cookies": {
+          "description": "Set-Cookie の値の形。順はホストが送る順（同じ名前は先のものが優先）。HttpOnly も含む。Domain・Path・Max-Age・Expires はホストが補うため、サイトが付けたものとは限らない。期限は Expires で読む（Max-Age は設定した時点の秒数のまま）。値をログ・エラーに出さない。",
+          "type": "array",
+          "maxItems": 50,
+          "items": { "type": "string", "minLength": 1, "maxLength": 8192 }
+        }
       }
     },
     "LoadFrozenParams": {
