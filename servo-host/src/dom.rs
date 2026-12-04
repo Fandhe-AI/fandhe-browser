@@ -228,9 +228,53 @@ return done ? [styles, els] : {tooLarge: true};
 })"#
 );
 
-/// 測定スクリプト（上限を整数から整形して渡す）。ページ由来の値を含まない固定の文字列。
-pub(crate) fn measure_script() -> String {
-    format!("{MEASURE_FN}({MAX_INSPECT_ELEMENTS}, {MAX_INSPECT_DOM_FRAME_BYTES})")
+/// 写しを動かす関数式（#1874）。引数は動かす先 `[x, y]`（`null` なら動かさない）、戻り値は実際の位置。ページが上書きできない
+/// 記述子の関数を呼ぶ。Servo の `scrollX`・`scrollY` は小数を切り捨てるため、読んだ整数の位置へ動かし直して実際の位置と揃える。
+const SCROLL_FN: &str = r#"(function(to){
+var R = Reflect.apply, D = Object.getOwnPropertyDescriptor;
+function own(p) { return D(window, p) || D(Window.prototype, p); }
+function at() { return [R(own("scrollX").get, window, []), R(own("scrollY").get, window, [])]; }
+function go(p) { R(own("scrollTo").value, window, [{left: p[0], top: p[1], behavior: "instant"}]); }
+if (to) { go(to); go(at()); }
+return at();
+})"#;
+
+/// 写しを動かして（`None` なら動かさず）実際の位置を返すスクリプト。整数から整形した固定の文字列。
+pub(crate) fn scroll_script(to: Option<[u64; 2]>) -> String {
+    match to {
+        Some([x, y]) => format!("{SCROLL_FN}([{x}, {y}])"),
+        None => format!("{SCROLL_FN}(null)"),
+    }
+}
+
+/// [`scroll_script`] の戻り値。0 以上の有限の数 2 つ。
+pub(crate) fn parse_scroll(value: &JSValue) -> Result<[f64; 2], DomError> {
+    numbers::<2>(value)
+        .filter(|p| p.iter().all(|n| *n >= 0.0))
+        .ok_or(DomError::Malformed)
+}
+
+/// 測定スクリプト（上限を整数から整形して渡す）。ページ由来の値を含まない固定の文字列。`scroll` があれば、同じ評価の中で
+/// 動かしてから測り、`[実際の位置, 測定の結果]` を返す。
+pub(crate) fn measure_script(scroll: Option<[u64; 2]>) -> String {
+    let measure = format!("{MEASURE_FN}({MAX_INSPECT_ELEMENTS}, {MAX_INSPECT_DOM_FRAME_BYTES})");
+    match scroll {
+        Some(_) => format!("[{}, {measure}]", scroll_script(scroll)),
+        None => measure,
+    }
+}
+
+/// `scroll` を付けた [`measure_script`] の戻り値を検証して [`Measured`] にする。
+pub(crate) fn parse_scrolled_measured(value: JSValue) -> Result<Measured, DomError> {
+    let parts = match value {
+        JSValue::Array(parts) => <[JSValue; 2]>::try_from(parts).ok(),
+        _ => None,
+    };
+    let [scroll, measured] = parts.ok_or(DomError::Malformed)?;
+    Ok(Measured {
+        scroll: Some(parse_scroll(&scroll)?),
+        ..parse_measured(measured)?
+    })
 }
 
 /// 測定スクリプトの戻り値（`[見た目の並び, 要素の並び]`）を検証して [`Measured`] にする。
@@ -251,6 +295,7 @@ pub(crate) fn parse_measured(value: JSValue) -> Result<Measured, DomError> {
             .into_iter()
             .map(|v| measured_element(v, count).ok_or(DomError::Malformed))
             .collect::<Result<_, _>>()?,
+        scroll: None,
     })
 }
 
@@ -635,6 +680,7 @@ mod tests {
                     style: 0,
                     rect: Some([-1.5, 2.0, 3.0, 0.0]),
                 }],
+                scroll: None,
             })
         );
         let mut negative_border = [0.0; 12];

@@ -957,10 +957,12 @@ fn render3_real_host_process_layer() {
             "load",
             "load_frozen",
             "measure_frozen",
+            "measure_frozen.scroll",
             "screenshot",
             "screenshot.clip",
             "screenshot.element",
             "screenshot.full_page",
+            "screenshot.scroll",
             "set_viewport",
             "shutdown",
             "visibility"

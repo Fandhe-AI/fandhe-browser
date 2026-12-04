@@ -1,0 +1,25 @@
+{
+  "case": "screenshot-scroll",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "screenshot",
+    "params": {
+      "doc_seq": 3,
+      "scroll": [
+        0,
+        1200
+      ],
+      "clip": {
+        "x": 10,
+        "y": 20,
+        "width": 100,
+        "height": 50
+      }
+    }
+  },
+  "note": "動かしてから範囲を撮る（範囲は動かした後の表示範囲の左上から）"
+}

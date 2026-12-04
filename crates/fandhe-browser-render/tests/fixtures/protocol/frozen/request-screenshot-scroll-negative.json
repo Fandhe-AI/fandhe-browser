@@ -1,0 +1,27 @@
+{
+  "case": "screenshot-scroll-negative",
+  "direction": "request",
+  "method": "screenshot",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 1,
+    "method": "screenshot",
+    "params": {
+      "doc_seq": 3,
+      "scroll": [
+        0,
+        -1
+      ]
+    }
+  },
+  "expected_response": {
+    "v": 1,
+    "id": 1,
+    "error": {
+      "kind": "invalid_params",
+      "message": "Invalid parameters."
+    }
+  },
+  "note": "位置は 0 以上"
+}

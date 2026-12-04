@@ -305,6 +305,8 @@ pub(crate) struct Measured {
     pub styles: Vec<MeasuredStyle>,
     /// `inspect_dom` の `elements` と同じ順・同じ件数。
     pub elements: Vec<MeasuredElement>,
+    /// 動かした後に読んだ実際の位置（要求に `scroll` があるときだけ）。
+    pub scroll: Option<[f64; 2]>,
 }
 
 /// 要素の見た目。`None` は決まりに合わない値（`cursor: url(…)` など）・測れない幅。
@@ -363,6 +365,9 @@ pub(crate) const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
 pub(crate) const SCREENSHOT_ELEMENT: &str = "screenshot.element";
 /// 撮影の拡張: 範囲（`screenshot` の `clip`。TASK-135・`CDP-8`）。`load_frozen` を持つ静的モードだけが載せる。
 pub(crate) const SCREENSHOT_CLIP: &str = "screenshot.clip";
+/// 写しを動かしてからの撮影と測定（`scroll`。#1874・`CDP-8`・設計 `cdp-element-screenshot.md`「ホストへの要求」）。静的モードだけ。
+pub(crate) const SCREENSHOT_SCROLL: &str = "screenshot.scroll";
+pub(crate) const MEASURE_FROZEN_SCROLL: &str = "measure_frozen.scroll";
 
 /// 実処理の差し替え点。サーバーは検証済みの params だけを渡す。
 pub(crate) trait Handler {
@@ -399,7 +404,11 @@ pub(crate) trait Handler {
     }
     /// `load_frozen` のページの要素を測る（設計 `cdp-element-screenshot.md`「測る口」）。成功は、測る前も後も文書番号が
     /// `doc_seq` だったことを表す。既定は `unsupported`。
-    fn measure_frozen(&mut self, _doc_seq: u64) -> Result<Measured, HandlerError> {
+    fn measure_frozen(
+        &mut self,
+        _doc_seq: u64,
+        _scroll: Option<[u64; 2]>,
+    ) -> Result<Measured, HandlerError> {
         Err(HandlerError(ErrorKind::Unsupported))
     }
     /// 操作（操作モードだけ。設計 §14.4）。既定は `unsupported`。
@@ -720,7 +729,7 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
                 "shadow_roots": r.shadow_roots,
             })
         }),
-        Request::MeasureFrozen { doc_seq } => h.measure_frozen(*doc_seq).map(|r| {
+        Request::MeasureFrozen { doc_seq, scroll } => h.measure_frozen(*doc_seq, *scroll).map(|r| {
             let styles: Vec<Value> = r
                 .styles
                 .into_iter()
@@ -741,7 +750,11 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
                     None => json!([e.style]),
                 })
                 .collect();
-            json!({ "doc_seq": doc_seq, "styles": styles, "elements": elements })
+            let mut result = json!({ "doc_seq": doc_seq, "styles": styles, "elements": elements });
+            if let Some(scroll) = r.scroll {
+                result["scroll"] = json!(scroll);
+            }
+            result
         }),
         // shutdown は serve が処理する。ここへ来た場合は成功を装わず内部エラーにする。
         Request::Shutdown => Err(HandlerError(ErrorKind::Internal)),

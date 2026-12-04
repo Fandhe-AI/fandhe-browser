@@ -160,7 +160,9 @@ fn hello_then_unsupported_then_shutdown() {
             "shutdown",
             "screenshot.full_page",
             "screenshot.element",
-            "screenshot.clip"
+            "screenshot.clip",
+            "screenshot.scroll",
+            "measure_frozen.scroll"
         ])
     );
 
@@ -4423,6 +4425,147 @@ fn m2_measure_frozen_ignores_page_overrides_and_answers_once() {
     assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
     let r = request_with(&mut h, &mut id, "bounding_box", &json!({"selector": "#t"}));
     assert_eq!(r["result"]["width"], 3.0, "control: {r}");
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+/// 画面の外の印 `#t`（赤。最後の要素）を、位置 `[x, y]` へ動かして測る・撮る形。`scrollTo` などの上書きと、同じ名前の要素・
+/// なめらかなスクロールの指定も置く。
+const SCROLL_HEAD: &str = "<html style=\"scroll-behavior:smooth\"><head><script>\
+window.scrollTo = function(){}; Window.prototype.scrollTo = function(){};\
+Object.defineProperty(window, 'scrollX', {get: function(){ return 7; }});\
+Object.defineProperty(window, 'scrollY', {get: function(){ return 7; }});\
+</script></head><body style=\"margin:0;width:3000px;height:4000px;position:relative\">\
+<img name=\"scrollTo\" style=\"display:none\"><img name=\"scrollY\" style=\"display:none\">";
+
+/// #1874・`CDP-8`・S-1・S-2（設計 `cdp-element-screenshot.md`「画面の外の要素」）: 写しを動かして測った矩形は、同じ位置へ動かして
+/// 撮った画像で印の色が占める範囲と、その範囲だけの撮影の大きさに一致する。
+#[test]
+fn s1_s2_scrolled_rect_matches_screenshot_pixels() {
+    use serde_json::json;
+    let (listener, port) = bind_loopback();
+    let (_paths, stop) = serve_recording(listener);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/p");
+    let mark =
+        |style: &str| format!("<div style=\"width:120px;height:40px;background:#f00;{style}\">");
+    let cases = [
+        (
+            "down",
+            mark("position:absolute;left:30px;top:2000px"),
+            [0, 1900],
+            [30.0, 100.0],
+        ),
+        (
+            "right",
+            mark("position:absolute;left:2000px;top:2000px"),
+            [1500, 1900],
+            [500.0, 100.0],
+        ),
+        (
+            "fixed",
+            mark("position:fixed;left:60px;top:50px"),
+            [0, 1900],
+            [60.0, 50.0],
+        ),
+        (
+            "sticky",
+            mark("position:sticky;top:10px"),
+            [0, 1900],
+            [0.0, 10.0],
+        ),
+        (
+            "inner",
+            "<div style=\"position:absolute;top:2000px;width:300px;height:100px;overflow:auto\">\
+             <p style=\"margin:0;height:50px\"></p>"
+                .to_owned()
+                + &mark("margin-bottom:900px"),
+            [0, 1900],
+            [0.0, 150.0],
+        ),
+    ];
+    for (vw, vh) in [(1280, 720), (800, 600)] {
+        let size = json!({"width": vw, "height": vh});
+        request_with(&mut h, &mut id, "set_viewport", &size);
+        for (name, body, to, at) in &cases {
+            let html = format!("{SCROLL_HEAD}{body}");
+            let seq = load_frozen_html(&mut h, &mut id, &url, &html);
+            let params = json!({"doc_seq": seq, "scroll": to});
+            let r = request_with(&mut h, &mut id, "measure_frozen", &params);
+            assert_eq!(
+                r["result"]["scroll"],
+                json!([to[0] as f64, to[1] as f64]),
+                "{name}: {r}"
+            );
+            let els = r["result"]["elements"].as_array().expect("elements");
+            let rect: Vec<f64> = els.last().expect("mark").as_array().expect("rect")[1..]
+                .iter()
+                .map(|n| n.as_f64().expect("number"))
+                .collect();
+            assert_eq!(rect, [at[0], at[1], 120.0, 40.0], "{name} {vw}x{vh}");
+
+            let seq = load_frozen_html(&mut h, &mut id, &url, &html);
+            let img = png_of(&shoot_frozen(&mut h, &mut id, seq, json!({"scroll": to})));
+            assert_eq!((img.width(), img.height()), (vw, vh));
+            let red = || img.enumerate_pixels().filter(|(_, _, p)| is_red(p.0));
+            let (x0, x1) = (red().map(|p| p.0).min(), red().map(|p| p.0).max());
+            let (y0, y1) = (red().map(|p| p.1).min(), red().map(|p| p.1).max());
+            let [x0, x1, y0, y1] = [x0, x1, y0, y1].map(|v| f64::from(v.expect("red")));
+            assert_eq!(
+                [x0, y0, x1 - x0 + 1.0, y1 - y0 + 1.0],
+                rect[..],
+                "{name} {vw}x{vh}"
+            );
+
+            let seq = load_frozen_html(&mut h, &mut id, &url, &html);
+            let clip = json!({"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]});
+            let shot = shoot_frozen(&mut h, &mut id, seq, json!({"scroll": to, "clip": clip}));
+            let img = png_of(&shot);
+            assert_eq!((img.width(), img.height()), (120, 40), "{name}");
+            assert!(img.pixels().all(|p| is_red(p.0)), "{name} {vw}x{vh}");
+        }
+    }
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+}
+
+/// #1874・`CDP-8`: 届かない位置は、測定なら実際の位置を返し、撮影なら画像を返さず `stale`。表示範囲の下へはみ出す範囲は
+/// `invalid_params`、`load` のページは `invalid_state`。
+#[test]
+fn scrolled_screenshot_rejects_other_positions() {
+    use serde_json::json;
+    let (port, srv, stop) = serve_http_with(MEASURE_BODY, false);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    let url = format!("http://127.0.0.1:{port}/m");
+    let size = json!({"width": 800, "height": 600});
+    request_with(&mut h, &mut id, "set_viewport", &size);
+    // 端が小数（2440.8）でも、返す位置と矩形は同じ位置のもの。
+    let html = "<body style=\"margin:0\"><div style=\"height:3000.8px\"></div><p style=\"margin:0;height:40px\">";
+    let seq = load_frozen_html(&mut h, &mut id, &url, html);
+    let params = json!({"doc_seq": seq, "scroll": [0, 9000]});
+    let r = request_with(&mut h, &mut id, "measure_frozen", &params);
+    assert_eq!(r["result"]["scroll"], json!([0.0, 2440.0]), "{r}");
+    let els = r["result"]["elements"].as_array().expect("elements");
+    let y = els.last().expect("end")[2].as_f64().expect("y");
+    assert!((y - 560.8).abs() < 0.05, "{r}");
+    let low = json!({"x": 0, "y": 590, "width": 10, "height": 11});
+    for (params, kind) in [
+        (json!({"scroll": [0, 9000]}), "stale"),
+        (json!({"scroll": [0, 100], "clip": low}), "invalid_params"),
+    ] {
+        let seq = load_frozen_html(&mut h, &mut id, &url, SCROLL_HEAD);
+        let r = shoot_frozen(&mut h, &mut id, seq, params);
+        assert_eq!(r["error"]["kind"], kind, "{r}");
+    }
+    load_page(&mut h, &mut id, &url);
+    let params = json!({"scroll": [0, 0]});
+    let r = request_with(&mut h, &mut id, "screenshot", &params);
+    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
     finish_host(h, id + 1);
     let _ = stop.send(());
     let _ = srv.join();

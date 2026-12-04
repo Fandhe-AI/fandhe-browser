@@ -24,7 +24,9 @@
         "measure_frozen",
         "screenshot.full_page",
         "screenshot.element",
-        "screenshot.clip"
+        "screenshot.clip",
+        "screenshot.scroll",
+        "measure_frozen.scroll"
       ],
       "limits": {
         "request_frame_bytes": 65536,

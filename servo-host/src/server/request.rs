@@ -45,6 +45,8 @@ pub(crate) struct ScreenshotParams {
     /// 撮る範囲 `(x, y, width, height)`（ビューポート相対の CSS px。幅・高さは 0 以上）。`load_frozen` のページだけが
     /// 受ける（TASK-135・`CDP-8`）。
     pub clip: Option<(f64, f64, f64, f64)>,
+    /// 撮る前に動かす位置 `[x, y]`（CSS px）。`load_frozen` のページだけが受ける（#1874・`CDP-8`）。
+    pub scroll: Option<[u64; 2]>,
     /// 撮る文書の番号（`load_frozen` の結果）。撮る前と後に今の番号と比べ、違えば `stale`（設計
     /// `cdp-screenshot-frozen-render.md` の流れ 8）。`load_frozen` のページの撮影では必須。
     pub doc_seq: Option<u64>,
@@ -119,9 +121,10 @@ pub(crate) enum Request {
     LoadFrozen(LoadFrozenParams),
     /// params を持たない（`load_frozen` のページの番号は結果の `doc_seq` で返す）。
     InspectDom,
-    /// `doc_seq` は `load_frozen` の結果の値（必須）。
+    /// `doc_seq` は `load_frozen` の結果の値（必須）。`scroll` は測る前に動かす位置。
     MeasureFrozen {
         doc_seq: u64,
+        scroll: Option<[u64; 2]>,
     },
     Shutdown,
 }
@@ -197,7 +200,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
             }))
         }
         Method::Screenshot => {
-            if !has_only_keys(p, &["full_page", "selector", "clip", "doc_seq"]) {
+            if !has_only_keys(p, &["full_page", "selector", "clip", "doc_seq", "scroll"]) {
                 return Err(invalid);
             }
             let doc_seq = match p.get("doc_seq") {
@@ -221,8 +224,9 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
                 None => None,
                 Some(v) => Some(clip_rect(v).ok_or(invalid)?),
             };
+            let scroll = parse_scroll(p).ok_or(invalid)?;
             if (full_page && selector.is_some())
-                || (clip.is_some() && (full_page || selector.is_some()))
+                || ((clip.is_some() || scroll.is_some()) && (full_page || selector.is_some()))
             {
                 return Err(invalid);
             }
@@ -230,6 +234,7 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
                 full_page,
                 selector,
                 clip,
+                scroll,
                 doc_seq,
             }))
         }
@@ -255,13 +260,12 @@ fn parse_params(method: Method, p: &Map<String, Value>) -> Result<Request, Error
         Method::Wait => parse_wait(p).map(Request::Wait).ok_or(invalid),
         Method::LoadFrozen => parse_load_frozen(p).map(Request::LoadFrozen).ok_or(invalid),
         Method::MeasureFrozen => {
-            if !has_only_keys(p, &["doc_seq"]) {
+            if !has_only_keys(p, &["doc_seq", "scroll"]) {
                 return Err(invalid);
             }
             let doc_seq = p.get("doc_seq").and_then(|v| as_uint(v, MAX_REQUEST_ID));
-            doc_seq
-                .map(|doc_seq| Request::MeasureFrozen { doc_seq })
-                .ok_or(invalid)
+            let (doc_seq, scroll) = doc_seq.zip(parse_scroll(p)).ok_or(invalid)?;
+            Ok(Request::MeasureFrozen { doc_seq, scroll })
         }
         Method::DomSnapshot | Method::InspectDom | Method::Shutdown => {
             if !p.is_empty() {
@@ -454,6 +458,20 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// `scroll`（0 以上の整数 2 つ）。無ければ `Some(None)`、決まりから外れる値は `None`。
+fn parse_scroll(p: &Map<String, Value>) -> Option<Option<[u64; 2]>> {
+    let Some(v) = p.get("scroll") else {
+        return Some(None);
+    };
+    let [x, y] = v.as_array()?.as_slice() else {
+        return None;
+    };
+    Some(Some([
+        as_uint(x, MAX_REQUEST_ID)?,
+        as_uint(y, MAX_REQUEST_ID)?,
+    ]))
 }
 
 /// `screenshot` の `clip`。4 つの数がすべて要り、幅・高さは 0 以上（大きさと上限は `screenshot::element_clip` が見る）。

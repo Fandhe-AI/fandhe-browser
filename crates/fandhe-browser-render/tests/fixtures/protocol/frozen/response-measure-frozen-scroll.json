@@ -1,0 +1,70 @@
+{
+  "case": "measure-frozen-scroll",
+  "direction": "response",
+  "method": "measure_frozen",
+  "expect": "valid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "result": {
+      "doc_seq": 3,
+      "styles": [
+        {
+          "display": "block",
+          "visibility": "visible",
+          "cursor": "auto",
+          "edges": [
+            8,
+            8,
+            8,
+            8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "display": "none",
+          "visibility": "visible",
+          "cursor": "auto",
+          "edges": null
+        },
+        {
+          "display": "inline-block",
+          "visibility": "visible",
+          "cursor": null,
+          "edges": null
+        }
+      ],
+      "elements": [
+        [
+          0,
+          8,
+          8,
+          1264,
+          18.5
+        ],
+        [
+          1
+        ],
+        [
+          2,
+          -4.5,
+          20,
+          30,
+          10
+        ]
+      ],
+      "scroll": [
+        0,
+        1199.5
+      ]
+    }
+  },
+  "note": "要求に scroll があるときは、動かした後の実際の位置を足す"
+}
