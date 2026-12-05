@@ -375,8 +375,12 @@ self_test_servo_release() {
   [ "$week" = 3079 ] || { echo "NG(self-test): week of 2029-01-01 expected 3079 but got $week" >&2; fail=1; }
 
   repo="$(mktemp -d)"
-  sr_git() { git -C "$repo" -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false \
-    -c core.hooksPath=/dev/null -c init.defaultBranch=main "$@"; }
+  # 異常終了の経路でも一時リポジトリを消す（自分自身を解除して後続の関数の return では発火させない）
+  trap 'rm -rf "${repo:-}"; trap - RETURN' RETURN
+  # フックの中などで継承した GIT_DIR 等が実リポジトリを指していても、一時リポジトリだけを触る
+  sr_git() { env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_OBJECT_DIRECTORY \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$repo" -c user.name=ci -c user.email=ci@example.invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null -c init.defaultBranch=main "$@"; }
   sr_commit() { # $1=追加するファイル。HEAD の SHA を出す
     mkdir -p "$repo/$(dirname "$1")" && echo x >> "$repo/$1" && sr_git add -A >/dev/null \
       && sr_git commit -q -m "add $1" && sr_git rev-parse HEAD
@@ -390,7 +394,7 @@ self_test_servo_release() {
   fi
   expect_sr() { # $1=ケース名 $2=期待値（true|false） $3=event $4=base $5=created_at $6=head
     local got
-    got="$( (cd "$repo" && CI_SR_EVENT="$3" CI_SR_BASE_SHA="$4" CI_SR_BASE_CREATED_AT="$5" CI_SR_HEAD_SHA="$6" \
+    got="$( (cd "$repo" && unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_OBJECT_DIRECTORY && CI_SR_EVENT="$3" CI_SR_BASE_SHA="$4" CI_SR_BASE_CREATED_AT="$5" CI_SR_HEAD_SHA="$6" \
       CI_SR_NOW="$now" servo_release_decide 2>/dev/null) | head -n 1)"
     if [ "$got" = "servo_release=$2" ]; then
       echo "OK(self-test): servo-release $1 -> $got"
@@ -413,7 +417,7 @@ self_test_servo_release() {
   expect_sr "base not an ancestor" true push "$c_side" "$same" "$c_readme"
   expect_sr "same SHA (empty diff)" true push "$c_readme" "$same" "$c_readme"
   local lines
-  lines="$(cd "$repo" && CI_SR_EVENT=push CI_SR_BASE_SHA="$c_host" CI_SR_BASE_CREATED_AT="$same" \
+  lines="$(cd "$repo" && unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_OBJECT_DIRECTORY && CI_SR_EVENT=push CI_SR_BASE_SHA="$c_host" CI_SR_BASE_CREATED_AT="$same" \
     CI_SR_HEAD_SHA="$c_readme" CI_SR_NOW="$now" servo_release_decide 2>/dev/null | grep -c '^servo_release')"
   [ "$lines" = 2 ] || { echo "NG(self-test): servo-release output is not 2 lines ($lines)" >&2; fail=1; }
   rm -rf "$repo"
