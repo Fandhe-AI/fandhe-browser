@@ -1,0 +1,66 @@
+{
+  "case": "measure-frozen-fractional-style-index",
+  "direction": "response",
+  "method": "measure_frozen",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "result": {
+      "doc_seq": 3,
+      "styles": [
+        {
+          "display": "block",
+          "visibility": "visible",
+          "cursor": "auto",
+          "edges": [
+            8,
+            8,
+            8,
+            8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "display": "none",
+          "visibility": "visible",
+          "cursor": "auto",
+          "edges": null
+        },
+        {
+          "display": "inline-block",
+          "visibility": "visible",
+          "cursor": null,
+          "edges": null
+        }
+      ],
+      "elements": [
+        [
+          0.5,
+          8,
+          8,
+          1264,
+          18.5
+        ],
+        [
+          1
+        ],
+        [
+          2,
+          -4.5,
+          20,
+          30,
+          10
+        ]
+      ]
+    }
+  },
+  "note": "要素の先頭は styles の添字（0 以上の整数）"
+}

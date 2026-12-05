@@ -1,0 +1,66 @@
+{
+  "case": "measure-frozen-bad-style-value",
+  "direction": "response",
+  "method": "measure_frozen",
+  "expect": "invalid",
+  "message": {
+    "v": 1,
+    "id": 3,
+    "result": {
+      "doc_seq": 3,
+      "styles": [
+        {
+          "display": "Block",
+          "visibility": "visible",
+          "cursor": "auto",
+          "edges": [
+            8,
+            8,
+            8,
+            8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "display": "none",
+          "visibility": "visible",
+          "cursor": "auto",
+          "edges": null
+        },
+        {
+          "display": "inline-block",
+          "visibility": "visible",
+          "cursor": null,
+          "edges": null
+        }
+      ],
+      "elements": [
+        [
+          0,
+          8,
+          8,
+          1264,
+          18.5
+        ],
+        [
+          1
+        ],
+        [
+          2,
+          -4.5,
+          20,
+          30,
+          10
+        ]
+      ]
+    }
+  },
+  "note": "見た目の値は英小文字・ハイフン・空白の 1〜64 文字か null"
+}

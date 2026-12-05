@@ -130,6 +130,18 @@ fn frame_limit(direction: &str, method: Option<&str>) -> usize {
     }
 }
 
+/// 検証器が解釈する `pattern`。正規表現は解釈せず、既知の式だけを同じ意味の判定に置き換える。
+fn pattern_matches(pattern: &str, s: &str) -> bool {
+    match pattern {
+        "^[a-z -]{1,64}$" => {
+            (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b' ')
+        }
+        other => panic!("unsupported pattern {other} (validator must be extended)"),
+    }
+}
+
 /// 最小検証器。違反を `path: 理由` の形で `errs` に積む。
 fn validate(root: &Value, sch: &Value, v: &Value, path: &str, errs: &mut Vec<String>) {
     let Some(obj) = sch.as_object() else {
@@ -181,6 +193,11 @@ fn validate(root: &Value, sch: &Value, v: &Value, path: &str, errs: &mut Vec<Str
         {
             errs.push(format!("{path}: minLength {m} not met ({n})"));
         }
+        if let Some(p) = obj.get("pattern").and_then(Value::as_str)
+            && !pattern_matches(p, s)
+        {
+            errs.push(format!("{path}: pattern {p} not matched"));
+        }
     }
     if let Some(x) = v.as_f64().filter(|_| v.is_number()) {
         if let Some(m) = obj.get("minimum").and_then(Value::as_f64)
@@ -205,9 +222,14 @@ fn validate(root: &Value, sch: &Value, v: &Value, path: &str, errs: &mut Vec<Str
         {
             errs.push(format!("{path}: minItems {m} not met"));
         }
-        if let Some(items) = obj.get("items") {
-            for (i, e) in a.iter().enumerate() {
-                validate(root, items, e, &format!("{path}[{i}]"), errs);
+        // items は prefixItems より後の要素にだけ効く（draft 2020-12）。
+        let prefix = obj
+            .get("prefixItems")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for (i, e) in a.iter().enumerate() {
+            if let Some(sch) = prefix.get(i).or_else(|| obj.get("items")) {
+                validate(root, sch, e, &format!("{path}[{i}]"), errs);
             }
         }
     }
@@ -387,8 +409,11 @@ fn plug1_schema_uses_only_supported_keywords() {
                     }
                 }
                 "not" => walk(root, v, &p),
-                "oneOf" => {
-                    for (i, s) in v.as_array().expect("oneOf array").iter().enumerate() {
+                "pattern" => {
+                    pattern_matches(v.as_str().expect("pattern string"), "");
+                }
+                "oneOf" | "prefixItems" => {
+                    for (i, s) in v.as_array().expect("array").iter().enumerate() {
                         walk(root, s, &format!("{p}/{i}"));
                     }
                 }
