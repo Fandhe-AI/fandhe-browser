@@ -834,8 +834,30 @@ fn prof7_real_host_captures_are_separate_per_context() {
     }
 }
 
+/// 切り替えを伴う回（2 回目以降）のいちばん速い回が 3 秒未満か（`CDP-8`・#1869）。1 回目は切り替えを伴わないので外す。
+/// 混んだランナーの揺れで落ちないよう、最速の回で判定する。切り替えの回が無ければ偽。
+fn switches_in_time(times: &[Duration]) -> bool {
+    times
+        .get(1..)
+        .and_then(|switched| switched.iter().min())
+        .is_some_and(|t| *t < Duration::from_secs(3))
+}
+
+/// `CDP-8`・#1869: 1 回目だけ速くても、切り替えを伴う回がどれも 3 秒以上なら落とす。
+#[test]
+fn cdp8_switch_time_ignores_first_run() {
+    let ms = |v: &[u64]| {
+        v.iter()
+            .map(|&m| Duration::from_millis(m))
+            .collect::<Vec<_>>()
+    };
+    assert!(!switches_in_time(&ms(&[300, 3000, 3000, 3100, 3000, 4000])));
+    assert!(switches_in_time(&ms(&[5000, 3000, 2999, 3100, 3000, 4000])));
+    assert!(!switches_in_time(&ms(&[300])));
+    assert!(!switches_in_time(&[]));
+}
+
 /// `CDP-8`・`PROF-7`・#1811: 2 つのコンテキストを交互に測っても、ページ内の API が測定を待つ 3 秒に収まる。
-/// 混んだランナーの揺れで落ちないよう、いちばん速い回で判定する。
 #[test]
 fn cdp8_real_host_measures_alternating_contexts_in_time() {
     let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
@@ -855,10 +877,7 @@ fn cdp8_real_host_measures_alternating_contexts_in_time() {
         .collect();
     // 通ったときも CI のログに残す（`println!` は libtest が隠す）。
     let _ = writeln!(std::io::stdout(), "CONTEXT-SWITCH-TIMES {times:?}");
-    assert!(
-        times.iter().min() < Some(&Duration::from_secs(3)),
-        "{times:?}"
-    );
+    assert!(switches_in_time(&times), "{times:?}");
 }
 
 /// `PROF-7`・`RENDER-3`・#1811: bwrap で隔離しても、コンテキストを変えると、前のホストが終わってから次のホストが要求を出す。
