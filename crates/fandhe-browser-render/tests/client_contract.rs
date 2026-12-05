@@ -925,7 +925,15 @@ fn cdp8_frozen_responses_match_fixtures() {
         ),
         other => panic!("{other:?}"),
     }
-    assert!(decode("response-measure-frozen-bad-element", Method::MeasureFrozen).is_err());
+    for name in [
+        "response-measure-frozen-bad-element",
+        "response-measure-frozen-fractional-style-index",
+        "response-measure-frozen-negative-width",
+        "response-measure-frozen-negative-border",
+        "response-measure-frozen-bad-style-value",
+    ] {
+        assert!(decode(name, Method::MeasureFrozen).is_err(), "{name}");
+    }
     assert!(decode("response-measure-frozen-scroll", Method::MeasureFrozen).is_ok());
     for (name, kind) in [
         ("response-error-not-frozen", HostErrorKind::InvalidState),
