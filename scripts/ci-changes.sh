@@ -19,6 +19,12 @@
 #      .cargo/ 配下の変更、または環境変数 CI_CHANGES_RS_DIFF_FILE の diff（`git diff -U0 -- '*.rs'`）の追加・削除行に単語境界つき
 #      （POSIX 文字クラスで表現）の windows / unix / target_os / target_family を含むとき true（cfg( 行分割でも拾うため過検出は安全側）。
 #      diff が指定されて読めなければ true（fail-closed）、未指定ならパス判定のみ（自己テスト用）
+# --servo-release: main の push で [servo-host-release]（3 OS の release ビルドとサイズ記録）を走らせるかを判定し、
+#   `servo_release=true|false` と `servo_release_reason=` の 2 行を出す（.claude/rules/ci.md「3 OS CI」の例外）。入力は環境変数
+#   CI_SR_EVENT・CI_SR_BASE_SHA（直近で成功した main の push の run の head SHA）・CI_SR_BASE_CREATED_AT（その run の作成時刻）・
+#   CI_SR_HEAD_SHA・CI_SR_NOW（epoch 秒。省略時は現在。自己テスト用）で、cwd の git で基点..HEAD の差分を取る。
+#   false は push で、基点が今の週（UTC・月曜始まり）の run かつ HEAD の祖先で、差分にホストのビルドに効くパス
+#   （servo-host/*・rust-toolchain.toml・.cargo/*・.github/workflows/ci.yml・本スクリプト）が無いときだけ。ほかはすべて true
 # bash の case の `*` は `/` もまたぐため、`*.md` は任意階層、`docs/*` は docs/spec（submodule）を含む docs/ 配下全体に一致する。
 set -euo pipefail
 
@@ -120,6 +126,87 @@ classify() {
     [ "$drc" -eq 1 ] || native=true
   fi
   printf 'rust=%s\nharness=%s\nservo=%s\nnative=%s\n' "$rust" "$harness" "$servo" "$native"
+}
+
+# 1 行 1 パスの入力のうち、Servo ホストの release ビルドに効くパスだけを出力する（--servo-release）。
+# ルートの Cargo.lock・crates/* はホスト（別 workspace・path 依存なし）のビルドに入らないため含めない。
+servo_release_filter() {
+  local path
+  while IFS= read -r path || [ -n "$path" ]; do
+    path="${path%$'\r'}"
+    case "$path" in
+      servo-host/* | rust-toolchain.toml | .cargo/* | .github/workflows/ci.yml | scripts/ci-changes.sh)
+        printf '%s\n' "$path"
+        ;;
+      *) ;;
+    esac
+  done
+}
+
+# YYYY-MM-DDTHH:MM:SSZ（UTC）から、月曜始まりの週の通し番号（1970-01-05 の週が 1）を出す。形式違いは 1 を返す。
+# GNU date の -d を使わないのは、自己テストを macOS のローカル（make check-ci-changes）でも回すため。
+utc_week_of() {
+  [[ "$1" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+  local y=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]})) doy doe
+  [ "$y" -ge 1970 ] && [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le 31 ] || return 1
+  # days_from_civil（H. Hinnant）。1970-01-01 が 0 日目
+  y=$((y - (m <= 2 ? 1 : 0)))
+  doy=$(((153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1))
+  doe=$(((y % 400) * 365 + (y % 400) / 4 - (y % 400) / 100 + doy))
+  echo $((((y / 400) * 146097 + doe - 719468 + 3) / 7))
+}
+
+# --servo-release の判定本体。入力は冒頭の CI_SR_* と cwd の git。2 行（servo_release=・servo_release_reason=）を出す。
+# 判定の経過（基点・週・効くパス）は stderr に出す。理由の文字列は GITHUB_OUTPUT に 1 行で入るよう、パス名を含めない。
+servo_release_decide() {
+  local event="${CI_SR_EVENT:-}" base="${CI_SR_BASE_SHA:-}" created="${CI_SR_BASE_CREATED_AT:-}"
+  local head="${CI_SR_HEAD_SHA:-}" now="${CI_SR_NOW:-}" base_week now_week files hits count
+  sr_out() { printf 'servo_release=%s\nservo_release_reason=%s\n' "$1" "$2"; }
+  if [ "$event" != push ]; then
+    [[ "$event" =~ ^[a-z_]+$ ]] || event=unknown
+    sr_out true "event=$event (always build)"
+    return 0
+  fi
+  if [[ ! "$base" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+    sr_out true "no valid base or head SHA (fail-closed)"
+    return 0
+  fi
+  if ! base_week="$(utc_week_of "$created")"; then
+    sr_out true "invalid base created_at (fail-closed)"
+    return 0
+  fi
+  [ -n "$now" ] || now="$(date -u +%s)"
+  if [[ ! "$now" =~ ^[0-9]+$ ]]; then
+    sr_out true "invalid now (fail-closed)"
+    return 0
+  fi
+  now_week=$(((now / 86400 + 3) / 7))
+  echo "servo-release: base=$base created_at=$created base_week=$base_week now_week=$now_week head=$head" >&2
+  if [ "$base_week" != "$now_week" ]; then
+    sr_out true "first successful push of the week (base ${base:0:12} is from an earlier week)"
+    return 0
+  fi
+  if ! git merge-base --is-ancestor "$base" "$head" 2>/dev/null; then
+    sr_out true "base ${base:0:12} is missing or not an ancestor of head (fail-closed)"
+    return 0
+  fi
+  if ! files="$(git -c core.quotepath=false diff --no-renames --name-only "$base" "$head")"; then
+    sr_out true "git diff failed (fail-closed)"
+    return 0
+  fi
+  if [ -z "$files" ]; then
+    sr_out true "no changed files since base ${base:0:12} (fail-closed)"
+    return 0
+  fi
+  hits="$(printf '%s\n' "$files" | servo_release_filter)"
+  if [ -n "$hits" ]; then
+    count="$(printf '%s\n' "$hits" | wc -l | tr -d ' ')"
+    echo "servo-release: host build inputs changed since base:" >&2
+    printf '%s\n' "$hits" | sed 's/^/  /' >&2
+    sr_out true "$count host build input(s) changed since base ${base:0:12}"
+    return 0
+  fi
+  sr_out false "no host build input changed since base ${base:0:12} (same week)"
 }
 
 # 自己テスト。期待値は「rust=<値> harness=<値> servo=<値>」の 1 行表記で比較する
@@ -243,6 +330,7 @@ self_test() {
   expect_native "diff not provided, no profile" false "$rs" ""
   expect_native "empty input runs all" true "" ""
   expect_native "docs only" false $'README.md' $'+let x = 1;'
+  self_test_servo_release || fail=1
   if [ "$fail" -ne 0 ]; then
     echo "NG: ci-changes.sh self-test failed" >&2
     return 1
@@ -250,16 +338,101 @@ self_test() {
   echo "OK: ci-changes.sh self-test passed"
 }
 
+# --servo-release の自己テスト。一時ディレクトリに git リポジトリを作り、基点..HEAD の差分の判定まで通す。
+# 今（CI_SR_NOW）は 2026-12-05T12:00:00Z（土曜）に固定する。同じ週は 2026-11-30（月）〜12-06（日）。
+self_test_servo_release() {
+  local fail=0 repo c_docs c_host c_readme c_side now=1796472000
+  expect_paths() { # $1=ケース名 $2=期待（効くパスの改行区切り。空=無し） $3=入力
+    local got
+    got="$(printf '%s' "$3" | servo_release_filter)"
+    if [ "$got" = "$2" ]; then
+      echo "OK(self-test): servo-release paths $1"
+    else
+      echo "NG(self-test): servo-release paths $1 expected '$2' but got '$got'" >&2
+      fail=1
+    fi
+  }
+  expect_paths "docs only" "" $'README.md\ndocs/a.md'
+  expect_paths "core src (not a host build input)" "" $'crates/fandhe-browser-core/src/lib.rs'
+  expect_paths "root Cargo.lock / Cargo.toml (separate workspace)" "" $'Cargo.lock\nCargo.toml'
+  expect_paths "render crate (no path dep from host)" "" $'crates/fandhe-browser-render/src/lib.rs'
+  expect_paths "other workflow / script" "" $'.github/workflows/release.yml\nscripts/ci-test-shard.sh'
+  expect_paths "host src / lock / README" $'servo-host/src/main.rs\nservo-host/Cargo.lock\nservo-host/README.md' \
+    $'servo-host/src/main.rs\nservo-host/Cargo.lock\nservo-host/README.md'
+  expect_paths "toolchain / root .cargo" $'rust-toolchain.toml\n.cargo/config.toml' $'rust-toolchain.toml\n.cargo/config.toml'
+  expect_paths "ci.yml / classifier itself" $'.github/workflows/ci.yml\nscripts/ci-changes.sh' \
+    $'.github/workflows/ci.yml\nscripts/ci-changes.sh'
+  expect_paths "mixed with docs, CRLF" "servo-host/src/page.rs" $'docs/a.md\r\nservo-host/src/page.rs\r\n'
+
+  local week now_week=$(((now / 86400 + 3) / 7))
+  week="$(utc_week_of 2026-11-30T00:00:00Z)"
+  [ "$week" = "$now_week" ] || { echo "NG(self-test): week of Monday 00:00 differs from now" >&2; fail=1; }
+  week="$(utc_week_of 2026-12-06T23:59:59Z)"
+  [ "$week" = "$now_week" ] || { echo "NG(self-test): week of Sunday 23:59 differs from now" >&2; fail=1; }
+  week="$(utc_week_of 2026-11-29T23:59:59Z)"
+  [ "$week" = $((now_week - 1)) ] || { echo "NG(self-test): previous Sunday is not the previous week" >&2; fail=1; }
+  week="$(utc_week_of 2029-01-01T00:00:00Z)"
+  [ "$week" = 3079 ] || { echo "NG(self-test): week of 2029-01-01 expected 3079 but got $week" >&2; fail=1; }
+
+  repo="$(mktemp -d)"
+  sr_git() { git -C "$repo" -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false \
+    -c core.hooksPath=/dev/null -c init.defaultBranch=main "$@"; }
+  sr_commit() { # $1=追加するファイル。HEAD の SHA を出す
+    mkdir -p "$repo/$(dirname "$1")" && echo x >> "$repo/$1" && sr_git add -A >/dev/null \
+      && sr_git commit -q -m "add $1" && sr_git rev-parse HEAD
+  }
+  if ! sr_git init -q || ! c_docs="$(sr_commit docs/a.md)" || ! c_host="$(sr_commit servo-host/src/main.rs)" \
+    || ! c_readme="$(sr_commit README.md)" || ! sr_git checkout -q -b side "$c_host" \
+    || ! c_side="$(sr_commit crates/x/src/lib.rs)"; then
+    echo "NG(self-test): servo-release: failed to build the temporary git repository" >&2
+    rm -rf "$repo"
+    return 1
+  fi
+  expect_sr() { # $1=ケース名 $2=期待値（true|false） $3=event $4=base $5=created_at $6=head
+    local got
+    got="$( (cd "$repo" && CI_SR_EVENT="$3" CI_SR_BASE_SHA="$4" CI_SR_BASE_CREATED_AT="$5" CI_SR_HEAD_SHA="$6" \
+      CI_SR_NOW="$now" servo_release_decide 2>/dev/null) | head -n 1)"
+    if [ "$got" = "servo_release=$2" ]; then
+      echo "OK(self-test): servo-release $1 -> $got"
+    else
+      echo "NG(self-test): servo-release $1 expected 'servo_release=$2' but got '$got'" >&2
+      fail=1
+    fi
+  }
+  local same=2026-12-01T03:00:00Z last_week=2026-11-29T23:59:59Z
+  expect_sr "no host input since base (same week)" false push "$c_host" "$same" "$c_readme"
+  expect_sr "host input since base" true push "$c_docs" "$same" "$c_readme"
+  expect_sr "first push of the week" true push "$c_host" "$last_week" "$c_readme"
+  expect_sr "workflow_dispatch always builds" true workflow_dispatch "$c_host" "$same" "$c_readme"
+  expect_sr "workflow_dispatch without base" true workflow_dispatch "" "" "$c_readme"
+  expect_sr "pull_request is not decided here" true pull_request "$c_host" "$same" "$c_readme"
+  expect_sr "no base (API failed)" true push "" "" "$c_readme"
+  expect_sr "malformed base SHA" true push "${c_host:0:12}" "$same" "$c_readme"
+  expect_sr "malformed created_at" true push "$c_host" "2026-12-01 03:00:00" "$c_readme"
+  expect_sr "base missing from history" true push "0123456789abcdef0123456789abcdef01234567" "$same" "$c_readme"
+  expect_sr "base not an ancestor" true push "$c_side" "$same" "$c_readme"
+  expect_sr "same SHA (empty diff)" true push "$c_readme" "$same" "$c_readme"
+  local lines
+  lines="$(cd "$repo" && CI_SR_EVENT=push CI_SR_BASE_SHA="$c_host" CI_SR_BASE_CREATED_AT="$same" \
+    CI_SR_HEAD_SHA="$c_readme" CI_SR_NOW="$now" servo_release_decide 2>/dev/null | grep -c '^servo_release')"
+  [ "$lines" = 2 ] || { echo "NG(self-test): servo-release output is not 2 lines ($lines)" >&2; fail=1; }
+  rm -rf "$repo"
+  return "$fail"
+}
+
 main() {
   case "${1:-}" in
     --self-test)
       self_test
       ;;
+    --servo-release)
+      servo_release_decide
+      ;;
     "")
       classify
       ;;
     *)
-      echo "usage: $0 [--self-test]  (file list on stdin)" >&2
+      echo "usage: $0 [--self-test | --servo-release]  (file list on stdin; --servo-release reads CI_SR_* instead)" >&2
       exit 2
       ;;
   esac

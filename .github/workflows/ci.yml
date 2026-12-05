@@ -5,7 +5,8 @@ name: CI
 # workflow_dispatch は手動再実行・検証用に併存させる。
 #
 # ジョブ構成（時間と過剰なチェックを減らすための統合版）:
-#   changes                      常時。変更ファイルから rust / harness の実行要否を決める
+#   changes                      常時。変更ファイルから rust / harness の実行要否と、main の push で
+#                                [servo-host-release] を走らせるか（servo_release）を決める
 #   lint-docs                    常時。markdownlint・yamllint・editorconfig-checker・commitlint（PR のコミット範囲・PR 題名）
 #   rust-lint                    rust または servo 時。fmt・cargo deny（本体・Servo ホスト）・deny-license-reject（ubuntu のみ）
 #   rust-test-{ubuntu,macos,windows}      rust 時。clippy + test（3 OS）
@@ -16,6 +17,7 @@ name: CI
 #   harness-{ubuntu,macos,windows}        rust または harness 時。分離検証・ハーネス・サイズ検査
 #   servo-host-ubuntu            servo 時（PR でも実行）。Servo ホストの fmt・clippy・test・分離検証・release（main/dispatch のみ）
 #   servo-host-{macos,windows}   servo 時（main・dispatch のみ）。ホストの --locked ビルド・--selftest・test・release ビルド
+#                                （3 OS の release は main の push では servo_release が 'false' のとき飛ばす。dispatch は常に）
 #                                （Windows は Servo の Windows ビルド前提の検証を含む）
 #   cross-target-check           rust 時。Linux 上で macOS・Windows 向けに型検査（PR でも実行）
 #
@@ -23,7 +25,8 @@ name: CI
 #   - pull_request: ubuntu のネイティブ実行のみ。macOS・Windows の各ジョブは skipped になり
 #     （required を満たす）、代わりに cross-target-check が Linux 上で型検査する
 #   - push（main）・workflow_dispatch: 3 OS すべてのネイティブ実行（release 前は
-#     `gh workflow run ci.yml --ref <ref>` で 3 OS を回す）
+#     `gh workflow run ci.yml --ref <ref>` で 3 OS を回す）。例外は main の push の [servo-host-release]
+#     （servo_release。ci.md「3 OS CI」）
 # 詳細・required checks の一覧は .claude/rules/ci.md を参照。
 #
 # 設計上の制約:
@@ -98,20 +101,48 @@ jobs:
   # する（判定本体は scripts/ci-changes.sh。--self-test あり）。push（main）・
   # workflow_dispatch・merge_group・git diff 失敗・出力不正は常に全実行（fail-closed）。
   # 下流が skipped になっても、changes 自体が required かつ失敗し得るため見逃さない。
+  # servo_release は 3 OS の [servo-host-release] の要否（判定は scripts/ci-changes.sh --servo-release）。
+  # 'false' になるのは main の push だけで、ほかのイベント・失敗・出力不正は 'true'（fail-closed）。
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
+      # servo_release の基点（直近で成功した main の push の run）を読むため
+      actions: read
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
       harness: ${{ steps.detect.outputs.harness }}
       servo: ${{ steps.detect.outputs.servo }}
       native: ${{ steps.detect.outputs.native }}
+      servo_release: ${{ steps.servo-release.outputs.servo_release }}
+      servo_release_reason: ${{ steps.servo-release.outputs.servo_release_reason }}
     defaults:
       run:
         shell: bash
     steps:
+      # 基点は event.before でなく直近で成功した main の push の run の head SHA（cancel-in-progress で
+      # 取り消された push の変更を取りこぼさないため）。トークンは checkout より前のこのステップでだけ使う。
+      # 取得や形式の検査に失敗したら出力を空にし、判定が true に倒す
+      - name: "servo_release の基点（直近で成功した main の push の run）の取得（push のみ）"
+        id: base-run
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          line="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f status=success -F per_page=1 \
+            --jq '.workflow_runs[0] // empty | "\(.head_sha) \(.created_at)"')" || line=""
+          sha="${line%% *}"
+          created_at="${line#* }"
+          ts_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          if [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$created_at" =~ $ts_re ]]; then
+            printf 'sha=%s\ncreated_at=%s\n' "$sha" "$created_at" >> "$GITHUB_OUTPUT"
+            echo "base run: head_sha=$sha created_at=$created_at"
+          else
+            echo "::warning::could not read the last successful main push run; servo_release falls back to true"
+          fi
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
@@ -175,6 +206,29 @@ jobs:
           fi
           printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
           echo "changes: $(printf '%s' "$result" | tr '\n' ' ')"
+      # 出力は servo_release=true|false と servo_release_reason= の 2 行だけを受理する
+      - name: "[servo-host-release] の要否（servo_release）を判定"
+        id: servo-release
+        env:
+          CI_SR_EVENT: ${{ github.event_name }}
+          CI_SR_BASE_SHA: ${{ steps.base-run.outputs.sha }}
+          CI_SR_BASE_CREATED_AT: ${{ steps.base-run.outputs.created_at }}
+          CI_SR_HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          result="$(bash scripts/ci-changes.sh --servo-release)" || result=""
+          if [ "$(printf '%s\n' "$result" | grep -cxE 'servo_release=(true|false)')" -ne 1 ] \
+            || [ "$(printf '%s\n' "$result" | grep -cE '^servo_release_reason=')" -ne 1 ] \
+            || [ "$(printf '%s\n' "$result" | wc -l | tr -d ' ')" -ne 2 ]; then
+            echo "::warning::unexpected servo_release output; running the release build (fail-closed)"
+            result=$'servo_release=true\nservo_release_reason=classifier failed or unexpected output (fail-closed)'
+          fi
+          printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
+          value="$(printf '%s\n' "$result" | sed -n 's/^servo_release=//p')"
+          reason="$(printf '%s\n' "$result" | sed -n 's/^servo_release_reason=//p')"
+          summary="$value ($reason)"
+          echo "servo_release: $summary"
+          printf '### [servo-host-release]\n\nservo_release=%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
 
   # --------------------------------------------------
   # lint-docs（ドキュメント／設定ファイル系 lint。常時実行・required）
@@ -1350,7 +1404,8 @@ jobs:
   #   判定は scripts/ci-changes.sh）。イベントでは絞らず PR・main・workflow_dispatch で走る
   # - ホストの cargo deny は新しい check-run を増やさないよう rust-lint のステップに置く
   # - 分離検証 A〜E は scripts/check-render-isolation.sh（C〜E がホスト側。harness-* の重複ステップは本ジョブへ集約）
-  # - release ビルドは main・workflow_dispatch のみ。成果物は RUNNER_TEMP に出し cache しない
+  # - release ビルドは main・workflow_dispatch のみ（main の push は changes の servo_release が 'false' なら飛ばす。
+  #   3 OS で同じ条件）。成果物は RUNNER_TEMP に出し cache しない
   #   （[static-link] と同じ方式）。cache は ubuntu のみ（設計 §6.3）で、key 種別は servohost
   #   release の前に dev の servo-host/target を削除し、前後の df -h / を記録する（小さい runner のディスク枯渇対策。#1525）
   # - 出る check-run は required にする前提（ruleset の更新はオーナーが行う）
@@ -1495,30 +1550,45 @@ jobs:
       # 小さい runner（72G・空き 19G。run 42005501697）で release ビルドがディスク枯渇するため（#1525）、
       # dev の target を消して空きを戻す。cache の保存より後に置き、以降のステップはこの target を使わない。
       # 条件は release と同じにする（prune・save の cache-hit 条件に揃えると exact hit 時に削除が走らない）
-      - name: "[servo-host-release] dev の servo-host/target の削除（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+      - name: "[servo-host-release] dev の servo-host/target の削除（main・workflow_dispatch。servo_release 時）"
+        if: >-
+          ${{ !cancelled() && github.event_name != 'pull_request' &&
+          (github.event_name != 'push' || needs.changes.outputs.servo_release != 'false') }}
         run: |
           df -h /
           rm -rf servo-host/target
           df -h /
-      - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+      - name: "[servo-host-release] release ビルド（main・workflow_dispatch。servo_release 時）"
+        if: >-
+          ${{ !cancelled() && github.event_name != 'pull_request' &&
+          (github.event_name != 'push' || needs.changes.outputs.servo_release != 'false') }}
         env:
           SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
         run: |
           cargo build --manifest-path servo-host/Cargo.toml --locked --release \
             --target-dir "$SERVO_HOST_RELEASE_TARGET_DIR"
       # ビルドが失敗しても記録する。削除直後の df との差が release の必要容量の実測値になる（#1525）
-      - name: "[servo-host-release] release ビルド後のディスク空きの記録（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+      - name: "[servo-host-release] release ビルド後のディスク空きの記録（main・workflow_dispatch。servo_release 時）"
+        if: >-
+          ${{ !cancelled() && github.event_name != 'pull_request' &&
+          (github.event_name != 'push' || needs.changes.outputs.servo_release != 'false') }}
         run: df -h /
       # 記録のみ。閾値で fail させない: ホストのバイナリに SSOT 上の閾値は無い
       # （RENDER-2・BINARY_SIZE_LIMIT_BYTES は既定ビルドの cli 向け）。ゲート化はオーナー判断
-      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch のみ）"
+      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch。飛ばした回は記録のみ）"
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         env:
           SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
+          # release ビルドの step の if と同じ条件。'false' の回は飛ばしたことだけを記録して成功で終える
+          SERVO_RELEASE: ${{ github.event_name != 'push' || needs.changes.outputs.servo_release != 'false' }}
+          SERVO_RELEASE_REASON: ${{ needs.changes.outputs.servo_release_reason }}
         run: |
+          if [ "$SERVO_RELEASE" = false ]; then
+            msg="release build skipped: servo_release=false ($SERVO_RELEASE_REASON)"
+            echo "$msg"
+            printf '### servo-host release binary size\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           bin="$SERVO_HOST_RELEASE_TARGET_DIR/release/fandhe-browser-servo-host"
           if [ ! -f "$bin" ]; then
             echo "error: release binary not found: $bin" >&2
@@ -1548,6 +1618,8 @@ jobs:
   # clippy（check 成果物が build と共有されず依存を再コンパイルするため）、real_host 結合テスト。
   # release ビルドとサイズ記録（実行はしない）は末尾の [servo-host-release] で行う（#1279・親 #293・XOS-4）。
   # release は lto・strip・panic=abort・opt-level=z で dev と別のリンク時失敗が起き得るため、macOS・Windows でも確認する。
+  # main の push では、ホストのビルドに効く変更があった回と週の初回だけ release を走らせる（changes の servo_release。
+  # 3 OS で同じ条件。workflow_dispatch は常に走る。.claude/rules/ci.md「3 OS CI」の例外）。
   # 特定 OS だけ skip したり continue-on-error で通したりしない。失敗は原因を報告しオーナーが判断する（#1000）。
   servo-host-macos:
     needs: changes
@@ -1626,19 +1698,30 @@ jobs:
           esac
       - name: "[servo-host] cargo test（dev・--locked）"
         run: cargo test --manifest-path servo-host/Cargo.toml --locked
-      - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+      - name: "[servo-host-release] release ビルド（main・workflow_dispatch。servo_release 時）"
+        if: >-
+          ${{ !cancelled() && github.event_name != 'pull_request' &&
+          (github.event_name != 'push' || needs.changes.outputs.servo_release != 'false') }}
         env:
           SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
         run: |
           cargo build --manifest-path servo-host/Cargo.toml --locked --release \
             --target-dir "$SERVO_HOST_RELEASE_TARGET_DIR"
       # 記録のみ。閾値で fail させない（ゲート化はオーナー判断。servo-host-ubuntu と同じ）
-      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch のみ）"
+      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch。飛ばした回は記録のみ）"
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         env:
           SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
+          # release ビルドの step の if と同じ条件。'false' の回は飛ばしたことだけを記録して成功で終える
+          SERVO_RELEASE: ${{ github.event_name != 'push' || needs.changes.outputs.servo_release != 'false' }}
+          SERVO_RELEASE_REASON: ${{ needs.changes.outputs.servo_release_reason }}
         run: |
+          if [ "$SERVO_RELEASE" = false ]; then
+            msg="release build skipped: servo_release=false ($SERVO_RELEASE_REASON)"
+            echo "$msg"
+            printf '### servo-host release binary size\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           bin="$SERVO_HOST_RELEASE_TARGET_DIR/release/fandhe-browser-servo-host"
           if [ ! -f "$bin" ]; then
             echo "error: release binary not found: $bin" >&2
@@ -1944,16 +2027,29 @@ jobs:
           }
       - name: "[servo-host] cargo test（dev・--locked）"
         run: cargo test --manifest-path servo-host/Cargo.toml --locked --target-dir $env:SERVO_HOST_TARGET_DIR
-      - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+      - name: "[servo-host-release] release ビルド（main・workflow_dispatch。servo_release 時）"
+        if: >-
+          ${{ !cancelled() && github.event_name != 'pull_request' &&
+          (github.event_name != 'push' || needs.changes.outputs.servo_release != 'false') }}
         run: |
           cargo build --manifest-path servo-host/Cargo.toml --locked --release `
             --target-dir $env:SERVO_HOST_RELEASE_TARGET_DIR
       # 記録のみ。閾値で fail させない（ゲート化はオーナー判断。servo-host-ubuntu と同じ）。
       # 実行はしないため ANGLE の DLL は配置しない（ビルドの前提は上のステップで満たす）
-      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch のみ）"
+      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch。飛ばした回は記録のみ）"
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        # release ビルドの step の if と同じ条件。'false' の回は飛ばしたことだけを記録して成功で終える
+        env:
+          SERVO_RELEASE: ${{ github.event_name != 'push' || needs.changes.outputs.servo_release != 'false' }}
+          SERVO_RELEASE_REASON: ${{ needs.changes.outputs.servo_release_reason }}
         run: |
+          if ($env:SERVO_RELEASE -eq 'false') {
+            $msg = "release build skipped: servo_release=false ($env:SERVO_RELEASE_REASON)"
+            Write-Host $msg
+            @('### servo-host release binary size', '', $msg) |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            exit 0
+          }
           $bin = Join-Path $env:SERVO_HOST_RELEASE_TARGET_DIR 'release\fandhe-browser-servo-host.exe'
           if (-not (Test-Path $bin)) {
             Write-Host "::error::release binary not found: $bin"
