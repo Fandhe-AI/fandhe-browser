@@ -592,8 +592,17 @@ impl NavigationState {
     /// `false` に戻る（世代が進むため）。
     pub fn interactive_lost(&self) -> bool {
         let guard = self.lock();
+        self.lost_in(self.current_generation(), guard.as_ref())
+    }
+
+    /// [`Self::interactive_lost`] の判定を、ロックを持つ側（[`Self::reserve`] の中）が渡した `current`・`latest` で行う。
+    fn lost_in(
+        &self,
+        current: NavigationGeneration,
+        latest: Option<&Arc<NavigationResult>>,
+    ) -> bool {
         let lost = self.lost_generation.load(Ordering::SeqCst);
-        guard.is_none() && lost != 0 && lost == self.current_generation().get()
+        latest.is_none() && lost != 0 && lost == current.get()
     }
 
     fn replace_if_current(
@@ -1238,8 +1247,9 @@ impl RenderGate {
     /// 操作モードのページだけに `f` を実行する（TASK-129・`AISNAP-18`・MS-11）。描画系と同じロックの中で、最新の
     /// 確定結果が `generation` の操作モードのものかを予約で確かめ（[`Self::send_reserved`]）、違えば描画層を呼ばずに
     /// [`RenderError::Stale`]（確認の後に静的な navigate が確定しても、その静的ページを読み込んで古い文書向けの要求を
-    /// 送らない）。`page` を渡したら、確定結果に保存した文書のページ識別子とも一致を求める（同じホストを使い続ける
-    /// 操作モード同士の遷移で、新しい世代と古い文書の識別子を組んだ要求を送らない）。要求の間に登録された停止は、
+    /// 送らない）。その世代の確定結果を無効にした後なら [`RenderError::SessionLost`]。`page` を渡したら、確定結果に
+    /// 保存した文書のページ識別子とも一致を求める（同じホストを使い続ける操作モード同士の遷移で、新しい世代と古い
+    /// 文書の識別子を組んだ要求を送らない）。要求の間に登録された停止は、
     /// 使い終わった時点で行う（TASK-130（MS-11）の指摘 S-1・#1638）。
     fn with_interactive<T>(
         &self,
@@ -1288,20 +1298,21 @@ impl RenderGate {
             self.send_reserved(
                 nav,
                 |g, latest| {
-                    g == generation
+                    let current = g == generation
                         && latest.is_some_and(|l| {
                             l.mode() == PageMode::Interactive
                                 && page
                                     .is_none_or(|p| l.interactive().is_some_and(|d| d.page() == p))
-                        })
-                },
-                |current, renderer| {
+                        });
                     if current {
-                        f(renderer)
+                        Ok(())
+                    } else if g == generation && nav.lost_in(g, latest) {
+                        Err(RenderError::SessionLost)
                     } else {
                         Err(RenderError::Stale)
                     }
                 },
+                |current, renderer| current.and_then(|()| f(renderer)),
             )
         };
         self.drain_released();
@@ -1816,9 +1827,9 @@ impl AppState {
     /// 描画系と同じゲートを通し、撮影などと直列にする（操作モードのページは読み直さない）。ゲートの中で確定結果が
     /// 無いか、最新の確定結果が `generation` の操作モードでないか、要求のページ識別子が確定結果の文書のものでなければ、
     /// 静的ページを読み込まずホストへ送らずに [`RenderError::Stale`]（ai が世代を確かめた後に静的な navigate が確定した
-    /// 場合。[`Self::wait`] と同じ）。照合を通った後はホストの応答をそのまま返す（ホストに現在のページが無ければ
-    /// [`RenderError::PageNotLoaded`]）。呼び出し元は ai の `POST /ai/act`（直前に同期し、写しの上で対象を解決してから
-    /// 呼ぶ）。ブロッキングの注意は [`Self::capture_screenshot`] と同じ。
+    /// 場合。[`Self::wait`] と同じ。その世代を無効にした後なら [`RenderError::SessionLost`]）。照合を通った後は
+    /// ホストの応答をそのまま返す（ホストに現在のページが無ければ [`RenderError::PageNotLoaded`]）。呼び出し元は ai の
+    /// `POST /ai/act`（直前に同期し、写しの上で対象を解決してから呼ぶ）。ブロッキングの注意は [`Self::capture_screenshot`] と同じ。
     pub fn act_at(
         &self,
         generation: NavigationGeneration,
@@ -1883,9 +1894,14 @@ impl AppState {
             if current != generation || !jar.is_current(mark) {
                 return Err(LoginError::Render(RenderError::Stale));
             }
-            let document = latest
-                .and_then(|l| l.interactive())
-                .ok_or(LoginError::Render(RenderError::NotInteractive))?;
+            // 頼んだ後に、ほかの要求がホストを失ってページを無効にしていれば `SessionLost`（#1893）。
+            let document = latest.and_then(|l| l.interactive()).ok_or_else(|| {
+                LoginError::Render(if self.navigation.lost_in(current, latest) {
+                    RenderError::SessionLost
+                } else {
+                    RenderError::NotInteractive
+                })
+            })?;
             let got = got.map_err(LoginError::Render)?;
             if got.page != *document.page() {
                 return Err(LoginError::Render(RenderError::Stale));
@@ -2616,9 +2632,22 @@ mod tests {
         type Make = fn(Arc<AppState>) -> Result<PageCookies, RenderError>;
         const OK: &[&str] = &["sid=mark-v"];
         let url = "https://a.example/";
-        let cases: [(&str, Make); 12] = [
+        let cases: [(&str, Make); 14] = [
             ("Render(Stale)", |app| {
                 app.navigation().begin_interactive_navigation().unwrap();
+                Ok(cookies(0, "https://a.example/", OK))
+            }),
+            // 頼んでいる間に、ほかの要求（`/ai/snapshot` の取り直し）がホストを失ってページを無効にした（#1893）。
+            ("Render(SessionLost)", |app| {
+                let nav = app.navigation();
+                nav.invalidate_interactive(nav.current_generation())
+                    .unwrap();
+                Err(RenderError::SessionLost)
+            }),
+            ("Render(SessionLost)", |app| {
+                let nav = app.navigation();
+                nav.invalidate_interactive(nav.current_generation())
+                    .unwrap();
                 Ok(cookies(0, "https://a.example/", OK))
             }),
             ("Render(Stale)", |app| {
@@ -2666,6 +2695,27 @@ mod tests {
         }
         let debug = format!("{:?}", cookies(0, url, OK));
         assert_eq!(debug, "PageCookies { cookies_len: 1, .. }");
+    }
+
+    /// `PROF-7`・`AISNAP-21`（TASK-139・MS-11・#1893）: ai が世代を確かめた後に、ほかの要求がホストを失ってページを
+    /// 無効にしていたら、ホストへ頼まずに `SessionLost`（`NotInteractive`・`Stale` にしない）。操作モードの要求に共通。
+    #[cfg(not(windows))]
+    #[test]
+    fn aisnap21_requests_after_host_lost_are_session_lost() {
+        let (_dir, app, r) = login_app("login-lost");
+        let g = app.navigation.current_generation();
+        app.navigation.invalidate_interactive(g).unwrap();
+        let renders = r.renders();
+        // `page_cookies` は、応答を用意していないと panic する。
+        let e = app.save_interactive_login(g, A).unwrap_err();
+        assert_eq!(format!("{e:?}"), "Render(SessionLost)");
+        let e = app.dom_snapshot_at(g).unwrap_err();
+        assert_eq!(format!("{e:?}"), "SessionLost");
+        assert_eq!(r.renders(), renders, "no request to the host");
+        // 新しい navigate が始まった後は `Stale`。
+        app.navigation.begin_interactive_navigation().unwrap();
+        let e = app.dom_snapshot_at(g).unwrap_err();
+        assert_eq!(format!("{e:?}"), "Stale");
     }
 
     /// `PROF-7`・`REPAIR-3`（TASK-139・MS-11）: 許していないオリジン・保存しない構成・操作モードでないページは、
