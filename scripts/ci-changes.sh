@@ -12,7 +12,8 @@
 #      multi-instance-memory・container-memory・cli-conformance・endpoint-swap・egress-isolation）以外は rust=true も立てる
 #   3. docs 扱いの allowlist（*.md・docs/・.claude/・.agents/・LICENSE-*・NOTICE・skills-lock.json・lint 設定ファイル類）-> 変えない。4. 上記以外 -> rust=true
 #   5. servo（独立の軸。TASK-38・RENDER-1・servo-host-design.md §6.1）: servo-host/*・crates/fandhe-browser-render/*・
-#      docs/design/render-host-protocol*・scripts/*・.github/*・rust-toolchain.toml -> servo=true。servo-host/* だけの変更は
+#      docs/design/render-host-protocol*・scripts/*・.github/*・rust-toolchain.toml、cdp_real_host にリンクされる crate
+#      （core・js・profile・ai・cdp）の src・Cargo.toml と cdp_real_host 自身 -> servo=true。servo-host/* だけの変更は
 #      rust=false（別 workspace・別 Cargo.lock でルート Cargo.toml が exclude。分離は check-servo-host-isolation.sh が検証）
 #   6. native（独立の軸。pull_request で rust-test-macos・rust-test-windows まで走らせるか）: crates/fandhe-browser-profile/ または
 #      .cargo/ 配下の変更、または環境変数 CI_CHANGES_RS_DIFF_FILE の diff（`git diff -U0 -- '*.rs'`）の追加・削除行に単語境界つき
@@ -86,6 +87,18 @@ classify() {
         scripts/* | .github/* | rust-toolchain.toml | .cargo/*)
         servo=true
         ;;
+      # cdp_real_host（cli の結合テスト。servo-host-ubuntu が実行）にリンクされる crate の src・Cargo.toml と、
+      # このテストが読むファイル。cli は bin だけでテストに src が入らないため、テストと Cargo.toml に限る。
+      # 各 crate のほかのテスト・benches・examples・README は通しの挙動に入らないため立てない
+      crates/fandhe-browser-core/src/* | crates/fandhe-browser-core/profiles/* | \
+        crates/fandhe-browser-core/Cargo.toml | crates/fandhe-browser-js/src/* | \
+        crates/fandhe-browser-js/Cargo.toml | crates/fandhe-browser-profile/src/* | \
+        crates/fandhe-browser-profile/Cargo.toml | crates/fandhe-browser-ai/src/* | \
+        crates/fandhe-browser-ai/Cargo.toml | crates/fandhe-browser-cdp/src/* | \
+        crates/fandhe-browser-cdp/Cargo.toml | crates/fandhe-browser-cdp/tests/script_harness/fixture.rs | \
+        crates/fandhe-browser-cli/tests/cdp_real_host* | crates/fandhe-browser-cli/Cargo.toml)
+        servo=true
+        ;;
       *) ;;
     esac
     # native 軸（独立判定）。profile crate はパス・ロック・FS 依存で OS 差が出やすい
@@ -153,12 +166,34 @@ self_test() {
   expect "harness trace read by Rust" "rust=true harness=true servo=false" $'harness/playwright-trace/results/newpage-trace.jsonl'
   expect "harness workspace member" "rust=true harness=true servo=false" $'harness/wpt_subset_runner/src/main.rs'
   expect "unknown harness dir is rust (fail-closed)" "rust=true harness=true servo=false" $'harness/new-thing/run.sh'
-  expect "crates change" "rust=true harness=false servo=false" $'crates/fandhe-browser-core/src/lib.rs'
+  expect "crates change (mcp src)" "rust=true harness=false servo=false" $'crates/fandhe-browser-mcp/src/lib.rs'
   expect "md under crates is rust" "rust=true harness=false servo=false" $'crates/fandhe-browser-core/README.md'
   expect "mixed (docs + crates + harness)" "rust=true harness=true servo=false" $'docs/a.md\ncrates/a/src/lib.rs\nharness/cold-start/run.sh'
   expect "Makefile" "rust=true harness=false servo=false" $'Makefile'
   expect "deny.toml" "rust=true harness=false servo=false" $'deny.toml'
-  expect "core profiles data" "rust=true harness=false servo=false" $'crates/fandhe-browser-core/profiles/chrome.json'
+  expect "core profiles data (in core lib)" "rust=true harness=false servo=true" $'crates/fandhe-browser-core/profiles/chrome.json'
+  # cdp_real_host にリンクされる crate の src・Cargo.toml と、テスト自身は servo（#1889）
+  expect "cdp src (screenshot)" "rust=true harness=false servo=true" $'crates/fandhe-browser-cdp/src/page.rs'
+  expect "cdp src (element metrics)" "rust=true harness=false servo=true" $'crates/fandhe-browser-cdp/src/dom.rs'
+  expect "core src" "rust=true harness=false servo=true" $'crates/fandhe-browser-core/src/render.rs'
+  expect "js / profile / ai src" "rust=true harness=false servo=true" \
+    $'crates/fandhe-browser-js/src/lib.rs\ncrates/fandhe-browser-profile/src/lib.rs\ncrates/fandhe-browser-ai/src/api.rs'
+  expect "cdp Cargo.toml" "rust=true harness=false servo=true" $'crates/fandhe-browser-cdp/Cargo.toml'
+  expect "cdp fixture read by cdp_real_host" "rust=true harness=false servo=true" \
+    $'crates/fandhe-browser-cdp/tests/script_harness/fixture.rs'
+  expect "cdp_real_host test" "rust=true harness=false servo=true" $'crates/fandhe-browser-cli/tests/cdp_real_host.rs'
+  expect "cdp_real_host login case" "rust=true harness=false servo=true" \
+    $'crates/fandhe-browser-cli/tests/cdp_real_host/login.rs'
+  expect "cli Cargo.toml" "rust=true harness=false servo=true" $'crates/fandhe-browser-cli/Cargo.toml'
+  # cli の src（bin だけで cdp_real_host にリンクされない）と、各 crate のほかのテスト・benches・examples は servo でない
+  expect "cli src is not servo" "rust=true harness=false servo=false" $'crates/fandhe-browser-cli/src/main.rs'
+  expect "other cli test is not servo" "rust=true harness=false servo=false" \
+    $'crates/fandhe-browser-cli/tests/command_dispatch.rs'
+  expect "cdp other tests are not servo" "rust=true harness=false servo=false" \
+    $'crates/fandhe-browser-cdp/tests/script_harness/runner.rs\ncrates/fandhe-browser-cdp/tests/a.rs'
+  expect "core tests / examples are not servo" "rust=true harness=false servo=false" \
+    $'crates/fandhe-browser-core/tests/a.rs\ncrates/fandhe-browser-core/examples/a.rs'
+  expect "ai benches are not servo" "rust=true harness=false servo=false" $'crates/fandhe-browser-ai/benches/a.rs'
   expect "benches" "rust=true harness=false servo=false" $'benches/a/self-test.sh'
   expect "tests" "rust=true harness=false servo=false" $'tests/a.rs'
   expect "Dockerfile / compose.yaml" "rust=true harness=false servo=false" $'Dockerfile\ncompose.yaml'

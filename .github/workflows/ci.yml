@@ -1345,7 +1345,8 @@ jobs:
   # TASK-38（#995・MS-4・RENDER-1）: Servo ホスト（servo-host/。別 workspace・別 Cargo.lock）は
   # 本体の `cargo fmt/clippy/test --workspace` に入らない（exclude）ため、専用ジョブで検査する。
   # 設計 docs/design/servo-host-design.md §4.1・§6.2・§6.3 の案 S2（ubuntu の明示ジョブ）。
-  # - 実行条件は servo=true（servo-host/**・crates/fandhe-browser-render/**・scripts/**・.github/** 等。
+  # - 実行条件は servo=true（servo-host/**・crates/fandhe-browser-render/**・scripts/**・.github/**、
+  #   cdp_real_host にリンクされる crate の src 等。
   #   判定は scripts/ci-changes.sh）。イベントでは絞らず PR・main・workflow_dispatch で走る
   # - ホストの cargo deny は新しい check-run を増やさないよう rust-lint のステップに置く
   # - 分離検証 A〜E は scripts/check-render-isolation.sh（C〜E がホスト側。harness-* の重複ステップは本ジョブへ集約）
@@ -1459,7 +1460,8 @@ jobs:
             echo "error: real_host ran ${passed:-0} tests (expected >= 4)" >&2
             exit 1
           fi
-      # CDP の要求から実ホストまでの通し（PROF-7・#1811・CDP-8・#1874）。libtest を使わず、1 件でも落ちれば失敗で終わる。
+      # CDP の要求から実ホストまでの通し（PROF-7・#1811・CDP-8・#1874・TASK-139 のログインの保存・#1892）。
+      # libtest を使わず、1 件でも落ちれば失敗で終わる。
       - name: "[cdp-real-host] clippy と実ホスト結合テスト"
         if: ${{ !cancelled() }}
         env:
