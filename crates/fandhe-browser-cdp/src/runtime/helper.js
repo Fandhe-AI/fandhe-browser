@@ -1,4 +1,4 @@
-// Runtime.evaluate / Runtime.releaseObject / Runtime.callFunctionOn 用の評価ヘルパー（fandhe-browser-cdp。
+// Runtime.evaluate / Runtime.releaseObject / Runtime.callFunctionOn / Runtime.getProperties 用の評価ヘルパー（fandhe-browser-cdp。
 // TASK-44.7・#1218・TASK-44.8・#1219・`CDP-2`・`CDP-6`・`SEC-2`・`REPAIR-3`）。
 // `runtime/evaluate.rs` が `include_str!` で取り込み、
 // 評価コンテキストごとに 1 回だけ「(本ファイルの関数式)(設定の JSON 文字列リテラル)」として評価する。
@@ -46,6 +46,10 @@
   var freeze = Object.freeze;
   var objCreate = Object.create;
   var objKeys = Object.keys;
+  var getOwnDescriptor = Object.getOwnPropertyDescriptor;
+  var getOwnNames = Object.getOwnPropertyNames;
+  var getOwnSymbols = Object.getOwnPropertySymbols;
+  var hasOwn = Object.prototype.hasOwnProperty;
   var charCodeAt = String.prototype.charCodeAt;
 
   var cfg = jsonParse(cfgText);
@@ -72,6 +76,7 @@
   var HANDLE_LIMIT = {};
   var NOT_SERIALIZABLE = {};
   var TOO_LARGE = {};
+  var UNSUPPORTED = {};
 
   var RESET = '{"kind":"reset"}';
   var INTERNAL_ERROR = '{"kind":"internalError"}';
@@ -386,6 +391,7 @@
     if (e === HANDLE_LIMIT) return '{"kind":"handleLimit"}';
     if (e === NOT_SERIALIZABLE) return '{"kind":"notSerializable"}';
     if (e === TOO_LARGE) return '{"kind":"resultTooLarge"}';
+    if (e === UNSUPPORTED) return '{"kind":"notSupported"}';
     return INTERNAL_ERROR;
   }
 
@@ -738,6 +744,50 @@
     }
   }
 
+  // 自身のデータプロパティ 1 件の素材（name・value の RemoteObject・3 つの属性）の JSON 文字列。
+  function propertyText(name, d) {
+    return jsonStringify(
+      mk({
+        name: name,
+        value: remote(d.value),
+        writable: d.writable === true,
+        configurable: d.configurable === true,
+        enumerable: d.enumerable === true
+      })
+    );
+  }
+
+  // Runtime.getProperties（ownProperties: true）。対象は穴・追加のプロパティ・アクセサの無い配列だけで、
+  // 添字の要素と length を返す。それ以外は notSupported（成功を装わない）。
+  // 封筒は文字列で組む（Array.prototype.toJSON の汚染で封筒を偽装させない）。
+  function getProperties(text) {
+    evalStart = nextHandle;
+    try {
+      var p = jsonParse(text);
+      if (p.epoch !== epoch) return RESET;
+      if (apply(mapHas, handles, [p.handle]) !== true) return NOT_FOUND;
+      var v = apply(mapGet, handles, [p.handle]);
+      if (!isArray(v)) throw UNSUPPORTED;
+      var lengthDesc = getOwnDescriptor(v, "length");
+      var n = lengthDesc.value;
+      if (n > maxHandles) throw TOO_LARGE;
+      if (getOwnNames(v).length !== n + 1 || getOwnSymbols(v).length !== 0) throw UNSUPPORTED;
+      var body = "";
+      for (var i = 0; i < n; i++) {
+        var d = getOwnDescriptor(v, StringCtor(i));
+        if (d === undefined || apply(hasOwn, d, ["value"]) !== true) throw UNSUPPORTED;
+        body = body + propertyText(StringCtor(i), d) + ",";
+        if (body.length > maxResultLength) throw TOO_LARGE;
+      }
+      body = body + propertyText("length", lengthDesc);
+      var out = '{"kind":"properties","result":[' + body + "]}";
+      if (out.length > maxResultLength) throw TOO_LARGE;
+      return commit(wellFormed(out));
+    } catch (e) {
+      return failure(e);
+    }
+  }
+
   // 既に注入済みなら何もしない（並行した初回評価への冪等性）。
   if (typeof __fandheCdpHelper === "object" && __fandheCdpHelper !== null) {
     return '{"kind":"installed","epoch":' + StringCtor(__fandheCdpHelper.epoch) + "}";
@@ -748,6 +798,7 @@
     release: release,
     discard: discard,
     callFunctionOn: callFunctionOn,
+    getProperties: getProperties,
     nodeOrder: nodeOrder,
     adoptNode: adoptNode,
     checkpoint: checkpoint,
