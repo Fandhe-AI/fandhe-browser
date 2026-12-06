@@ -2604,11 +2604,17 @@ async fn get_properties(engine: &str) {
         .collect();
     assert_eq!(names, ["0", "length"], "{f}");
 
-    // 文字列の要素は、エスケープ後の長さを残りの容量に照らしてから写す。エスケープで 6 倍になる 9,000 万字は、
-    // 先に直列化すると評価の資源の上限（`evaluation resource limit exceeded`）に当たる。
-    let big = c.handle(&p, ctx, "['\\u0001'.repeat(90000000)]").await;
+    // 文字列の要素は、エスケープ後の長さを残りの容量に照らしてから写す（20 万字はエスケープで 120 万字）。
+    let big = c.handle(&p, ctx, "['\\u0001'.repeat(200000)]").await;
     let f = props(&mut c, &p, &big).await;
     assert!(is_err(&f, -32000, "evaluation result too large"), "{f}");
+    if engine == "v8" {
+        // 9,000 万字は先に直列化すると評価の資源の上限に当たる。boa は子プロセスのメモリ上限で
+        // この文字列を作れない（作る評価が `evaluation resource limit exceeded`）ため V8 だけで確かめる。
+        let big = c.handle(&p, ctx, "['\\u0001'.repeat(90000000)]").await;
+        let f = props(&mut c, &p, &big).await;
+        assert!(is_err(&f, -32000, "evaluation result too large"), "{f}");
+    }
 
     // 解放済み・他セッションは「無い」。引数の不足は断る。
     let f = c.release(&p, &arr).await;
