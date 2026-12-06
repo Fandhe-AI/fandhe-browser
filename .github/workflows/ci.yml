@@ -1900,10 +1900,9 @@ jobs:
         run: |
           # Windows は `no-wgl`（ANGLE）で動く。mozangle の build.rs が OUT_DIR（Cargo 1.100 以降は
           # build\mozangle\<hash>\out）に作る DLL は、実行時に exe の隣か PATH に要る。--selftest で直接起動する
-          # exe（debug）の隣へ置く。cargo test のテストバイナリは build\<pkg>\<hash>\out にあり、debug\deps の
-          # 隣ではない（main の CI ログ。#1566）。テストが DLL を見つけるのは、mozangle が出す rustc-link-search
-          # （OUT_DIR）を cargo test が PATH に足すためと見ている（Cargo の文書の挙動。ログでは直接確かめていない）。
-          # debug\deps への配置は Cargo 1.99 以前の配置の名残で、要否を確かめていないため残す。
+          # exe（debug）の隣へ置く。cargo test のテストバイナリは build\<pkg>\<hash>\out にあり（#1566）、
+          # cargo test は mozangle の rustc-link-search（OUT_DIR）と debug・debug\deps を PATH に足すため
+          # （Cargo の文書「Dynamic library paths」）、debug\deps には置かない（#1780）。
           # DLL を持つ OUT_DIR が 1 件でない・DLL が欠けるときは fail する
           $build = Join-Path $env:SERVO_HOST_TARGET_DIR 'debug\build'
           $outs = @(Get-ChildItem -Path (Join-Path $build 'mozangle') -Directory -ErrorAction SilentlyContinue |
@@ -1916,18 +1915,15 @@ jobs:
             Write-Host "::error::expected 1 mozangle OUT_DIR with the ANGLE DLLs under $build (found: $($outs.Count))"
             exit 1
           }
-          foreach ($dest in @('debug', 'debug\deps')) {
-            $dir = Join-Path $env:SERVO_HOST_TARGET_DIR $dest
-            New-Item -ItemType Directory -Force -Path $dir | Out-Null
-            foreach ($dll in @('libEGL.dll', 'libGLESv2.dll')) {
-              Copy-Item -Path (Join-Path $outs[0] $dll) -Destination $dir -Force
-              if (-not (Test-Path (Join-Path $dir $dll))) {
-                Write-Host "::error::failed to place $dll in $dir"
-                exit 1
-              }
+          $dir = Join-Path $env:SERVO_HOST_TARGET_DIR 'debug'
+          foreach ($dll in @('libEGL.dll', 'libGLESv2.dll')) {
+            Copy-Item -Path (Join-Path $outs[0] $dll) -Destination $dir -Force
+            if (-not (Test-Path (Join-Path $dir $dll))) {
+              Write-Host "::error::failed to place $dll in $dir"
+              exit 1
             }
-            Write-Host "ANGLE DLLs placed in $dir"
           }
+          Write-Host "ANGLE DLLs placed in $dir"
       - name: "[servo-host] --selftest"
         run: |
           $bin = Join-Path $env:SERVO_HOST_TARGET_DIR 'debug\fandhe-browser-servo-host.exe'
