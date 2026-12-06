@@ -317,12 +317,14 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
 | ---------- | ---- |
 | 引数 `objectId` と `ownProperties: true` | 受ける |
 | `ownProperties` の省略・`false`、ほかの引数（`generatePreview`・`accessorPropertiesOnly` 等） | `-32602`（`unsupported params`）で断る |
-| 穴・添字以外のプロパティ・アクセサの無い配列 | 添字の要素と `length` を返す |
+| 穴・アクセサの無い配列 | 添字の要素と `length` を返す。添字以外の自身のプロパティ・symbol は返さない |
 | それ以外の値（ふつうのオブジェクト・穴のある配列・アクセサを持つ配列など） | `-32000`（`getProperties supports only plain arrays of data properties`）で断る。成功を装わない |
 | 要素が 4096 件（ハンドルの上限）を超える配列 | `-32000`（`evaluation result too large`）で断る |
 | 解放済み・別セッションのハンドル | `-32000`（`remote object not found`）で断る |
 
 - `internalProperties`・`privateProperties` は返さない（Puppeteer は読まない）
+- 添字以外の自身のプロパティ・symbol を返さないのは、標準の API では件数を途中で打ち切って列挙できず、
+  上限を確かめる前に全件を写すことになるため。Puppeteer が詰める配列は添字の要素だけを持つ
 - 実 Puppeteer での結果（種別 A）
 
 | 呼び出し | 結果 |

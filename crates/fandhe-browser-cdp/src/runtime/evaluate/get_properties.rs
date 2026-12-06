@@ -2,9 +2,10 @@
 //!
 //! Puppeteer の `page.$$()` が、一致した要素を詰めた配列のハンドルへ `{objectId, ownProperties: true}` で送り、
 //! 応答の `result` のうち `enumerable` で `value` のある項目を要素のハンドルとして読む。この範囲だけを実装する。
-//! - 対象は穴・添字以外のプロパティ・アクセサの無い配列だけ。添字の要素と `length` を `PropertyDescriptor` で返す。
+//! - 対象は穴・アクセサの無い配列だけ。添字の要素と `length` を `PropertyDescriptor` で返す。
 //!   それ以外の値は `PROPERTIES_UNSUPPORTED`（成功を装わない）。要素数が `maxHandles` を超えると
-//!   `EVALUATION_RESULT_TOO_LARGE`。`internalProperties`・`privateProperties` は返さない
+//!   `EVALUATION_RESULT_TOO_LARGE`。添字以外の自身のプロパティ・symbol・`internalProperties`・`privateProperties`
+//!   は返さない（自身のプロパティは件数を確かめる前に全件を写さないと列挙できないため）
 //! - 引数は `objectId` と `ownProperties: true` だけ。`ownProperties` の省略・`false`（プロトタイプをたどる）と
 //!   ほかのキーは `UNSUPPORTED_PARAMS`
 //! - 検証順・ハンドルの所在の扱いは `Runtime.releaseObject` と同じ（他セッション・未注入は `REMOTE_OBJECT_NOT_FOUND`）

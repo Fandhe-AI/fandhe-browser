@@ -2577,7 +2577,6 @@ async fn get_properties(engine: &str) {
     for expr in [
         "({a: 1})",
         "[1, , 3]",
-        "Object.assign([1], {extra: 2})",
         "Object.defineProperty([{}, 0], '1', {get() { return 1; }})",
     ] {
         let id = c.handle(&p, ctx, expr).await;
@@ -2591,6 +2590,25 @@ async fn get_properties(engine: &str) {
             "{expr}: {f}"
         );
     }
+
+    // 添字以外の自身のプロパティ・symbol は列挙せず、添字の要素と length だけを返す。
+    let extra = c
+        .handle(&p, ctx, "Object.assign([1], {extra: 2, [Symbol('s')]: 3})")
+        .await;
+    let f = props(&mut c, &p, &extra).await;
+    let names: Vec<&str> = f["result"]["result"]
+        .as_array()
+        .expect("result array")
+        .iter()
+        .map(|d| d["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, ["0", "length"], "{f}");
+
+    // 文字列の要素は、エスケープ後の長さを残りの容量に照らしてから写す。エスケープで 6 倍になる 9,000 万字は、
+    // 先に直列化すると評価の資源の上限（`evaluation resource limit exceeded`）に当たる。
+    let big = c.handle(&p, ctx, "['\\u0001'.repeat(90000000)]").await;
+    let f = props(&mut c, &p, &big).await;
+    assert!(is_err(&f, -32000, "evaluation result too large"), "{f}");
 
     // 解放済み・他セッションは「無い」。引数の不足は断る。
     let f = c.release(&p, &arr).await;
