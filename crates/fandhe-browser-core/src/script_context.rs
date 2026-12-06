@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fandhe_browser_js::{EvaluateOptions, JsEngineError, JsValue};
 
@@ -1084,6 +1084,8 @@ struct Ctx {
     /// 作成時に受理した評価の incarnation。記録と照合して、release 済み・再登録済みの scope の
     /// コンテキストを見分ける（`State::is_current`）。
     incarnation: u64,
+    /// 写しを測る API を足した環境だけにある。評価のたびに期限を書く。
+    layout_deadline: Option<layout::EvalDeadline>,
 }
 
 type CtxTable = HashMap<ScriptContextKey, Ctx>;
@@ -1215,6 +1217,9 @@ fn handle_evaluate(
     let engine_opts = EvaluateOptions::default()
         .with_timeout(opts.timeout)
         .with_max_result_bytes(DEFAULT_MAX_SCRIPT_RESULT_BYTES);
+    if let Some(deadline) = &ctx.layout_deadline {
+        deadline.set(Instant::now() + opts.timeout);
+    }
     let outcome = classify_evaluation(ctx.runtime.execute_with_options(source, &engine_opts), opts);
     if outcome.discard {
         contexts.remove(&key);
@@ -1249,14 +1254,17 @@ fn build_context(
     let installed = runtime
         .install_dom_shim_with_options(&bridge, &shim_opts)
         .and_then(|_| match layout {
-            Some(layout) => layout.install(&mut runtime, &bridge, document, &shim_opts),
-            None => Ok(()),
+            Some(layout) => layout
+                .install(&mut runtime, &bridge, document, &shim_opts)
+                .map(Some),
+            None => Ok(None),
         });
     match installed {
-        Ok(_) => Ok(Ctx {
+        Ok(layout_deadline) => Ok(Ctx {
             runtime,
             _bridge: bridge,
             incarnation,
+            layout_deadline,
         }),
         Err(crate::Error::JsEvaluation(e)) => Err(match restart_cause(&e) {
             Some(cause) => ScriptContextError::EngineRestarted { cause },

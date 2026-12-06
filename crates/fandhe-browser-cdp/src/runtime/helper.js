@@ -1,4 +1,4 @@
-// Runtime.evaluate / Runtime.releaseObject / Runtime.callFunctionOn 用の評価ヘルパー（fandhe-browser-cdp。
+// Runtime.evaluate / Runtime.releaseObject / Runtime.callFunctionOn / Runtime.getProperties 用の評価ヘルパー（fandhe-browser-cdp。
 // TASK-44.7・#1218・TASK-44.8・#1219・`CDP-2`・`CDP-6`・`SEC-2`・`REPAIR-3`）。
 // `runtime/evaluate.rs` が `include_str!` で取り込み、
 // 評価コンテキストごとに 1 回だけ「(本ファイルの関数式)(設定の JSON 文字列リテラル)」として評価する。
@@ -24,6 +24,7 @@
   var mapDelete = MapCtor.prototype.delete;
   var mapHas = MapCtor.prototype.has;
   var mapGet = MapCtor.prototype.get;
+  var mapForEach = MapCtor.prototype.forEach;
   var promiseThen = Promise.prototype.then;
   var BigIntCtor = typeof BigInt === "function" ? BigInt : null;
   // shim の microtask キューを流す関数（checkpoint が呼ぶ。無ければ checkpoint は何もしない）。
@@ -46,6 +47,8 @@
   var freeze = Object.freeze;
   var objCreate = Object.create;
   var objKeys = Object.keys;
+  var getOwnDescriptor = Object.getOwnPropertyDescriptor;
+  var hasOwn = Object.prototype.hasOwnProperty;
   var charCodeAt = String.prototype.charCodeAt;
 
   var cfg = jsonParse(cfgText);
@@ -72,6 +75,7 @@
   var HANDLE_LIMIT = {};
   var NOT_SERIALIZABLE = {};
   var TOO_LARGE = {};
+  var UNSUPPORTED = {};
 
   var RESET = '{"kind":"reset"}';
   var INTERNAL_ERROR = '{"kind":"internalError"}';
@@ -386,6 +390,7 @@
     if (e === HANDLE_LIMIT) return '{"kind":"handleLimit"}';
     if (e === NOT_SERIALIZABLE) return '{"kind":"notSerializable"}';
     if (e === TOO_LARGE) return '{"kind":"resultTooLarge"}';
+    if (e === UNSUPPORTED) return '{"kind":"notSupported"}';
     return INTERNAL_ERROR;
   }
 
@@ -620,7 +625,6 @@
 
   var frames = new MapCtor();
   var frameCount = 0;
-  var firstFrame = 1;
   var nextFrame = 1;
   var perf = G.performance;
   var perfNow = perf && perf.now;
@@ -642,15 +646,21 @@
     return callback;
   }
 
-  // 1 コマ進める。このコマの中で登録された分は次のコマへ回す。
+  // 1 コマ進める。始めた時点で残っている分だけを登録順に呼ぶ（取り消した分は見ない）。
+  // このコマの中で登録された分は次のコマへ回し、取り消された分は呼ばない。
   function frame(text) {
     try {
       var p = jsonParse(text);
       if (p.epoch !== epoch) return RESET;
       var now = apply(perfNow, perf, []);
-      var end = nextFrame;
-      for (var n = firstFrame; n < end; n++) {
-        var callback = takeFrame(n);
+      var due = objCreate(null);
+      var count = 0;
+      apply(mapForEach, frames, [function (callback, n) {
+        due[count] = n;
+        count = count + 1;
+      }]);
+      for (var i = 0; i < count; i++) {
+        var callback = takeFrame(due[i]);
         if (callback === undefined) continue;
         try {
           apply(callback, undefined, [now]);
@@ -658,7 +668,6 @@
           // 1 つの例外で、同じコマのほかのコールバックを止めない。
         }
       }
-      firstFrame = end;
       return '{"kind":"checkpointed"}';
     } catch (e) {
       return INTERNAL_ERROR;
@@ -681,7 +690,6 @@
         if (p.stopFrames === true) {
           frames = new MapCtor();
           frameCount = 0;
-          firstFrame = nextFrame;
         }
         if (p.frameError === null) return '{"kind":"notSettled"}';
         return commit(render(new ErrorCtor(p.frameError), true, false));
@@ -738,6 +746,76 @@
     }
   }
 
+  // s を JSON 文字列にしたときの長さ（引用符込み）。limit を超えた時点で limit + 1 を返す（巨大な文字列を写さない）。
+  // 単独サロゲートは `\uXXXX` の 6 文字と見積もる（多めに見積もる側に倒す）。
+  function jsonStringLength(s, limit) {
+    var n = s.length;
+    if (n + 2 > limit) return limit + 1;
+    var len = 2;
+    for (var i = 0; i < n && len <= limit; i++) {
+      var c = apply(charCodeAt, s, [i]);
+      if (c === 34 || c === 92 || c === 8 || c === 9 || c === 10 || c === 12 || c === 13) len = len + 2;
+      else if (c < 0x20) len = len + 6;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < n) {
+        var c2 = apply(charCodeAt, s, [i + 1]);
+        if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+          len = len + 2;
+          i = i + 1;
+        } else {
+          len = len + 6;
+        }
+      } else if (c >= 0xd800 && c <= 0xdfff) len = len + 6;
+      else len = len + 1;
+    }
+    return len;
+  }
+
+  // 自身のデータプロパティ 1 件の素材（name・value の RemoteObject・3 つの属性）の JSON 文字列。
+  function propertyText(name, d) {
+    return jsonStringify(
+      mk({
+        name: name,
+        value: remote(d.value),
+        writable: d.writable === true,
+        configurable: d.configurable === true,
+        enumerable: d.enumerable === true
+      })
+    );
+  }
+
+  // Runtime.getProperties（ownProperties: true）。対象は穴・アクセサの無い配列だけで、添字の要素と length を返す。
+  // それ以外は notSupported（成功を装わない）。添字以外の自身のプロパティ・symbol は返さない
+  // （標準 API は件数を途中で打ち切れず、列挙すると上限を確かめる前に全件を写すため）。
+  // 封筒は文字列で組む（Array.prototype.toJSON の汚染で封筒を偽装させない）。
+  function getProperties(text) {
+    evalStart = nextHandle;
+    try {
+      var p = jsonParse(text);
+      if (p.epoch !== epoch) return RESET;
+      if (apply(mapHas, handles, [p.handle]) !== true) return NOT_FOUND;
+      var v = apply(mapGet, handles, [p.handle]);
+      if (!isArray(v)) throw UNSUPPORTED;
+      var lengthDesc = getOwnDescriptor(v, "length");
+      var n = lengthDesc.value;
+      if (n > maxHandles) throw TOO_LARGE;
+      var body = "";
+      for (var i = 0; i < n; i++) {
+        var d = getOwnDescriptor(v, StringCtor(i));
+        if (d === undefined || apply(hasOwn, d, ["value"]) !== true) throw UNSUPPORTED;
+        var rest = maxResultLength - body.length;
+        if (typeof d.value === "string" && jsonStringLength(d.value, rest) > rest) throw TOO_LARGE;
+        body = body + propertyText(StringCtor(i), d) + ",";
+        if (body.length > maxResultLength) throw TOO_LARGE;
+      }
+      body = body + propertyText("length", lengthDesc);
+      var out = '{"kind":"properties","result":[' + body + "]}";
+      if (out.length > maxResultLength) throw TOO_LARGE;
+      return commit(wellFormed(out));
+    } catch (e) {
+      return failure(e);
+    }
+  }
+
   // 既に注入済みなら何もしない（並行した初回評価への冪等性）。
   if (typeof __fandheCdpHelper === "object" && __fandheCdpHelper !== null) {
     return '{"kind":"installed","epoch":' + StringCtor(__fandheCdpHelper.epoch) + "}";
@@ -748,6 +826,7 @@
     release: release,
     discard: discard,
     callFunctionOn: callFunctionOn,
+    getProperties: getProperties,
     nodeOrder: nodeOrder,
     adoptNode: adoptNode,
     checkpoint: checkpoint,

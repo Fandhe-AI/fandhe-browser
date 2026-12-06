@@ -308,6 +308,8 @@ pub fn run(engine: &str) {
     rt.block_on(scrolled_boxes(engine));
     eprintln!("case: DOM.describeNode / DOM.resolveNode");
     rt.block_on(dom_node(engine));
+    eprintln!("case: getProperties (#1876)");
+    rt.block_on(get_properties(engine));
 }
 
 async fn primitives(engine: &str) {
@@ -683,11 +685,13 @@ async fn gating(engine: &str) {
     }
     assert_eq!(c.worker_spawns(), spawns);
 
-    // getProperties・releaseObjectGroup は未実装のまま。
-    for m in ["Runtime.getProperties", "Runtime.releaseObjectGroup"] {
-        let f = c.call(&p, m, json!({})).await.pop().expect("frame");
-        assert!(is_err(&f, -32601, "method not implemented"), "{m}: {f}");
-    }
+    // releaseObjectGroup は未実装のまま。
+    let f = c
+        .call(&p, "Runtime.releaseObjectGroup", json!({}))
+        .await
+        .pop()
+        .expect("frame");
+    assert!(is_err(&f, -32601, "method not implemented"), "{f}");
 
     // 遷移後の古い contextId は表から刈り込まれ、未知として拒否される。
     let f = c.eval(&p, iso, "1", false).await;
@@ -2489,4 +2493,154 @@ async fn animation_frames(engine: &str) {
     let urls = r.measured.lock().expect("measured").clone();
     let own = format!("http://127.0.0.1:{}/", c.port);
     assert_eq!(urls, vec![(own, None); 17]);
+
+    // コマの中で取り消した同じコマの分は呼ばず、コマの中で登録した分は次のコマで呼ぶ（#1862）。
+    let within = "globalThis.log = []; var later; \
+        requestAnimationFrame(() => { cancelAnimationFrame(later); log.push('a'); \
+            requestAnimationFrame(() => log.push('c')); }); \
+        later = requestAnimationFrame(() => log.push('b')); \
+        new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(log.join()))))";
+    c.call(&p, "Runtime.evaluate", wait(within, ctx)).await;
+    let f = c.eval(&p, ctx, "log.join()", true).await;
+    assert_eq!(ro(&f)["value"], "a,c", "{f}");
+    assert_eq!(count(), 19);
+}
+
+const LIST_HTML: &str =
+    "<html><body><ul><li class=\"a\">1</li><li class=\"a\">2</li><li>3</li></ul></body></html>";
+
+/// `Runtime.getProperties` の応答フレーム（最後のフレーム）。
+async fn props(c: &mut Cdp, p: &Page, object_id: &str) -> Value {
+    c.call(
+        p,
+        "Runtime.getProperties",
+        json!({"objectId": object_id, "ownProperties": true}),
+    )
+    .await
+    .pop()
+    .expect("response frame")
+}
+
+/// #1876: Puppeteer の `page.$$()` が、要素を詰めた配列のハンドルに送る `Runtime.getProperties`。
+async fn get_properties(engine: &str) {
+    let mut c = Cdp::new(engine).with_html(LIST_HTML);
+    let (p, ctx) = c.ready().await;
+
+    // 一致した要素ごとに、node のハンドルを持つ列挙可能な項目が返る。length は列挙不可。
+    let arr = c
+        .handle(&p, ctx, "Array.from(document.querySelectorAll('li.a'))")
+        .await;
+    let f = props(&mut c, &p, &arr).await;
+    assert_eq!(f["sessionId"], p.sid.as_str());
+    let list = f["result"]["result"].as_array().expect("result array");
+    let names: Vec<&str> = list
+        .iter()
+        .map(|d| d["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, ["0", "1", "length"], "{f}");
+    for d in list.iter().take(2) {
+        assert_eq!(
+            (
+                &d["enumerable"],
+                &d["isOwn"],
+                &d["writable"],
+                &d["configurable"]
+            ),
+            (&json!(true), &json!(true), &json!(true), &json!(true)),
+            "{d}"
+        );
+        assert_eq!(d["value"]["subtype"], "node", "{d}");
+        assert_eq!(d["value"]["description"], "li", "{d}");
+    }
+    assert_eq!(
+        list[2],
+        json!({"name":"length","value":{"type":"number","value":2},"writable":true,
+               "configurable":false,"enumerable":false,"isOwn":true})
+    );
+    // 要素のハンドルはそのまま使え、解放できる。
+    let first = list[0]["value"]["objectId"]
+        .as_str()
+        .expect("objectId")
+        .to_owned();
+    let f = c
+        .callf(
+            &p,
+            json!({"functionDeclaration": "function () { return this.textContent; }",
+                   "objectId": first, "returnByValue": true}),
+        )
+        .await;
+    assert_eq!(ro(&f), &json!({"type":"string","value":"1"}), "{f}");
+    let f = c.release(&p, &first).await;
+    assert_eq!(f["result"], json!({}));
+
+    // 一致が無ければ length だけ（Puppeteer は空の配列を返す）。
+    let empty = c
+        .handle(&p, ctx, "Array.from(document.querySelectorAll('li.none'))")
+        .await;
+    let f = props(&mut c, &p, &empty).await;
+    assert_eq!(
+        f["result"],
+        json!({"result":[{"name":"length","value":{"type":"number","value":0},"writable":true,
+                          "configurable":false,"enumerable":false,"isOwn":true}]})
+    );
+
+    // 範囲外の値は成功を装わない（要素のハンドルを払い出した後に見つかっても同じ）。
+    for expr in [
+        "({a: 1})",
+        "[1, , 3]",
+        "Object.defineProperty([{}, 0], '1', {get() { return 1; }})",
+    ] {
+        let id = c.handle(&p, ctx, expr).await;
+        let f = props(&mut c, &p, &id).await;
+        assert!(
+            is_err(
+                &f,
+                -32000,
+                "getProperties supports only plain arrays of data properties"
+            ),
+            "{expr}: {f}"
+        );
+    }
+
+    // 添字以外の自身のプロパティ・symbol は列挙せず、添字の要素と length だけを返す。
+    let extra = c
+        .handle(&p, ctx, "Object.assign([1], {extra: 2, [Symbol('s')]: 3})")
+        .await;
+    let f = props(&mut c, &p, &extra).await;
+    let names: Vec<&str> = f["result"]["result"]
+        .as_array()
+        .expect("result array")
+        .iter()
+        .map(|d| d["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names, ["0", "length"], "{f}");
+
+    // 文字列の要素は、エスケープ後の長さを残りの容量に照らしてから写す（20 万字はエスケープで 120 万字）。
+    let big = c.handle(&p, ctx, "['\\u0001'.repeat(200000)]").await;
+    let f = props(&mut c, &p, &big).await;
+    assert!(is_err(&f, -32000, "evaluation result too large"), "{f}");
+    if engine == "v8" {
+        // 9,000 万字は先に直列化すると評価の資源の上限に当たる。boa は子プロセスのメモリ上限で
+        // この文字列を作れない（作る評価が `evaluation resource limit exceeded`）ため V8 だけで確かめる。
+        let big = c.handle(&p, ctx, "['\\u0001'.repeat(90000000)]").await;
+        let f = props(&mut c, &p, &big).await;
+        assert!(is_err(&f, -32000, "evaluation result too large"), "{f}");
+    }
+
+    // 解放済み・他セッションは「無い」。引数の不足は断る。
+    let f = c.release(&p, &arr).await;
+    assert_eq!(f["result"], json!({}));
+    let f = props(&mut c, &p, &arr).await;
+    assert!(is_err(&f, -32000, "remote object not found"), "{f}");
+    let live = c.handle(&p, ctx, "[1]").await;
+    let other = c.page().await;
+    c.navigate(&other).await;
+    let f = props(&mut c, &other, &live).await;
+    assert!(is_err(&f, -32000, "remote object not found"), "{f}");
+    let f = c
+        .call(&p, "Runtime.getProperties", json!({"objectId": live}))
+        .await
+        .pop()
+        .expect("frame");
+    assert!(is_err(&f, -32602, "unsupported params"), "{f}");
 }

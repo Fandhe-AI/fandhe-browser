@@ -86,7 +86,7 @@ Playwright と異なり、`browserWSEndpoint` 指定の接続では HTTP の `/j
 - 予測した停止点（#1〜#11 のうち `newPage` の `addScriptToEvaluateOnNewDocument`、`goto` の `lifecycleEvent`、`selector` の `Runtime` 全般）は、#1340・#1322・#1345・#1347・#1348・#1357 等で解消済みで、実測では停止点にならなかった
 - `Runtime.addBinding`・`WebMCP.enable` の `-32601` は握りつぶされて進行を止めない（読解と一致）
 - 2026-10-30 に「受理後に新たな停止点が出うる」と予測した 3 点（`puppeteerUtil` の注入式が評価できるか、`queryOne` の `callFunctionOn` が引数 3 つを受理するか、isolated → main の移送）は、再実測で停止点にならなかった。`disconnect`（#11）も成功した
-- 残る限界: `about:blank` の `body` だけで、ページスクリプトの無い DOM である。複雑なセレクタ・実ページ・`page.$$`・`page.evaluate` 等は未実測（B）
+- 残る限界: `about:blank` の `body` だけで、ページスクリプトの無い DOM である。複雑なセレクタ・実ページ・`page.evaluate` 等は未実測（B）。`page.$$` は[後の節](#page-でまとめて取る1876)で実測
 
 ### `page.$` の呼び出し連鎖（実測。A）
 
@@ -235,12 +235,12 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
 - **(b) 試験基盤の `page.$` 以外の関数（B）**: `harness/endpoint-swap/adapters.mjs` の `PAGE_FN_*`（`textContent` の取得、`name` 属性の数え上げ）は DOM の読み取りで、読解上はページの JS ヒープ（グローバル変数・クロージャ）を要しない。未実測
 - **(c) ページのグローバルを要しうる API（B）**: 利用者が `page.evaluate` 等で `window.<ページ定義の変数>` を参照する場合は、段階 1 では `exceptionDetails`（`ReferenceError` 等）になる。偽の値は返さない（`SEC-2`・`CDP-6`）。確定 HTML に残る DOM 状態の参照は動く
 - **(d) 限界（A）**: 実測（2026-10-30・2026-10-31）は `about:blank` のみで、ページスクリプトが無い。段階 1 のヒープ欠落（JS が作る変数・イベントリスナーの状態）は、この実測では表に出ない。実サイトでの影響は `harness/endpoint-swap` の実サイト計測（`tasks.json` の対象）でも未確認
-- 実測の範囲では「main world でページのグローバルを必要とする操作」は見つかっていない。`page.$("body")` は全段階（後半と `disconnect` を含む）を通ったが、`about:blank` の 1 経路だけで、ページスクリプトのある実ページや `page.$$`・`page.evaluate` は未実測。段階 2 の採否はこの事実を材料に #1350 で判断する（本書では判断しない）
+- 実測の範囲では「main world でページのグローバルを必要とする操作」は見つかっていない。`page.$("body")` は全段階（後半と `disconnect` を含む）を通ったが、`about:blank` の 1 経路だけで、ページスクリプトのある実ページや `page.evaluate` は未実測（`page.$$` は[後の節](#page-でまとめて取る1876)）。段階 2 の採否はこの事実を材料に #1350 で判断する（本書では判断しない）
 
 ## 未確定事項・再現手順
 
 - 実測は 2026-10-30（Issue #1349。1 回）と 2026-10-31（Issue #1358。3 回で同じ結果）で、`about:blank`・debug ビルド・Linux のみ。他 OS は未確認。残る未確定事項:
-  - `about:blank` 以外のページ（ページスクリプトを持つ実ページ）での `page.$`、`page.$$`・`page.evaluate`・`waitForSelector` 等の別経路。切断後のサーバー側の資源解放（接続数・ターゲット）
+  - `about:blank` 以外のページ（ページスクリプトを持つ実ページ）での `page.$`、`page.evaluate`・`waitForSelector` 等の別経路。切断後のサーバー側の資源解放（接続数・ターゲット）
   - #8（`defaultViewport` 既定時の `Emulation.*`。`SEC-2` で実装しない）
   - `CdpState::received_methods()` の値は取得していない（トレースはクライアント側の `NODE_DEBUG` の送受信列）
   - Chromium 実機との照合（`objectId` と `executionContextId` の排他エラー等。`main-world-evaluation.md` §8）。実機が手元に無く未確認
@@ -306,3 +306,35 @@ root で自動 attach が有効な間に別種別（ページ ↔ tab）で指�
   `DOM.getBoxModel` に限っている（[決定記録](../decisions/2026-12-03-element-rect-exception.md)）。測らずに作った値を返すこともしない
 - **`scrollIntoView: false`**: 付けると 1 と 2 は通らないが、3 で止まる
 - **代わりの書き方**: 撮る範囲の座標が分かっていれば、`page.screenshot({ clip: { x, y, width, height } })` で撮れる（表示範囲の中に限る）
+
+## `page.$$()` でまとめて取る（#1876）
+
+`page.$$()` は、一致した要素を配列に詰め、その配列のハンドルへ `Runtime.getProperties` を `{objectId, ownProperties: true}` で送る。
+応答の `result` のうち `enumerable` で `value` のある項目を、要素のハンドルとして読む（puppeteer-core 25.12.0 の `CdpJSHandle.getProperties`。B）。
+`Runtime.getProperties` はこの使い方の範囲だけを受ける（`CDP-3`・`CDP-6`。実装は `crates/fandhe-browser-cdp/src/runtime/evaluate/get_properties.rs`）。
+
+| 受けるもの | 扱い |
+| ---------- | ---- |
+| 引数 `objectId` と `ownProperties: true` | 受ける |
+| `ownProperties` の省略・`false`、ほかの引数（`generatePreview`・`accessorPropertiesOnly` 等） | `-32602`（`unsupported params`）で断る |
+| 穴・アクセサの無い配列 | 添字の要素と `length` を返す。添字以外の自身のプロパティ・symbol は返さない |
+| それ以外の値（ふつうのオブジェクト・穴のある配列・アクセサを持つ配列など） | `-32000`（`getProperties supports only plain arrays of data properties`）で断る。成功を装わない |
+| 要素が 4096 件（ハンドルの上限）を超える配列 | `-32000`（`evaluation result too large`）で断る |
+| 解放済み・別セッションのハンドル | `-32000`（`remote object not found`）で断る |
+
+- `internalProperties`・`privateProperties` は返さない（Puppeteer は読まない）
+- 添字以外の自身のプロパティ・symbol を返さないのは、標準の API では件数を途中で打ち切って列挙できず、
+  上限を確かめる前に全件を写すことになるため。Puppeteer が詰める配列は添字の要素だけを持つ
+- 実 Puppeteer での結果（種別 A）
+
+| 呼び出し | 結果 |
+| -------- | ---- |
+| `page.$$("section")` | 4 件のハンドル。各ハンドルの `evaluate` で見出しの文字を読めた |
+| `page.$$("p")` | 5 件のハンドル |
+| `page.$$(".no-such-class")`（一致なし） | 空の配列 |
+| `page.$$eval("[id]", ...)` | `["target", "end"]` |
+
+- **実測条件**: 2026-12-06、macOS 26.6.2、実 Servo ホスト（debug ビルド）、puppeteer-core 25.12.0。
+  ページは[撮影の節](#実-servo-ホストでの撮影1793)と同じループバックの fixture。Ubuntu では測っていない
+- **調べ方**: `harness/playwright-connect/real_host.rs`（example `cdp_client_real_host`）が起こすサーバーへ、
+  `page.$$()` を呼ぶ使い捨てのスクリプトを手で 1 回走らせた。同じ構成で `run.sh` の 6 段階もすべて ok だった

@@ -119,6 +119,11 @@ impl CdpError {
         -32000,
         "function declaration did not evaluate to a function",
     );
+    /// `Runtime.getProperties` の対象が範囲外（穴・添字以外のプロパティ・アクセサの無い配列だけを扱う。`CDP-6`・#1876）。
+    pub const PROPERTIES_UNSUPPORTED: Self = Self::new(
+        -32000,
+        "getProperties supports only plain arrays of data properties",
+    );
     /// `returnByValue` で値にできない（循環参照・関数・symbol 等。`REPAIR-3`・#1218）。
     pub const VALUE_NOT_SERIALIZABLE: Self =
         Self::new(-32000, "value could not be returned by value");
@@ -532,6 +537,12 @@ pub(crate) fn builtin_handlers_with(fetch: FetchOptions) -> Result<HandlerTable,
         (
             "Runtime.callFunctionOn",
             Box::new(crate::runtime::RuntimeCallFunctionOn::new(
+                crate::runtime::EvalLimits::default(),
+            )),
+        ),
+        (
+            "Runtime.getProperties",
+            Box::new(crate::runtime::RuntimeGetProperties::new(
                 crate::runtime::EvalLimits::default(),
             )),
         ),
@@ -1224,7 +1235,6 @@ mod tests {
             for (i, m) in [
                 "Target.disposeBrowserContext",
                 "Target.attachToTarget",
-                "Runtime.getProperties",
                 "Runtime.releaseObjectGroup",
                 "Runtime.addBinding",
                 "Emulation.setUserAgentOverride",
