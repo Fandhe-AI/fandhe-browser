@@ -37,9 +37,6 @@ permissions:
 
 jobs:
   ai-review:
-    # fork の PR では実行しない（untrusted なコードを self-hosted のランナーで動かさない。multi 側にも同じガードがある）。
-    # このとき必須の ai-review / ai-review-gate は報告されず、fork の PR はマージできない（fail-closed）
-    if: github.event.pull_request.head.repo.full_name == github.repository
     # 呼び出し先は可変タグ @latest（main へ自動追従）で参照する
     uses: Fandhe-AI/actions/.github/workflows/ai-review-multi.yml@latest
     # 中の ai-review.yml の post_feedback が PR レビューを投稿するため pull-requests: write を渡す
