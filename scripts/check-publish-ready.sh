@@ -12,6 +12,10 @@
 # さらに cli と servo-host の `[profile.release]` がルート `Cargo.toml` と一致すること（`cargo install` は
 # ルートの profile を読まないため複製している。panic = "abort" 前提の維持）を検査する。
 #
+# `.github/workflows/release.yml` については、crate の choice 選択肢が公開対象 9 件と一致することと、共通ワークフローの
+# 呼び出しの形（`Fandhe-AI/actions` の参照が 40 桁 SHA 固定・書き込み権限と id-token を持たない・`secrets: inherit` を
+# 使わない）を検査する。呼び出しジョブの permissions はそのまま共通ワークフローの publish ジョブの権限になるため。
+#
 # 使い方: scripts/check-publish-ready.sh [--self-test]
 #   引数なし: 実際の workspace を検査する（要 cargo・jq）
 #   --self-test: 合成した cargo metadata に対する判定だけを確認する（要 jq。cargo 不要）
@@ -21,7 +25,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib.sh
 source "${DIR}/lib.sh"
 
-# 公開 allowlist と公開順の正本は publish-crates.sh（release.yml・release.sh と共有）。
+# 公開 allowlist の正本は publish-crates.sh（release.yml・release.sh と共有）。
 # shellcheck source=./publish-crates.sh
 source "${DIR}/publish-crates.sh"
 
@@ -122,6 +126,9 @@ profile_problems() {
 
 # workflow_problems <release.yml>: inputs.crate の choice 選択肢が公開対象（RELEASE_CRATES の 9 件）と一致するか。
 # 一覧の転記漏れ（公開できない crate・存在しない crate が選べる状態）を防ぐ。
+# あわせて共通ワークフローの呼び出しの形を確かめる: `Fandhe-AI/actions/` の参照はすべて 40 桁 SHA 固定で、
+# `crates-release.yml` の呼び出しが 1 件以上あること、`id-token`・`: write`・`secrets: inherit` を含まないこと
+# （auth: token の間、呼び出しジョブは contents: read だけ。コメント行も対象にして例外を作らない）。
 workflow_problems() {
   local c listed
   [ -f "$1" ] || { echo "$1 does not exist"; return; }
@@ -132,6 +139,20 @@ workflow_problems() {
   if [ "${listed}" != "${#RELEASE_CRATES[@]}" ]; then
     echo "$1: expected ${#RELEASE_CRATES[@]} crate choices, found ${listed}"
   fi
+  grep -Eq '^ +uses: Fandhe-AI/actions/\.github/workflows/crates-release\.yml@[0-9a-f]{40}$' "$1" \
+    || echo "$1: no crates-release.yml call pinned to a 40-character commit SHA"
+  if grep -E 'Fandhe-AI/actions/' "$1" | grep -Evq '@[0-9a-f]{40}$'; then
+    echo "$1: every Fandhe-AI/actions reference must be pinned to a 40-character commit SHA"
+  fi
+  grep -Eq 'id-token' "$1" && echo "$1: id-token must not appear (auth: token passes contents: read only)"
+  grep -Eq ':[[:space:]]*write([[:space:]]|$)' "$1" && echo "$1: write permissions must not appear"
+  grep -Eq 'secrets:[[:space:]]*inherit' "$1" && echo "$1: secrets: inherit must not be used"
+  # environment は crates-io-release だけ（別名だと保護ルールの無い Environment が自動作成され、guard の検査とも食い違う）
+  grep -Eq '^ +environment: crates-io-release$' "$1" || echo "$1: environment: crates-io-release is missing"
+  if grep -E 'environment:' "$1" | grep -Evq '^ +environment: crates-io-release$'; then
+    echo "$1: environment must be crates-io-release"
+  fi
+  return 0
 }
 
 self_test() {
@@ -227,12 +248,17 @@ self_test() {
   hexpect "host path dependency" "path dependency fandhe-browser-core is not allowed" \
     "$(printf '%s' "${hostmeta}" | jq -c '.packages[0].dependencies += [{name: "fandhe-browser-core", req: "=0.1.0", path: "/p"}]')"
 
-  # release.yml の choice 選択肢（合成 yml）
-  local y c
+  # release.yml の choice 選択肢と呼び出しの形（合成 yml）
+  local y c pin=0123456789abcdef0123456789abcdef01234567
   {
     echo "        options:"
     echo "          - all"
     for c in "${RELEASE_CRATES[@]}"; do echo "          - ${c}"; done
+    echo "    permissions:"
+    echo "      contents: read"
+    echo "    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@${pin}"
+    echo "    with:"
+    echo "      environment: crates-io-release"
   } >"${tmp}/rel-ok.yml"
   out="$(workflow_problems "${tmp}/rel-ok.yml")"
   if [ -z "${out}" ]; then echo "OK(self-test): workflow choices valid"; else echo "NG(self-test): workflow choices valid: ${out}" >&2; fail=1; fi
@@ -243,6 +269,21 @@ self_test() {
   printf '%s\n' "${y}" >"${tmp}/rel-extra.yml"
   out="$(workflow_problems "${tmp}/rel-extra.yml")"
   if [[ "${out}" == *"expected ${#RELEASE_CRATES[@]} crate choices"* ]]; then echo "OK(self-test): workflow choice with an extra entry"; else echo "NG(self-test): workflow choice with an extra entry: '${out}'" >&2; fail=1; fi
+  # wexpect LABEL WANT SED: rel-ok.yml を sed で書き換えた yml の検査結果に WANT が含まれるか
+  wexpect() {
+    sed -e "$3" "${tmp}/rel-ok.yml" >"${tmp}/rel-mut.yml"
+    out="$(workflow_problems "${tmp}/rel-mut.yml")"
+    if [[ "${out}" == *"$2"* ]]; then echo "OK(self-test): $1"; else echo "NG(self-test): $1: '${out}'" >&2; fail=1; fi
+  }
+  wexpect "workflow uses @latest" "no crates-release.yml call pinned" "s/@${pin}/@latest/"
+  wexpect "workflow uses a short SHA" "no crates-release.yml call pinned" "s/@${pin}/@0123456/"
+  wexpect "workflow with id-token" "id-token must not appear" "s/contents: read/id-token: write/"
+  wexpect "workflow with contents: write" "write permissions must not appear" "s/contents: read/contents: write/"
+  wexpect "workflow with secrets: inherit" "secrets: inherit must not be used" "\$a\\
+    secrets: inherit"
+  wexpect "workflow with another environment" "environment must be crates-io-release" "s/environment: crates-io-release/environment: release-x/"
+  wexpect "workflow with an unpinned second call" "every Fandhe-AI/actions reference must be pinned" "\$a\\
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest"
 
   [ "${fail}" -eq 0 ] || { echo "NG: check-publish-ready self-test failed" >&2; exit 1; }
   echo "OK: check-publish-ready self-test passed"

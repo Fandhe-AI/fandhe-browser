@@ -69,7 +69,7 @@ Rust 製の軽量・ミニマムなブラウザの実装リポジトリです。
 
 ## インストール（crates.io）
 
-CLI（`fandhe-browser`）は crates.io で公開しており、次のコマンドで導入できます（#1531。公開は `.github/workflows/release.yml` で、オーナーが承認して実行します）。
+CLI（`fandhe-browser`）は crates.io で公開しており、次のコマンドで導入できます（#1531。公開は `.github/workflows/release.yml` で、オーナーが承認して実行します。`release.yml` は Fandhe-AI/actions の共通ワークフロー `crates-release.yml` を呼び、承認したコミットの SHA を `expected_sha` に渡して手動で起動します。手順は `.claude/rules/ci.md`「公開」）。
 
 ```bash
 cargo install fandhe-browser-cli --locked

@@ -100,7 +100,7 @@ case "${gate}" in
     need_members
     bash scripts/check-publish-ready.sh
     bash scripts/check-publish-ready.sh --self-test
-    # 公開ガード・途中再開・429 再試行の判定（合成 index と cargo shim。ネットワーク不要）
+    # 公開前のガード（main の ref・公開済み crate の commit・Environment）と公開済みの判定（合成 index・.crate・API 応答。ネットワーク不要）
     bash scripts/release.sh self-test
     # smoke の導入スクリプトの index 反映遅延への再試行（偽 release.sh・偽 cargo。ネットワーク不要）
     bash scripts/release-install.sh --self-test

@@ -1,51 +1,37 @@
 name: release
 
-# crates.io 公開ワークフロー（#1531。fandhe-frontend の release.yml の構成を参考にした）。
-# workflow_dispatch の明示入力（crate・version・mode）で起動し、次のジョブで進める。
-#   verify        入力のガードと `cargo publish --dry-run`（ubuntu。トークン不要。Servo ホストはディスク対策で本体の dry-run の後に別 target で行う）
-#   verify-macos  同じ dry-run を macOS で行い、ビルドされた `fandhe-browser` と Servo ホストをスモーク実行する
-#   publish       mode=publish のときだけ。Environment `crates-io-release`（承認ゲートのみ）の承認後、公開順に `cargo publish`
-#   smoke-macos   公開後（crate が all・fandhe-browser-cli・fandhe-browser-servo-host のとき）に macOS で CLI とホストを
-#                 `cargo install` し、スモークと render の実ホスト結合テスト（real_host）を実行する
-#   smoke-ubuntu  同じ内容を ubuntu で行い、egress 隔離（bubblewrap）の環境情報を記録する（隔離できなくても失敗にしない）
-# mode の既定は dry-run-only（安全側）。mode=publish は main の commit からだけ許す（plan が GITHUB_REF で失敗させ、
-# publish・smoke-macos の if でも絞る）。mode=publish の verify は Environment crates-io-release に required reviewers が
-# あることも GitHub API で確かめる。公開は `cargo publish --no-verify`（token のある環境で依存の build.rs・proc-macro を
-# 動かさない。検証は同じ commit の verify・verify-macos の dry-run が済ませる）。途中再開では、公開済みの .crate の
-# .cargo_vcs_info.json の commit が GITHUB_SHA と一致することを要求する（別 commit の成果物を混ぜない）。
-# タグ push 起点は採用しない（入力のバージョン整合ガードのほうが誤公開に対して
-# fail-closed なため）。ガード・公開・スモークの実体は scripts/release.sh・scripts/release-smoke.sh にあり、
-# 本ファイルは呼び出しだけを持つ（.claude/rules/makefile.md）。入力は env 経由で扱い、`${{ }}` を run に展開しない。
+# crates.io 公開の呼び出し側（#1531・#1543）。package・build・verify・publish の本体は Fandhe-AI/actions の
+# 再利用ワークフロー `crates-release.yml`（設計は同リポジトリの docs/crates-release.md）で、本ファイルは入力・権限・
+# 直列化・リポジトリ固有の前段と後段だけを持つ。ジョブ:
+#   guard         mode=publish のときだけ、ref が main・公開済みの crate がこの commit から公開されたこと・Environment
+#                 crates-io-release の required reviewers を確かめる（scripts/release.sh guard。dry-run-only は素通り）
+#   release       本体 workspace の 8 crate（workspace-dir `.`。crate=all は公開可能な member 全部）を共通ワークフローで扱う
+#   release-host  別 workspace の Servo ホスト（workspace-dir `servo-host`。MPL-2.0 の隔離は変えない）を、本体の後に扱う
+#   smoke-macos / smoke-ubuntu  公開後（crate が all・cli・ホストのとき）に crates.io から CLI とホストを `cargo install` し、
+#                 スモークと render の実ホスト結合テスト（real_host）を実行する
+# 共通ワークフローの build は ubuntu と macOS の両方で、パッケージ化した crate を検証ビルドする。検証ビルドの前提
+# （Servo の apt・libclang・LLVM_OBJDUMP）は scripts/release-build-prepare.sh、ビルドしたバイナリのスモーク
+# （CLI の release-smoke.sh・ホストの --selftest）は scripts/release-build-check.sh が担う。
 #
-# 公開対象は 9 件。本体 workspace の 8 crate（fandhe-browser-profile・js・core・ai・cdp・render・cli・mcp。版は共通）と、
-# 別 workspace の Servo ホスト fandhe-browser-servo-host（`--manifest-path servo-host/Cargo.toml` で扱う。MPL-2.0 の
-# 隔離は変えない。対象は macOS・Linux で Windows は対象外。#1543・RENDER-1・XOS-4）。
-# `harness/wpt_subset_runner`（publish = false）は対象外。
-# crate 入力を choice 型に固定して任意文字列・存在しない crate の指定を構造的に排除する。選択肢は
-# scripts/publish-crates.sh の一覧と一致させる（`make check-publish-ready` が検査する）。
+# 変えてはならないもの:
+# - ファイル名 `release.yml` と environment `crates-io-release`（crates.io の Trusted Publishing の登録はこの 2 つで照合する）。
+# - `uses:` の 40 桁 SHA 固定。可変参照にすると呼ばれる側の変更が本リポジトリの公開権限のまま動く。更新は本ファイルの PR で
+#   行い、差分をレビューする（AGENTS.md の Fandhe-AI/actions の @latest 規約の例外）。
+# - 呼び出しジョブの permissions は `contents: read` だけ（呼ばれる側の publish ジョブはこの権限を引き継ぐ。auth: token の間は
+#   OIDC の ID トークンの権限も付けない）。トークンは org secret `CARGO_REGISTRY_TOKEN` を `secrets:` で名指しして渡す
+#   （全 secret の引き渡しはしない）。形は `make check-publish-ready` が検査する。
+# - `mode` の既定 `dry-run-only`。`publish` は `expected_sha`（承認したコミットの 40 桁 SHA）が実行コミットと一致するときだけ進む。
 #
-# 公開順（`all`）: profile -> js -> core -> ai -> cdp -> render -> cli -> mcp -> servo-host（依存の下位から。mcp・ホストは独立）。
-# 単一 crate の公開は、その crate の workspace 依存（dev 依存を含む）が公開済みのときだけ通る。
-# 途中再開: `all` は一部が公開済みでも未公開分だけ続行し、全件公開済みなら失敗する。単一指定は公開済みなら失敗する。
-# dry-run は未公開の全 crate を一括で検証する（未公開の依存は registry から解決できないため）。ホストは本体と依存し合わ
-# ないため、ホスト単一指定ではホストだけ、本体 crate の単一指定ではホストを含めない（Servo のビルドを不用意に走らせない）。
-#
-# レート制限: crates.io の新規 crate 公開は burst 5 件、以後 10 分に 1 件（crates.io の rate_limiter.rs）。
-# 9 件の初回公開では 6 件目以降が 429 になるため、publish は待って再試行する（5 分間隔・crate ごとに最大 12 回）。
-#
-# 前提（オーナー作業。本ワークフローは存在確認のみ行い作成しない）:
-#   - GitHub Environment `crates-io-release` を作成し required reviewers を設定する（承認ゲートのみ。初回 run で
-#     自動作成された場合は保護ルールが空のため、必ず手動で追加する。secret は置かない）
-#   - org secret `CARGO_REGISTRY_TOKEN`（crates.io の API トークン。publish-new / publish-update スコープ）が
-#     本リポから参照できること。トークンは publish ステップの env にだけ注入し、他のステップ・ジョブへは渡さない
-#   - private submodule（docs/spec）は公開処理に不要なため取得しない
-# 各ステップは crates.io（index.crates.io・static.crates.io）への到達性を前提とする。到達できない場合の失敗は環境エラー。
+# crate 入力は choice 型に固定して任意文字列・存在しない crate の指定を構造的に排除する。選択肢は scripts/publish-crates.sh の
+# 一覧と一致させる（`make check-publish-ready` が検査する）。`harness/wpt_subset_runner`（publish = false）は対象外。
+# 公開の手順（dry-run → expected_sha を付けた publish）と途中再開は .claude/rules/ci.md「公開」を参照。
+# 各ジョブは crates.io（index.crates.io・static.crates.io）への到達性を前提とする。
 
 on:
   workflow_dispatch:
     inputs:
       crate:
-        description: "公開対象 crate（all は依存順の一括公開。途中再開では公開済みを飛ばす）"
+        description: "公開対象 crate（all は本体 8 crate とホストの一括公開。途中再開では公開済みを飛ばす）"
         type: choice
         required: true
         default: all
@@ -72,198 +58,131 @@ on:
         options:
           - dry-run-only
           - publish
+      expected_sha:
+        description: "承認したコミットの完全 SHA（40 桁の小文字 16 進数）。mode: publish では必須。dry-run-only でも指定すれば実行コミットとの一致を確かめる"
+        type: string
+        required: false
+        default: ""
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   # 公開処理の二重実行を防ぐためワークフロー全体で直列化する（all と単体は対象が重なる）。
   # 途中キャンセルは crates.io 側の中途半端な状態を招くため cancel-in-progress はしない。
+  # 再利用ワークフローのトップレベルの concurrency は効かないので、ここで設定する。
   group: release
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: "verify: guards + cargo publish --dry-run (${{ inputs.crate }})"
+  guard:
+    name: "guard: publish preconditions (${{ inputs.crate }})"
     runs-on: ubuntu-latest
-    # ホストの dev コールドビルドは PR の CI で約 30 分（servo-host-ubuntu・cache なし 29 分 53 秒）、
-    # 本体の dry-run は約 2 分（run 42331194122）。合計の約 1.5 倍に余裕を足して 90 分
-    timeout-minutes: 90
+    timeout-minutes: 10
     permissions:
       contents: read
       # Environment の保護ルールの読み取り（GET /repos/{owner}/{repo}/environments/{name}）に使う
       actions: read
     env:
-      RELEASE_CRATE: ${{ inputs.crate }}
-      RELEASE_VERSION: ${{ inputs.version }}
-      RELEASE_MODE: ${{ inputs.mode }}
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          submodules: false
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
-        with:
-          toolchain: stable
-      - name: "guard: 入力・バージョン一致・crates.io 公開状況（publish は main の commit だけ）"
-        run: bash scripts/release.sh plan
-      - name: "guard: Environment crates-io-release の required reviewers（mode=publish）"
-        # Environment が無いと publish ジョブの初回実行で保護ルールなしに自動作成されるため、ここで止める。
-        if: ${{ inputs.mode == 'publish' }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/release.sh check-environment
-      - name: "cargo publish --dry-run（未公開の本体 crate・--locked）"
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/verify-ws
-        run: bash scripts/release.sh dry-run workspace
-      # 小さい runner のディスク枯渇対策（#1525）。本体の target を消してからホストの検証ビルドに入る
-      - name: "ディスク空きの記録と本体 target の削除"
-        run: |
-          df -h /
-          rm -rf "${RUNNER_TEMP}/verify-ws"
-          df -h /
-      - name: "Servo ホストのビルド前提（apt・libclang）"
-        if: ${{ contains(format(' {0} ', env.RELEASE_DRYRUN), ' fandhe-browser-servo-host ') }}
-        run: bash scripts/release-host-env.sh ubuntu
-      - name: "cargo publish --dry-run（Servo ホスト・--locked）"
-        if: ${{ contains(format(' {0} ', env.RELEASE_DRYRUN), ' fandhe-browser-servo-host ') }}
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/verify-host
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
-        run: |
-          bash scripts/release.sh dry-run host
-          df -h /
-      - name: "smoke: 検証ビルドされた fandhe-browser-servo-host --selftest"
-        if: ${{ contains(format(' {0} ', env.RELEASE_DRYRUN), ' fandhe-browser-servo-host ') }}
-        run: |
-          set -euo pipefail
-          # cargo publish の検証ビルドの出力位置は cargo の版で変わり得るため、target 内から探す（無ければ失敗）
-          bin="$(find "${RUNNER_TEMP}/verify-host" -type f -name fandhe-browser-servo-host \
-            -path '*/debug/*' ! -path '*/deps/*' | head -1)"
-          if [ -z "${bin}" ] || [ ! -x "${bin}" ]; then
-            echo "::error::verified host binary not found under ${RUNNER_TEMP}/verify-host"
-            exit 1
-          fi
-          out="$("${bin}" --selftest)"
-          case "${out}" in
-            "selftest ok:"*) echo "OK: ${out}" ;;
-            *) echo "::error::host --selftest: unexpected output: ${out}"; exit 1 ;;
-          esac
-
-  verify-macos:
-    name: "verify-macos: cargo publish --dry-run + smoke (${{ inputs.crate }})"
-    runs-on: macos-latest
-    timeout-minutes: 90
-    env:
-      RELEASE_CRATE: ${{ inputs.crate }}
-      RELEASE_VERSION: ${{ inputs.version }}
-      RELEASE_MODE: ${{ inputs.mode }}
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          submodules: false
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
-        with:
-          toolchain: stable
-      - name: "検証ビルドの出力先を空の target に分離"
-        # dry-run の検証ビルド（パッケージ化した crate のビルド）の成果物だけを smoke に使うため。
-        # `runner` コンテキストはジョブ env では使えないためステップで設定する。
-        run: echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/verify-target" >> "${GITHUB_ENV}"
-      - name: "guard: 入力・バージョン一致・crates.io 公開状況"
-        run: bash scripts/release.sh plan
-      - name: "cargo publish --dry-run（未公開の本体 crate・--locked）"
-        run: bash scripts/release.sh dry-run workspace
-      - name: "smoke: 検証ビルドされた fandhe-browser"
-        # cli が公開済みで検証対象外のときはバイナリが無いため、スモークは publish 後の smoke-macos が担う。
-        run: |
-          set -euo pipefail
-          bin="${CARGO_TARGET_DIR}/debug/fandhe-browser"
-          if [ ! -x "${bin}" ]; then
-            case " ${RELEASE_DRYRUN} " in
-              *" fandhe-browser-cli "*) echo "::error::verified binary not found: ${bin}"; exit 1 ;;
-              *) echo "::notice::fandhe-browser-cli is not part of this dry-run; smoke is skipped"; exit 0 ;;
-            esac
-          fi
-          bash scripts/release-smoke.sh "${bin}"
-      # ホストは CLI の隣に置かない（別の target で検証ビルドする）。隣に置くと CLI のスモークの前提が崩れる
-      - name: "Servo ホストのビルド前提（LLVM_OBJDUMP）"
-        if: ${{ contains(format(' {0} ', env.RELEASE_DRYRUN), ' fandhe-browser-servo-host ') }}
-        run: bash scripts/release-host-env.sh macos
-      - name: "cargo publish --dry-run（Servo ホスト・--locked）"
-        if: ${{ contains(format(' {0} ', env.RELEASE_DRYRUN), ' fandhe-browser-servo-host ') }}
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/verify-host-target
-        run: bash scripts/release.sh dry-run host
-      - name: "smoke: 検証ビルドされた fandhe-browser-servo-host --selftest"
-        if: ${{ contains(format(' {0} ', env.RELEASE_DRYRUN), ' fandhe-browser-servo-host ') }}
-        run: |
-          set -euo pipefail
-          bin="$(find "${RUNNER_TEMP}/verify-host-target" -type f -name fandhe-browser-servo-host \
-            -path '*/debug/*' ! -path '*/deps/*' | head -1)"
-          if [ -z "${bin}" ] || [ ! -x "${bin}" ]; then
-            echo "::error::verified host binary not found under ${RUNNER_TEMP}/verify-host-target"
-            exit 1
-          fi
-          out="$("${bin}" --selftest)"
-          case "${out}" in
-            "selftest ok:"*) echo "OK: ${out}" ;;
-            *) echo "::error::host --selftest: unexpected output: ${out}"; exit 1 ;;
-          esac
-
-  publish:
-    name: "publish: cargo publish (${{ inputs.crate }})"
-    # main の commit からだけ公開する（plan も同じ条件で失敗させる）
-    if: ${{ inputs.mode == 'publish' && github.ref == 'refs/heads/main' }}
-    needs: [verify, verify-macos]
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    # 承認ゲート（Environment は承認のみで secret は持たない）。mode=publish の実公開だけが保護ルールを通る。
-    environment: crates-io-release
-    env:
-      RELEASE_CRATE: ${{ inputs.crate }}
       RELEASE_VERSION: ${{ inputs.version }}
       RELEASE_MODE: ${{ inputs.mode }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          # 承認待ちの間に ref が進んでも、検証した commit をそのまま公開する。
           ref: ${{ github.sha }}
           submodules: false
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
-        with:
-          toolchain: stable
-      - name: "guard: CARGO_REGISTRY_TOKEN の存在確認"
+      - name: "guard: ref・公開済み crate の commit・Environment の required reviewers（mode=publish）"
         env:
-          # 値は渡さず、設定の有無だけを評価する。
-          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
-        run: |
-          if [ "${HAS_TOKEN}" != "true" ]; then
-            echo "::error::secret CARGO_REGISTRY_TOKEN is not available to this repository (org secret)"
-            exit 1
-          fi
-      - name: "guard: 公開状況の再判定（承認待ちの間の変化に備える）"
-        run: bash scripts/release.sh plan
-      - name: "cargo publish（公開順・公開済みは飛ばす・429 は待って再試行）"
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: bash scripts/release.sh publish
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/release.sh guard
+
+  release:
+    needs: guard
+    # mode=publish は main からだけ（guard も失敗させる。ここでも絞る）
+    if: >-
+      ${{ inputs.crate != 'fandhe-browser-servo-host'
+      && (inputs.mode != 'publish' || github.ref == 'refs/heads/main') }}
+    # このジョブの permissions が、そのまま共通ワークフローの publish ジョブの権限になる（auth: token は contents: read だけ）
+    permissions:
+      contents: read
+    # Fandhe-AI/actions の main（2026-12-06）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
+    with:
+      crates: ${{ inputs.crate != 'all' && inputs.crate || '' }}
+      workspace: ${{ inputs.crate == 'all' }}
+      version: ${{ inputs.version }}
+      mode: ${{ inputs.mode }}
+      expected_sha: ${{ inputs.expected_sha }}
+      auth: token
+      environment: crates-io-release
+      workspace-dir: .
+      # ルートの設定 2 ファイルの sha256（生バイト。`.gitattributes` で LF 固定）。変更したら同じ PR で更新する
+      cargo-config-sha256: 545463cdd4d49d2d5907d923923d4fde57cbb99d99dfba9a315eb54901e22f8f
+      rust-toolchain-sha256: 184d7bea402a3df0e0115bfb03d85fcb431fbfeec5198ec2ac0f45c0be52d380
+      build-setup-script: scripts/release-build-prepare.sh
+      build-check-script: scripts/release-build-check.sh
+      build-runners: '["ubuntu-latest","macos-latest"]'
+      build-timeout-minutes: 90
+      verify-timeout-minutes: 90
+      # 8 件の公開と事後照合（docs/crates-release.md §6.5: 1320 + 8 × (310 + 1360) + 240 秒 ≒ 249 分）に、
+      # 429 の待ち（300 秒 × 12 回 = 60 分）を足す
+      publish-timeout-minutes: 310
+    secrets:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  release-host:
+    # 本体の後に動かす。単体指定で release が skipped のときも動くよう状態関数を使い、上流の結果は許可する値で明示する
+    # （cancelled・timeout を通さない）。guard の success は常に要求する。mode=publish では本体の success（ホスト単体指定の
+    # ときだけ skipped）を要求し、dry-run-only は本体の結果によらずホストも検証する
+    needs: [guard, release]
+    if: >-
+      ${{ !cancelled()
+      && (inputs.crate == 'all' || inputs.crate == 'fandhe-browser-servo-host')
+      && (inputs.mode != 'publish' || github.ref == 'refs/heads/main')
+      && needs.guard.result == 'success'
+      && (inputs.mode == 'dry-run-only' || needs.release.result == 'success'
+      || (inputs.crate == 'fandhe-browser-servo-host' && needs.release.result == 'skipped')) }}
+    permissions:
+      contents: read
+    # Fandhe-AI/actions の main（2026-12-06）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
+    with:
+      crates: fandhe-browser-servo-host
+      version: ${{ inputs.version }}
+      mode: ${{ inputs.mode }}
+      expected_sha: ${{ inputs.expected_sha }}
+      auth: token
+      environment: crates-io-release
+      workspace-dir: servo-host
+      # .cargo/config.toml は servo-host/ とルートの 2 つが効く（Windows の CRT の打ち消し）。共通ワークフローの pin は
+      # 1 つだけを照合するため指定しない（ルート側は release ジョブが pin する）
+      rust-toolchain-sha256: 184d7bea402a3df0e0115bfb03d85fcb431fbfeec5198ec2ac0f45c0be52d380
+      build-setup-script: scripts/release-build-prepare.sh
+      build-check-script: scripts/release-build-check.sh
+      build-runners: '["ubuntu-latest","macos-latest"]'
+      # ホストの dev コールドビルドは ubuntu で約 30 分（servo-host-ubuntu・cache なし 29 分 53 秒）
+      build-timeout-minutes: 90
+      verify-timeout-minutes: 90
+    secrets:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   smoke-macos:
     name: "smoke-macos: cargo install + smoke"
+    # 公開した呼び出しの success を明示して要求する（all は両方、cli は本体、ホストはホスト）
+    needs: [release, release-host]
     if: >-
-      ${{ inputs.mode == 'publish' && github.ref == 'refs/heads/main'
+      ${{ !cancelled()
+      && inputs.mode == 'publish' && github.ref == 'refs/heads/main'
       && (inputs.crate == 'all' || inputs.crate == 'fandhe-browser-cli'
-      || inputs.crate == 'fandhe-browser-servo-host') }}
-    needs: publish
+      || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release.result == 'success' || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release-host.result == 'success' || inputs.crate == 'fandhe-browser-cli') }}
     runs-on: macos-latest
     # ホストの release ビルドは約 24 分（servo-host-macos）で、遅延により 55 分で timeout した前例がある（run 41711653563）。
     # これに CLI の install（約 2.3 分）と real_host のビルド・実行を足して 120 分
     timeout-minutes: 120
+    permissions:
+      contents: read
     env:
       RELEASE_CRATE: ${{ inputs.crate }}
       RELEASE_VERSION: ${{ inputs.version }}
@@ -296,14 +215,20 @@ jobs:
 
   smoke-ubuntu:
     name: "smoke-ubuntu: cargo install + smoke"
+    # 公開した呼び出しの success を明示して要求する（all は両方、cli は本体、ホストはホスト）
+    needs: [release, release-host]
     if: >-
-      ${{ inputs.mode == 'publish' && github.ref == 'refs/heads/main'
+      ${{ !cancelled()
+      && inputs.mode == 'publish' && github.ref == 'refs/heads/main'
       && (inputs.crate == 'all' || inputs.crate == 'fandhe-browser-cli'
-      || inputs.crate == 'fandhe-browser-servo-host') }}
-    needs: publish
+      || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release.result == 'success' || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release-host.result == 'success' || inputs.crate == 'fandhe-browser-cli') }}
     runs-on: ubuntu-latest
     # xos-measure の egress-host-ubuntu と同じ 75 分（ホストの release 約 15 分に本体の debug ビルドと実行）
     timeout-minutes: 75
+    permissions:
+      contents: read
     env:
       RELEASE_CRATE: ${{ inputs.crate }}
       RELEASE_VERSION: ${{ inputs.version }}
@@ -334,7 +259,7 @@ jobs:
           df -h /
           bash scripts/release-host-env.sh real-host "${RUNNER_TEMP}/install/bin/fandhe-browser-servo-host"
           df -h /
-      # ubuntu-latest は AppArmor の制限で bubblewrap が使えないことがある。隔離できるかはログに残すだけで失敗にしない
+      # ubuntu-latest は AppArmor の制限で bubblewrap が使えないことがあり、隔離できるかはログに残すだけで失敗にしない
       - name: "egress 隔離の環境情報の記録（best-effort）"
         if: ${{ !cancelled() }}
         run: bash scripts/release-host-env.sh record-isolation
