@@ -12,7 +12,7 @@ use crate::js_shim::ISOLATED_LAYOUT_SOURCE;
 use crate::js_stub::JsRuntime;
 use crate::parse::{ParseOptions, parse_document};
 use crate::render::{FrozenLayout, RenderError};
-use crate::state::{AppState, NavigationResult, NavigationState};
+use crate::state::{AppState, LayoutKey, NavigationResult, NavigationState};
 
 /// JS から 1 回呼ばれるごとに測定を待つ上限（評価の期限の既定 5 秒に収める）。
 const LAYOUT_WAIT: Duration = Duration::from_secs(3);
@@ -54,8 +54,35 @@ impl IsolatedLayout {
     /// - そのほかは [`AppState::frozen_layout_of`] と同じ
     pub fn measure(&self, document: &Arc<NavigationResult>, refresh: bool) -> Measured {
         let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
-        let layout = app.frozen_layout_at(&self.nav, document, refresh)?;
-        // 確定文書は前の値に戻らないため、後で見れば足りる。
+        self.current(
+            document,
+            app.frozen_layout_at(&self.nav, document, refresh)?,
+        )
+    }
+
+    /// [`Self::measure`]（`refresh` なし）の前半。覚えた値があれば返し、無ければ [`Self::measure_with`] に渡す鍵を返す。
+    /// 描画ゲートを待たない。
+    fn lookup(
+        &self,
+        document: &Arc<NavigationResult>,
+    ) -> Result<Result<Measured, LayoutKey>, RenderError> {
+        let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
+        Ok(app
+            .frozen_layout_lookup(&self.nav, document)?
+            .map(|layout| self.current(document, layout)))
+    }
+
+    /// [`Self::lookup`] の鍵の画面の大きさで測る（大きさを読み直さない。`SEC-2`）。
+    fn measure_with(&self, document: &Arc<NavigationResult>, key: LayoutKey) -> Measured {
+        let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
+        self.current(
+            document,
+            app.measure_frozen_layout_at(&self.nav, document, key)?,
+        )
+    }
+
+    /// `layout` を、`document` が今も確定文書なら返す。確定文書は前の値に戻らないため、後で見れば足りる。
+    fn current(&self, document: &Arc<NavigationResult>, layout: Arc<FrozenLayout>) -> Measured {
         match self.nav.latest() {
             Some(latest) if Arc::ptr_eq(&latest, document) => Ok(layout),
             _ => Err(RenderError::Stale),
@@ -144,6 +171,9 @@ pub(super) struct LayoutHost {
     deadline: EvalDeadline,
     /// 待ちきれなかった測定。終わるまで次を始めない。
     pending: Option<Receiver<Measured>>,
+    /// 測定のために作ったスレッドの数。
+    #[cfg(test)]
+    started: usize,
     /// 最後に木と照らした実測値と、その要素の文書順番号。
     matched: Option<(Arc<FrozenLayout>, Vec<InitialNodeOrder>)>,
 }
@@ -162,6 +192,8 @@ impl LayoutHost {
             wait,
             deadline: EvalDeadline::default(),
             pending: None,
+            #[cfg(test)]
+            started: 0,
             matched: None,
         }
     }
@@ -220,8 +252,8 @@ impl LayoutHost {
         self.measure()?.scroll().ok_or(RenderError::Stale)
     }
 
-    /// 別スレッドで測り、`wait` か評価の期限の [`LAYOUT_SLACK`] 前の早い方まで待つ。過ぎたら [`RenderError::Timeout`] にし、
-    /// 測定は続けて次の呼び出しで使う。
+    /// 覚えた値があればそのまま返す。無ければ別スレッドで測り、`wait` か評価の期限の [`LAYOUT_SLACK`] 前の早い方まで待つ。
+    /// 過ぎたら [`RenderError::Timeout`] にし、測定は続けて次の呼び出しで使う。
     pub(super) fn measure(&mut self) -> Measured {
         let now = Instant::now();
         let mut deadline = now + self.wait;
@@ -231,7 +263,10 @@ impl LayoutHost {
         loop {
             let (rx, late) = match self.pending.take() {
                 Some(rx) => (rx, true),
-                None => (self.start()?, false),
+                None => match self.source.lookup(&self.document)? {
+                    Ok(measured) => return measured,
+                    Err(key) => (self.start(key)?, false),
+                },
             };
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 // 前の呼び出しの結果は今の条件で確かめていない。core が覚えた値を取り直す。
@@ -246,15 +281,19 @@ impl LayoutHost {
         }
     }
 
-    fn start(&self) -> Result<Receiver<Measured>, RenderError> {
+    fn start(&mut self, key: LayoutKey) -> Result<Receiver<Measured>, RenderError> {
         let (tx, rx) = sync_channel(1);
         let (source, document) = (self.source.clone(), Arc::clone(&self.document));
         std::thread::Builder::new()
             .name("fandhe-browser-layout".to_owned())
             .spawn(move || {
-                let _ = tx.send(source.measure(&document, false));
+                let _ = tx.send(source.measure_with(&document, key));
             })
             .map_err(|_| RenderError::Busy)?;
+        #[cfg(test)]
+        {
+            self.started += 1;
+        }
         Ok(rx)
     }
 }
@@ -497,6 +536,22 @@ mod tests {
         entered.recv_timeout(Duration::from_secs(20)).unwrap();
     }
 
+    /// `CDP-8`・#1862: 覚えた値で足りる呼び出しは、測定のスレッドを作らない。大きさが変われば 1 本作って測り直す。
+    #[test]
+    fn cdp8_remembered_layout_does_not_start_a_thread() {
+        let mut page = Page::new("threads", "<p>a</p>");
+        for (size, rect, started) in [
+            (DEFAULT_VIEWPORT, DEFAULT_RECT, 1),
+            ((800, 600), "0\n0\n800\n600", 2),
+        ] {
+            *page.fake.viewport.lock().unwrap() = Some(size);
+            for _ in 0..3 {
+                assert_eq!(page.rect().as_deref(), Ok(rect));
+            }
+            assert_eq!((page.measures(), page.host.started), (started, started));
+        }
+    }
+
     /// `CDP-8`・#1790: 期限を過ぎたら断り、測定は 1 本のまま続ける。終わった後の値は、今の条件で確かめ直して返す。
     #[test]
     fn cdp8_slow_layout_times_out_and_is_reused() {
@@ -508,7 +563,8 @@ mod tests {
         gate.send(()).unwrap();
         page.host.wait = Duration::from_secs(20);
         assert_eq!(page.rect().as_deref(), Ok(DEFAULT_RECT));
-        assert_eq!(page.measures(), 1);
+        // 終わった測定の値は core が覚えており、取り直しにスレッドを作らない。
+        assert_eq!((page.measures(), page.host.started), (1, 1));
 
         // 待ちきれなかった測定の結果は、条件が変わっていれば使わない（使えば、その測定の `Stale` が返る）。
         let mut page = Page::new("late", "<p>a</p>");
