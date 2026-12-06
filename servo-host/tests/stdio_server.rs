@@ -1462,11 +1462,13 @@ type Case = (
 fn cases() -> Vec<Case> {
     // 対象 `#t`（x=440）。
     let t = "<div id=t style=\"left:440px\"></div>";
+    // Worker は load の後に作る。Servo 0.8.0 の内部の停止（上流の不具合）を避けるため（#1859）。
+    let after_load = |js: String| format!("addEventListener('load',function(){{{js}}})");
     // blob Worker を作り、`red` を受けたら対象を赤くする。`body` は Worker 内のスクリプト（JS 式の文字列連結用）。
-    let blob_worker = |body: String| {
-        format!(
+    let blob_worker = move |body: String| {
+        after_load(format!(
             "var b=new Blob([{body}]);var w=new Worker(URL.createObjectURL(b));w.onmessage=function(){{{PAINT}}}"
-        )
+        ))
     };
     vec![
         // WebViewDelegate（子フレーム）。
@@ -1582,10 +1584,10 @@ fn cases() -> Vec<Case> {
                     b,
                     "",
                     t,
-                    &format!(
+                    &after_load(format!(
                         "try{{var w=new Worker('{}');w.onmessage=function(){{{PAINT}}}}}catch(e){{}}",
                         u("red.worker.js")
-                    ),
+                    )),
                 )
             }),
         ),
