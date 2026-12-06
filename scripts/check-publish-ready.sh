@@ -147,6 +147,11 @@ workflow_problems() {
   grep -Eq 'id-token' "$1" && echo "$1: id-token must not appear (auth: token passes contents: read only)"
   grep -Eq ':[[:space:]]*write([[:space:]]|$)' "$1" && echo "$1: write permissions must not appear"
   grep -Eq 'secrets:[[:space:]]*inherit' "$1" && echo "$1: secrets: inherit must not be used"
+  # environment は crates-io-release だけ（別名だと保護ルールの無い Environment が自動作成され、guard の検査とも食い違う）
+  grep -Eq '^ +environment: crates-io-release$' "$1" || echo "$1: environment: crates-io-release is missing"
+  if grep -E 'environment:' "$1" | grep -Evq '^ +environment: crates-io-release$'; then
+    echo "$1: environment must be crates-io-release"
+  fi
   return 0
 }
 
@@ -252,6 +257,8 @@ self_test() {
     echo "    permissions:"
     echo "      contents: read"
     echo "    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@${pin}"
+    echo "    with:"
+    echo "      environment: crates-io-release"
   } >"${tmp}/rel-ok.yml"
   out="$(workflow_problems "${tmp}/rel-ok.yml")"
   if [ -z "${out}" ]; then echo "OK(self-test): workflow choices valid"; else echo "NG(self-test): workflow choices valid: ${out}" >&2; fail=1; fi
@@ -274,6 +281,7 @@ self_test() {
   wexpect "workflow with contents: write" "write permissions must not appear" "s/contents: read/contents: write/"
   wexpect "workflow with secrets: inherit" "secrets: inherit must not be used" "\$a\\
     secrets: inherit"
+  wexpect "workflow with another environment" "environment must be crates-io-release" "s/environment: crates-io-release/environment: release-x/"
   wexpect "workflow with an unpinned second call" "every Fandhe-AI/actions reference must be pinned" "\$a\\
     uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest"
 

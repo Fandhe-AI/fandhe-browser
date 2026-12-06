@@ -98,7 +98,10 @@ jobs:
 
   release:
     needs: guard
-    if: ${{ inputs.crate != 'fandhe-browser-servo-host' }}
+    # mode=publish は main からだけ（guard も失敗させる。ここでも絞る）
+    if: >-
+      ${{ inputs.crate != 'fandhe-browser-servo-host'
+      && (inputs.mode != 'publish' || github.ref == 'refs/heads/main') }}
     # このジョブの permissions が、そのまま共通ワークフローの publish ジョブの権限になる（auth: token は contents: read だけ）
     permissions:
       contents: read
@@ -128,12 +131,17 @@ jobs:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   release-host:
-    # 本体の後に動かす。mode=publish では本体（または guard）が失敗したらホストを公開しない。dry-run-only は本体の結果に
-    # よらずホストも検証する。単体指定で release が skipped のときも動くよう状態関数を使う
+    # 本体の後に動かす。単体指定で release が skipped のときも動くよう状態関数を使い、上流の結果は許可する値で明示する
+    # （cancelled・timeout を通さない）。guard の success は常に要求する。mode=publish では本体の success（ホスト単体指定の
+    # ときだけ skipped）を要求し、dry-run-only は本体の結果によらずホストも検証する
     needs: [guard, release]
     if: >-
-      ${{ !cancelled() && (inputs.mode == 'dry-run-only' || !failure())
-      && (inputs.crate == 'all' || inputs.crate == 'fandhe-browser-servo-host') }}
+      ${{ !cancelled()
+      && (inputs.crate == 'all' || inputs.crate == 'fandhe-browser-servo-host')
+      && (inputs.mode != 'publish' || github.ref == 'refs/heads/main')
+      && needs.guard.result == 'success'
+      && (inputs.mode == 'dry-run-only' || needs.release.result == 'success'
+      || (inputs.crate == 'fandhe-browser-servo-host' && needs.release.result == 'skipped')) }}
     permissions:
       contents: read
     # Fandhe-AI/actions の main（2026-12-06）
@@ -160,13 +168,15 @@ jobs:
 
   smoke-macos:
     name: "smoke-macos: cargo install + smoke"
+    # 公開した呼び出しの success を明示して要求する（all は両方、cli は本体、ホストはホスト）
     needs: [release, release-host]
     if: >-
-      ${{ !cancelled() && !failure()
-      && (needs.release.result == 'success' || needs.release-host.result == 'success')
+      ${{ !cancelled()
       && inputs.mode == 'publish' && github.ref == 'refs/heads/main'
       && (inputs.crate == 'all' || inputs.crate == 'fandhe-browser-cli'
-      || inputs.crate == 'fandhe-browser-servo-host') }}
+      || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release.result == 'success' || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release-host.result == 'success' || inputs.crate == 'fandhe-browser-cli') }}
     runs-on: macos-latest
     # ホストの release ビルドは約 24 分（servo-host-macos）で、遅延により 55 分で timeout した前例がある（run 41711653563）。
     # これに CLI の install（約 2.3 分）と real_host のビルド・実行を足して 120 分
@@ -205,13 +215,15 @@ jobs:
 
   smoke-ubuntu:
     name: "smoke-ubuntu: cargo install + smoke"
+    # 公開した呼び出しの success を明示して要求する（all は両方、cli は本体、ホストはホスト）
     needs: [release, release-host]
     if: >-
-      ${{ !cancelled() && !failure()
-      && (needs.release.result == 'success' || needs.release-host.result == 'success')
+      ${{ !cancelled()
       && inputs.mode == 'publish' && github.ref == 'refs/heads/main'
       && (inputs.crate == 'all' || inputs.crate == 'fandhe-browser-cli'
-      || inputs.crate == 'fandhe-browser-servo-host') }}
+      || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release.result == 'success' || inputs.crate == 'fandhe-browser-servo-host')
+      && (needs.release-host.result == 'success' || inputs.crate == 'fandhe-browser-cli') }}
     runs-on: ubuntu-latest
     # xos-measure の egress-host-ubuntu と同じ 75 分（ホストの release 約 15 分に本体の debug ビルドと実行）
     timeout-minutes: 75
