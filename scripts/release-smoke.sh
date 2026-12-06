@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # リリース成果物（`fandhe-browser` バイナリと、任意で Servo ホスト）のスモーク確認。
 # 使い方: scripts/release-smoke.sh <binary> [<servo-host binary>]
-# 呼び出し元: `.github/workflows/release.yml` の verify-macos（ホストなし）と smoke-macos・smoke-ubuntu（CLI とホスト）。
+# 呼び出し元: scripts/release-build-check.sh（release.yml の検証ビルドの直後。ホストなし）と release.yml の smoke-macos・
+# smoke-ubuntu（CLI とホスト）。
 # ローカルでも `scripts/release-smoke.sh target/debug/fandhe-browser` のように実行できる。
 # 確認する内容（ネットワークに依存しない。cli の引数体系は `crates/fandhe-browser-cli` を正とする）:
 #   1. `query --file`: ローカル HTML を照会し、出力が期待値と完全一致する（`CLI-1`・`PERF-7`）

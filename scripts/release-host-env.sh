@@ -9,7 +9,8 @@
 #                     成功件数が 4 件未満なら失敗（0 件実行で通さない。ci.yml の servo-host-ubuntu と同じ）
 #   record-isolation  Linux の egress 隔離（bubblewrap）の可否を、判定に使う環境情報とともに記録する。
 #                     隔離できなくても失敗にしない（`best-effort` の挙動の記録。RENDER-3）
-# 呼び出し元: release.yml の verify（ubuntu）・verify-macos・smoke-macos・smoke-ubuntu。
+# 呼び出し元: scripts/release-build-prepare.sh（release.yml が呼ぶ共通ワークフローの build・verify）と release.yml の
+# smoke-macos・smoke-ubuntu。
 # `.github/workflows/ci.yml` の servo-host-{ubuntu,macos} の手順の複製（ci.yml は required checks に
 # 関わるため本変更では触らない。統合は別 issue）。使い捨ての GitHub-hosted runner 専用で、sudo を使う。
 # sysctl は読むだけで書き換えない。出力文字列は英語（japanese-style.md）。
