@@ -776,10 +776,12 @@ fn scroll_of(
 }
 
 /// 写しを撮る・測ってよい確定文書を返す（TASK-135・`CDP-8`）。[`NavigationState::reserve`] の中で呼ぶ。
+/// `expected` を渡したら、確定文書がそれでなければ [`RenderError::Stale`]（遷移の後の文書を測らない）。
 fn frozen_source(
     nav: &NavigationState,
     generation: NavigationGeneration,
     latest: Option<&Arc<NavigationResult>>,
+    expected: Option<&Arc<NavigationResult>>,
 ) -> Result<Arc<NavigationResult>, RenderError> {
     let latest = latest.ok_or(RenderError::PageNotLoaded)?;
     // 印は操作モードに限らず断る（静的な文書でも、伏せた世代の画素と値を出さない側に倒す）。
@@ -789,6 +791,9 @@ fn frozen_source(
     // 操作モードの文書は撮らない（ページのスクリプトが動いている文書を止めて描くと、今の画面と変わる）。
     if latest.mode() != PageMode::Static {
         return Err(RenderError::NotCapturable);
+    }
+    if expected.is_some_and(|e| !Arc::ptr_eq(e, latest)) {
+        return Err(RenderError::Stale);
     }
     Ok(Arc::clone(latest))
 }
@@ -958,10 +963,14 @@ impl RenderGate {
         area: FrozenArea,
         viewport: Option<(u32, u32)>,
     ) -> Result<CapturedScreenshot, RenderError> {
-        let (screenshot, generation) =
-            self.with_frozen(nav, area, viewport, None, |renderer, capture, check| {
-                renderer.capture_frozen_screenshot(capture, check)
-            })?;
+        let (screenshot, generation) = self.with_frozen(
+            nav,
+            None,
+            area,
+            viewport,
+            None,
+            |renderer, capture, check| renderer.capture_frozen_screenshot(capture, check),
+        )?;
         Ok(CapturedScreenshot {
             screenshot,
             generation,
@@ -973,12 +982,14 @@ impl RenderGate {
     ///
     /// 覚えた値を返すときも、伏せた世代・操作モードの文書は毎回断る。同時に来た測定は先の 1 本の結果を待って使う
     /// （失敗したら次の呼び出しが測り直す）。測る間に文書・画面の大きさ・写しの位置が変わったら [`RenderError::Stale`]。
+    /// `expected` を渡したら、今の確定文書がそれでなければ測らずに [`RenderError::Stale`]。
     fn frozen_layout(
         &self,
         nav: &NavigationState,
+        expected: Option<&Arc<NavigationResult>>,
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
-        let key = self.layout_key(nav)?;
+        let key = self.layout_key(nav, expected)?;
         let remembered = || {
             let layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
             layout
@@ -1002,6 +1013,7 @@ impl RenderGate {
                 *self.layout.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 let (layout, _) = self.with_frozen(
                     nav,
+                    expected,
                     FrozenArea::Viewport,
                     Some(key.viewport),
                     None,
@@ -1017,7 +1029,7 @@ impl RenderGate {
                 Arc::new(layout.at_viewport(key.viewport))
             }
         };
-        if !self.layout_key(nav)?.same(&key) {
+        if !self.layout_key(nav, expected)?.same(&key) {
             return Err(RenderError::Stale);
         }
         *self.layout.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -1043,14 +1055,13 @@ impl RenderGate {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let resized = self.resized.load(Ordering::SeqCst);
-        let key = self.layout_key(nav)?;
-        if !key.document.ptr_eq(&Arc::downgrade(document))
-            || !from.measured_at(key.viewport, key.scroll)
-        {
+        let key = self.layout_key(nav, Some(document))?;
+        if !from.measured_at(key.viewport, key.scroll) {
             return Err(RenderError::Stale);
         }
         self.with_frozen(
             nav,
+            Some(document),
             FrozenArea::Viewport,
             Some(key.viewport),
             Some(to),
@@ -1058,9 +1069,7 @@ impl RenderGate {
                 let measured = renderer.measure_frozen(capture, check);
                 // 測った後の出口は、失敗も含めてすべてこの確認を通す。覚えるのも同じロックの中で、後に断る確認を置かない。
                 nav.reserve(|generation, latest| {
-                    if !Arc::ptr_eq(&frozen_source(nav, generation, latest)?, document) {
-                        return Err(RenderError::Stale);
-                    }
+                    frozen_source(nav, generation, latest, Some(document))?;
                     let mut all = self.scrolled.lock().unwrap_or_else(PoisonError::into_inner);
                     if self.resized.load(Ordering::SeqCst) != resized
                         || self.renderer.viewport() != Some(key.viewport)
@@ -1098,7 +1107,7 @@ impl RenderGate {
 
     /// [`AppState::frozen_moved_of`] の本体。撮影を断る文書と、大きさが分からないときは動いていない。
     fn frozen_moved(&self, nav: &NavigationState) -> bool {
-        self.layout_key(nav).is_ok_and(|k| k.scroll != [0, 0])
+        self.layout_key(nav, None).is_ok_and(|k| k.scroll != [0, 0])
     }
 
     /// [`AppState::set_viewport`] の本体。位置を覚える側（[`Self::scroll_frozen`]）と同じロックの中で、大きさを変えて位置を消す。
@@ -1133,9 +1142,14 @@ impl RenderGate {
     }
 
     /// いま測ってよい文書と画面の大きさ。測れない文書は撮影と同じエラーで、大きさが分からなければ
-    /// [`RenderError::ViewportMismatch`] で断る。描画ゲートは待たない。
-    fn layout_key(&self, nav: &NavigationState) -> Result<LayoutKey, RenderError> {
-        let document = nav.reserve(|generation, latest| frozen_source(nav, generation, latest))?;
+    /// [`RenderError::ViewportMismatch`] で断る。文書が `expected` でなければ [`RenderError::Stale`]。描画ゲートは待たない。
+    fn layout_key(
+        &self,
+        nav: &NavigationState,
+        expected: Option<&Arc<NavigationResult>>,
+    ) -> Result<LayoutKey, RenderError> {
+        let document =
+            nav.reserve(|generation, latest| frozen_source(nav, generation, latest, expected))?;
         let viewport = self
             .renderer
             .viewport()
@@ -1147,10 +1161,11 @@ impl RenderGate {
     /// `f` には描画層・写し・木の比較を渡す。
     ///
     /// 写しは `to` へ動かす。`None` なら文書ごとに覚えた位置（ページ全体と、大きさを指定しない撮影は 0。`CDP-8`・#1874）。
-    /// 位置を再現できない・撮影を断ったときは、覚えた位置を 0 に戻す。
+    /// 位置を再現できない・撮影を断ったときは、覚えた位置を 0 に戻す。予約した文書が `expected` でなければ [`RenderError::Stale`]。
     fn with_frozen<T>(
         &self,
         nav: &NavigationState,
+        expected: Option<&Arc<NavigationResult>>,
         area: FrozenArea,
         viewport: Option<(u32, u32)>,
         to: Option<[u32; 2]>,
@@ -1164,7 +1179,7 @@ impl RenderGate {
             let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
             self.send_reserved(
                 nav,
-                |generation, latest| (generation, frozen_source(nav, generation, latest)),
+                |generation, latest| (generation, frozen_source(nav, generation, latest, expected)),
                 |(generation, latest), renderer| {
                     let latest = latest?;
                     let context = nav.context.clone().ok_or(RenderError::NotCapturable)?;
@@ -1709,7 +1724,18 @@ impl AppState {
         nav: &NavigationState,
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
-        self.render.frozen_layout(nav, refresh)
+        self.render.frozen_layout(nav, None, refresh)
+    }
+
+    /// [`Self::frozen_layout_of`] を `document` に限って行う。今の確定文書が `document` でなければ、測らずに
+    /// [`RenderError::Stale`]。
+    pub(crate) fn frozen_layout_at(
+        &self,
+        nav: &NavigationState,
+        document: &Arc<NavigationResult>,
+        refresh: bool,
+    ) -> Result<Arc<FrozenLayout>, RenderError> {
+        self.render.frozen_layout(nav, Some(document), refresh)
     }
 
     /// `nav` の文書の写しの位置を返す（`Page.getLayoutMetrics` 用。`CDP-8`・#1874）。渡してよい先は AGENTS.md の例外が

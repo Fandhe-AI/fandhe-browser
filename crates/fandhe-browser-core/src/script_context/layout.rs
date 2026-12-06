@@ -2,7 +2,7 @@
 //! `docs/design/cdp-element-screenshot.md`「ページ内の API」）。JS 側は `js_shim/isolated_layout.js`。
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use fandhe_browser_js::{EvaluateOptions, JsEngineError, JsValue};
@@ -16,6 +16,9 @@ use crate::state::{AppState, NavigationResult, NavigationState};
 
 /// JS から 1 回呼ばれるごとに測定を待つ上限（評価の期限の既定 5 秒に収める）。
 const LAYOUT_WAIT: Duration = Duration::from_secs(3);
+
+/// 測定を断った後、評価が期限までに終わるための残り。待つのは評価の期限のこれだけ前まで。
+const LAYOUT_SLACK: Duration = Duration::from_secs(1);
 
 type Measured = Result<Arc<FrozenLayout>, RenderError>;
 
@@ -47,11 +50,11 @@ impl IsolatedLayout {
     ///
     /// - 値は今の画面の大きさで描いて測ったもの。渡してよい先は AGENTS.md「CDP の stealth 系メソッド登録」の例外が
     ///   決める（`SEC-2`）
-    /// - `document` が今の確定文書でなければ [`RenderError::Stale`]
+    /// - `document` が今の確定文書でなければ、測らずに [`RenderError::Stale`]。測る間に変わったときも同じ
     /// - そのほかは [`AppState::frozen_layout_of`] と同じ
     pub fn measure(&self, document: &Arc<NavigationResult>, refresh: bool) -> Measured {
         let app = self.app.upgrade().ok_or(RenderError::PageNotLoaded)?;
-        let layout = app.frozen_layout_of(&self.nav, refresh)?;
+        let layout = app.frozen_layout_at(&self.nav, document, refresh)?;
         // 確定文書は前の値に戻らないため、後で見れば足りる。
         match self.nav.latest() {
             Some(latest) if Arc::ptr_eq(&latest, document) => Ok(layout),
@@ -101,19 +104,34 @@ impl IsolatedLayout {
         Ok((moved.unwrap_or(layout), index))
     }
 
-    /// 評価環境に API を足す。
+    /// 評価環境に API を足す。戻り値は、評価のたびにその期限を書く先。
     pub(super) fn install(
         self,
         runtime: &mut JsRuntime,
         bridge: &DomBridge,
         document: &Arc<NavigationResult>,
         opts: &EvaluateOptions,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<EvalDeadline> {
         let mut host = LayoutHost::new(self, bridge.clone(), Arc::clone(document), LAYOUT_WAIT);
+        let deadline = host.deadline.clone();
         runtime.inject_global_function("__fandheLayout", Box::new(move |args| host.call(args)))?;
         runtime
             .execute_with_options(ISOLATED_LAYOUT_SOURCE, opts)
-            .map(|_| ())
+            .map(|_| deadline)
+    }
+}
+
+/// 評価環境で今走っている評価の期限。評価の経路が評価の前に書き、[`LayoutHost`] が測定を待つ上限に使う。
+#[derive(Clone, Default)]
+pub(super) struct EvalDeadline(Arc<Mutex<Option<Instant>>>);
+
+impl EvalDeadline {
+    pub(super) fn set(&self, at: Instant) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
+    }
+
+    fn get(&self) -> Option<Instant> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -123,6 +141,7 @@ pub(super) struct LayoutHost {
     bridge: DomBridge,
     document: Arc<NavigationResult>,
     wait: Duration,
+    deadline: EvalDeadline,
     /// 待ちきれなかった測定。終わるまで次を始めない。
     pending: Option<Receiver<Measured>>,
     /// 最後に木と照らした実測値と、その要素の文書順番号。
@@ -141,6 +160,7 @@ impl LayoutHost {
             bridge,
             document,
             wait,
+            deadline: EvalDeadline::default(),
             pending: None,
             matched: None,
         }
@@ -200,9 +220,14 @@ impl LayoutHost {
         self.measure()?.scroll().ok_or(RenderError::Stale)
     }
 
-    /// 別スレッドで測り、`wait` まで待つ。過ぎたら [`RenderError::Timeout`] にし、測定は続けて次の呼び出しで使う。
+    /// 別スレッドで測り、`wait` か評価の期限の [`LAYOUT_SLACK`] 前の早い方まで待つ。過ぎたら [`RenderError::Timeout`] にし、
+    /// 測定は続けて次の呼び出しで使う。
     pub(super) fn measure(&mut self) -> Measured {
-        let deadline = Instant::now() + self.wait;
+        let now = Instant::now();
+        let mut deadline = now + self.wait;
+        if let Some(end) = self.deadline.get() {
+            deadline = deadline.min(end.checked_sub(LAYOUT_SLACK).unwrap_or(now));
+        }
         loop {
             let (rx, late) = match self.pending.take() {
                 Some(rx) => (rx, true),
@@ -437,6 +462,39 @@ mod tests {
         page.host.bridge.attach(other.document).unwrap();
         let message = page.rect().unwrap_err();
         assert!(message.contains("does not match the DOM"), "{message}");
+    }
+
+    /// `CDP-8`・#1862: 評価環境の文書から遷移した後は、新しい文書を測らずに断る（コマ送りの測り直しも同じ）。
+    #[test]
+    fn cdp8_layout_after_navigation_does_not_measure_the_new_document() {
+        let mut page = Page::new("navigated", "<p>a</p>");
+        let document = page.nav.latest().unwrap();
+        commit(&page.nav, "<p>a</p>");
+        refused(&mut page, &RenderError::Stale);
+        let source = &page.host.source;
+        assert!(matches!(
+            source.measure(&document, true),
+            Err(RenderError::Stale)
+        ));
+        assert_eq!(page.measures(), 0);
+    }
+
+    /// `CDP-8`・#1862: 測定を待つのは、評価の期限の [`LAYOUT_SLACK`] 前まで。過ぎていれば待たずに断る。
+    #[test]
+    fn cdp8_layout_wait_ends_before_the_evaluation_deadline() {
+        let mut page = Page::new("deadline", "<p>a</p>");
+        let (_gate, entered) = page.hold();
+        page.host.wait = Duration::from_secs(20);
+        page.host.deadline.set(Instant::now() + LAYOUT_SLACK);
+        let started = Instant::now();
+        refused(&mut page, &RenderError::Timeout);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // 測定は続けている（次の呼び出しで使う）。
+        entered.recv_timeout(Duration::from_secs(20)).unwrap();
     }
 
     /// `CDP-8`・#1790: 期限を過ぎたら断り、測定は 1 本のまま続ける。終わった後の値は、今の条件で確かめ直して返す。
