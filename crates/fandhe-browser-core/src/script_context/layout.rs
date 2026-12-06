@@ -337,6 +337,10 @@ mod tests {
             let scripted = self.reads.lock().unwrap().pop_front();
             scripted.or(*self.viewport.lock().unwrap())
         }
+        fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
+            *self.viewport.lock().unwrap() = Some((width, height));
+            Ok(())
+        }
         fn measure_frozen(
             &self,
             capture: &FrozenCapture,
@@ -550,6 +554,31 @@ mod tests {
             }
             assert_eq!((page.measures(), page.host.started), (started, started));
         }
+    }
+
+    /// `CDP-8`・#1862: 鍵を取った後に大きさが変わり、新しい大きさで覚えた値があれば、古い鍵の測定は描かずに断り、
+    /// その値を消さない。
+    #[test]
+    fn cdp8_stale_key_does_not_drop_the_newer_layout() {
+        let page = Page::new("stale-key", "<p>a</p>");
+        let document = page.nav.latest().unwrap();
+        let Ok(Err(old)) = page.app.frozen_layout_lookup(&page.nav, &document) else {
+            panic!("nothing should be remembered yet");
+        };
+        page.app.set_viewport(800, 600).unwrap();
+        let newer = page
+            .app
+            .frozen_layout_at(&page.nav, &document, false)
+            .unwrap();
+        assert!(matches!(
+            page.app.measure_frozen_layout_at(&page.nav, &document, old),
+            Err(RenderError::Stale)
+        ));
+        assert_eq!(page.measures(), 1);
+        let Ok(Ok(kept)) = page.app.frozen_layout_lookup(&page.nav, &document) else {
+            panic!("the newer layout should be kept");
+        };
+        assert!(Arc::ptr_eq(&kept, &newer));
     }
 
     /// `CDP-8`・#1790: 期限を過ぎたら断り、測定は 1 本のまま続ける。終わった後の値は、今の条件で確かめ直して返す。
