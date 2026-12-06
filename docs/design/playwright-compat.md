@@ -638,7 +638,7 @@ Issue #1364: `Network.enable` 済みセッションには `Page.navigate` が取
 #### 扱い・未達の明示
 
 - #250 の受入基準（セレクタで要素を取得すること）は未達。universal selector の対応（#1237）後の再実測は次節
-- 残る差異（`REPAIR-3`）: main world の評価はページ JS のヒープを持たない段階 1（#1347 で実装。`main-world-evaluation.md` 参照。当時は固定文言で拒否）、`Runtime.getProperties` は未実装、評価中の DOM 変更は `NavigationResult` へ書き戻さない、イベントループ・タイマーは回さない。#1237 の対応後に他の未対応 API が出た場合は同じ手順で追跡する
+- 残る差異（`REPAIR-3`）: main world の評価はページ JS のヒープを持たない段階 1（#1347 で実装。`main-world-evaluation.md` 参照。当時は固定文言で拒否）、`Runtime.getProperties` は配列だけ（#1876。[puppeteer-compat.md](./puppeteer-compat.md#page-でまとめて取る1876)）、評価中の DOM 変更は `NavigationResult` へ書き戻さない、イベントループ・タイマーは回さない。#1237 の対応後に他の未対応 API が出た場合は同じ手順で追跡する
 
 #### 再現手順
 

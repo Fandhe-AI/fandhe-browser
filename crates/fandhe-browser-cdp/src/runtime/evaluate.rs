@@ -16,8 +16,8 @@
 //!   ヘルパーが退避する組込みは改竄されない。`SEC-2`）。
 //!   `awaitPromise: true` は別の評価で microtask checkpoint を 1 回流して決着を読み、pending なら `PROMISE_NOT_SETTLED`
 //!   （評価は最大 3 回で `timeout` の最大 3 倍）。isolated world の `requestAnimationFrame` は、この待ちの中で写しを測り直しながら
-//!   1 コマずつ進める（`EvalSite::draw_frame`。#1790）。`userGesture`・`silent` は型だけ検査し効果は無い。`getProperties`・
-//!   `releaseObjectGroup`・未知キーは成功を装わず `-32601`・`UNSUPPORTED_PARAMS`。`returnByValue` の関数・symbol・循環は
+//!   1 コマずつ進める（`EvalSite::draw_frame`。#1790）。`userGesture`・`silent` は型だけ検査し効果は無い。`getProperties` は配列だけ
+//!   （子モジュール `get_properties`）。`releaseObjectGroup`・未知キーは成功を装わず `-32601`・`UNSUPPORTED_PARAMS`。`returnByValue` の関数・symbol・循環は
 //!   `VALUE_NOT_SERIALIZABLE`、結果は 1,000,000 UTF-16 単位まで（`EVALUATION_RESULT_TOO_LARGE`）。isolated world は 8 個まで
 //!   作れるが、core の scope あたり 4 コンテキストを超える初回評価は `EVALUATION_RESOURCE_LIMIT`。UA・`navigator` 等の識別面には触れない。
 
@@ -35,10 +35,12 @@ use serde_json::{Map, Value, json};
 mod call_function_on;
 mod dom_node;
 mod element_box;
+mod get_properties;
 
 pub(crate) use call_function_on::RuntimeCallFunctionOn;
 pub(crate) use dom_node::{DomDescribeNode, DomResolveNode};
 pub(crate) use element_box::ElementBox;
+pub(crate) use get_properties::RuntimeGetProperties;
 
 use super::{ContextError, ContextLookupError, ContextView, MAX_CONTEXT_ID, World};
 use crate::protocol::{BoxFuture, CdpError, CommandContext, CommandHandler, HandlerOutput};
@@ -296,6 +298,12 @@ enum Envelope {
     NotNode,
     /// ノードが初期の ID 空間に無い（確定後に作られた・木に属さない。`DOM.describeNode`/`resolveNode`。#1348）。
     NodeUnavailable,
+    /// 配列の自身のプロパティの素材（`Runtime.getProperties`。#1876）。
+    Properties {
+        result: Vec<Value>,
+    },
+    /// 対象の値は `Runtime.getProperties` の範囲外（#1876）。
+    NotSupported,
 }
 
 /// 封筒を解析する。解析失敗・未知の `kind`・欠落は `SERVER_ERROR`（成功を装わない）。
@@ -345,6 +353,14 @@ fn parse_envelope(text: &str) -> Result<Envelope, CdpError> {
         },
         "notNode" => Envelope::NotNode,
         "nodeUnavailable" => Envelope::NodeUnavailable,
+        "properties" => Envelope::Properties {
+            result: v
+                .get("result")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or(CdpError::SERVER_ERROR)?,
+        },
+        "notSupported" => Envelope::NotSupported,
         "released" => Envelope::Released {
             found: v
                 .get("found")
@@ -826,7 +842,9 @@ impl EvalSite<'_> {
             | Envelope::FramePending
             | Envelope::Order { .. }
             | Envelope::NotNode
-            | Envelope::NodeUnavailable => Err(CdpError::SERVER_ERROR),
+            | Envelope::NodeUnavailable
+            | Envelope::Properties { .. }
+            | Envelope::NotSupported => Err(CdpError::SERVER_ERROR),
         }
     }
 }

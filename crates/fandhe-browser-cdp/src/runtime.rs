@@ -28,7 +28,7 @@ mod evaluate;
 
 pub(crate) use evaluate::{
     DomDescribeNode, DomResolveNode, ElementBox, EvalLimits, RuntimeCallFunctionOn,
-    RuntimeEvaluate, RuntimeReleaseObject,
+    RuntimeEvaluate, RuntimeGetProperties, RuntimeReleaseObject,
 };
 
 use crate::page::main_frame_id;
