@@ -24,6 +24,7 @@
   var mapDelete = MapCtor.prototype.delete;
   var mapHas = MapCtor.prototype.has;
   var mapGet = MapCtor.prototype.get;
+  var mapForEach = MapCtor.prototype.forEach;
   var promiseThen = Promise.prototype.then;
   var BigIntCtor = typeof BigInt === "function" ? BigInt : null;
   // shim の microtask キューを流す関数（checkpoint が呼ぶ。無ければ checkpoint は何もしない）。
@@ -620,7 +621,6 @@
 
   var frames = new MapCtor();
   var frameCount = 0;
-  var firstFrame = 1;
   var nextFrame = 1;
   var perf = G.performance;
   var perfNow = perf && perf.now;
@@ -642,15 +642,21 @@
     return callback;
   }
 
-  // 1 コマ進める。このコマの中で登録された分は次のコマへ回す。
+  // 1 コマ進める。始めた時点で残っている分だけを登録順に呼ぶ（取り消した分は見ない）。
+  // このコマの中で登録された分は次のコマへ回し、取り消された分は呼ばない。
   function frame(text) {
     try {
       var p = jsonParse(text);
       if (p.epoch !== epoch) return RESET;
       var now = apply(perfNow, perf, []);
-      var end = nextFrame;
-      for (var n = firstFrame; n < end; n++) {
-        var callback = takeFrame(n);
+      var due = objCreate(null);
+      var count = 0;
+      apply(mapForEach, frames, [function (callback, n) {
+        due[count] = n;
+        count = count + 1;
+      }]);
+      for (var i = 0; i < count; i++) {
+        var callback = takeFrame(due[i]);
         if (callback === undefined) continue;
         try {
           apply(callback, undefined, [now]);
@@ -658,7 +664,6 @@
           // 1 つの例外で、同じコマのほかのコールバックを止めない。
         }
       }
-      firstFrame = end;
       return '{"kind":"checkpointed"}';
     } catch (e) {
       return INTERNAL_ERROR;
@@ -681,7 +686,6 @@
         if (p.stopFrames === true) {
           frames = new MapCtor();
           frameCount = 0;
-          firstFrame = nextFrame;
         }
         if (p.frameError === null) return '{"kind":"notSettled"}';
         return commit(render(new ErrorCtor(p.frameError), true, false));

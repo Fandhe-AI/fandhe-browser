@@ -2489,4 +2489,15 @@ async fn animation_frames(engine: &str) {
     let urls = r.measured.lock().expect("measured").clone();
     let own = format!("http://127.0.0.1:{}/", c.port);
     assert_eq!(urls, vec![(own, None); 17]);
+
+    // コマの中で取り消した同じコマの分は呼ばず、コマの中で登録した分は次のコマで呼ぶ（#1862）。
+    let within = "globalThis.log = []; var later; \
+        requestAnimationFrame(() => { cancelAnimationFrame(later); log.push('a'); \
+            requestAnimationFrame(() => log.push('c')); }); \
+        later = requestAnimationFrame(() => log.push('b')); \
+        new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(log.join()))))";
+    c.call(&p, "Runtime.evaluate", wait(within, ctx)).await;
+    let f = c.eval(&p, ctx, "log.join()", true).await;
+    assert_eq!(ro(&f)["value"], "a,c", "{f}");
+    assert_eq!(count(), 19);
 }
