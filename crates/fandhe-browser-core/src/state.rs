@@ -750,10 +750,12 @@ struct RenderGate {
 /// 文書は確定結果そのものの同一性で見る（世代の番号は [`NavigationState`] ごとに重なるため、番号だけでは別の
 /// ブラウザコンテキストの値を返しうる）。`Weak` は確保した場所を残すため、別の結果が同じ位置に来ない。
 /// 前提: 確定結果は同じブラウザコンテキストの [`NavigationState`] にしか入らない（文書が決まれば、描いたコンテキストも決まる。`PROF-7`）。
-struct LayoutKey {
+pub(crate) struct LayoutKey {
     document: Weak<NavigationResult>,
     viewport: (u32, u32),
     scroll: [u32; 2],
+    /// 鍵を作ったときの `RenderGate::resized`。照合には使わず、測る前に古い鍵を断るのに使う。
+    resized: u64,
 }
 
 impl LayoutKey {
@@ -990,17 +992,31 @@ impl RenderGate {
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
         let key = self.layout_key(nav, expected)?;
-        let remembered = || {
-            let layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
-            layout
-                .as_ref()
-                .filter(|(k, _)| k.same(&key))
-                .map(|(_, l)| Arc::clone(l))
-        };
-        let before = remembered();
+        let before = self.remembered(&key);
         if let (false, Some(layout)) = (refresh, &before) {
             return Ok(Arc::clone(layout));
         }
+        self.measure_layout(nav, expected, key, before)
+    }
+
+    /// `key` で測った値を覚えていれば返す。
+    fn remembered(&self, key: &LayoutKey) -> Option<Arc<FrozenLayout>> {
+        let layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
+        layout
+            .as_ref()
+            .filter(|(k, _)| k.same(key))
+            .map(|(_, l)| Arc::clone(l))
+    }
+
+    /// [`Self::frozen_layout`] の後半。`key` の大きさで測る。`before` は呼び出し元が先に見た覚えた値。
+    fn measure_layout(
+        &self,
+        nav: &NavigationState,
+        expected: Option<&Arc<NavigationResult>>,
+        key: LayoutKey,
+        before: Option<Arc<FrozenLayout>>,
+    ) -> Result<Arc<FrozenLayout>, RenderError> {
+        let remembered = || self.remembered(&key);
         let _one = self
             .measuring
             .lock()
@@ -1009,6 +1025,8 @@ impl RenderGate {
             // 待つ間に先の 1 本が測り終えた。
             Some(l) if !before.is_some_and(|b| Arc::ptr_eq(&b, &l)) => l,
             _ => {
+                // 古い鍵なら、新しい条件で覚えた値を消さず、描かずに断る。
+                self.key_unchanged(nav, expected, &key)?;
                 // 測り直しに失敗したとき、前の値を残さない。
                 *self.layout.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 let (layout, _) = self.with_frozen(
@@ -1035,6 +1053,27 @@ impl RenderGate {
         *self.layout.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((key, Arc::clone(&layout)));
         Ok(layout)
+    }
+
+    /// `key` を作った後に、文書・画面の大きさ（[`Self::set_viewport`] での変更）・写しの位置が変わっていなければ `Ok`。
+    /// 変わっていれば [`RenderError::Stale`]。画面の大きさは読み直さない（`SEC-2`）。
+    fn key_unchanged(
+        &self,
+        nav: &NavigationState,
+        expected: Option<&Arc<NavigationResult>>,
+        key: &LayoutKey,
+    ) -> Result<(), RenderError> {
+        nav.reserve(|generation, latest| {
+            let document = frozen_source(nav, generation, latest, expected)?;
+            let all = self.scrolled.lock().unwrap_or_else(PoisonError::into_inner);
+            match std::ptr::eq(key.document.as_ptr(), Arc::as_ptr(&document))
+                && self.resized.load(Ordering::SeqCst) == key.resized
+                && scroll_of(&all, &key.document, key.viewport) == key.scroll
+            {
+                true => Ok(()),
+                false => Err(RenderError::Stale),
+            }
+        })
     }
 
     /// `document` の写しを `to` へ動かして測り、`index` 番目の要素が収まれば、実際の位置と実測値を覚えて返す（`CDP-8`・#1874）。
@@ -1090,6 +1129,7 @@ impl RenderGate {
                         document: Weak::clone(&key.document),
                         viewport: key.viewport,
                         scroll,
+                        resized: key.resized,
                     };
                     all.retain(|k| {
                         k.document.strong_count() > 0 && !k.document.ptr_eq(&key.document)
@@ -1138,6 +1178,7 @@ impl RenderGate {
             scroll: scroll_of(&all, &document, viewport),
             document,
             viewport,
+            resized: self.resized.load(Ordering::SeqCst),
         }
     }
 
@@ -1150,11 +1191,16 @@ impl RenderGate {
     ) -> Result<LayoutKey, RenderError> {
         let document =
             nav.reserve(|generation, latest| frozen_source(nav, generation, latest, expected))?;
+        // 大きさより先に読む（間で変われば、測る前の確かめで断る側に倒れる）。
+        let resized = self.resized.load(Ordering::SeqCst);
         let viewport = self
             .renderer
             .viewport()
             .ok_or(RenderError::ViewportMismatch)?;
-        Ok(self.key_of(&document, viewport))
+        Ok(LayoutKey {
+            resized,
+            ..self.key_of(&document, viewport)
+        })
     }
 
     /// 写しの検査と予約をして `f`（撮影か測定）を呼び、結果と予約した世代を返す（TASK-135・`CDP-8`・#1790）。
@@ -1736,6 +1782,29 @@ impl AppState {
         refresh: bool,
     ) -> Result<Arc<FrozenLayout>, RenderError> {
         self.render.frozen_layout(nav, Some(document), refresh)
+    }
+
+    /// [`Self::frozen_layout_at`] の前半（`refresh` なし）。覚えた値があれば返し、無ければ
+    /// [`Self::measure_frozen_layout_at`] に渡す鍵を返す。描画ゲートを待たない。
+    ///
+    /// 画面の大きさはここで 1 回だけ読み、測るときは鍵の大きさを使う（`SEC-2`）。
+    pub(crate) fn frozen_layout_lookup(
+        &self,
+        nav: &NavigationState,
+        document: &Arc<NavigationResult>,
+    ) -> Result<Result<Arc<FrozenLayout>, LayoutKey>, RenderError> {
+        let key = self.render.layout_key(nav, Some(document))?;
+        Ok(self.render.remembered(&key).ok_or(key))
+    }
+
+    /// [`Self::frozen_layout_lookup`] の鍵の画面の大きさで測る。同期でブロックしうる。
+    pub(crate) fn measure_frozen_layout_at(
+        &self,
+        nav: &NavigationState,
+        document: &Arc<NavigationResult>,
+        key: LayoutKey,
+    ) -> Result<Arc<FrozenLayout>, RenderError> {
+        self.render.measure_layout(nav, Some(document), key, None)
     }
 
     /// `nav` の文書の写しの位置を返す（`Page.getLayoutMetrics` 用。`CDP-8`・#1874）。渡してよい先は AGENTS.md の例外が
