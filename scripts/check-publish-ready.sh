@@ -125,81 +125,98 @@ profile_problems() {
   fi
 }
 
-# job_problems <release.yml>: `jobs:` 配下をジョブごとに読み、共通ワークフローの呼び出しジョブ（`uses:` が
-# crates-release.yml）の権限と auth を確かめる。行単位の読み取りで YAML は解釈しないため、ブロック形式
-# （2 空白のジョブ・4 空白のキー・6 空白の値）だけを正しい形として扱い、それ以外は違反に倒す。
-#   - 呼び出しジョブ: `permissions:` がブロック形式で、値が `contents: read` と `id-token: write` のちょうど 2 つ。
-#     `auth: oidc` がちょうど 1 行（auth: oidc の publish ジョブは呼び出しジョブの権限で ID トークンを得る）
-#   - `id-token` を含む行は、呼び出しジョブの permissions の `id-token: write` だけ（ほかのジョブ・トップレベル・
-#     コメント行・`id-token: write` 以外の値は違反。コメント行も対象にして例外を作らない）
-#   - `: write` を含む行は、上の `id-token: write` だけ
-#   - `auth:` の値は `oidc` だけ
+# job_problems <release.yml>: 権限・auth・environment をジョブごとに確かめる。行単位の読み取りで YAML は解釈しないため、
+# ブロック形式（2 空白のジョブ見出し・4 空白のキー・6 空白の値）だけを正しい形として扱い、それ以外は違反に倒す。
+# 共通ワークフローの呼び出しジョブ（`uses:` が crates-release.yml）の permissions はそのまま publish ジョブの権限になる。
+#   - トップレベルの permissions は `permissions: {}` の 1 行だけ（無いのも違反）
+#   - `jobs:` 配下で 2 空白の行（コメントを除く）は `  <名前>:` の形のジョブ見出しだけ（末尾のコメント・引用符も違反）
+#   - 全ジョブがブロック形式の `permissions:` を持つ（`write-all`・`read-all`・`{...}` などの 1 行の値は違反）。値は
+#     許可リストだけ: `contents: read`（全ジョブ）・`actions: read`（呼び出しでないジョブ）・`id-token: write`（呼び出し
+#     ジョブ）。呼び出しジョブはちょうど `contents: read` と `id-token: write` の 2 つ
+#   - 呼び出しジョブは `with:` の `auth: oidc` と `environment: crates-io-release` をちょうど 1 行ずつ持つ。`auth:` の値は
+#     `oidc` だけ。`environment:` はこの形だけで、ジョブレベル（4 空白）や呼び出しでないジョブには置けない
+#   - `id-token` を含む行は、呼び出しジョブの permissions の `id-token: write` だけ（コメント行も対象にして例外を作らない）。
+#     書き込みを表す値（`write`・`"write"`・`write-all`）も同じ行だけ
 job_problems() {
   awk -v f="$1" '
     function flush() {
       if (job == "") return
-      if (caller) {
-        if (!hasperm) {
-          print f ": job " job " calls crates-release.yml without a permissions block (expected contents: read and id-token: write)"
-        } else if (pn != 2 || !pc || pi != 1) {
-          print f ": job " job " must grant exactly contents: read and id-token: write (auth: oidc)"
-        }
-        if (auth != 1) print f ": job " job " must pass auth: oidc exactly once"
-      } else if (pi > 0) {
-        print f ": id-token: write is allowed only in a job that calls crates-release.yml (found in job " job ")"
+      if (!hasperm) {
+        print f ": job " job " has no permissions block (every job must declare its permissions)"
+      } else if (caller && (pn != 2 || pc != 1 || pi != 1)) {
+        print f ": job " job " must grant exactly contents: read and id-token: write (auth: oidc)"
       }
+      if (caller) {
+        if (auth != 1) print f ": job " job " must pass auth: oidc exactly once"
+        if (envn != 1) print f ": job " job " must pass environment: crates-io-release exactly once"
+      } else {
+        if (pi > 0) print f ": id-token: write is allowed only in a job that calls crates-release.yml (found in job " job ")"
+        if (envn > 0) print f ": environment is allowed only in the with: of a job that calls crates-release.yml (found in job " job ")"
+      }
+      if (pa > 0 && caller) print f ": job " job " must grant exactly contents: read and id-token: write (auth: oidc)"
     }
-    BEGIN { job = ""; injobs = 0 }
+    BEGIN { job = ""; injobs = 0; topn = 0 }
     {
       line = $0
       if (line ~ /^jobs:[[:space:]]*$/) { injobs = 1; next }
-      if (injobs && line ~ /^  [A-Za-z0-9_-]+:[[:space:]]*$/) {
+      if (!injobs && line ~ /^permissions/) {
+        if (line ~ /^permissions: \{\}$/) topn++
+        else print f ": the top-level permissions must be exactly permissions: {}"
+      }
+      if (injobs && line ~ /^  [^ #]/) {
+        if (line !~ /^  [a-z][a-z0-9_-]*:$/) {
+          print f ": unexpected line at the job level (a job header must be exactly two spaces, a plain name and a colon)"
+          next
+        }
         flush()
-        job = line
-        sub(/^  /, "", job)
-        sub(/:.*$/, "", job)
-        caller = 0; hasperm = 0; inperm = 0; pn = 0; pc = 0; pi = 0; auth = 0
+        job = substr(line, 3, length(line) - 3)
+        caller = 0; hasperm = 0; inperm = 0; pn = 0; pc = 0; pi = 0; pa = 0; auth = 0; envn = 0
         next
       }
       if (inperm) {
         if (line ~ /^      [^ #]/) {
           pn++
-          if (line ~ /^      contents: read[[:space:]]*$/) {
-            pc++
-          } else if (line ~ /^      id-token: write[[:space:]]*$/) {
-            pi++
-            next
-          }
+          if (line ~ /^      contents: read$/) { pc++; next }
+          if (line ~ /^      actions: read$/) { pa++; next }
+          if (line ~ /^      id-token: write$/) { pi++; next }
+          print f ": job " job ": permission not in the allowlist (contents: read, actions: read, id-token: write)"
         } else if (line !~ /^[[:space:]]*(#.*)?$/) {
           inperm = 0
         }
       }
-      if (job != "" && line ~ /^    permissions:/) {
+      if (job != "" && line ~ /^    permissions/) {
         hasperm = 1
-        if (line ~ /^    permissions:[[:space:]]*$/) inperm = 1
-        else pn = -1
+        if (line ~ /^    permissions:$/) inperm = 1
+        else print f ": job " job ": permissions must be a block of allowlisted entries (no one-line value)"
       }
       if (job != "" && line ~ /^    uses: Fandhe-AI\/actions\/\.github\/workflows\/crates-release\.yml@/) caller = 1
       if (line ~ /id-token/) {
         print f ": id-token may appear only as the id-token: write permission of a job that calls crates-release.yml"
       }
-      if (line ~ /:[[:space:]]*write([[:space:]]|$)/) {
+      if (line ~ /:[[:space:]]*["\047]?write/ || line ~ /write-all/) {
         print f ": write permissions must not appear (only id-token: write in a crates-release.yml caller)"
       }
       if (line ~ /^[[:space:]]+auth:/) {
-        if (line ~ /^      auth: oidc[[:space:]]*$/) auth++
+        if (line ~ /^      auth: oidc$/) auth++
         else print f ": auth must be oidc"
       }
+      if (line ~ /environment:/) {
+        if (line ~ /^      environment: crates-io-release$/) envn++
+        else print f ": environment may appear only as environment: crates-io-release in the with: of a crates-release.yml call"
+      }
     }
-    END { flush() }
+    END {
+      flush()
+      if (topn != 1) print f ": the top-level permissions must be exactly permissions: {}"
+    }
   ' "$1"
 }
 
 # workflow_problems <release.yml>: inputs.crate の choice 選択肢が公開対象（RELEASE_CRATES の 9 件）と一致するか。
 # 一覧の転記漏れ（公開できない crate・存在しない crate が選べる状態）を防ぐ。
 # あわせて共通ワークフローの呼び出しの形を確かめる: `Fandhe-AI/actions/` の参照はすべて 40 桁 SHA 固定で、
-# `crates-release.yml` の呼び出しが 1 件以上あること、ジョブごとの権限と auth（job_problems）、secret を渡さない・
-# 参照しないこと（auth: oidc では crates.io のトークンを使わない。`secrets: inherit` はコメント行も対象）。
+# `crates-release.yml` の呼び出しが 1 件以上あること、ジョブごとの権限・auth・environment（job_problems）、secret を
+# 渡さない・参照しないこと（auth: oidc では crates.io のトークンを使わない。コメント行も対象）。
 workflow_problems() {
   local c listed
   [ -f "$1" ] || { echo "$1 does not exist"; return; }
@@ -217,7 +234,7 @@ workflow_problems() {
   fi
   job_problems "$1" | sort -u
   grep -Eq 'secrets:[[:space:]]*inherit' "$1" && echo "$1: secrets: inherit must not be used"
-  grep -Eq '^[^#]*secrets' "$1" && echo "$1: secrets must not be passed or referenced (auth: oidc uses no registry token)"
+  grep -Eq 'secrets' "$1" && echo "$1: secrets must not be passed or referenced (auth: oidc uses no registry token)"
   grep -Eq 'CARGO_REGISTRY_TOKEN' "$1" && echo "$1: CARGO_REGISTRY_TOKEN must not appear (auth: oidc uses no registry token)"
   # environment は crates-io-release だけ（別名だと保護ルールの無い Environment が自動作成され、guard の検査とも食い違う）
   grep -Eq '^ +environment: crates-io-release$' "$1" || echo "$1: environment: crates-io-release is missing"
@@ -392,9 +409,31 @@ self_test() {
     "s/^      id-token: write$/      id-token: none/"
   wexpect "workflow with flow-style permissions on a caller" "job release must grant exactly contents: read and id-token: write" \
     "s/^    permissions:$/    permissions: read-all/"
-  wawk "workflow with a caller without permissions" "job release calls crates-release.yml without a permissions block" \
+  wawk "workflow with a caller without permissions" "job release has no permissions block" \
     '/^  release:$/ { r = 1 } /^  release-host:$/ { r = 0 } r && /^    permissions:$|^      contents: read$|^      id-token: write$/ { next } { print }'
   wexpect "workflow with contents: write" "write permissions must not appear" "s/contents: read/contents: write/"
+  wexpect "workflow with a quoted write" "write permissions must not appear" 's/^      actions: read$/      actions: "write"/'
+  wexpect "workflow with write-all on the jobs" "write permissions must not appear" "s/^    permissions:$/    permissions: write-all/"
+  wexpect "workflow without the top-level permissions" "the top-level permissions must be exactly permissions: {}" \
+    "/^permissions: {}$/d"
+  wexpect "workflow with write-all at the top level" "the top-level permissions must be exactly permissions: {}" \
+    "s/^permissions: {}$/permissions: write-all/"
+  wawk "workflow with a non-caller without permissions" "job guard has no permissions block" \
+    '/^  guard:$/ { g = 1 } /^  release:$/ { g = 0 } g && /^    permissions:$|^      contents: read$|^      actions: read$/ { next } { print }'
+  wexpect "workflow with a permission outside the allowlist" "permission not in the allowlist" \
+    "s/^      actions: read$/      pull-requests: read/"
+  wawk "workflow with actions: read on a caller" "job release must grant exactly contents: read and id-token: write" \
+    '/^  release:$/ { r = 1 } /^  release-host:$/ { r = 0 } { print } r && /^      id-token: write$/ { print "      actions: read" }'
+  wexpect "workflow with a commented job header" "unexpected line at the job level" "s/^  release-host:$/  release-host: # x/"
+  wexpect "workflow with a quoted job header" "unexpected line at the job level" 's/^  release-host:$/  "release-host":/'
+  wawk "workflow with a job-level environment" "environment may appear only as environment: crates-io-release in the with:" \
+    '{ print } /^  guard:$/ { print "    environment: crates-io-release" }'
+  wawk "workflow with an environment in a non-caller job" "environment is allowed only in the with: of a job that calls crates-release.yml (found in job guard)" \
+    '{ print } /^    env:$/ { print "      environment: crates-io-release" }'
+  wawk "workflow without environment on the second caller" "job release-host must pass environment: crates-io-release exactly once" \
+    '/^  release-host:$/ { h = 1 } h && /^      environment: crates-io-release$/ { next } { print }'
+  wawk "workflow with secrets after a hash" "secrets must not be passed or referenced" \
+    '{ print } /^    env:$/ { print "      X: \"#\" ${{ secrets.OTHER }}" }'
   wexpect "workflow with auth: token" "auth must be oidc" "s/^      auth: oidc$/      auth: token/"
   wexpect "workflow without auth" "job release must pass auth: oidc exactly once" "/^      auth: oidc$/d"
   wawk "workflow with a registry token passed" "secrets must not be passed or referenced" \
