@@ -41,7 +41,8 @@ path = "src/main.rs"
 # 版を上げるときは servo-net の `disk_cache.rs` `storage_dir()` の分岐を再確認する
 # （engine.rs の `DISABLED_HTTP_DISK_CACHE` の前提。RUSTSEC-2026-0459）。
 servo = { version = "=0.8.0", default-features = false, features = ["baked-in-resources"] }
-serde_json = "=1.0.154"
+# serde_json は 2026-12-07 のオーナー承認で 1.0.154 → 1.0.157 へ更新（RUSTSEC-2026-0649・0650 の修正版）。
+serde_json = "=1.0.157"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 # `WebViewDelegate::notify_url_changed` の引数の型（`url::Url`。servo は再エクスポートしない）を書くためだけに使う。
 # 操作モードの文書番号（`doc_seq`）を URL 変更の通知で上げるため（TASK-121 の確定条件 3・#1582。オーナー承認 2026-11-18）。
