@@ -323,7 +323,7 @@ servoshell 系（TASK-36 で確定したオプション名に合わせて読み�
 （SEC 系: 偽装・回避機能の禁止）。`--force-device-scale-factor=1` は HiDPI ホスト
 （既定のデバイススケールが 1 でない環境）で PNG が `--window-size` の DPR 倍の
 寸法になり、`capture_one` の viewport 寸法一致検証で全サイトが `failed` になる
-問題への対策（Cursor Bugbot）。`--proxy-server={proxy}` / `--proxy-bypass-list=<-loopback>`
+問題への対策（レビュー指摘）。`--proxy-server={proxy}` / `--proxy-bypass-list=<-loopback>`
 は撮影プロセスの全通信をローカル転送プロキシへ強制する（上記「ローカル転送
 プロキシによる撮影プロセスの全通信フィルタ」参照）。`--chromium-cmd` で独自
 テンプレートを使う場合はこれらのフラグを自分で含める必要がある（含めない
