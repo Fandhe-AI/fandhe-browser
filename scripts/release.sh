@@ -10,9 +10,9 @@
 #                  本体とホストは共通ワークフローの別々の呼び出しで公開するため、9 件をまとめてここで見る）
 #               3. check-environment
 #   is-published NAME  NAME が RELEASE_VERSION で公開済みかを yes / no で出力する（smoke ジョブの判定用）
-#   check-environment  Environment crates-io-release が required_reviewers の保護ルールを持つことを GitHub API で確かめる
-#             （要 GITHUB_TOKEN〔actions: read〕・GITHUB_REPOSITORY。Environment が無いと publish ジョブの初回実行で保護ルールなしに
-#             自動作成されるため、公開の前に止める）
+#   check-environment  Environment crates-io-release が required_reviewers の保護ルールと deployment branch policy を持つことを
+#             GitHub API で確かめる（要 GITHUB_TOKEN〔actions: read〕・GITHUB_REPOSITORY。Environment が無いと publish ジョブの初回実行で
+#             保護ルールなしに自動作成されるため、公開の前に止める）
 #   self-test 合成 index・合成 .crate・合成 API 応答で上の判定を確認する（ネットワーク不要）
 # 入力は環境変数（式を run に展開しない）: RELEASE_VERSION・RELEASE_MODE。
 set -euo pipefail
@@ -108,9 +108,11 @@ crate_commit() {
   echo "${sha}"
 }
 
-# check_environment: Environment crates-io-release の存在と required_reviewers を確かめる。
+# check_environment: Environment crates-io-release の存在と required_reviewers・deployment branch policy を確かめる。
 # 判定できない（権限不足・応答不正・通信失敗）場合も失敗に倒す。応答は GET /repos/{owner}/{repo}/environments/{name}
-# の `protection_rules[]`（`type: required_reviewers` と `reviewers[]`）。RELEASE_ENV_FILE で応答を差し替えられる（self-test 用）。
+# の `protection_rules[]`（`type: required_reviewers` と `reviewers[]`）と `deployment_branch_policy`（null は全ブランチから
+# 使える状態）。OIDC（Trusted Publishing）では crates.io が ref を見ず Environment 名を照合するため、この 2 つが公開の防御になる。
+# 許可するブランチの中身（main だけであること）は同じ応答に無く、ここでは確かめない。RELEASE_ENV_FILE で応答を差し替えられる（self-test 用）。
 check_environment() {
   local name=crates-io-release body tmp code
   if [ -n "${RELEASE_ENV_FILE:-}" ]; then
@@ -137,7 +139,10 @@ check_environment() {
   if ! printf '%s\n' "${body}" | jq -e '(.protection_rules // []) | any(.[]; .type == "required_reviewers" and ((.reviewers // []) | length) > 0)' >/dev/null 2>&1; then
     die "Environment ${name} has no required_reviewers protection rule (or the response is unreadable)"
   fi
-  echo "OK: Environment ${name} has a required_reviewers protection rule"
+  if ! printf '%s\n' "${body}" | jq -e '(.deployment_branch_policy // null) as $p | $p != null and ($p.protected_branches == true or $p.custom_branch_policies == true)' >/dev/null 2>&1; then
+    die "Environment ${name} has no deployment branch policy (any branch could use it); restrict it to main first"
+  fi
+  echo "OK: Environment ${name} has a required_reviewers protection rule and a deployment branch policy"
 }
 
 in_list() { # in_list NEEDLE LIST...
@@ -186,7 +191,7 @@ self_test() {
   mkdir -p "${tmp}/index" "${tmp}/crates"
   local version=0.1.0 sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
-  echo '{"name":"crates-io-release","protection_rules":[{"id":1,"type":"required_reviewers","reviewers":[{"type":"User","reviewer":{"login":"o","id":1}}]}]}' >"${tmp}/env-ok.json"
+  echo '{"name":"crates-io-release","protection_rules":[{"id":1,"type":"required_reviewers","reviewers":[{"type":"User","reviewer":{"login":"o","id":1}}]},{"id":2,"type":"branch_policy"}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' >"${tmp}/env-ok.json"
 
   # run LABEL EXPECT(ok|fail) ARGS... : 環境を整えて release.sh を呼ぶ。出力は ${tmp}/out
   run() {
@@ -286,6 +291,16 @@ self_test() {
   run "environment response unreadable" fail RELEASE_ENV_FILE="${tmp}/env-garbage.json"
   run "environment missing (404)" fail RELEASE_ENV_FILE="${tmp}/env-absent.json"
   run "environment check without a token" fail RELEASE_ENV_FILE= GITHUB_REPOSITORY=o/r GITHUB_TOKEN=
+  # deployment branch policy（null は全ブランチから使える）
+  jq -c '.deployment_branch_policy = null' "${tmp}/env-ok.json" >"${tmp}/env-nobranch.json"
+  jq -c 'del(.deployment_branch_policy)' "${tmp}/env-ok.json" >"${tmp}/env-nobranchkey.json"
+  jq -c '.deployment_branch_policy = {"protected_branches":false,"custom_branch_policies":false}' "${tmp}/env-ok.json" >"${tmp}/env-branchoff.json"
+  jq -c '.deployment_branch_policy = {"protected_branches":true,"custom_branch_policies":false}' "${tmp}/env-ok.json" >"${tmp}/env-protected.json"
+  run "environment without a branch policy" fail RELEASE_ENV_FILE="${tmp}/env-nobranch.json"
+  has "branch policy message" "no deployment branch policy"
+  run "environment without the branch policy key" fail RELEASE_ENV_FILE="${tmp}/env-nobranchkey.json"
+  run "environment with both branch policy kinds off" fail RELEASE_ENV_FILE="${tmp}/env-branchoff.json"
+  run "environment limited to protected branches" ok RELEASE_ENV_FILE="${tmp}/env-protected.json"
 
   [ "${fail}" -eq 0 ] || { echo "NG: release.sh self-test failed" >&2; exit 1; }
   echo "OK: release.sh self-test passed"
