@@ -1346,25 +1346,34 @@ impl HostProcess {
                 if host_err.kind() == HostErrorKind::NotLoaded {
                     self.loaded = None;
                 }
+                // 応答できてもエンジンが止まったままのことがあるため、クライアント側の期限切れと同じく破棄する
+                // （純粋な時間切れはブレーカーに数えない。遅いだけのページでも起きるため）。操作モードのページを保つ要求は除く。
+                if host_err.kind() == HostErrorKind::Timeout
+                    && (!self.config.interactive || method == Method::Load)
+                {
+                    return Err(self.discard(HostProcessError::Host(host_err)));
+                }
                 Err(HostProcessError::Host(host_err))
             }
         }
     }
 
     /// ホストを破棄し、失敗ならブレーカーへ記録して最終的なエラーを返す。
+    /// `Host`（ホストの時間切れの応答）は、kill の前に上限超過や終了が見つかったときだけ失敗に置き換えて数える。
     fn discard(&mut self, err: HostProcessError) -> HostProcessError {
-        let exceeded = self.teardown().exceeded;
+        let reaped = self.teardown();
         self.loaded = None;
-        let err = if exceeded
-            && matches!(
-                err,
-                HostProcessError::Crashed
-                    | HostProcessError::ExitedBeforeHello
-                    | HostProcessError::Timeout(_)
-            ) {
-            HostProcessError::ResourceLimitExceeded
-        } else {
-            err
+        let err = match err {
+            HostProcessError::Crashed
+            | HostProcessError::ExitedBeforeHello
+            | HostProcessError::Timeout(_)
+            | HostProcessError::Host(_)
+                if reaped.exceeded =>
+            {
+                HostProcessError::ResourceLimitExceeded
+            }
+            HostProcessError::Host(_) if reaped.exited => HostProcessError::Crashed,
+            err => err,
         };
         if err.counts_as_failure() {
             self.breaker.record_failure(Instant::now());

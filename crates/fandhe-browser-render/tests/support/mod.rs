@@ -48,6 +48,9 @@ pub fn send_error(out: &mut impl Write, id: u64, kind: &str) {
     write_frame(out, &serde_json::to_vec(&msg).unwrap(), 1 << 20).expect("write");
 }
 
+/// `rss-after-timeout` の孫の印（[`maybe_run_fake_host`] が見る）。
+const LATE_TIMEOUT_ARG: &str = "--late-timeout-writer";
+
 pub fn fake_host() -> ! {
     let cwd = std::env::current_dir().expect("cwd");
     let parent = cwd.parent().expect("parent").to_path_buf();
@@ -378,7 +381,16 @@ pub fn fake_host() -> ! {
                 write_frame(&mut stdout, b"not json", 1 << 20).expect("garbage");
                 continue;
             }
-            ("host-timeout", "load") => {
+            // 起動回数に頼らない形（隔離下では起動ごとに作業場所が変わり数えられない）: `/stuck` の load だけ時間切れ。
+            ("timeout-on-stuck", "load")
+                if params["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with("/stuck")) =>
+            {
+                send_error(&mut stdout, id, "timeout");
+                continue;
+            }
+            ("host-timeout", "load") | ("shot-host-timeout", "screenshot") => {
                 send_error(&mut stdout, id, "timeout");
                 continue;
             }
@@ -505,6 +517,24 @@ pub fn fake_host() -> ! {
                     }),
                 );
                 continue;
+            }
+            // 時間切れの応答の前に上限を超える。応答は孫が出す（kill されるホスト自身は書けない）: 孫は標準入力の
+            // EOF（監視がホストを kill した）を待ってから時間切れを書くため、応答が届く時には上限超過が確定している。
+            ("rss-after-timeout", "load") => {
+                // 孫の標準入力の書き口を持ち続ける（落とすと EOF になる）。wait しない: ホストは監視に kill される。
+                #[allow(clippy::zombie_processes)]
+                let _writer = std::process::Command::new(std::env::current_exe().expect("exe"))
+                    .args([LATE_TIMEOUT_ARG, &id.to_string()])
+                    .stdin(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .expect("late writer");
+                let mut mem = vec![0u8; 96 * 1024 * 1024];
+                for i in (0..mem.len()).step_by(4096) {
+                    mem[i] = 1;
+                }
+                std::hint::black_box(&mem);
+                std::thread::sleep(Duration::from_secs(60));
             }
             ("rss", _) => {
                 let mut mem = vec![0u8; 96 * 1024 * 1024];
@@ -808,6 +838,13 @@ pub fn assert_gone(pid: u32) {
 /// （`--egress-relay-uds <path>`・`--egress-proxy-port <port>`。#1436）。
 pub fn maybe_run_fake_host() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [arg, id] = args.as_slice()
+        && arg == LATE_TIMEOUT_ARG
+    {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        send_error(&mut std::io::stdout(), id.parse().expect("id"), "timeout");
+        std::process::exit(0);
+    }
     // 操作モードでは `--stdio` の直後に `--interactive` が入る（TASK-123）。
     let mut args = args;
     if args.get(1).is_some_and(|a| a == "--interactive") {
