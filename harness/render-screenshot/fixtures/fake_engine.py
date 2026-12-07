@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--proxy", default=None)
     # `--mode spawn-grandchild` 専用: 孫プロセスの PID をここへ書き出す
     # （タイムアウト後にプロセスツリーごと終了しているかをテストから
-    # 確認するため。Cursor Medium: `subprocess.run(timeout=)` は直接の子しか
+    # 確認するため。レビュー指摘（Medium）: `subprocess.run(timeout=)` は直接の子しか
     # kill しない問題の再現・修正確認）。
     parser.add_argument("--pid-file", type=Path, default=None)
     args = parser.parse_args(argv)

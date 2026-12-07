@@ -172,14 +172,14 @@ script/img/css・`{url}` 直接ナビゲーションのリダイレクト先・�
   にもアイドルタイムアウトを設定）。両ソケットを non-blocking にして
   `sendall` していた旧実装は、相手の送信バッファが埋まると
   `BlockingIOError` でトンネルを閉じてしまい、大きな転送が途中で欠落する
-  問題があった（Cursor Medium 再指摘）
+  問題があった（レビューの Medium 再指摘）
 - 撮影エンジンのプロセスがタイムアウトした場合、直接の子プロセスだけでなく
   子孫（Chromium のレンダラー・GPU プロセス等）もまとめて終了する
   （POSIX: `start_new_session=True` で起動し `os.killpg` + `SIGKILL`。
   Windows: `CREATE_NEW_PROCESS_GROUP` で起動し `taskkill /T /F` でプロセス
   ツリーごと終了）。`subprocess.run(..., timeout=)` は直接の子しか kill
   しないため、子孫が残って以後の撮影のプロキシ接続枠・CPU を奪い合ったり、
-  `user_data_dir` 削除と競合したりする問題があった（Cursor Medium 再指摘）。
+  `user_data_dir` 削除と競合したりする問題があった（レビューの Medium 再指摘）。
   子孫の終了後に `user_data_dir` を削除する
 
 **このプロキシで防げないこと（正直に書く。REPAIR-3）**:
@@ -273,7 +273,7 @@ URL のみへの直接ナビゲーションを許可し、それ以外（`--site
 相対リソースの解決基準を揃える（JS が動的に発行するリクエストの起点までは
 揃わないため完全な条件一致ではない）。埋め込む URL は `sites.json` の元の
 URL ではなく、取得時にリダイレクトを辿った後の最終 URL（`response.geturl()`）
-である（Cursor Medium 再指摘: 最終的な本文を保存するのに base href がリダイレクト
+である（レビューの Medium 再指摘: 最終的な本文を保存するのに base href がリダイレクト
 前の URL のままだと、相対 URL のリソースが誤った場所を基準に解決される）。
 この撮影が「元 URL を直接開いた」ものか「スナップショット経由」だったかは
 結果 JSON の `captures[].input`（`"url"` / `"snapshot"`）で判別できる。
