@@ -13,8 +13,9 @@
 # ルートの profile を読まないため複製している。panic = "abort" 前提の維持）を検査する。
 #
 # `.github/workflows/release.yml` については、crate の choice 選択肢が公開対象 9 件と一致することと、共通ワークフローの
-# 呼び出しの形（`Fandhe-AI/actions` の参照が 40 桁 SHA 固定・書き込み権限と id-token を持たない・`secrets: inherit` を
-# 使わない）を検査する。呼び出しジョブの permissions はそのまま共通ワークフローの publish ジョブの権限になるため。
+# 呼び出しの形（`Fandhe-AI/actions` の参照が 40 桁 SHA 固定・`auth: oidc`・呼び出しジョブの permissions が
+# `contents: read` と `id-token: write` の 2 つだけ・ほかのジョブに id-token と書き込み権限が無い・secret を渡さない）を
+# 検査する。呼び出しジョブの permissions はそのまま共通ワークフローの publish ジョブの権限になるため。
 #
 # 使い方: scripts/check-publish-ready.sh [--self-test]
 #   引数なし: 実際の workspace を検査する（要 cargo・jq）
@@ -124,11 +125,81 @@ profile_problems() {
   fi
 }
 
+# job_problems <release.yml>: `jobs:` 配下をジョブごとに読み、共通ワークフローの呼び出しジョブ（`uses:` が
+# crates-release.yml）の権限と auth を確かめる。行単位の読み取りで YAML は解釈しないため、ブロック形式
+# （2 空白のジョブ・4 空白のキー・6 空白の値）だけを正しい形として扱い、それ以外は違反に倒す。
+#   - 呼び出しジョブ: `permissions:` がブロック形式で、値が `contents: read` と `id-token: write` のちょうど 2 つ。
+#     `auth: oidc` がちょうど 1 行（auth: oidc の publish ジョブは呼び出しジョブの権限で ID トークンを得る）
+#   - `id-token` を含む行は、呼び出しジョブの permissions の `id-token: write` だけ（ほかのジョブ・トップレベル・
+#     コメント行・`id-token: write` 以外の値は違反。コメント行も対象にして例外を作らない）
+#   - `: write` を含む行は、上の `id-token: write` だけ
+#   - `auth:` の値は `oidc` だけ
+job_problems() {
+  awk -v f="$1" '
+    function flush() {
+      if (job == "") return
+      if (caller) {
+        if (!hasperm) {
+          print f ": job " job " calls crates-release.yml without a permissions block (expected contents: read and id-token: write)"
+        } else if (pn != 2 || !pc || pi != 1) {
+          print f ": job " job " must grant exactly contents: read and id-token: write (auth: oidc)"
+        }
+        if (auth != 1) print f ": job " job " must pass auth: oidc exactly once"
+      } else if (pi > 0) {
+        print f ": id-token: write is allowed only in a job that calls crates-release.yml (found in job " job ")"
+      }
+    }
+    BEGIN { job = ""; injobs = 0 }
+    {
+      line = $0
+      if (line ~ /^jobs:[[:space:]]*$/) { injobs = 1; next }
+      if (injobs && line ~ /^  [A-Za-z0-9_-]+:[[:space:]]*$/) {
+        flush()
+        job = line
+        sub(/^  /, "", job)
+        sub(/:.*$/, "", job)
+        caller = 0; hasperm = 0; inperm = 0; pn = 0; pc = 0; pi = 0; auth = 0
+        next
+      }
+      if (inperm) {
+        if (line ~ /^      [^ #]/) {
+          pn++
+          if (line ~ /^      contents: read[[:space:]]*$/) {
+            pc++
+          } else if (line ~ /^      id-token: write[[:space:]]*$/) {
+            pi++
+            next
+          }
+        } else if (line !~ /^[[:space:]]*(#.*)?$/) {
+          inperm = 0
+        }
+      }
+      if (job != "" && line ~ /^    permissions:/) {
+        hasperm = 1
+        if (line ~ /^    permissions:[[:space:]]*$/) inperm = 1
+        else pn = -1
+      }
+      if (job != "" && line ~ /^    uses: Fandhe-AI\/actions\/\.github\/workflows\/crates-release\.yml@/) caller = 1
+      if (line ~ /id-token/) {
+        print f ": id-token may appear only as the id-token: write permission of a job that calls crates-release.yml"
+      }
+      if (line ~ /:[[:space:]]*write([[:space:]]|$)/) {
+        print f ": write permissions must not appear (only id-token: write in a crates-release.yml caller)"
+      }
+      if (line ~ /^[[:space:]]+auth:/) {
+        if (line ~ /^      auth: oidc[[:space:]]*$/) auth++
+        else print f ": auth must be oidc"
+      }
+    }
+    END { flush() }
+  ' "$1"
+}
+
 # workflow_problems <release.yml>: inputs.crate の choice 選択肢が公開対象（RELEASE_CRATES の 9 件）と一致するか。
 # 一覧の転記漏れ（公開できない crate・存在しない crate が選べる状態）を防ぐ。
 # あわせて共通ワークフローの呼び出しの形を確かめる: `Fandhe-AI/actions/` の参照はすべて 40 桁 SHA 固定で、
-# `crates-release.yml` の呼び出しが 1 件以上あること、`id-token`・`: write`・`secrets: inherit` を含まないこと
-# （auth: token の間、呼び出しジョブは contents: read だけ。コメント行も対象にして例外を作らない）。
+# `crates-release.yml` の呼び出しが 1 件以上あること、ジョブごとの権限と auth（job_problems）、secret を渡さない・
+# 参照しないこと（auth: oidc では crates.io のトークンを使わない。`secrets: inherit` はコメント行も対象）。
 workflow_problems() {
   local c listed
   [ -f "$1" ] || { echo "$1 does not exist"; return; }
@@ -144,9 +215,10 @@ workflow_problems() {
   if grep -E 'Fandhe-AI/actions/' "$1" | grep -Evq '@[0-9a-f]{40}$'; then
     echo "$1: every Fandhe-AI/actions reference must be pinned to a 40-character commit SHA"
   fi
-  grep -Eq 'id-token' "$1" && echo "$1: id-token must not appear (auth: token passes contents: read only)"
-  grep -Eq ':[[:space:]]*write([[:space:]]|$)' "$1" && echo "$1: write permissions must not appear"
+  job_problems "$1" | sort -u
   grep -Eq 'secrets:[[:space:]]*inherit' "$1" && echo "$1: secrets: inherit must not be used"
+  grep -Eq '^[^#]*secrets' "$1" && echo "$1: secrets must not be passed or referenced (auth: oidc uses no registry token)"
+  grep -Eq 'CARGO_REGISTRY_TOKEN' "$1" && echo "$1: CARGO_REGISTRY_TOKEN must not appear (auth: oidc uses no registry token)"
   # environment は crates-io-release だけ（別名だと保護ルールの無い Environment が自動作成され、guard の検査とも食い違う）
   grep -Eq '^ +environment: crates-io-release$' "$1" || echo "$1: environment: crates-io-release is missing"
   if grep -E 'environment:' "$1" | grep -Evq '^ +environment: crates-io-release$'; then
@@ -250,15 +322,30 @@ self_test() {
 
   # release.yml の choice 選択肢と呼び出しの形（合成 yml）
   local y c pin=0123456789abcdef0123456789abcdef01234567
+  # 呼び出しジョブ 2 つ（release・release-host）と、呼び出しでないジョブ（guard）を持つ形
   {
     echo "        options:"
     echo "          - all"
     for c in "${RELEASE_CRATES[@]}"; do echo "          - ${c}"; done
+    echo "permissions: {}"
+    echo "jobs:"
+    echo "  guard:"
     echo "    permissions:"
     echo "      contents: read"
-    echo "    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@${pin}"
-    echo "    with:"
-    echo "      environment: crates-io-release"
+    echo "      actions: read"
+    echo "    env:"
+    echo "      GITHUB_TOKEN: \${{ github.token }}"
+    for c in release release-host; do
+      echo "  ${c}:"
+      echo "    # このジョブの permissions が publish ジョブの権限になる"
+      echo "    permissions:"
+      echo "      contents: read"
+      echo "      id-token: write"
+      echo "    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@${pin}"
+      echo "    with:"
+      echo "      auth: oidc"
+      echo "      environment: crates-io-release"
+    done
   } >"${tmp}/rel-ok.yml"
   out="$(workflow_problems "${tmp}/rel-ok.yml")"
   if [ -z "${out}" ]; then echo "OK(self-test): workflow choices valid"; else echo "NG(self-test): workflow choices valid: ${out}" >&2; fail=1; fi
@@ -269,16 +356,51 @@ self_test() {
   printf '%s\n' "${y}" >"${tmp}/rel-extra.yml"
   out="$(workflow_problems "${tmp}/rel-extra.yml")"
   if [[ "${out}" == *"expected ${#RELEASE_CRATES[@]} crate choices"* ]]; then echo "OK(self-test): workflow choice with an extra entry"; else echo "NG(self-test): workflow choice with an extra entry: '${out}'" >&2; fail=1; fi
-  # wexpect LABEL WANT SED: rel-ok.yml を sed で書き換えた yml の検査結果に WANT が含まれるか
-  wexpect() {
-    sed -e "$3" "${tmp}/rel-ok.yml" >"${tmp}/rel-mut.yml"
+  # wcheck LABEL WANT: rel-mut.yml の検査結果に WANT が含まれるか
+  wcheck() {
     out="$(workflow_problems "${tmp}/rel-mut.yml")"
     if [[ "${out}" == *"$2"* ]]; then echo "OK(self-test): $1"; else echo "NG(self-test): $1: '${out}'" >&2; fail=1; fi
   }
+  # wexpect LABEL WANT SED: rel-ok.yml を sed で書き換えた yml の検査結果に WANT が含まれるか
+  wexpect() {
+    sed -e "$3" "${tmp}/rel-ok.yml" >"${tmp}/rel-mut.yml"
+    wcheck "$1" "$2"
+  }
+  # wawk LABEL WANT AWK: rel-ok.yml を awk で書き換えた yml（行の挿入・ジョブを絞った削除。sed の a\ は
+  # 先頭の空白の扱いが BSD と GNU で違うため awk を使う）の検査結果に WANT が含まれるか
+  wawk() {
+    awk "$3" "${tmp}/rel-ok.yml" >"${tmp}/rel-mut.yml"
+    wcheck "$1" "$2"
+  }
   wexpect "workflow uses @latest" "no crates-release.yml call pinned" "s/@${pin}/@latest/"
   wexpect "workflow uses a short SHA" "no crates-release.yml call pinned" "s/@${pin}/@0123456/"
-  wexpect "workflow with id-token" "id-token must not appear" "s/contents: read/id-token: write/"
+  wexpect "workflow with id-token on a non-caller job" "allowed only in a job that calls crates-release.yml (found in job guard)" \
+    "s/^      actions: read$/      id-token: write/"
+  wawk "workflow with id-token at the top level" "id-token may appear only as the id-token: write permission" \
+    '{ print } /^permissions: \{\}$/ { print "# id-token: write" }'
+  wexpect "workflow with id-token in a comment" "id-token may appear only as the id-token: write permission" \
+    "s/publish ジョブの権限になる/publish ジョブの権限になる（id-token）/"
+  wexpect "workflow without id-token on the callers" "job release must grant exactly contents: read and id-token: write" \
+    "/^      id-token: write$/d"
+  wawk "workflow without id-token on the second caller" "job release-host must grant exactly contents: read and id-token: write" \
+    '/^  release-host:$/ { h = 1 } h && /^      id-token: write$/ { next } { print }'
+  wawk "workflow with an extra permission on a caller" "job release must grant exactly contents: read and id-token: write" \
+    '{ print } /^      id-token: write$/ { print "      actions: read" }'
+  wawk "workflow with a duplicated id-token on a caller" "job release must grant exactly contents: read and id-token: write" \
+    '{ print } /^      id-token: write$/ { print }'
+  wexpect "workflow with id-token: none on a caller" "id-token may appear only as the id-token: write permission" \
+    "s/^      id-token: write$/      id-token: none/"
+  wexpect "workflow with flow-style permissions on a caller" "job release must grant exactly contents: read and id-token: write" \
+    "s/^    permissions:$/    permissions: read-all/"
+  wawk "workflow with a caller without permissions" "job release calls crates-release.yml without a permissions block" \
+    '/^  release:$/ { r = 1 } /^  release-host:$/ { r = 0 } r && /^    permissions:$|^      contents: read$|^      id-token: write$/ { next } { print }'
   wexpect "workflow with contents: write" "write permissions must not appear" "s/contents: read/contents: write/"
+  wexpect "workflow with auth: token" "auth must be oidc" "s/^      auth: oidc$/      auth: token/"
+  wexpect "workflow without auth" "job release must pass auth: oidc exactly once" "/^      auth: oidc$/d"
+  wawk "workflow with a registry token passed" "secrets must not be passed or referenced" \
+    '{ print } END { print "    secrets:"; print "      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}" }'
+  wawk "workflow with the registry token name in a comment" "CARGO_REGISTRY_TOKEN must not appear" \
+    '{ print } END { print "    # CARGO_REGISTRY_TOKEN" }'
   wexpect "workflow with secrets: inherit" "secrets: inherit must not be used" "\$a\\
     secrets: inherit"
   wexpect "workflow with another environment" "environment must be crates-io-release" "s/environment: crates-io-release/environment: release-x/"

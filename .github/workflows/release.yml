@@ -17,9 +17,12 @@ name: release
 # - ファイル名 `release.yml` と environment `crates-io-release`（crates.io の Trusted Publishing の登録はこの 2 つで照合する）。
 # - `uses:` の 40 桁 SHA 固定。可変参照にすると呼ばれる側の変更が本リポジトリの公開権限のまま動く。更新は本ファイルの PR で
 #   行い、差分をレビューする（AGENTS.md の Fandhe-AI/actions の @latest 規約の例外）。
-# - 呼び出しジョブの permissions は `contents: read` だけ（呼ばれる側の publish ジョブはこの権限を引き継ぐ。auth: token の間は
-#   OIDC の ID トークンの権限も付けない）。トークンは org secret `CARGO_REGISTRY_TOKEN` を `secrets:` で名指しして渡す
-#   （全 secret の引き渡しはしない）。形は `make check-publish-ready` が検査する。
+# - 認証は `auth: oidc`（crates.io の Trusted Publishing）。共通ワークフローを呼ぶ 2 つのジョブ（release・release-host）の
+#   permissions は `contents: read` と ID トークンの発行権限の 2 つだけ（呼ばれる側の publish ジョブはこの権限を引き継ぐ）。
+#   ほかのジョブ（guard・smoke）とトップレベルには ID トークンの権限を付けない。crates.io のトークンも secret も渡さない
+#   （OIDC では publish ジョブが認証のステップで短期トークンを得る）。形は `make check-publish-ready` が検査する。
+# - crates.io に無い crate は Trusted Publishing を登録できず、本ワークフローでは初回公開できない。初回だけ所有者が手元で
+#   公開してから登録する（.claude/rules/ci.md「公開」の「新しい crate の初回公開」）。
 # - `mode` の既定 `dry-run-only`。`publish` は `expected_sha`（承認したコミットの 40 桁 SHA）が実行コミットと一致するときだけ進む。
 #
 # crate 入力は choice 型に固定して任意文字列・存在しない crate の指定を構造的に排除する。選択肢は scripts/publish-crates.sh の
@@ -102,9 +105,10 @@ jobs:
     if: >-
       ${{ inputs.crate != 'fandhe-browser-servo-host'
       && (inputs.mode != 'publish' || github.ref == 'refs/heads/main') }}
-    # このジョブの permissions が、そのまま共通ワークフローの publish ジョブの権限になる（auth: token は contents: read だけ）
+    # このジョブの permissions が、そのまま共通ワークフローの publish ジョブの権限になる（auth: oidc は次の 2 つだけ）
     permissions:
       contents: read
+      id-token: write
     # Fandhe-AI/actions の main（2026-12-06）
     uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
     with:
@@ -113,7 +117,7 @@ jobs:
       version: ${{ inputs.version }}
       mode: ${{ inputs.mode }}
       expected_sha: ${{ inputs.expected_sha }}
-      auth: token
+      auth: oidc
       environment: crates-io-release
       workspace-dir: .
       # ルートの設定 2 ファイルの sha256（生バイト。`.gitattributes` で LF 固定）。変更したら同じ PR で更新する
@@ -125,10 +129,9 @@ jobs:
       build-timeout-minutes: 90
       verify-timeout-minutes: 90
       # 8 件の公開と事後照合（docs/crates-release.md §6.5: 1320 + 8 × (310 + 1360) + 240 秒 ≒ 249 分）に、
-      # 429 の待ち（300 秒 × 12 回 = 60 分）を足す
+      # 429 の待ち（300 秒 × 12 回 = 60 分）を足す。OIDC の短期トークンは 30 分で切れ、共通ワークフローは残りが足りなければ
+      # 次の 1 件を始めずに止まるので、8 件が 1 回で終わらないことがある（Re-run failed jobs で続きから再開する）
       publish-timeout-minutes: 310
-    secrets:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   release-host:
     # 本体の後に動かす。単体指定で release が skipped のときも動くよう状態関数を使い、上流の結果は許可する値で明示する
@@ -142,8 +145,10 @@ jobs:
       && needs.guard.result == 'success'
       && (inputs.mode == 'dry-run-only' || needs.release.result == 'success'
       || (inputs.crate == 'fandhe-browser-servo-host' && needs.release.result == 'skipped')) }}
+    # release と同じく、publish ジョブの権限になる（auth: oidc は次の 2 つだけ）
     permissions:
       contents: read
+      id-token: write
     # Fandhe-AI/actions の main（2026-12-06）
     uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
     with:
@@ -151,7 +156,7 @@ jobs:
       version: ${{ inputs.version }}
       mode: ${{ inputs.mode }}
       expected_sha: ${{ inputs.expected_sha }}
-      auth: token
+      auth: oidc
       environment: crates-io-release
       workspace-dir: servo-host
       # .cargo/config.toml は servo-host/ とルートの 2 つが効く（Windows の CRT の打ち消し）。共通ワークフローの pin は
@@ -163,8 +168,6 @@ jobs:
       # ホストの dev コールドビルドは ubuntu で約 30 分（servo-host-ubuntu・cache なし 29 分 53 秒）
       build-timeout-minutes: 90
       verify-timeout-minutes: 90
-    secrets:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   smoke-macos:
     name: "smoke-macos: cargo install + smoke"
