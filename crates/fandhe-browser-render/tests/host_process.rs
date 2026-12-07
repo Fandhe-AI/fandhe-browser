@@ -438,6 +438,29 @@ fn t_rss_limit() {
     assert_gone(child_pid(&root, 1));
 }
 
+/// RENDER-4: ホストが時間切れを返しても、その前に RSS の上限を超えていたら `ResourceLimitExceeded` にしてブレーカーに数える。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_rss_limit_after_host_timeout() {
+    use fandhe_browser_render::host_process::BREAKER_THRESHOLD;
+    let root = Root::new("rss-to", "rss-after-timeout");
+    let cfg = root
+        .config(base_timeouts())
+        .with_rss_limit_bytes(48 * 1024 * 1024)
+        .with_rss_poll_interval(Duration::from_millis(50));
+    let mut h = HostProcess::new(cfg);
+    for _ in 0..BREAKER_THRESHOLD {
+        let e = h.load(&page(), 1).expect_err("rss");
+        assert!(
+            matches!(e, HostProcessError::ResourceLimitExceeded),
+            "{e:?}"
+        );
+    }
+    assert!(matches!(
+        h.load(&page(), 1),
+        Err(HostProcessError::CircuitOpen)
+    ));
+}
+
 /// hello 前に RSS 上限を超えた場合は、版の案内に化けず `ResourceLimitExceeded` になる（#1539）。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_rss_limit_before_hello() {
@@ -2212,5 +2235,10 @@ fn main() {
     tests.push(("rss_limit", t_rss_limit));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tests.push(("rss_limit_before_hello", t_rss_limit_before_hello));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tests.push((
+        "rss_limit_after_host_timeout",
+        t_rss_limit_after_host_timeout,
+    ));
     run("host_process", tests);
 }
