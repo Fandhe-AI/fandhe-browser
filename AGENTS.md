@@ -2,7 +2,7 @@
 
 ## 本書の用途
 
-本書は `.github/workflows/ai-review.yml`（Fandhe-AI/actions の reusable workflow を呼ぶ wrapper）が Codex による PR 自動レビューの基準として読む、リポジトリ固有のレビュー観点集である。
+本書は `.github/workflows/ai-review.yml`（Fandhe-AI/actions の reusable workflow を呼ぶ wrapper）が ai-review（codex・antigravity ほか）による PR 自動レビューの基準として読む、リポジトリ固有のレビュー観点集である。
 
 - Codex の既定 prompt は**PR の base コミットの本書**を読む。そのため本書への変更は、当該 PR のレビューには反映されず、**マージ後の次の PR から実効**になる
 - 本書は日本語で記述する。プログラムの出力文字列（エラーメッセージ・ログ・CLI 出力）や識別子・コマンドは原語（英語）のままでよい
@@ -16,7 +16,7 @@
 | 優先度 | 意味 | 判断基準 | 扱い |
 | ------ | ---- | -------- | ---- |
 | P0 | マージブロック | セキュリティ・ライセンス・アーキテクチャ根幹の違反、または回帰検出の後退（テストの skip・ignore 等）・実装済みを装う偽装など品質ゲートの破壊 | 修正するまでマージしない |
-| P1 | 修正必須 | 規約違反・保守性の重大な低下 | 未対応のままマージ不可（ai-review の codex ジョブが fail する）。AI のスレッドへの返事は次のレビューに渡らず、スレッドを resolve しても次の push で同じ指摘が出直す。対応しないと決めたものは、本書に受け入れの範囲を書く変更（例: 「操作モードでページの中で動く判定」〔#1644〕）を先に main へ入れる |
+| P1 | 修正必須 | 規約違反・保守性の重大な低下 | 未対応のままマージ不可（ai-review の集約ジョブ `ai-review / ai-review-gate` が fail する）。AI のスレッドへの返事は次のレビューに渡らず、スレッドを resolve しても次の push で同じ指摘が出直す。対応しないと決めたものは、本書に受け入れの範囲を書く変更（例: 「操作モードでページの中で動く判定」〔#1644〕）を先に main へ入れる |
 | P2 | 提案 | 改善提案 | CI を fail させない。直さない場合は Issue に切り出す |
 | P3 | 軽微 | 表記・小さな整理 | CI を fail させない |
 
@@ -216,8 +216,8 @@ spec `docs/spec/04-behavior/self-repair-design.md`「crate 間の依存方向と
 | ---- | -------- | ------ |
 | 第三者 action の固定 | サードパーティ action はコミット SHA で固定されているか | P0 |
 | Fandhe-AI/actions の例外 | `Fandhe-AI/actions` は組織内（first-party）の上流リポジトリであり、上記「第三者 action の固定」の対象ではない。reusable workflow への参照は組織方針（2026-08-18 オーナー判断）により可変タグ `@latest` の使用が認められている。`@latest` への統一・SHA pin の除去を指摘しない。ただし `release.yml` が呼ぶ `crates-release.yml`（crates.io 公開）だけは 40 桁のコミット SHA で固定し、更新は `release.yml` の PR で行う（Fandhe-AI/actions の `docs/crates-release.md` §7.2。可変参照にすると呼ばれる側の変更が本リポジトリの公開権限のまま動く）。この参照の `@latest` 化・SHA 固定の除去は P0 で指摘し、SHA 固定そのものは指摘しない | 指摘しない（例外）。`crates-release.yml` の SHA 固定の除去は P0 |
-| `ai-review.yml` の同期 PR skip | `ai-review.yml` の codex ジョブの `skip-branch-prefixes: chore/skills-update-,chore/submodule-update-` は、`update-external.yml` が生成する日次同期 PR（上流の取り込みで、指摘があってもその PR では直せない。修正先は取り込み元の上流リポジトリ）の AI レビューを skip するためのオーナー判断による受容済みの設定である（2026-10-05 オーナー判断。Fandhe-AI/actions の `ai-review/README.md`「`skip-branch-prefixes` の受容済み残留リスク」〔2026-09-24〕と同じ運用で、yadori・fandhe-container・fandhe-backend も同じ設定）。ブランチ名接頭辞のみで判定するため push 権限者が gate を回避できる点は受容済みで、この 2 接頭辞の設定そのもの・その追加を指摘しない。第三者の write コラボレーターを迎える場合は入力を空に戻す。skip 対象 PR にも Cursor Bugbot と CI の必須チェックは適用される。一方、この 2 接頭辞以外の追加・`skip-*` 系の条件拡大（actor・ラベル等による skip の新設）・fork PR への拡大は従来どおり「品質ゲートの破壊」として P0 で指摘する | 指摘しない（受容済みの例外。範囲拡大は P0） |
-| runner 方針 | public リポジトリのため既定は GitHub ホステッドランナー。self-hosted の使用が許可されるのは `ai-review.yml` の `codex`/`review` ジョブのみ（組織承認済み例外）。`preflight`/`post_feedback` を含む他ジョブ・他 workflow は GitHub ホステッドランナーになっているか | P0 |
+| `ai-review.yml` の同期 PR skip | `ai-review.yml` の `skip-branch-prefixes: chore/skills-update-,chore/submodule-update-` は、`update-external.yml` が生成する日次同期 PR（上流の取り込みで、指摘があってもその PR では直せない。修正先は取り込み元の上流リポジトリ）の AI レビューを skip するためのオーナー判断による受容済みの設定である（2026-10-05 オーナー判断。Fandhe-AI/actions の `ai-review/README.md`「`skip-branch-prefixes` の受容済み残留リスク」〔2026-09-24〕と同じ運用で、yadori・fandhe-container・fandhe-backend も同じ設定）。ブランチ名接頭辞のみで判定するため push 権限者が gate を回避できる点は受容済みで、この 2 接頭辞の設定そのもの・その追加を指摘しない。第三者の write コラボレーターを迎える場合は入力を空に戻す。skip 対象 PR にも Cursor Bugbot と CI の必須チェックは適用される。一方、この 2 接頭辞以外の追加・`skip-*` 系の条件拡大（actor・ラベル等による skip の新設）・fork PR への拡大は従来どおり「品質ゲートの破壊」として P0 で指摘する | 指摘しない（受容済みの例外。範囲拡大は P0） |
+| runner 方針 | public リポジトリのため既定は GitHub ホステッドランナー。self-hosted の使用が許可されるのは `ai-review.yml` が呼ぶ reusable workflow（`ai-review-multi.yml`）の review ジョブのみ（provider: codex・antigravity と、gate の外の local LLM。組織承認済み例外。codex は 2026-08-07、antigravity は 2026-12-05、local LLM は 2026-12-06。provider ごとの専用ランナーは非 root・sudo なし・docker.sock なし・PAT なし・1 ランナー 1 provider）。`preflight`/`post_feedback`/集約の `ai-review-gate` を含む他ジョブ・他 workflow は GitHub ホステッドランナーになっているか。適用条件・例外が及ばない範囲は Fandhe-AI/actions の `ai-review/docs/runner-exception.md` に従う | P0 |
 | permissions | ワークフロー・ジョブの `permissions` が最小権限で明示されているか | P0 |
 | secrets の扱い | secrets が `pull_request` イベントのログへ出力されていないか | P0 |
 | CI パイプライン本体（`ci.yml`・`release.yml`） | `ci.yml` は `push`（main）/`pull_request` で起動する（`workflow_dispatch` は手動再実行用に併存）。`release.yml` は crates.io 公開用（#1531・#1543。8 crate と別 workspace の Servo ホストの 9 件・dry-run 既定・Environment 承認・途中再開）で、意図的設計として引き続き `workflow_dispatch` 限定。package・build・verify・publish は Fandhe-AI/actions の `crates-release.yml` の呼び出し（本体とホストで 2 回）が担い、呼び出しジョブの `permissions` はそのまま publish ジョブの権限になるため `contents: read` だけにする（`auth: token` の間、`id-token` の付与・書き込み権限・`secrets: inherit` は P0）。共通ワークフローが持たない公開前の検査（main の ref・公開済み crate の commit・Environment の required reviewers）は `guard` ジョブ（`scripts/release.sh guard`）、検証ビルドの前提とスモークは `scripts/release-build-prepare.sh`・`scripts/release-build-check.sh`、公開後のスモークは `scripts/release-smoke.sh`・`scripts/release-install.sh`・`scripts/release-host-env.sh`、公開可否と呼び出しの形の検査は `make check-publish-ready`。`ci.yml` への変更では、3 OS（Linux・macOS・Windows）を OS ごとの明示ジョブで備えているか（matrix は required の check 名が変わるため使わない）、`changes` ジョブの docs-only 判定（`scripts/ci-changes.sh`）が fail-closed のままか、本リポに存在しない `make` ターゲット・`scripts/` を前提にした（fandhe-db 由来のような）ジョブが混入していないかを確認する | P1 |
