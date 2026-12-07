@@ -1516,12 +1516,13 @@ fn t_interactive_hang_destroys_host() {
 /// RENDER-4: 操作モードでも `load` にホストが `timeout` を返したらホストを止め、次の `load` で立て直す。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_host_reported_load_timeout_restarts() {
-    let Some((_root, mut h)) = interactive_host("int-host-to", "host-timeout\nok", base_timeouts())
+    let Some((_root, mut h)) = interactive_host("int-host-to", "timeout-on-stuck", base_timeouts())
     else {
         return;
     };
+    let stuck = LoadParams::new("https://example.com/stuck", None).expect("page");
     assert!(matches!(
-        h.load(&page(), 1),
+        h.load(&stuck, 1),
         Err(HostProcessError::Host(e)) if e.kind() == HostErrorKind::Timeout
     ));
     assert_eq!(h.pid(), None);

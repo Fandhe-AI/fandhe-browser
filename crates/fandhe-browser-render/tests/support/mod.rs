@@ -378,6 +378,15 @@ pub fn fake_host() -> ! {
                 write_frame(&mut stdout, b"not json", 1 << 20).expect("garbage");
                 continue;
             }
+            // 起動回数に頼らない形（隔離下では起動ごとに作業場所が変わり数えられない）: `/stuck` の load だけ時間切れ。
+            ("timeout-on-stuck", "load")
+                if params["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with("/stuck")) =>
+            {
+                send_error(&mut stdout, id, "timeout");
+                continue;
+            }
             ("host-timeout", "load") | ("shot-host-timeout", "screenshot") => {
                 send_error(&mut stdout, id, "timeout");
                 continue;

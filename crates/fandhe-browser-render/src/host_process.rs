@@ -1181,7 +1181,7 @@ impl HostProcess {
         Err(HostProcessError::SessionLost)
     }
 
-    /// ホストを止める（TASK-130・`AISNAP-16`・MS-11。`HostRenderer` が操作モードのホストに、`exchange` がホストの時間切れで呼ぶ）。
+    /// 操作モードのホストを止める（TASK-130・`AISNAP-16`・MS-11。`HostRenderer` が呼ぶ）。
     /// `shutdown` の猶予を待たずに落とす（捨てるページのホストで、呼び出し元の navigate を待たせない。
     /// 待つのは RSS の監視の進行中の測定 1 回分〔macOS は最大 500 ms〕・kill・wait・stderr の回収〔最大 500 ms〕・
     /// 作業ディレクトリの削除だけ）。kill の前に子が終わっていた（自然に終わった、または RSS の上限超過で監視が
@@ -1346,12 +1346,12 @@ impl HostProcess {
                 if host_err.kind() == HostErrorKind::NotLoaded {
                     self.loaded = None;
                 }
-                // 応答できてもエンジンが止まったままのことがあり、保つと以後の要求がすべて時間切れになる。
-                // 遅いだけのページでも起きるため時間切れ自体はブレーカーに数えない。操作モードのページを保つ要求は除く（`call_interactive`）。
+                // 応答できてもエンジンが止まったままのことがあるため、クライアント側の期限切れと同じく破棄する
+                // （`Host` はブレーカーに数えない。遅いだけのページでも起きるため）。操作モードのページを保つ要求は除く。
                 if host_err.kind() == HostErrorKind::Timeout
                     && (!self.config.interactive || method == Method::Load)
                 {
-                    self.stop();
+                    return Err(self.discard(HostProcessError::Host(host_err)));
                 }
                 Err(HostProcessError::Host(host_err))
             }
