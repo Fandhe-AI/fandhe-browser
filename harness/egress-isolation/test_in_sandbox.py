@@ -363,7 +363,7 @@ class DestinationMonitorTest(unittest.TestCase):
 
 
 class DnsAttemptTest(unittest.TestCase):
-    """resolv.conf が切れた環境の DNS 失敗を netns の効果と取り違えないこと（Bugbot Medium の回帰）。"""
+    """resolv.conf が切れた環境の DNS 失敗を netns の効果と取り違えないこと（レビュー指摘 Medium の回帰）。"""
 
     def test_broken_resolv_conf_is_not_an_observed_attempt(self) -> None:
         self.assertFalse(in_sandbox.dns_attempt_observed({"result": "gaierror:-3", "nameservers": {}}))
@@ -695,7 +695,7 @@ class PlatformProbeTest(unittest.TestCase):
 
 
 class ProbeFailureTest(unittest.TestCase):
-    """AF_INET6 等のソケット作成失敗でも結果 JSON が残り、判定が観測不能に倒れること（Bugbot 指摘・#1380）。"""
+    """AF_INET6 等のソケット作成失敗でも結果 JSON が残り、判定が観測不能に倒れること（レビュー指摘・#1380）。"""
 
     def test_probe_connect_socket_creation_failure_is_unobservable(self) -> None:
         err = OSError(errno.EAFNOSUPPORT, "no ipv6")
