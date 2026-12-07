@@ -42,7 +42,8 @@ use fandhe_browser_render::protocol::LoadFrozenParams;
 use fandhe_browser_render::protocol::LoadParams;
 #[cfg(unix)]
 use fandhe_browser_render::protocol::{
-    BoundingBoxParams, MeasureFrozenParams, MethodResult, ProtocolError, VisibilityParams,
+    BoundingBoxParams, HostErrorKind, MeasureFrozenParams, MethodResult, ProtocolError,
+    VisibilityParams,
 };
 #[cfg(unix)]
 use fandhe_browser_render::protocol::{Request, ScreenshotParams, ViewportParams};
@@ -185,6 +186,42 @@ fn t_load_timeout() {
         "{el:?}"
     );
     assert_gone(child_pid(&root, 1));
+}
+
+/// RENDER-4: ホスト自身が `timeout` を返したら（応答できてもエンジンが止まっていることがある）ホストを kill して
+/// エラーを返し、次の呼び出しで新しいホストを立てる。ブレーカーには数えない。
+#[cfg(unix)]
+fn t_host_reported_timeout_restarts() {
+    // ブレーカーの閾値（60 s に 3 回）と同じ回数だけ続けて時間切れにしても、4 回目は新しいホストで通る。
+    let root = Root::new(
+        "host-to-load",
+        "host-timeout\nhost-timeout\nhost-timeout\nok",
+    );
+    let mut h = root.host(base_timeouts());
+    for n in 1..=3 {
+        let e = h.load(&page(), 1).expect_err("host timeout");
+        assert!(
+            matches!(&e, HostProcessError::Host(he) if he.kind() == HostErrorKind::Timeout),
+            "{e:?}"
+        );
+        assert_eq!(h.pid(), None, "host is discarded");
+        assert_gone(child_pid(&root, n));
+    }
+    h.load(&page(), 1).expect("restarted");
+    assert_eq!(h.host_generation(), 4);
+
+    let root = Root::new("host-to-shot", "shot-host-timeout\nok");
+    let mut h = root.host(base_timeouts());
+    let e = h
+        .call_on_page(&page(), 1, shot())
+        .expect_err("host timeout");
+    assert!(
+        matches!(&e, HostProcessError::Host(he) if he.kind() == HostErrorKind::Timeout),
+        "{e:?}"
+    );
+    assert_gone(child_pid(&root, 1));
+    h.call_on_page(&page(), 1, shot()).expect("restarted");
+    assert_eq!(count(&root.0, "spawns"), 2);
 }
 
 #[cfg(unix)]
@@ -1476,6 +1513,22 @@ fn t_interactive_hang_destroys_host() {
     assert_eq!(h.pid(), None);
 }
 
+/// RENDER-4: 操作モードでも `load` にホストが `timeout` を返したらホストを止め、次の `load` で立て直す。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t_interactive_host_reported_load_timeout_restarts() {
+    let Some((_root, mut h)) = interactive_host("int-host-to", "host-timeout\nok", base_timeouts())
+    else {
+        return;
+    };
+    assert!(matches!(
+        h.load(&page(), 1),
+        Err(HostProcessError::Host(e)) if e.kind() == HostErrorKind::Timeout
+    ));
+    assert_eq!(h.pid(), None);
+    h.load(&page(), 1).expect("restarted");
+    assert_eq!(h.host_generation(), 2);
+}
+
 /// TASK-123: hello が操作モードのメソッドを載せないホスト（版の不一致など）は使わない。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn t_interactive_requires_host_support() {
@@ -2011,6 +2064,10 @@ fn main() {
         ("crash_then_restart", t_crash_then_restart),
         ("load_timeout", t_load_timeout),
         ("query_timeouts", t_query_timeouts),
+        (
+            "host_reported_timeout_restarts",
+            t_host_reported_timeout_restarts,
+        ),
         ("protocol_violations", t_protocol_violations),
         ("slow_shutdown", t_slow_shutdown_is_killed_after_grace),
         ("reload_on_generation_change", t_reload_on_generation_change),
@@ -2111,6 +2168,10 @@ fn main() {
         tests.push((
             "interactive_hang_destroys_host",
             t_interactive_hang_destroys_host,
+        ));
+        tests.push((
+            "interactive_host_reported_load_timeout_restarts",
+            t_interactive_host_reported_load_timeout_restarts,
         ));
         tests.push((
             "interactive_host_died_between_calls",

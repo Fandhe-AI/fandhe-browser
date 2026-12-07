@@ -378,7 +378,7 @@ pub fn fake_host() -> ! {
                 write_frame(&mut stdout, b"not json", 1 << 20).expect("garbage");
                 continue;
             }
-            ("host-timeout", "load") => {
+            ("host-timeout", "load") | ("shot-host-timeout", "screenshot") => {
                 send_error(&mut stdout, id, "timeout");
                 continue;
             }
