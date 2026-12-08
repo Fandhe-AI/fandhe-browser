@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # PR の変更ファイル一覧から CI の重いジョブ群を走らせる必要があるかを判定する正本スクリプト（.claude/rules/ci.md「docs-only 判定」・
 # XOS-1・REPAIR-5・REPAIR-6）。呼び出し元は ci.yml の changes ジョブ。push（main）・workflow_dispatch・merge_group の全実行扱いと
-# git diff 失敗時の fail-closed はワークフロー側で扱い、本スクリプトは「ファイル一覧 -> rust= / harness= / servo= / native=」の純粋な判定だけを担う。
+# git diff 失敗時の fail-closed はワークフロー側で扱い、本スクリプトは「ファイル一覧 -> rust= / harness= / servo=」の純粋な判定だけを担う。
 # 使い方: printf '%s\n' docs/a.md crates/x/src/lib.rs | scripts/ci-changes.sh / scripts/ci-changes.sh --self-test（ローカルで検証できる）
-# 入力: 標準入力に 1 行 1 パス（ルート相対。1 行も無ければ 4 軸すべて true）。出力: `rust=` `harness=` `servo=` `native=`（各 true|false）の
-#   4 行（GITHUB_OUTPUT へ追記できる形式）。macOS・Windows ジョブを pull_request で走らせるかはワークフロー側が決める（.claude/rules/ci.md「3 OS CI」）。
+# 入力: 標準入力に 1 行 1 パス（ルート相対。1 行も無ければ 3 軸すべて true）。出力: `rust=` `harness=` `servo=`（各 true|false）の
+#   3 行（GITHUB_OUTPUT へ追記できる形式）。macOS・Windows ジョブを pull_request で走らせるかはワークフロー側が決める（.claude/rules/ci.md「3 OS CI」）。
 # 判定（fail-closed。どれにも当てはまらないパスは rust=true）:
 #   1. ビルド・検査に影響しうるパス（crates・Cargo.*・.github・scripts・Makefile・deny.toml・rust-toolchain.toml・benches・tests・
 #      Dockerfile・compose.yaml）-> rust=true
@@ -15,27 +15,14 @@
 #      docs/design/render-host-protocol*・scripts/*・.github/*・rust-toolchain.toml、cdp_real_host にリンクされる crate
 #      （core・js・profile・ai・cdp）の src・Cargo.toml と cdp_real_host 自身 -> servo=true。servo-host/* だけの変更は
 #      rust=false（別 workspace・別 Cargo.lock でルート Cargo.toml が exclude。分離は check-servo-host-isolation.sh が検証）
-#   6. native（独立の軸。pull_request で rust-test-macos・rust-test-windows まで走らせるか）: crates/fandhe-browser-profile/ または
-#      .cargo/ 配下の変更、または環境変数 CI_CHANGES_RS_DIFF_FILE の diff（`git diff -U0 -- '*.rs'`）の追加・削除行に単語境界つき
-#      （POSIX 文字クラスで表現）の windows / unix / target_os / target_family を含むとき true（cfg( 行分割でも拾うため過検出は安全側）。
-#      diff が指定されて読めなければ true（fail-closed）、未指定ならパス判定のみ（自己テスト用）
+#   macOS・Windows のジョブは pull_request では走らせない（2026-12-08 の利用者の決定）。以前の native 軸（rust-test-macos・
+#   rust-test-windows を PR で走らせるかの判定）はこのとき消した
 # bash の case の `*` は `/` もまたぐため、`*.md` は任意階層、`docs/*` は docs/spec（submodule）を含む docs/ 配下全体に一致する。
 set -euo pipefail
 
-# 追加・削除行に OS 分岐のキーワードを含むかを diff ファイルから判定する（native 軸 6b）。
-# $1: unified diff のパス。ヘッダー行（+++ / ---）は対象外。読めない場合は 2 を返す。
-diff_has_os_cfg() {
-  [ -r "$1" ] || return 2
-  local rc=0
-  grep -E '^[+-]' -- "$1" | grep -vE '^(\+\+\+|---)' \
-    | grep -qE '(^|[^[:alnum:]_])(windows|unix)([^[:alnum:]_]|$)|target_os|target_family' || rc=$?
-  # grep -q: 0=一致 1=不一致 それ以外=エラー（fail-closed のため 2 に寄せる）
-  case "$rc" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
-}
-
-# 1 行 1 パスの入力を判定して `rust=` / `harness=` / `servo=` / `native=` を出力する。
+# 1 行 1 パスの入力を判定して `rust=` / `harness=` / `servo=` を出力する。
 classify() {
-  local rust=false harness=false servo=false native=false seen=false path
+  local rust=false harness=false servo=false seen=false path
   while IFS= read -r path || [ -n "$path" ]; do
     # 末尾の CR を除去（Windows 由来の改行混入対策）。空行は無視する
     path="${path%$'\r'}"
@@ -101,55 +88,25 @@ classify() {
         ;;
       *) ;;
     esac
-    # native 軸（独立判定）。profile crate はパス・ロック・FS 依存で OS 差が出やすい
-    case "$path" in
-      crates/fandhe-browser-profile/* | .cargo/*) native=true ;;
-      *) ;;
-    esac
   done
   if [ "$seen" = false ]; then
     rust=true
     harness=true
     servo=true
-    native=true
   fi
-  if [ -n "${CI_CHANGES_RS_DIFF_FILE:-}" ] && [ "$native" = false ]; then
-    local drc=0
-    diff_has_os_cfg "$CI_CHANGES_RS_DIFF_FILE" || drc=$?
-    # 0=一致 2=読めない（fail-closed）-> native=true。1=不一致は据え置き
-    [ "$drc" -eq 1 ] || native=true
-  fi
-  printf 'rust=%s\nharness=%s\nservo=%s\nnative=%s\n' "$rust" "$harness" "$servo" "$native"
+  printf 'rust=%s\nharness=%s\nservo=%s\n' "$rust" "$harness" "$servo"
 }
 
-# 自己テスト。期待値は「rust=<値> harness=<値> servo=<値>」の 1 行表記で比較する
-# （native は expect_native で別に検証する。expect では native 行を除いて比較）。
+# 自己テスト。期待値は「rust=<値> harness=<値> servo=<値>」の 1 行表記で比較する。
 self_test() {
   local fail=0
   expect() { # $1=ケース名 $2=期待値 $3=入力（改行区切り）
     local got
-    got="$(printf '%s' "$3" | classify | grep -v '^native=' | tr '\n' ' ' | sed 's/ $//')"
+    got="$(printf '%s' "$3" | classify | tr '\n' ' ' | sed 's/ $//')"
     if [ "$got" = "$2" ]; then
       echo "OK(self-test): $1 -> $got"
     else
       echo "NG(self-test): $1 expected '$2' but got '$got'" >&2
-      fail=1
-    fi
-  }
-  expect_native() { # $1=ケース名 $2=期待 native 値 $3=入力パス $4=diff 内容（空=diff 未指定、__missing__=読めない diff）
-    local got dfile="" tmp
-    tmp="$(mktemp)"
-    case "$4" in
-      "") ;;
-      __missing__) dfile="$tmp.absent" ;;
-      *) printf '%s\n' "$4" > "$tmp"; dfile="$tmp" ;;
-    esac
-    got="$(printf '%s' "$3" | CI_CHANGES_RS_DIFF_FILE="$dfile" classify | grep '^native=' )"
-    rm -f "$tmp"
-    if [ "$got" = "native=$2" ]; then
-      echo "OK(self-test): native $1 -> $got"
-    else
-      echo "NG(self-test): native $1 expected 'native=$2' but got '$got'" >&2
       fail=1
     fi
   }
@@ -219,30 +176,8 @@ self_test() {
   expect "rust-toolchain.toml" "rust=true harness=false servo=true" $'rust-toolchain.toml'
   expect ".cargo/config.toml (affects servo-host too)" "rust=true harness=false servo=true" $'.cargo/config.toml'
   expect "servo-host/.cargo/config.toml is servo only" "rust=false harness=false servo=true" $'servo-host/.cargo/config.toml'
-  expect_native "servo-host/.cargo/config.toml is not native" false $'servo-host/.cargo/config.toml' ""
   expect "empty input runs all (fail-closed)" "rust=true harness=true servo=true" ''
   expect "blank lines only run all" "rust=true harness=true servo=true" $'\n\n'
-  local rs=$'crates/fandhe-browser-core/src/lib.rs'
-  expect_native "profile crate path" true $'crates/fandhe-browser-profile/src/lib.rs' ""
-  expect_native "profile crate test path" true $'crates/fandhe-browser-profile/tests/a.rs' $'+let x = 1;'
-  expect_native ".cargo/config.toml" true $'.cargo/config.toml' ""
-  expect_native "no cfg in diff" false "$rs" $'--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-let a = 1;\n+let a = 2;'
-  expect_native "cfg(windows added" true "$rs" $'+#[cfg(windows)]'
-  expect_native "cfg(unix removed" true "$rs" $'-#[cfg(unix)]'
-  expect_native "cfg(not(windows" true "$rs" $'+#[cfg(not(windows))]'
-  expect_native "cfg(not(unix" true "$rs" $'+#[cfg(not(unix))]'
-  expect_native "cfg(any(unix, ...))" true "$rs" $'+#[cfg(any(unix, target_os = "wasi"))]'
-  expect_native "target_os in code" true "$rs" $'+if cfg!(target_os = "macos") {}'
-  expect_native "target_family" true "$rs" $'+#[cfg(target_family = "unix")]'
-  expect_native "multi-line cfg: windows on its own line" true "$rs" $'+    windows,'
-  expect_native "multi-line cfg: unix on its own line" true "$rs" $'-    unix,\n+    any(target_os = "x"),'
-  expect_native "multi-line cfg: only cfg(any( line changed" false "$rs" $'+#[cfg(any(\n+    feature = "a",'
-  expect_native "windows word in unchanged context only" false "$rs" $' cfg(windows) context\n--- a/windows.rs\n+++ b/windows.rs'
-  expect_native "windows word without cfg" false "$rs" $'+// Windows notes'
-  expect_native "diff unreadable (fail-closed)" true "$rs" __missing__
-  expect_native "diff not provided, no profile" false "$rs" ""
-  expect_native "empty input runs all" true "" ""
-  expect_native "docs only" false $'README.md' $'+let x = 1;'
   if [ "$fail" -ne 0 ]; then
     echo "NG: ci-changes.sh self-test failed" >&2
     return 1
