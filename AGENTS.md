@@ -26,20 +26,20 @@
 
 ### CI の担当ジョブと起動条件
 
-PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイルから `rust`・`harness`・`servo`・`native` を判定し、各ジョブはその値で起動する。main への push と `workflow_dispatch` では `rust`・`harness`・`servo` が `true` になり、`native` の値によらず全ジョブが走る。全ジョブの起動へ倒すのは `changes` ジョブの分類のステップ（`detect`）に限り、そこでの `git diff` の失敗・SHA の欠落・判定スクリプトの異常終了・出力不正は 4 つとも `true` にする。分類の前の自己テストのステップ（`scripts/ci-changes.sh --self-test`）が失敗すると `changes` ジョブが失敗して分類のステップは走らず、下流のジョブは skipped になる（`changes` は required のため、その PR はマージできない）。
+PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイルから `rust`・`harness`・`servo` を判定し、各ジョブはその値で起動する。main への push と `workflow_dispatch` では `rust`・`harness`・`servo` が `true` になり、全ジョブが走る。全ジョブの起動へ倒すのは `changes` ジョブの分類のステップ（`detect`）に限り、そこでの `git diff` の失敗・SHA の欠落・判定スクリプトの異常終了・出力不正は 3 つとも `true` にする。分類の前の自己テストのステップ（`scripts/ci-changes.sh --self-test`）が失敗すると `changes` ジョブが失敗して分類のステップは走らず、下流のジョブは skipped になる（`changes` は required のため、その PR はマージできない）。
 
 | 検査 | 担当ジョブ（ステップ） | PR での起動条件 |
 | ---- | ---------------------- | --------------- |
 | `cargo fmt --all --check` | `rust-lint` | `rust` または `servo` |
 | clippy・`cargo test` | `rust-test-ubuntu`（JS エンジン別の結合テストは `rust-test-ubuntu-engines`。振り分けは `scripts/ci-test-shard.sh`） | `rust` |
-| clippy・`cargo test`（macOS・Windows ネイティブ） | `rust-test-macos`・`rust-test-windows` | `rust` かつ `native` |
+| clippy・`cargo test`（macOS・Windows ネイティブ） | `rust-test-macos`・`rust-test-windows` | `rust`（PR では起動しない） |
 | feature 分離の検証（`scripts/check-render-isolation.sh` の A〜F。ホスト側の C〜E を含む） | `harness-ubuntu`（`[render-isolation]`） | `rust` または `harness` |
 | 同上（同じスクリプトを引数なしで実行） | `servo-host-ubuntu`（`[render-isolation]`） | `servo` |
 | Servo ホストの fmt・clippy・test | `servo-host-ubuntu`（`[servo-host]`） | `servo` |
 | `cargo deny check`・`make check-deny-license-reject` | `rust-lint` | `rust` または `servo` |
 | Servo ホストの `cargo deny`（`scripts/deny.sh servo-host`） | `rust-lint` のステップ | `servo` |
 | `make check-mcp-envelope` | `harness-ubuntu`（`[mcp-envelope-smoke]`） | `rust` または `harness` |
-| macOS・Windows 向けのクロス型検査（`cargo check`・`cargo clippy`） | `cross-target-check` | `rust`（`native` に関係しない） |
+| macOS・Windows 向けのクロス型検査（`cargo check`・`cargo clippy`） | `cross-target-check` | `rust` |
 
 `scripts/ci-changes.sh` の判定（要点）:
 
@@ -48,7 +48,6 @@ PR では `changes` ジョブが `scripts/ci-changes.sh` で変更ファイル�
 - `harness/` 配下は `harness=true`。Rust から読まれないと確認済みのディレクトリ以外は `rust=true` も立てる
 - `servo-host/`・`crates/fandhe-browser-render/`・`docs/design/render-host-protocol*`・`scripts/`・`.github/`・`rust-toolchain.toml`・`.cargo/` は `servo=true`
 - `servo-host/` だけの変更は `rust=false`・`servo=true`（`servo-host/deny.toml` は例外で `rust=true`）。`servo-host/deny.toml` を含まないこのとき `harness-ubuntu` は skipped になり、分離検証は `servo-host-ubuntu` の `[render-isolation]` が担う。逆に `servo=false`・`rust=true`（例: ルートの `Cargo.lock` だけの変更）では `harness-ubuntu` の `[render-isolation]` が A〜F を実行する
-- `native=true` は、変更ファイルに `crates/fandhe-browser-profile/` か `.cargo/` 配下がある、または `*.rs` の差分の追加・削除行に単語境界つきの `windows`・`unix` か `target_os`・`target_family` があるときに立つ。`*.rs` の差分の取得失敗・diff ファイルが読めない・入力が空も `native=true`
 
 ### ローカルゲート（コミット・PR 前に必ず通す。REPAIR-5・REPAIR-6）
 
@@ -92,9 +91,9 @@ make check-plugin-overhead   # 上記計測の e2e smoke を実バイナリで�
 
 ### 3 OS 一級対応
 
-- PR の CI は ubuntu のネイティブ実行が基本で、macOS・Windows のネイティブジョブは skipped になる。例外は `rust-test-macos`・`rust-test-windows` で、`rust` かつ `native` のときは PR でも起動する（「CI の担当ジョブと起動条件」）。それ以外の macOS・Windows のジョブ（`rust-features-macos`・`rust-features-windows-*`・`harness-macos`・`harness-windows`・`servo-host-macos`・`servo-host-windows`）は PR では起動しない。`rust` のときは、`native` に関係なく `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外（`.claude/rules/ci.md`「3 OS CI」）
-- main への push と release 前（`gh workflow run ci.yml --ref <ref>` の `workflow_dispatch`）には、Linux・macOS・Windows の 3 OS ネイティブランナーでビルド・テストする（オーナー判断 2026-10-10）。PR で見落としうるのは、PR で起動しない macOS・Windows のネイティブジョブ（`rust-test-macos`・`rust-test-windows` は `native` が `false` のとき、上記のそれ以外のジョブは常に）が担う検査の誤りで、macOS・Windows 固有の実行時の誤りと、`cross-target-check` の対象外の crate の OS 固有のコンパイル・lint の誤りがこれにあたる。`rust-test-macos`・`rust-test-windows` が起動した PR でも、両ジョブの範囲（clippy・`cargo test --workspace --all-features`）の外にある検査（feature の組み合わせ・ハーネス・Servo ホスト等）の誤りは同じく残る。これらは main への push 後に判明する（待ち時間と引き換えにオーナーが判断した残存リスク）。main で macOS・Windows だけが失敗した場合は修正 PR で直す
-- main への新しい push は実行中の古い main の 3 OS の CI を取り消す（concurrency）。取り消された commit の macOS・Windows の結果は残らず、後続 commit の 3 OS 実行で検出する
+- PR の CI は ubuntu のネイティブ実行だけで、macOS・Windows のネイティブジョブ（`rust-test-macos`・`rust-test-windows`・`rust-features-macos`・`rust-features-windows-*`・`harness-macos`・`harness-windows`・`servo-host-macos`・`servo-host-windows`）は PR では起動しない（2026-12-08 の利用者の決定。それまで `rust-test-macos`・`rust-test-windows` は OS 依存の変更〔`native`〕を含む PR でも起動していた）。`rust` のときは `cross-target-check` が Linux 上で `aarch64-apple-darwin`・`x86_64-pc-windows-msvc` 向けに `cargo check` / `cargo clippy` を行う。ただし `ring`（rustls 経由）がクロスコンパイルできないため、検査対象は `fandhe-browser-js`・`-profile`・`-mcp` に限られ、core・ai・cdp・cli・render（core 経由で `ring` を引く）の OS 固有分岐は対象外（`.claude/rules/ci.md`「3 OS CI」）
+- main への push と release 前（`gh workflow run ci.yml --ref <ref>` の `workflow_dispatch`）には、Linux・macOS・Windows の 3 OS ネイティブランナーでビルド・テストする（オーナー判断 2026-10-10）。PR で見落としうるのは、PR で起動しない macOS・Windows のネイティブジョブが担う検査の誤りで、macOS・Windows 固有の実行時の誤りと、`cross-target-check` の対象外の crate の OS 固有のコンパイル・lint の誤りがこれにあたる。これらは main への push 後に判明する（待ち時間と引き換えにオーナーが判断した残存リスク。OS 依存の変更を含む PR でも PR では検査しないのは 2026-12-08 の利用者の決定）。main で macOS・Windows だけが失敗した場合は修正 PR で直す
+- main への新しい push は実行中の main の 3 OS の CI を取り消さず、実行 1 本＋最新 1 本の待ちになる（concurrency の `cancel-in-progress` は PR だけ。待ちの run は、さらに新しい push の run に置き換わる。2026-12-08 の利用者の決定）。main の失敗は `main-red-notify.yml` が Issue で知らせる
 - `windows-servo-prereqs` ジョブは #1778 で `ci.yml` から消した（オーナー判断 2026-11-30）。このジョブの 5 つのステップ（Windows SDK の検証・VS と MSVC v143 ツールセットの検証・v143 向け C++ ATL の検証〔無ければ導入〕・Python の検証・uv の導入）は `servo-host-windows` に同じ内容で含まれ、Servo の Windows ビルドの前提検証は同ジョブだけが持つ。起動の判定は消したジョブが `rust`、`servo-host-windows` が `servo` で違うが、PR では両ジョブとも skipped で、main への push と `workflow_dispatch` では `changes` が `rust`・`servo` をともに `true` にするため両ジョブとも走っていた（判定の違いで前提検証が走らなくなる組み合わせは無い）。このため、`ci.yml` にこのジョブが無いことを、検査の削除・起動条件を狭める変更として指摘しない。`servo-host-windows` の同じ 5 つのステップの削除・緩め、同ジョブの起動条件・`timeout-minutes` を狭める変更は、従来どおり本節の基準（既定で P1）で指摘する
 
 ## レビュー観点

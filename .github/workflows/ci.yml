@@ -8,7 +8,7 @@ name: CI
 #   changes                      常時。変更ファイルから rust / harness の実行要否を決める
 #   lint-docs                    常時。markdownlint・yamllint・editorconfig-checker・commitlint（PR のコミット範囲・PR 題名）
 #   rust-lint                    rust または servo 時。fmt・cargo deny（本体・Servo ホスト）・deny-license-reject（ubuntu のみ）
-#   rust-test-{ubuntu,macos,windows}      rust 時。clippy + test（3 OS）
+#   rust-test-{ubuntu,macos,windows}      rust 時。clippy + test（3 OS。macOS・Windows は main・dispatch のみ）
 #   rust-test-ubuntu-engines     rust 時（PR でも実行）。ubuntu の test のうち JS エンジン別の結合テストを並列に分割
 #   rust-features-{ubuntu,macos}          rust 時。feature 構成別の clippy・test（ubuntu は既定の組のみ）
 #   rust-features-ubuntu-{engines,boa}    rust 時（PR でも実行）。ubuntu の feature 構成別の残りの組を並列に分割
@@ -19,9 +19,10 @@ name: CI
 #                                （Windows は Servo の Windows ビルド前提の検証を含む）
 #   cross-target-check           rust 時。Linux 上で macOS・Windows 向けに型検査（PR でも実行）
 #
-# 3 OS の実行時機（オーナー判断 2026-10-10。.claude/rules/ci.md「3 OS CI」）:
-#   - pull_request: ubuntu のネイティブ実行のみ。macOS・Windows の各ジョブは skipped になり
-#     （required を満たす）、代わりに cross-target-check が Linux 上で型検査する
+# 3 OS の実行時機（オーナー判断 2026-10-10・2026-12-08。.claude/rules/ci.md「3 OS CI」）:
+#   - pull_request: ubuntu のネイティブ実行のみ。macOS・Windows の各ジョブ（rust-test-macos・
+#     rust-test-windows を含む）は skipped になり（required を満たす）、代わりに cross-target-check が
+#     Linux 上で型検査する
 #   - push（main）・workflow_dispatch: 3 OS すべてのネイティブ実行（release 前は
 #     `gh workflow run ci.yml --ref <ref>` で 3 OS を回す）
 # 詳細・required checks の一覧は .claude/rules/ci.md を参照。
@@ -69,14 +70,12 @@ on:
 permissions:
   contents: read
 
-# 同じ PR・main への push の新しい run が始まったら、実行中の古い run は中止して最新のコミット
-# だけを検証する（main へ続けてマージされても 3 OS の run は 1 本に保つ）。
-# - pull_request: group は `ci-CI-pr-<PR 番号>`。同じ PR の新しい push が古い run を取り消す
-# - push（main）: group は `ci-CI-refs/heads/main`。main への新しい push は実行中の古い main の CI
-#   （macOS・Windows のネイティブ実行を含む 3 OS）を取り消す。取り消された commit の macOS・Windows の
-#   結果は残らず、OS 固有の実行時の誤りは後続 commit の main の CI（最新 commit を含む 3 OS 実行）で
-#   検出する（オーナー承認の挙動。ci.md「3 OS CI」）。最新の push の run が赤なら main-red-notify.yml が
-#   Issue で知らせる
+# 実行の取り消し（concurrency）:
+# - pull_request: group は `ci-CI-pr-<PR 番号>`。同じ PR の新しい push が実行中の古い run を取り消す
+# - push（main）: group は `ci-CI-refs/heads/main`。main への新しい push は実行中の main の CI
+#   （macOS・Windows のネイティブ実行を含む 3 OS）を取り消さず、実行 1 本＋最新 1 本の待ちになる
+#   （待ちの run は、さらに新しい push の run に置き換わる）。連続マージでも実行中の commit の 3 OS の
+#   結果を残し、失敗を main-red-notify.yml が Issue で知らせる（2026-12-08 の利用者の決定。ci.md「3 OS CI」）
 # - workflow_dispatch: group は run ごとに一意（`ci-CI-run-<run_id>`）で、取り消さず・取り消されない。
 #   release 前の 3 OS の手動実行（`gh workflow run ci.yml --ref <ref>`）を main への push が取り消さず、
 #   手動実行が main の push の run を取り消して、main の最新の push の結果が残らなくなることも防ぐ
@@ -86,9 +85,7 @@ concurrency:
     ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
     format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref ||
     format('run-{0}', github.run_id) }}
-  cancel-in-progress: >-
-    ${{ github.event_name == 'pull_request' ||
-    (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # --------------------------------------------------
@@ -107,7 +104,6 @@ jobs:
       rust: ${{ steps.detect.outputs.rust }}
       harness: ${{ steps.detect.outputs.harness }}
       servo: ${{ steps.detect.outputs.servo }}
-      native: ${{ steps.detect.outputs.native }}
     defaults:
       run:
         shell: bash
@@ -130,8 +126,7 @@ jobs:
             echo "rust=$1" >> "$GITHUB_OUTPUT"
             echo "harness=$2" >> "$GITHUB_OUTPUT"
             echo "servo=$3" >> "$GITHUB_OUTPUT"
-            echo "native=true" >> "$GITHUB_OUTPUT"
-            echo "changes: rust=$1 harness=$2 servo=$3 native=true ($4)"
+            echo "changes: rust=$1 harness=$2 servo=$3 ($4)"
           }
           if [ "$EVENT_NAME" != "pull_request" ]; then
             emit true true true "event=$EVENT_NAME"
@@ -148,27 +143,17 @@ jobs:
           fi
           echo "changed files:"
           printf '%s\n' "$files"
-          # native 軸（rust-test-macos・rust-test-windows を PR で走らせるか）の入力。*.rs の差分の
-          # OS 分岐を scripts/ci-changes.sh が見る。diff 失敗時は emit が native=true に倒す
-          rs_diff="$RUNNER_TEMP/rs.diff"
-          if ! git -c core.quotepath=false diff -U0 --no-renames "$BASE_SHA...$HEAD_SHA" -- '*.rs' > "$rs_diff"; then
-            echo "::warning::git diff for *.rs failed; running all jobs (fail-closed)"
-            emit true true true "rs git diff failed"
-            exit 0
-          fi
-          export CI_CHANGES_RS_DIFF_FILE="$rs_diff"
           if ! result="$(printf '%s\n' "$files" | bash scripts/ci-changes.sh)"; then
             echo "::warning::scripts/ci-changes.sh failed; running all jobs (fail-closed)"
             emit true true true "classifier failed"
             exit 0
           fi
-          # 出力は厳密な 4 行形式のみ受理する。欠落・想定外の値は下流ジョブが
+          # 出力は厳密な 3 行形式のみ受理する。欠落・想定外の値は下流ジョブが
           # skipped（= 成功扱い）になる fail-open を招くため全実行へ倒す
           if [ "$(printf '%s\n' "$result" | grep -cxE 'rust=(true|false)')" -ne 1 ] \
             || [ "$(printf '%s\n' "$result" | grep -cxE 'harness=(true|false)')" -ne 1 ] \
             || [ "$(printf '%s\n' "$result" | grep -cxE 'servo=(true|false)')" -ne 1 ] \
-            || [ "$(printf '%s\n' "$result" | grep -cxE 'native=(true|false)')" -ne 1 ] \
-            || [ "$(printf '%s\n' "$result" | wc -l | tr -d ' ')" -ne 4 ]; then
+            || [ "$(printf '%s\n' "$result" | wc -l | tr -d ' ')" -ne 3 ]; then
             echo "::warning::unexpected classifier output; running all jobs (fail-closed)"
             emit true true true "unexpected output"
             exit 0
@@ -474,11 +459,9 @@ jobs:
 
   rust-test-macos:
     needs: changes
-    # main・workflow_dispatch は従来どおり。PR は OS 依存の変更（profile crate・cfg 差分）のときだけ
-    # 走らせる（native 判定は scripts/ci-changes.sh。ジョブ名は変えない）
-    if: >-
-      ${{ needs.changes.outputs.rust == 'true'
-      && (github.event_name != 'pull_request' || needs.changes.outputs.native == 'true') }}
+    # PR では走らせない（main への push・workflow_dispatch だけ。2026-12-08 の利用者の決定）。PR の skipped は
+    # required を満たす
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 60
     permissions:
@@ -534,11 +517,9 @@ jobs:
 
   rust-test-windows:
     needs: changes
-    # main・workflow_dispatch は従来どおり。PR は OS 依存の変更（profile crate・cfg 差分）のときだけ
-    # 走らせる（native 判定は scripts/ci-changes.sh。ジョブ名は変えない）
-    if: >-
-      ${{ needs.changes.outputs.rust == 'true'
-      && (github.event_name != 'pull_request' || needs.changes.outputs.native == 'true') }}
+    # PR では走らせない（main への push・workflow_dispatch だけ。2026-12-08 の利用者の決定）。PR の skipped は
+    # required を満たす
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
@@ -1477,8 +1458,8 @@ jobs:
       - name: "[render-isolation] 分離検証 A〜E（C〜E がホスト側）"
         if: ${{ !cancelled() }}
         run: bash scripts/check-render-isolation.sh
-      # 保存は release ビルドより前に置く。main は cancel-in-progress のため、最長の release の
-      # 途中で次の push が来てジョブごと取り消されても dev の成果物の保存を失わないため
+      # 保存は release ビルドより前に置く。最長の release の途中でジョブが失敗・取り消し（タイムアウト・
+      # 手動の取り消し）になっても dev の成果物の保存を失わないため
       - name: "cache 保存前に servo-host の成果物を prune"
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         run: bash scripts/ci-prune-target.sh --workspace-root servo-host
