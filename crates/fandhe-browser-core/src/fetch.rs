@@ -1363,19 +1363,20 @@ impl FetchResponse {
         self.content_type.as_deref()
     }
 
-    /// レスポンス本文の生バイト列。文字コード判定（ビヘイビア `CORE-5` (7)・
-    /// `TASK-25`・`MS-3`）は本 crate の範囲外のため、呼び出し側または `parse`
-    /// モジュール（TASK-24.4・#38）が行う想定。
+    /// レスポンス本文の生バイト列。HTML の文字コード判定は [`FetchResponse::html_text`]。
     pub fn body(&self) -> &[u8] {
         &self.body
     }
 
-    /// レスポンス本文を UTF-8 として非可逆変換した文字列（不正なバイト列は
-    /// 置換文字に置き換える）簡易実装。厳密な文字コード判定（`charset` ヘッダ・
-    /// meta タグ由来。ビヘイビア `CORE-5` (7)・`TASK-25`・`MS-3`）は範囲外の
-    /// 将来仕様であり、これは参考用の簡易変換に留まる。
+    /// レスポンス本文を UTF-8 として非可逆変換した文字列（不正なバイト列は置換文字にする）。
+    /// 文字コードを判定しない。HTML 文書は [`FetchResponse::html_text`] を使う。
     pub fn body_text_lossy(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// 本文を HTML として、`Content-Type`・BOM・`<meta>` から決めた文字コードで UTF-8 にする（`CORE-6`）。
+    pub fn html_text(&self) -> crate::encoding::DecodedHtml {
+        crate::encoding::decode_html(&self.body, self.content_type())
     }
 }
 

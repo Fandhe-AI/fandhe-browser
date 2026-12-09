@@ -10,7 +10,7 @@
 //!
 //! # スタブ・範囲外（`REPAIR-3`）
 //!
-//! HTML は `FetchResponse::body_text_lossy`（UTF-8 lossy）で文字列化する簡易実装。文字コード判定は `CORE-5`・TASK-25 で置き換える。
+//! HTML は `FetchResponse::html_text`（`CORE-6`）で UTF-8 にする。`<meta>` の事前走査は WHATWG の prescan の簡略版。
 //!
 //! # ページ JS 実行（TASK-112・`JS-4`・`JS-6`）
 //!
@@ -24,7 +24,7 @@ use crate::{
     Error, Fetcher, LifecycleEvent, LifecycleOutcome, NavigationGeneration, NavigationResult,
     NavigationState, PageRunRequest, PageScriptError, PageScriptHandle, PageScriptOutcome,
     PageScriptSkipReason, ScriptContextError, ScriptContextHandle, StateError,
-    page_actor::ActorFailureKind,
+    encoding::DecodeInfo, page_actor::ActorFailureKind,
 };
 
 /// [`navigate_static`] の結果（`REPAIR-4`）。CDP の応答へは cdp が写す。
@@ -86,6 +86,8 @@ pub struct DocumentResponse {
     pub wall_time: f64,
     /// 取得完了直後の単調時計（秒）。
     pub response_time: f64,
+    /// 本文の文字コードの判定結果と診断（`CORE-6`）。[`DocumentResponse::new`] では `None`。
+    pub text_encoding: Option<DecodeInfo>,
 }
 
 impl DocumentResponse {
@@ -113,6 +115,7 @@ impl DocumentResponse {
             request_time: times.0,
             wall_time: times.1,
             response_time: times.2,
+            text_encoding: None,
         }
     }
 }
@@ -356,13 +359,15 @@ pub async fn navigate_static(
                 outcome.failure = Some(StaticNavFailure::Superseded);
                 return Ok(outcome);
             }
-            let document = DocumentResponse::new(
+            let mut document = DocumentResponse::new(
                 resp.status(),
                 resp.content_type(),
                 resp.body().len(),
                 (request_time, wall_time, response_time),
             );
-            let fetched = resp.body_text_lossy();
+            let decoded = resp.html_text();
+            document.text_encoding = Some(decoded.info);
+            let fetched = decoded.text;
             // ページ JS 実行段。アクターの待機中は `gate` を保持しない（他ターゲットを塞がない）。
             // 確定の審判は従来どおり `commit_navigation`（追い越された場合は `Superseded`）。
             let html = if !page_scripts.is_enabled() {

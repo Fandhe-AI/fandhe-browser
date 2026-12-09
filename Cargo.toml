@@ -97,6 +97,9 @@ reqwest = { version = "=0.13.5", default-features = false, features = [
 # 承認の記録: https://github.com/Fandhe-AI/fandhe-browser/issues/1811#issuecomment-7375186490
 # public suffix の一覧と JSON は使わないため default features を切る。
 cookie_store = { version = "=0.22.1", default-features = false }
+# TASK-115（CORE-6・MS-3）: `fetch` した HTML の文字コード判定と UTF-8 への変換。
+# 承認：yu-doly、2026-12-09、窓口の item 118 での回答
+encoding_rs = "=0.8.44"
 # `fandhe-browser-core::fetch` が `rustls::crypto::ring::default_provider()` を
 # 1 回だけ install するために直接依存する（reqwest 自体は provider を同梱しない
 # ため、ここで ring feature を有効にした rustls を明示的に引き込む）。

@@ -27,6 +27,7 @@ pub mod cssom;
 pub mod cssom_profile;
 pub mod dom;
 pub mod dom_bridge;
+pub mod encoding;
 pub mod error;
 pub mod event_loop;
 mod exception_summary;
