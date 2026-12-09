@@ -975,7 +975,7 @@ impl ScreenshotOptions {
         self
     }
 
-    /// 範囲 `[x, y, 幅, 高さ]` だけを撮るよう指定する（`RENDER-9`・TASK-134）。cli から使う口は未実装（#1950）。
+    /// 範囲 `[x, y, 幅, 高さ]` だけを撮るよう指定する（`RENDER-9`・TASK-134）。cli の `screenshot --clip` から使う。
     pub fn with_clip(mut self, clip: [u32; 4]) -> Self {
         self.clip = Some(clip);
         self

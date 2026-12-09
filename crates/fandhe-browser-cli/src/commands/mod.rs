@@ -369,6 +369,11 @@ fn write_help(out: &mut impl Write, registry: &Registry<'_>) -> io::Result<()> {
     )?;
     writeln!(
         out,
+        "  {:<18} Capture only this area, in CSS px from the page's top-left (not with --full-page or --selector)",
+        "--clip X,Y,W,H"
+    )?;
+    writeln!(
+        out,
         "  {:<18} Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)",
         "--timeout SECONDS"
     )?;
@@ -670,7 +675,7 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(
             text.contains(
-                "Screenshot options:\n  --full-page        Capture the whole page height (default: the viewport only)\n  --selector CSS     Capture only the first element matching CSS (not with --full-page)\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)"
+                "Screenshot options:\n  --full-page        Capture the whole page height (default: the viewport only)\n  --selector CSS     Capture only the first element matching CSS (not with --full-page)\n  --clip X,Y,W,H     Capture only this area, in CSS px from the page's top-left (not with --full-page or --selector)\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)"
             ),
             "{text}"
         );

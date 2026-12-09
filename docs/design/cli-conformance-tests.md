@@ -25,6 +25,7 @@ OS 間で違ってよいのは、spec が OS 固有と定める点だけ。具�
 | `<cmd> --help` | 未対応。help は `--help`・`-h`・`help` のトップレベルのみ |
 | `screenshot --full-page` | 実装済み（`RENDER-9`・#1624）。ページ全体を撮る。撮れることの確認は描画ホストが要るため範囲外で、重複指定の拒否だけを `CT-SHOT-E2` で扱う |
 | `screenshot --selector <CSS>` | 実装済み（`RENDER-9`・#1624）。最初の一致要素だけを撮る。撮れることの確認は描画ホストが要るため範囲外。`--full-page` との同時指定の拒否は cli の結合テストで扱う |
+| `screenshot --clip <X,Y,WIDTH,HEIGHT>` | 実装済み（`RENDER-9`・#1950）。文書の左上からの範囲だけを撮る。撮れることの確認は描画ホストが要るため範囲外。値の検証と `--full-page`・`--selector` との同時指定の拒否は cli の単体テスト・結合テストで扱う |
 | `screenshot --timeout <SECONDS>` | 実装済み（#1301）。`load` の上限（1〜60 秒）。実際に上限が効くことの確認は遅いページが要るため範囲外で、引数検証だけを `CT-SHOT-E4` で扱う |
 | プロファイルの Cookie の保存・送出 | 実装済み（TASK-116・`PROF-7`）。`--profile-dir` を付けた `navigate`・`query`（URL 指定）と `launch` が使う。`screenshot` は使わない。Cookie を発行するページが要るため範囲外で、cli の単体テストで扱う |
 | 名前でのプロファイル選択 | `XOS-9`・TASK-62 |

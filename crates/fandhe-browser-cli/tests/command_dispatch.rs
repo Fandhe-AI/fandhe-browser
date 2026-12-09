@@ -482,6 +482,59 @@ fn render9_screenshot_selector_with_full_page_is_rejected_before_host_resolution
 }
 
 #[test]
+fn render9_screenshot_clip_errors_are_rejected_before_host_resolution() {
+    // `--clip`（RENDER-9・#1950）の不正値と `--full-page` との同時指定は usage エラー（終了コード 2）で、
+    // ホストを解決せずファイルを作らない。
+    let dir = OutDir::new("clip-usage");
+    let target = dir.file("out.png");
+    let cases: [(&str, &[&str], &str); 2] = [
+        (
+            "shot-clip-overflow",
+            &["--clip", "0,16000,640,385", "https://a.example/"],
+            "error: invalid value for option '--clip'; run 'fandhe-browser --help' for usage",
+        ),
+        (
+            "shot-clip-full",
+            &["--full-page", "--clip", "0,0,640,200", "https://a.example/"],
+            "error: options '--full-page' and '--clip' cannot be used together; run 'fandhe-browser --help' for usage",
+        ),
+    ];
+    for (name, options, expected) in cases {
+        let mut argv = vec!["screenshot"];
+        argv.extend_from_slice(options);
+        argv.push(&target);
+        let out = run(name, &argv);
+        assert_eq!(out.code, Some(2), "{name} stderr: {}", out.stderr);
+        assert_eq!(out.stderr.trim(), expected, "{name}");
+        assert!(out.stdout.is_empty());
+        assert!(!std::path::Path::new(&target).exists());
+    }
+}
+
+#[test]
+fn render9_screenshot_clip_reaches_host_resolution() {
+    // 正しい `--clip` は引数解析を通り、ホスト未設定の環境では描画不可で失敗する。
+    let dir = OutDir::new("clip-ok");
+    let target = dir.file("out.png");
+    let out = run(
+        "shot-clip-ok",
+        &[
+            "screenshot",
+            "--clip",
+            "0,0,640,200",
+            "https://a.example/",
+            &target,
+        ],
+    );
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stderr.trim(),
+        "error: rendering is not available (render host not found; set FANDHE_BROWSER_RENDER_HOST, or on macOS/Linux run 'cargo install fandhe-browser-servo-host --locked')"
+    );
+    assert!(!std::path::Path::new(&target).exists());
+}
+
+#[test]
 fn cli1_screenshot_full_page_reaches_host_resolution() {
     // `--full-page`（RENDER-9・#1624）は引数解析を通り、ホスト未設定の環境では描画不可で失敗する。
     let dir = OutDir::new("fullpage-ok");
