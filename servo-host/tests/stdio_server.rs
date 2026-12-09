@@ -1250,6 +1250,17 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                             .get(path)
                             .cloned()
                             .unwrap_or(("text/plain", b"nf".to_vec()));
+                        if ct == STEP {
+                            // テストが [`STEPS_OPENED`] を本文の数まで進めるまで応答しない（上限つき）。
+                            let n: usize =
+                                String::from_utf8_lossy(&body).parse().unwrap_or(usize::MAX);
+                            let until = std::time::Instant::now() + Duration::from_secs(30);
+                            while STEPS_OPENED.load(std::sync::atomic::Ordering::SeqCst) < n
+                                && std::time::Instant::now() < until
+                            {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
                         if ct == SLOW_HTML {
                             if let Ok(mut at) = SLOW_ARRIVED.lock() {
                                 at.get_or_insert_with(std::time::Instant::now);
@@ -1281,6 +1292,8 @@ fn serve_routes(listener: TcpListener, routes: Routes) -> mpsc::Sender<()> {
                                     "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                     if ct == SLOW_HTML || ct == HEAD_FIRST_HTML {
                                         "text/html"
+                                    } else if ct == STEP {
+                                        "text/plain"
                                     } else {
                                         ct
                                     },
@@ -1328,6 +1341,11 @@ const HEAD_FIRST_HTML: &str = "head-first-html";
 /// [`HEAD_FIRST_HTML`] の本文を解放する。使うのは `interactive_snapshot_between_headers_and_body` だけ。
 static HEAD_FIRST_RELEASE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// [`serve_routes`] の擬似種別: [`STEPS_OPENED`] が本文の数（`b"1"` など）以上になるまで応答を止める。ページの
+/// 移り変わりを時刻でなくテストの合図で進める（`interactive_dom_snapshot_follows_document_changes` だけが使う）。
+const STEP: &str = "step";
+/// [`STEP`] の応答を本文の数まで解放する。
+static STEPS_OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const RED_HTML: &str = "<body style=\"margin:0;background:#f00\">";
 const RED_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><rect width='200' height='200' fill='red'/></svg>";
 const RED_CSS: &str = "#t{background:#f00}";
@@ -2276,13 +2294,17 @@ fn interactive_dom_snapshot_numbers_elements_and_redacts() {
 
 /// RENDER-11・TASK-121 の確定条件 3: ページ自身の `pushState` で doc_seq が上がり、page なしの
 /// dom_snapshot で取り直せる。主フレームが `about:blank` へ移ったら invalid_state。
+/// ページは [`STEP`] の応答を待って移る（時刻で移すと、遅いときに `load` の応答より先に `pushState` が走る）。
 #[test]
 fn interactive_dom_snapshot_follows_document_changes() {
+    use std::sync::atomic::Ordering::SeqCst;
     let (l, port) = bind_loopback();
     let mut m = std::collections::HashMap::new();
-    let page = "<p id=x>x</p><script>setTimeout(function(){history.pushState({},'','/p2')},300);\
-                setTimeout(function(){location='about:blank'},2500)</script>";
+    let page = "<p id=x>x</p><script>fetch('/step1').then(function(){history.pushState({},'','/p2');\
+                return fetch('/step2')}).then(function(){location='about:blank'})</script>";
     m.insert("/p".to_owned(), ("text/html", page.as_bytes().to_vec()));
+    m.insert("/step1".to_owned(), (STEP, b"1".to_vec()));
+    m.insert("/step2".to_owned(), (STEP, b"2".to_vec()));
     let _stop = serve_routes(l, std::sync::Arc::new(m));
     let (proxy, _pstop) = serve_forwarding_proxy();
     let (mut h, _) = spawn_interactive(proxy);
@@ -2290,6 +2312,7 @@ fn interactive_dom_snapshot_follows_document_changes() {
     let r: serde_json::Value = serde_json::from_str(&h.recv()).unwrap();
     let first = r["result"]["page"]["doc_seq"].as_u64().unwrap();
 
+    STEPS_OPENED.store(1, SeqCst);
     let mut id = 1;
     let start = Instant::now();
     let moved = loop {
@@ -2312,6 +2335,7 @@ fn interactive_dom_snapshot_follows_document_changes() {
         "{moved}"
     );
 
+    STEPS_OPENED.store(2, SeqCst);
     let start = Instant::now();
     loop {
         id += 1;
