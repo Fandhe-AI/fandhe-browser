@@ -442,6 +442,41 @@ mod tests {
         }
     }
 
+    /// `AISNAP-16`・`SEC-2`（SSRF）: 本番の [`AiState::new`] の静的モードは内部アドレスへ接続しない。
+    /// IP リテラルは世代を払い出す前に `invalid_params`、名前解決で内部アドレスになる `localhost` は取得時に
+    /// 断り `load_failed`。どちらもサーバーへの接続は 0 件。
+    #[tokio::test]
+    async fn aisnap16_static_navigate_default_options_reject_internal_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let dir = fandhe_browser_profile::test_base_dir()
+            .join(format!("fandhe-ai-static-ssrf-{}", std::process::id()));
+        let profile = fandhe_browser_profile::Profile::open(&dir).expect("profile");
+        let app = AppState::with_disabled_renderer(std::sync::Arc::new(profile));
+        let state = AiState::new(std::sync::Arc::new(app));
+        for (url, want) in [
+            (
+                format!("http://127.0.0.1:{port}/"),
+                NavigateError::InvalidParams,
+            ),
+            (
+                format!("http://localhost:{port}/"),
+                NavigateError::FetchFailed,
+            ),
+        ] {
+            assert_eq!(navigate_static_mode(&state, &url).await, Err(want), "{url}");
+        }
+        assert_eq!(
+            listener.accept().map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::WouldBlock),
+            "no connection reached the server"
+        );
+        assert!(state.app().navigation().latest().is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `CORE-6`・TASK-115・MS-3: 静的モードの読み込みは `<meta charset>` の EUC-JP を UTF-8 にして確定する。
     #[tokio::test]
     async fn core_6_static_navigate_decodes_meta_charset() {
