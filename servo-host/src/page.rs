@@ -412,7 +412,7 @@ impl CurrentPage {
         let clip = screenshot::element_clip(viewport, rect).map_err(PageError::Element)?;
         let scrolled = self.evaluate(engine, "scrollX!==0||scrollY!==0".to_owned(), deadline)?;
         if !matches!(scrolled, JSValue::Boolean(false)) {
-            return Err(PageError::Element(ErrorKind::InvalidState));
+            return Err(PageError::Element(ErrorKind::ScrolledPage));
         }
         let value = self.evaluate(engine, layout::PAGE_HEIGHT_SCRIPT.to_owned(), deadline)?;
         let page = layout::parse_page_height(value).map_err(|_| PageError::Script)?;
@@ -1235,8 +1235,11 @@ impl Handler for ServoHandler {
             return Err(HandlerError(ErrorKind::InvalidParams));
         }
         // 動かしてからの撮影は写しだけで受ける（CDP-8）。範囲の撮影は操作モードのページでは受けない（機密の欄。#1951）。
-        if frozen.is_none() && (p.scroll.is_some() || (p.clip.is_some() && self.interactive)) {
+        if frozen.is_none() && p.scroll.is_some() {
             return Err(HandlerError(ErrorKind::NotFrozen));
+        }
+        if frozen.is_none() && p.clip.is_some() && self.interactive {
+            return Err(HandlerError(ErrorKind::ClipInInteractive));
         }
         let start = self.doc_seq.get();
         if p.doc_seq.is_some_and(|seq| seq != start) {

@@ -763,7 +763,11 @@ fn render9_load_page_clip_matches_full_page() {
         "screenshot",
         &clip(0.0, 1500.0, 200.0, 100.0),
     );
-    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    assert_eq!(
+        r["error"],
+        json!({"kind": "invalid_state", "message": "Cannot capture a clip after the page has scrolled."}),
+        "{r}"
+    );
     finish_host(h, id + 1);
     let _ = stop.send(());
     let _ = srv.join();
@@ -784,7 +788,11 @@ fn interactive_screenshot_refuses_clip() {
     let (mut h, mut id, _) = interactive_page(&format!("http://127.0.0.1:{port}/c"), proxy);
     let clip = json!({"clip": {"x": 10, "y": 20, "width": 100, "height": 50}});
     let r = request_with(&mut h, &mut id, "screenshot", &clip);
-    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    assert_eq!(
+        r["error"],
+        json!({"kind": "invalid_state", "message": "Cannot capture a clip of an interactive page."}),
+        "{r}"
+    );
     let r = request_with(&mut h, &mut id, "screenshot", &json!({}));
     assert_eq!(
         (&r["result"]["width"], &r["result"]["height"]),
