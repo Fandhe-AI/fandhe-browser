@@ -613,7 +613,8 @@ fn embedded_control_text(
                     }
                 }
                 first.get_or_insert(current);
-            } else if doc.is_element(current) {
+            } else if doc.is_element(current) && !is_html_element_named(doc, current, "select") {
+                // 入れ子の `select` の中は core の list of options と同じく数えない。
                 stack.push(doc.children(current));
             }
         }
@@ -3416,6 +3417,36 @@ mod tests {
                 name(&html, "button"),
                 named(expected, NameSource::Content, false),
                 "html={html}"
+            );
+        }
+    }
+
+    /// AISNAP-1・`CORE-5` (4): DOM 操作で入れ子にした `select` の中の `option` は数えない。
+    /// `multiple` で入れ子の中にだけ `selected` があっても、外側の選択は無い。
+    #[test]
+    fn aisnap_1_select_name_skips_nested_select() {
+        for attrs in [" multiple", ""] {
+            let html = format!("<button>数量 <select{attrs}><option>A</option></select></button>");
+            let (mut doc, outer) = parse_and_select(&html, "select");
+            let inner = doc.create_element("select").expect("select");
+            let option = doc.create_element("option").expect("option");
+            doc.set_attribute(option, "selected", "").expect("selected");
+            let text = doc.create_text_node("X").expect("text");
+            doc.append_child(option, text).expect("append text");
+            doc.append_child(inner, option).expect("append option");
+            let first = doc.first_child(outer).expect("first option");
+            doc.insert_before(outer, inner, Some(first))
+                .expect("nest select");
+            let button = doc.parent(outer).expect("button");
+            let expected = if attrs.is_empty() {
+                "数量 A"
+            } else {
+                "数量"
+            };
+            assert_eq!(
+                compute_name(&doc, button),
+                named(expected, NameSource::Content, false),
+                "attrs={attrs}"
             );
         }
     }
