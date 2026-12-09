@@ -204,6 +204,8 @@ FANDHE_BIN=target/debug/fandhe-browser harness/multi-instance-memory/self-test.s
 確認（起動あり・なしで終了コード 0・1）も確認する。veth/NAT（root）の外向き経路は自己テストの対象外で、
 実機でのオーナー実行時に確認する（3 経路は同じ環境変数の組み立てを使う）。
 実バイナリ（N=1）と、可能なら netns の N=2 も確認する。CI には組み込まない。
+`xos-measure.yml` が呼ぶ `ci-steps.sh`（`mim_refs` の検証で改行・重複を拒むこと、結果の JSON が 0 件のとき
+「結果なし」で終了コード 1 になること。#1977）も確認する。
 終了コード: 0 全検証済み / 1 失敗 / 3 Chromium 不在（Chromium 経路のみ未検証・他は合格。skip で 0 にしない）/ 4 Linux 以外。
 
 ## レポートテンプレート

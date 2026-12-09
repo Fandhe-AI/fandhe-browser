@@ -38,6 +38,32 @@ self_stat="$(cat /proc/self/stat)"
 [ "$(classify_unread "${self_stat##*) }")" = live ] || fail "a live, non-exiting process must be classified as live"
 ok "classify_unread: gone (vanished, zombie, PF_EXITING) / live (readable stat, not exiting)"
 
+# xos-measure.yml の入力検証と集計（ci-steps.sh。#1977）
+CI_STEPS="$SCRIPT_DIR/ci-steps.sh"
+bash -n "$CI_STEPS" || fail "syntax error in ci-steps.sh"
+sha_a="$(printf 'a%.0s' $(seq 40))"
+sha_b="$(printf 'b%.0s' $(seq 40))"
+[ "$(MIM_REFS="" bash "$CI_STEPS" refs)" = "" ] || fail "ci-steps refs: empty input must print nothing"
+[ "$(MIM_REFS=" $sha_a  $sha_b " bash "$CI_STEPS" refs)" = "$sha_a"$'\n'"$sha_b" ] \
+  || fail "ci-steps refs: two SHAs must be printed one per line"
+for bad in "$sha_a"$'\n'"$sha_b" "$sha_a"$'\r' "$sha_a $sha_a" "$sha_a $sha_b $sha_a" "${sha_a^^}" "abc" \
+  "$sha_a $sha_b $sha_a $sha_b $sha_a $sha_b"; do
+  st=0
+  MIM_REFS="$bad" bash "$CI_STEPS" refs >/dev/null 2>&1 || st=$?
+  [ "$st" -eq 1 ] || fail "ci-steps refs must reject '${bad//$'\n'/\\n}' (got $st)"
+done
+cs_dir="$(mktemp -d "${TMPDIR:-/tmp}/fandhe-mim-cisteps.XXXXXX")"
+st=0
+out="$(bash "$CI_STEPS" summary "$cs_dir" 2>&1)" || st=$?
+if [ "$st" -ne 1 ] || [[ "$out" != 結果なし* ]]; then
+  fail "ci-steps summary: no JSON must print 結果なし and exit 1 (got $st: $out)"
+fi
+printf '{"results":[{"condition":"idle","pss_kib":10,"rss_kib":20,"processes":3}]}' >"$cs_dir/chromium.json"
+[ "$(bash "$CI_STEPS" summary "$cs_dir" | tail -n 1)" = "| chromium | idle | 10 | 20 | 3 |" ] \
+  || fail "ci-steps summary: a result row must be printed"
+rm -rf "$cs_dir"
+ok "ci-steps: refs rejects newline, duplicates, non-hex and >5; summary reports 結果なし when empty"
+
 # 入力検証: 範囲外・非数は起動前に終了コード 2
 for bad in 0 201 abc ""; do
   st=0
