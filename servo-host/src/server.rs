@@ -196,6 +196,10 @@ pub(crate) enum ErrorKind {
     ViewportInUse,
     /// `inspect_dom`・`measure_frozen` の今のページが `load_frozen` で作ったものでない（kind は `invalid_state`。文言だけ分ける。設計の流れ 6）。
     NotFrozen,
+    /// スクロールしたページの範囲の撮影（範囲は文書の座標。kind は `invalid_state`。文言だけ分ける。`RENDER-9`・TASK-134）。
+    ScrolledPage,
+    /// 操作モードのページの範囲の撮影（機密の欄を写さない。kind は `invalid_state`。文言だけ分ける。`RENDER-9`・TASK-134）。
+    ClipInInteractive,
     /// 上限を超えた（切り詰めない。操作モード）。
     TooLarge,
     /// 撮る要素の大きさが 0、または描画先に写る部分が無い（kind は `not_actionable`。文言だけ分ける。`RENDER-9`・TASK-134）。
@@ -217,7 +221,11 @@ impl ErrorKind {
             Self::Timeout => "timeout",
             Self::LoadFailed => "load_failed",
             Self::Internal => "internal",
-            Self::InvalidState | Self::ViewportInUse | Self::NotFrozen => "invalid_state",
+            Self::InvalidState
+            | Self::ViewportInUse
+            | Self::NotFrozen
+            | Self::ScrolledPage
+            | Self::ClipInInteractive => "invalid_state",
             Self::TooLarge => "too_large",
             Self::Stale => "stale",
             Self::NotActionable | Self::EmptyElement => "not_actionable",
@@ -238,6 +246,8 @@ impl ErrorKind {
             Self::InvalidState => "Current document is not an http(s) page.",
             Self::ViewportInUse => "Viewport cannot change while a page is loaded.",
             Self::NotFrozen => "Current page was not loaded with load_frozen.",
+            Self::ScrolledPage => "Cannot capture a clip after the page has scrolled.",
+            Self::ClipInInteractive => "Cannot capture a clip of an interactive page.",
             Self::TooLarge => "Result exceeds the size limit.",
             Self::Stale => "The page or element is stale.",
             Self::NotActionable => "The element is not actionable.",

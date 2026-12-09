@@ -715,6 +715,21 @@ fn handler_errors_map_to_fixed_messages() {
             "invalid_state",
             "Viewport cannot change while a page is loaded.",
         ),
+        (
+            ErrorKind::NotFrozen,
+            "invalid_state",
+            "Current page was not loaded with load_frozen.",
+        ),
+        (
+            ErrorKind::ScrolledPage,
+            "invalid_state",
+            "Cannot capture a clip after the page has scrolled.",
+        ),
+        (
+            ErrorKind::ClipInInteractive,
+            "invalid_state",
+            "Cannot capture a clip of an interactive page.",
+        ),
     ];
     for (kind, name, msg) in table {
         let (mut h, _) = FakeHandler::new();
