@@ -536,6 +536,24 @@ pub fn fake_host() -> ! {
                 std::hint::black_box(&mem);
                 std::thread::sleep(Duration::from_secs(60));
             }
+            // 時間切れを返してから終了する。応答は孫が出す: 孫はホストがゾンビになったのを `ps` で見てから書くため、
+            // 応答が届く時にはクライアントの `try_wait` がホストの終了を観測できる（固定の待ちを使わない）。
+            #[cfg(unix)]
+            ("exit-after-timeout", "load") => {
+                // wait しない: ホストが先に exit(0) してゾンビになるまで孫は応答を書かないため、待つと応答が出ない。
+                #[allow(clippy::zombie_processes)]
+                let _writer = std::process::Command::new(std::env::current_exe().expect("exe"))
+                    .args([
+                        LATE_TIMEOUT_ARG,
+                        &id.to_string(),
+                        &std::process::id().to_string(),
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .expect("late writer");
+                std::process::exit(0);
+            }
             ("rss", _) => {
                 let mut mem = vec![0u8; 96 * 1024 * 1024];
                 for i in (0..mem.len()).step_by(4096) {
@@ -838,10 +856,21 @@ pub fn assert_gone(pid: u32) {
 /// （`--egress-relay-uds <path>`・`--egress-proxy-port <port>`。#1436）。
 pub fn maybe_run_fake_host() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [arg, id] = args.as_slice()
+    if let [arg, id, after @ ..] = args.as_slice()
         && arg == LATE_TIMEOUT_ARG
     {
-        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        match after {
+            // ホストの pid を渡されたら、ホストがゾンビになる（または消える）まで待つ。
+            [pid] => {
+                while !exited(pid) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // 渡されなければ標準入力の EOF（監視がホストを kill した）を待つ。
+            _ => {
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            }
+        }
         send_error(&mut std::io::stdout(), id.parse().expect("id"), "timeout");
         std::process::exit(0);
     }
@@ -860,6 +889,19 @@ pub fn maybe_run_fake_host() {
     if is_host {
         fake_host();
     }
+}
+
+/// `pid` のプロセスが終了済み（ゾンビか、もう無い）か。`ps` を起動できなければ終了済みとみなす（待ち続けない）。
+fn exited(pid: &str) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .map(|o| {
+            let stat = String::from_utf8_lossy(&o.stdout);
+            let stat = stat.trim();
+            stat.is_empty() || stat.starts_with('Z')
+        })
+        .unwrap_or(true)
 }
 
 /// 自前テストランナー（`harness = false`）。1 件でも失敗すれば exit 1。

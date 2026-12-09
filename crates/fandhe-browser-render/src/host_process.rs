@@ -1339,23 +1339,26 @@ impl HostProcess {
                 ProtocolError::InvalidMessage("response id mismatch"),
             )));
         }
-        self.breaker.record_success();
-        match response.outcome {
-            Ok(m) => Ok(m),
-            Err(host_err) => {
-                if host_err.kind() == HostErrorKind::NotLoaded {
-                    self.loaded = None;
-                }
-                // 応答できてもエンジンが止まったままのことがあるため、クライアント側の期限切れと同じく破棄する
-                // （純粋な時間切れはブレーカーに数えない。遅いだけのページでも起きるため）。操作モードのページを保つ要求は除く。
-                if host_err.kind() == HostErrorKind::Timeout
-                    && (!self.config.interactive || method == Method::Load)
-                {
-                    return Err(self.discard(HostProcessError::Host(host_err)));
-                }
-                Err(HostProcessError::Host(host_err))
+        let host_err = match response.outcome {
+            Ok(m) => {
+                self.breaker.record_success();
+                return Ok(m);
             }
+            Err(e) => e,
+        };
+        // 応答できてもエンジンが止まったままのことがあるため、クライアント側の期限切れと同じく破棄する
+        // （純粋な時間切れはブレーカーに数えない。遅いだけのページでも起きるため）。操作モードのページを保つ要求は除く。
+        // 成功には数えない（数えると半開きの試行が終わり、破棄で見つかった失敗で作動し直さない）。
+        if host_err.kind() == HostErrorKind::Timeout
+            && (!self.config.interactive || method == Method::Load)
+        {
+            return Err(self.discard(HostProcessError::Host(host_err)));
         }
+        self.breaker.record_success();
+        if host_err.kind() == HostErrorKind::NotLoaded {
+            self.loaded = None;
+        }
+        Err(HostProcessError::Host(host_err))
     }
 
     /// ホストを破棄し、失敗ならブレーカーへ記録して最終的なエラーを返す。
@@ -2004,6 +2007,64 @@ mod tests {
             .expect("drop must not deadlock");
         assert!(at_return, "the mark is set before drop returns");
         assert!(reap(&child, &exceeded).exceeded);
+    }
+
+    /// RENDER-4（#1918）: 半開きの試行でホストが `timeout` を返し、破棄の時に上限超過が見つかったら、ブレーカーは
+    /// すぐ作動し直す。ホストの役は、応答を先に積んだ channel と待ち続ける子が務める。
+    #[test]
+    fn render4_half_open_failure_after_host_timeout_reopens_the_breaker() {
+        let exe = std::env::current_exe().expect("exe");
+        let bin = resolve::resolve_host_binary(Some(&exe), None, None).expect("host binary");
+        let mut h = HostProcess::new(HostProcessConfig::new(bin));
+        let now = Instant::now();
+        for _ in 0..BREAKER_THRESHOLD {
+            h.breaker.record_failure(now);
+        }
+        h.breaker.check(now + BREAKER_COOLDOWN).expect("half-open");
+
+        let (write_tx, _write_rx) = mpsc::channel();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let (read_cmd_tx, _read_cmd_rx) = mpsc::channel();
+        let (frame_tx, frame_rx) = mpsc::channel();
+        ack_tx.send(Ok(())).expect("ack");
+        let timeout = br#"{"v":1,"id":1,"error":{"kind":"timeout","message":"m"}}"#;
+        frame_tx.send(Ok(timeout.to_vec())).expect("frame");
+        let child = running_child();
+        let pid = child.lock().expect("child").id();
+        h.running = Some(Running {
+            child,
+            pid,
+            write_tx,
+            ack_rx,
+            read_cmd_tx,
+            frame_rx,
+            stderr_thread: None,
+            monitor: None,
+            exceeded: Arc::new(AtomicBool::new(true)),
+            hello: None,
+            viewport: ViewportParams::DEFAULT,
+            context: None,
+            parent_stop: None,
+            isolation: EgressIsolationStatus::Unisolated(
+                EgressIsolationUnavailable::SandboxToolNotFound,
+            ),
+            _proxy: None,
+            workdir: WorkDir::create(&std::env::temp_dir()).expect("workdir"),
+        });
+
+        let load = Request::Load(LoadParams::new("https://example.com/", None).expect("load"));
+        let e = h
+            .exchange(&load, Duration::from_secs(10), TimeoutPhase::Load)
+            .expect_err("host timeout");
+        assert!(
+            matches!(e, HostProcessError::ResourceLimitExceeded),
+            "{e:?}"
+        );
+        assert!(h.running.is_none(), "host is discarded");
+        assert!(matches!(
+            h.breaker.check(Instant::now()),
+            Err(HostProcessError::CircuitOpen)
+        ));
     }
 
     /// TASK-130・RENDER-4・MS-11: 本番のプローブ（macOS は `ps` の最大 500 ms）でも、破棄が止まらずに戻り（期限は負荷時の
