@@ -53,7 +53,8 @@ const MAX_VERSION_BYTES: usize = 64;
 const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_BYTES: usize = 64;
 const MAX_REASON_BYTES: usize = 64;
-const MAX_IMAGE_DIM: u64 = 16384;
+/// 画像の幅・高さの上限（px。全ページの高さの上限も同じ値。`RENDER-9`）。
+pub const MAX_IMAGE_DIM: u64 = 16384;
 /// `set_viewport` の総画素数の上限（2^25。ホストの `MAX_VIEWPORT_PIXELS` と同じ値。RENDER-8・TASK-133・MS-12・RENDER-9）。
 pub const MAX_VIEWPORT_PIXELS: u64 = 33_554_432;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 25_165_824;

@@ -1,6 +1,6 @@
 //! スクリーンショット取得コマンド `screenshot`（TASK-47.5・`CLI-1`・MS-5）。
 //!
-//! `screenshot [--full-page | --selector <CSS>] [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
+//! `screenshot [--full-page | --selector <CSS> | --clip <X,Y,W,H>] [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
 //! `HostRenderer`）へ URL を 1 回読み込ませ、PNG を `OUTPUT` に書いて 1 行を stdout へ出し終了する（one-shot。理由は navigate.rs と同じで
 //! 実行中の `launch` や直前の `navigate` のページは参照できない）。取得は描画ホストが行うので `navigate::fetch_page` は使わない（`CLI-1`。`cfg(target_os)` 分岐は置かない）。
 //!
@@ -17,7 +17,9 @@
 //!   上限（高さ 16384・総画素数 33,554,432）超えは切り詰めず失敗する（設計 `servo-host-design.md` §2.3）
 //! - `--selector <CSS>`（`RENDER-9`・TASK-134・MS-12）: 最初の一致要素の境界ボックスだけを撮る（`--full-page` とは排他）。
 //!   セレクタは untrusted で、長さ 1〜1024 バイトを解析時に確かめ、表示に含めない。ホストが `hello` で対応を示さなければ代わりに撮らず失敗する
-//! - 未対応: `--timeout=<N>` 形式・上書きオプション・stdout への出力（`-`）・クリップやスケール・`screenshot --help`
+//! - `--clip X,Y,WIDTH,HEIGHT`（`RENDER-9`・TASK-134）: 文書の左上からの範囲だけを撮る（`--full-page`・`--selector` とは排他）。
+//!   全ページの画像の外は断る。ホストが `screenshot.page_clip` を載せなければ代わりに撮らず失敗する
+//! - 未対応: `--timeout=<N>` 形式・上書きオプション・stdout への出力（`-`）・スケール・`screenshot --help`
 //! - DNS 名がプライベート IP へ解決される場合とリバインディングは `HostRenderer` の既知の制約（設計 `servo-host-design.md` §2.5・§13）
 
 use std::fmt;
@@ -29,7 +31,9 @@ use fandhe_browser_core::check_network_target_url;
 use fandhe_browser_core::render::{
     ImageFormat, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
 };
-use fandhe_browser_render::protocol::{MAX_LOAD_TIMEOUT_MS, MAX_URL_BYTES, ScreenshotParams};
+use fandhe_browser_render::protocol::{
+    MAX_IMAGE_DIM, MAX_LOAD_TIMEOUT_MS, MAX_URL_BYTES, ScreenshotParams,
+};
 
 use super::navigate::NavigateError;
 use super::profile::{self, ProfileSelection};
@@ -60,6 +64,8 @@ pub(crate) struct ScreenshotCommandOptions {
     pub(crate) full_page: bool,
     /// 撮る要素のセレクタ（`--selector`。`RENDER-9`）。長さは解析時に検証済み。`full_page` とは排他。
     pub(crate) selector: Option<String>,
+    /// 撮る範囲 `[x, y, 幅, 高さ]`（`--clip`。`RENDER-9`）。値は解析時に検証済み。`full_page`・`selector` とは排他。
+    pub(crate) clip: Option<[u32; 4]>,
 }
 
 /// `--selector` のオプション名。
@@ -91,6 +97,81 @@ fn take_selector<'a>(
     }
     *current = Some(value.clone());
     Ok(true)
+}
+
+/// `--clip` のオプション名。
+const CLIP_OPTION: &str = "--clip";
+/// `--clip` の値の名前（欠落エラーの表示用）。
+const CLIP_VALUE_NAME: &str = "X,Y,WIDTH,HEIGHT";
+
+/// `--clip` の値を `[x, y, 幅, 高さ]` へ変換する（副作用なし・外部入力）。
+///
+/// - 書式: カンマ区切りの 4 つの 10 進整数（ASCII 数字だけ。`0` 以外の先頭ゼロ・符号・空白は拒否）
+/// - 範囲: 幅・高さは 1 以上。`x + 幅`・`y + 高さ` は [`MAX_IMAGE_DIM`] 以下（全ページの画像の上限。桁あふれも拒否）
+/// - ページの外かどうかはホストが見る（文書の大きさは撮るまで分からない）
+fn parse_clip(value: &str) -> Result<[u32; 4], UsageError> {
+    let invalid = UsageError::InvalidOptionValue {
+        option: CLIP_OPTION,
+    };
+    let mut rect = [0u32; 4];
+    let mut parts = value.split(',');
+    for slot in &mut rect {
+        let part = parts.next().ok_or(invalid.clone())?;
+        let bytes = part.as_bytes();
+        if bytes.is_empty()
+            || !bytes.iter().all(u8::is_ascii_digit)
+            || (bytes.len() > 1 && bytes.first() == Some(&b'0'))
+        {
+            return Err(invalid);
+        }
+        *slot = part.parse().map_err(|_| invalid.clone())?;
+    }
+    if parts.next().is_some() {
+        return Err(invalid);
+    }
+    let [x, y, width, height] = rect;
+    let fits =
+        |start: u32, len: u32| len >= 1 && u64::from(start) + u64::from(len) <= MAX_IMAGE_DIM;
+    if !fits(x, width) || !fits(y, height) {
+        return Err(invalid);
+    }
+    Ok(rect)
+}
+
+/// `--clip <X,Y,WIDTH,HEIGHT>` を 1 つ消費する。該当しなければ `Ok(false)`。重複指定・値の欠落は拒否する。
+fn take_clip<'a>(
+    arg: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    current: &mut Option<[u32; 4]>,
+) -> Result<bool, UsageError> {
+    if arg != CLIP_OPTION {
+        return Ok(false);
+    }
+    if current.is_some() {
+        return Err(UsageError::UnexpectedArgument(arg.to_string()));
+    }
+    let value = iter
+        .next()
+        .ok_or(UsageError::MissingArgument(CLIP_VALUE_NAME))?;
+    if value.starts_with('-') {
+        return Err(UsageError::MissingArgument(CLIP_VALUE_NAME));
+    }
+    *current = Some(parse_clip(value)?);
+    Ok(true)
+}
+
+/// 撮る範囲のオプション（`--full-page`・`--selector`・`--clip`）は 1 つだけ。2 つ目は先に現れた方と並べて拒否する。
+fn claim_area(area: &mut Option<&'static str>, option: &'static str) -> Result<(), UsageError> {
+    match *area {
+        Some(first) => Err(UsageError::ConflictingOptions {
+            first,
+            second: option,
+        }),
+        None => {
+            *area = Some(option);
+            Ok(())
+        }
+    }
 }
 
 /// `--timeout` のオプション名。
@@ -155,6 +236,9 @@ pub(crate) fn parse_screenshot_args(
     let mut load_timeout_ms = None;
     let mut full_page = false;
     let mut selector = None;
+    let mut clip = None;
+    // 先に指定された撮る範囲のオプション名。
+    let mut area = None;
     let mut iter = args.as_slice().iter();
     while let Some(arg) = iter.next() {
         if only_positionals || !arg.starts_with('-') {
@@ -168,12 +252,11 @@ pub(crate) fn parse_screenshot_args(
             continue;
         }
         if take_selector(arg, &mut iter, &mut selector)? {
-            if full_page {
-                return Err(UsageError::ConflictingOptions {
-                    first: FULL_PAGE_OPTION,
-                    second: SELECTOR_OPTION,
-                });
-            }
+            claim_area(&mut area, SELECTOR_OPTION)?;
+            continue;
+        }
+        if take_clip(arg, &mut iter, &mut clip)? {
+            claim_area(&mut area, CLIP_OPTION)?;
             continue;
         }
         match arg.as_str() {
@@ -182,13 +265,10 @@ pub(crate) fn parse_screenshot_args(
             FULL_PAGE_OPTION if full_page => {
                 return Err(UsageError::UnexpectedArgument(arg.clone()));
             }
-            FULL_PAGE_OPTION if selector.is_some() => {
-                return Err(UsageError::ConflictingOptions {
-                    first: SELECTOR_OPTION,
-                    second: FULL_PAGE_OPTION,
-                });
+            FULL_PAGE_OPTION => {
+                claim_area(&mut area, FULL_PAGE_OPTION)?;
+                full_page = true;
             }
-            FULL_PAGE_OPTION => full_page = true,
             _ => return Err(UsageError::UnknownOption(arg.clone())),
         }
     }
@@ -205,6 +285,7 @@ pub(crate) fn parse_screenshot_args(
         load_timeout_ms,
         full_page,
         selector,
+        clip,
     })
 }
 
@@ -307,6 +388,10 @@ pub(crate) enum ScreenshotError {
     FullPageUnsupported,
     /// `--selector` を、要素の撮影を `hello` に載せないホスト（旧版）に求めた（`RENDER-9`）。代わりに撮らない。
     ElementUnsupported,
+    /// `--clip` を、`load` のページの範囲の撮影を `hello` に載せないホスト（旧版）に求めた（`RENDER-9`）。代わりに撮らない。
+    ClipUnsupported,
+    /// `--clip` の範囲が全ページの画像の外にはみ出した（ホストの `invalid_params`。`RENDER-9`）。
+    ClipOutsidePage,
     /// PNG 以外の形式が返った。
     UnsupportedFormat,
     /// ファイル書き込みの失敗。
@@ -334,6 +419,11 @@ const FULL_PAGE_UNSUPPORTED_MESSAGE: &str =
 /// 旧ホストに `--selector` を求めたときの表示（`RENDER-9`）。理由は [`FULL_PAGE_UNSUPPORTED_MESSAGE`] と同じ。
 const ELEMENT_UNSUPPORTED_MESSAGE: &str =
     "render host does not support element screenshots; reinstall or rebuild the render host";
+/// 旧ホストに `--clip` を求めたときの表示（`RENDER-9`）。理由は [`FULL_PAGE_UNSUPPORTED_MESSAGE`] と同じ。
+const CLIP_UNSUPPORTED_MESSAGE: &str =
+    "render host does not support clip screenshots; reinstall or rebuild the render host";
+/// `--clip` の範囲がページの外にはみ出したときの表示（`RENDER-9`）。
+const CLIP_OUTSIDE_PAGE_MESSAGE: &str = "the clip area is outside the page";
 
 impl fmt::Display for ScreenshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -362,6 +452,8 @@ impl fmt::Display for ScreenshotError {
             }),
             Self::FullPageUnsupported => f.write_str(FULL_PAGE_UNSUPPORTED_MESSAGE),
             Self::ElementUnsupported => f.write_str(ELEMENT_UNSUPPORTED_MESSAGE),
+            Self::ClipUnsupported => f.write_str(CLIP_UNSUPPORTED_MESSAGE),
+            Self::ClipOutsidePage => f.write_str(CLIP_OUTSIDE_PAGE_MESSAGE),
             Self::UnsupportedFormat => f.write_str("unsupported screenshot image format"),
             Self::Write(_) => f.write_str("failed to write screenshot file"),
         }
@@ -379,7 +471,9 @@ impl std::error::Error for ScreenshotError {
             | Self::UserinfoNotAllowed
             | Self::UnsupportedFormat
             | Self::FullPageUnsupported
-            | Self::ElementUnsupported => None,
+            | Self::ElementUnsupported
+            | Self::ClipUnsupported
+            | Self::ClipOutsidePage => None,
         }
     }
 }
@@ -453,14 +547,22 @@ pub(crate) fn capture_with(
     if let Some(selector) = &options.selector {
         shot_options = shot_options.with_selector(selector.clone());
     }
+    if let Some(clip) = options.clip {
+        shot_options = shot_options.with_clip(clip);
+    }
     let shot = renderer
         .capture_screenshot(&shot_options)
         .map_err(|e| match e {
-            // 静的モードの撮影で `Unsupported` になるのは、`hello` に全ページ・要素の撮影を載せないホストへ送らずに
+            // 静的モードの撮影で `Unsupported` になるのは、`hello` に全ページ・要素・範囲の撮影を載せないホストへ送らずに
             // 断ったときだけ（render の `MethodUnsupported`）。
             RenderError::Unsupported if options.full_page => ScreenshotError::FullPageUnsupported,
             RenderError::Unsupported if options.selector.is_some() => {
                 ScreenshotError::ElementUnsupported
+            }
+            RenderError::Unsupported if options.clip.is_some() => ScreenshotError::ClipUnsupported,
+            // 範囲の値は解析時に検証済みで、範囲だけを求めるので、ここの `InvalidParams` はページの外へのはみ出し。
+            RenderError::InvalidParams if options.clip.is_some() => {
+                ScreenshotError::ClipOutsidePage
             }
             e => ScreenshotError::Render(e),
         })?;
@@ -550,6 +652,7 @@ mod tests {
             load_timeout_ms: None,
             full_page: false,
             selector: None,
+            clip: None,
         }
     }
 
@@ -563,6 +666,7 @@ mod tests {
         loads: Mutex<Vec<String>>,
         full_pages: Mutex<Vec<bool>>,
         selectors: Mutex<Vec<Option<String>>>,
+        clips: Mutex<Vec<Option<[u32; 4]>>>,
     }
 
     impl Mock {
@@ -583,6 +687,7 @@ mod tests {
                 loads: Mutex::new(Vec::new()),
                 full_pages: Mutex::new(Vec::new()),
                 selectors: Mutex::new(Vec::new()),
+                clips: Mutex::new(Vec::new()),
             }
         }
     }
@@ -595,6 +700,7 @@ mod tests {
         fn capture_screenshot(&self, o: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
             self.full_pages.lock().unwrap().push(o.full_page);
             self.selectors.lock().unwrap().push(o.selector.clone());
+            self.clips.lock().unwrap().push(o.clip);
             (self.shot_result)()
         }
         fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
@@ -636,6 +742,7 @@ mod tests {
             load_timeout_ms: None,
             full_page: false,
             selector: None,
+            clip: None,
         };
         assert_eq!(
             parse_screenshot_args(&args(&["https://a.example/", "o.png"])).unwrap(),
@@ -747,6 +854,125 @@ mod tests {
                 second: "--full-page"
             })
         );
+    }
+
+    fn clip_of(v: &[&str]) -> Result<Option<[u32; 4]>, UsageError> {
+        parse_screenshot_args(&args(v)).map(|o| o.clip)
+    }
+
+    /// `CLI-1`・`RENDER-9`: `--clip` は 10 進整数 4 つを受け、境界（`y + 高さ` = 16384）を含む。未指定は `None`。
+    #[test]
+    fn render9_screenshot_parse_clip_accepts_valid_values() {
+        assert_eq!(clip_of(&["u", "o"]), Ok(None));
+        assert_eq!(
+            clip_of(&["--clip", "0,0,640,200", "u", "o"]),
+            Ok(Some([0, 0, 640, 200]))
+        );
+        assert_eq!(
+            clip_of(&["u", "o", "--clip", "10,16383,1,1"]),
+            Ok(Some([10, 16383, 1, 1]))
+        );
+        assert_eq!(
+            clip_of(&["u", "--clip", "16383,0,1,16384", "o"]),
+            Ok(Some([16383, 0, 1, 16384]))
+        );
+    }
+
+    /// `CLI-1`・`RENDER-9`: 書式違反・大きさ 0・上限超え・桁あふれは丸めず `InvalidOptionValue`（終了コード 2）。
+    #[test]
+    fn render9_screenshot_parse_clip_rejects_invalid_values() {
+        for bad in [
+            "",
+            "0,0,640",
+            "0,0,640,200,1",
+            "0,0,640,",
+            ",0,640,200",
+            "0,0,0,200",
+            "0,0,640,0",
+            "0,16384,640,1",
+            "0,16000,640,385",
+            "16384,0,1,1",
+            "0,0,16385,1",
+            "4294967295,0,1,1",
+            "0,4294967296,1,1",
+            "99999999999999999999,0,1,1",
+            "+1,0,640,200",
+            "0,-0,640,200",
+            "01,0,640,200",
+            "0, 0,640,200",
+            "0,0,640.5,200",
+            "0;0;640;200",
+            "0x10,0,640,200",
+            "\u{665},0,640,200",
+        ] {
+            let e = clip_of(&["--clip", bad, "u", "o"]).expect_err(bad);
+            assert_eq!(
+                e,
+                UsageError::InvalidOptionValue { option: "--clip" },
+                "{bad:?}"
+            );
+            let ce = CommandError::from(e);
+            assert_eq!(
+                ce.to_string(),
+                "invalid value for option '--clip'; run 'fandhe-browser --help' for usage"
+            );
+            assert_eq!(
+                format!("{:?}", ce.exit_code()),
+                format!("{:?}", std::process::ExitCode::from(2))
+            );
+        }
+    }
+
+    /// `CLI-1`・`RENDER-9`: `--clip` の値の欠落・重複指定、`--full-page`・`--selector` との同時指定（順序によらない）は usage エラー。
+    #[test]
+    fn render9_screenshot_parse_clip_rejects_missing_duplicate_and_conflicts() {
+        let missing = UsageError::MissingArgument("X,Y,WIDTH,HEIGHT");
+        for v in [
+            &["u", "o", "--clip"][..],
+            &["--clip", "-1,0,1,1", "u", "o"],
+            &["--clip", "--full-page", "u", "o"],
+        ] {
+            assert_eq!(clip_of(v), Err(missing.clone()), "{v:?}");
+        }
+        assert_eq!(
+            clip_of(&["--clip", "0,0,1,1", "u", "--clip", "0,0,2,2", "o"]),
+            Err(UsageError::UnexpectedArgument("--clip".into()))
+        );
+        assert_eq!(
+            clip_of(&["--clip=0,0,1,1", "u", "o"]),
+            Err(UsageError::UnknownOption("--clip=0,0,1,1".into()))
+        );
+        for (v, first, second) in [
+            (
+                &["--full-page", "--clip", "0,0,1,1", "u", "o"][..],
+                "--full-page",
+                "--clip",
+            ),
+            (
+                &["--clip", "0,0,1,1", "u", "o", "--full-page"],
+                "--clip",
+                "--full-page",
+            ),
+            (
+                &["--selector", "#a", "--clip", "0,0,1,1", "u", "o"],
+                "--selector",
+                "--clip",
+            ),
+            (
+                &["--clip", "0,0,1,1", "--selector", "#a", "u", "o"],
+                "--clip",
+                "--selector",
+            ),
+        ] {
+            assert_eq!(
+                clip_of(v),
+                Err(UsageError::ConflictingOptions { first, second }),
+                "{v:?}"
+            );
+        }
+        // `--` より後ろは位置引数。
+        let o = parse_screenshot_args(&args(&["--", "--clip", "o"])).expect("ok");
+        assert_eq!((o.url.as_str(), o.clip), ("--clip", None));
     }
 
     fn timeout_of(v: &[&str]) -> Result<Option<u32>, UsageError> {
@@ -954,6 +1180,31 @@ mod tests {
         assert_eq!(*mock.selectors.lock().unwrap(), vec![Some("#a".to_owned())]);
     }
 
+    /// `CLI-1`・`RENDER-9`: `--clip` はホストへ範囲だけを求める（全ページ・要素は求めない）。撮れた画像の大きさをそのまま返す。
+    #[test]
+    fn render9_screenshot_capture_with_requests_clip() {
+        let mock = Mock {
+            shot_result: || {
+                Ok(Screenshot::new(
+                    ImageFormat::Png,
+                    640,
+                    200,
+                    vec![0x89, b'P'],
+                ))
+            },
+            ..Mock::ok()
+        };
+        let o = ScreenshotCommandOptions {
+            clip: Some([0, 0, 640, 200]),
+            ..opts("https://a.example/")
+        };
+        let (shot, _) = capture_with(&mock, &o).unwrap();
+        assert_eq!((shot.width, shot.height), (640, 200));
+        assert_eq!(*mock.full_pages.lock().unwrap(), vec![false]);
+        assert_eq!(*mock.selectors.lock().unwrap(), vec![None]);
+        assert_eq!(*mock.clips.lock().unwrap(), vec![Some([0, 0, 640, 200])]);
+    }
+
     /// `RENDER-9`: 撮影の失敗の表示。旧ホストへの `--full-page` は代わりに撮らず版の案内を出し、
     /// 上限超過は切り詰めないことを示す。`--full-page` なしの `Unsupported` は従来どおり汎用の文言。
     #[test]
@@ -967,12 +1218,30 @@ mod tests {
             selector: Some("#secret-token".to_owned()),
             ..opts("https://a.example/")
         };
+        let clip = ScreenshotCommandOptions {
+            clip: Some([0, 0, 640, 200]),
+            ..opts("https://a.example/")
+        };
         let unsupported = || Err(RenderError::Unsupported);
+        let invalid_params = || Err(RenderError::InvalidParams);
         let too_large = || Err(RenderError::TooLarge);
         let not_found = || Err(RenderError::ElementNotFound);
         let not_actionable = || Err(RenderError::NotActionable);
-        let cases: [(&ScreenshotCommandOptions, ShotFn, &str); 8] = [
+        let cases: [(&ScreenshotCommandOptions, ShotFn, &str); 12] = [
             (&full, unsupported, FULL_PAGE_UNSUPPORTED_MESSAGE),
+            (
+                &clip,
+                unsupported,
+                "render host does not support clip screenshots; reinstall or rebuild the render host",
+            ),
+            (&clip, invalid_params, "the clip area is outside the page"),
+            (
+                &clip,
+                too_large,
+                "screenshot exceeds the size limit (the image is not truncated)",
+            ),
+            // 範囲なしの `InvalidParams` は従来どおり汎用の文言。
+            (&viewport, invalid_params, "rendering failed"),
             (&element, unsupported, ELEMENT_UNSUPPORTED_MESSAGE),
             (&element, not_found, "no element matches the selector"),
             (
