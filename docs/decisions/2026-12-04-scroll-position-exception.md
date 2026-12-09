@@ -45,7 +45,7 @@ Playwright の `locator.screenshot()` で画面の外の要素を撮るため、
 ## 変えないもの
 
 - main world とページのスクリプトから読める経路に位置を出すことは、従来どおり P0
-- `visualViewport` の幅・高さ、`Page.getLayoutMetrics` の大きさ、`scrollWidth`・`scrollHeight` は返さない
+- `visualViewport` の幅・高さ、`Page.getLayoutMetrics` の大きさ、`scrollWidth`・`scrollHeight` は返さない（`documentElement` の `scrollWidth`・`scrollHeight` は [2026-12-09 の決定](./2026-12-09-document-size-exception.md)の範囲で返してよい）
 - `DOM.scrollIntoViewIfNeeded` が動かすのは、撮影と測定のための写しだけ。本体の文書と操作モードの文書は動かさない
 - 撮影の守り。撮影を断る文書は、動かすことも測ることも断る
 - Puppeteer の要素の撮影は未対応のまま（#1875）。この例外で足りるようにはならない
