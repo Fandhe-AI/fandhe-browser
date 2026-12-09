@@ -17,7 +17,9 @@ ID から SSOT（`docs/spec` の `04-behavior/`）を参照すること
   親子が並存しうるため。本スクリプトは `/proc/<pid>/smaps_rollup` の `Pss` を、起動した各インスタンスの
   プロセスツリー（子孫と同一プロセスグループ）全体で合算する。`rss_kib` は参考として併記する
 - 2 条件（1 インスタンスの定義）:
-  - `idle`: 起動して `--settle` 秒待ったアイドル状態（fandhe は JS 子プロセスが遅延起動のため未使用）
+  - `idle`: 起動し、CDP の `/json/version` の応答（fandhe・Chromium とも）を待ってから `--settle` 秒待ったアイドル状態
+    （fandhe は JS 子プロセスが遅延起動のため未使用）。応答を待たないと、50 個の Chromium の起動途中（子プロセスが
+    そろう前）を測り、値が起動の速さで大きく変わる
   - `loaded`: 全インスタンスで同一の**公開 URL**（`--url`。http(s) のみ）を読み込み、`--settle` 秒待った状態。
     両者とも CDP の `Page.navigate`（`navigate.mjs`）で遷移させる。Chromium は `about:blank` で起動し
     （idle・loaded で起動条件を揃える）、`--remote-debugging-port`（インスタンス i は 9400+i、127.0.0.1 限定）の
@@ -204,6 +206,8 @@ FANDHE_BIN=target/debug/fandhe-browser harness/multi-instance-memory/self-test.s
 確認（起動あり・なしで終了コード 0・1）も確認する。veth/NAT（root）の外向き経路は自己テストの対象外で、
 実機でのオーナー実行時に確認する（3 経路は同じ環境変数の組み立てを使う）。
 実バイナリ（N=1）と、可能なら netns の N=2 も確認する。CI には組み込まない。
+`xos-measure.yml` が呼ぶ `ci-steps.sh`（`mim_refs` の検証で改行・重複を拒むこと、結果の JSON が 0 件のとき
+「結果なし」で終了コード 1 になること。#1977）も確認する。
 終了コード: 0 全検証済み / 1 失敗 / 3 Chromium 不在（Chromium 経路のみ未検証・他は合格。skip で 0 にしない）/ 4 Linux 以外。
 
 ## レポートテンプレート

@@ -38,6 +38,32 @@ self_stat="$(cat /proc/self/stat)"
 [ "$(classify_unread "${self_stat##*) }")" = live ] || fail "a live, non-exiting process must be classified as live"
 ok "classify_unread: gone (vanished, zombie, PF_EXITING) / live (readable stat, not exiting)"
 
+# xos-measure.yml の入力検証と集計（ci-steps.sh。#1977）
+CI_STEPS="$SCRIPT_DIR/ci-steps.sh"
+bash -n "$CI_STEPS" || fail "syntax error in ci-steps.sh"
+sha_a="$(printf 'a%.0s' $(seq 40))"
+sha_b="$(printf 'b%.0s' $(seq 40))"
+[ "$(MIM_REFS="" bash "$CI_STEPS" refs)" = "" ] || fail "ci-steps refs: empty input must print nothing"
+[ "$(MIM_REFS=" $sha_a  $sha_b " bash "$CI_STEPS" refs)" = "$sha_a"$'\n'"$sha_b" ] \
+  || fail "ci-steps refs: two SHAs must be printed one per line"
+for bad in "$sha_a"$'\n'"$sha_b" "$sha_a"$'\r' "$sha_a $sha_a" "$sha_a $sha_b $sha_a" "${sha_a^^}" "abc" \
+  "$sha_a $sha_b $sha_a $sha_b $sha_a $sha_b"; do
+  st=0
+  MIM_REFS="$bad" bash "$CI_STEPS" refs >/dev/null 2>&1 || st=$?
+  [ "$st" -eq 1 ] || fail "ci-steps refs must reject '${bad//$'\n'/\\n}' (got $st)"
+done
+cs_dir="$(mktemp -d "${TMPDIR:-/tmp}/fandhe-mim-cisteps.XXXXXX")"
+st=0
+out="$(bash "$CI_STEPS" summary "$cs_dir" 2>&1)" || st=$?
+if [ "$st" -ne 1 ] || [[ "$out" != 結果なし* ]]; then
+  fail "ci-steps summary: no JSON must print 結果なし and exit 1 (got $st: $out)"
+fi
+printf '{"results":[{"condition":"idle","pss_kib":10,"rss_kib":20,"processes":3}]}' >"$cs_dir/chromium.json"
+[ "$(bash "$CI_STEPS" summary "$cs_dir" | tail -n 1)" = "| chromium | idle | 10 | 20 | 3 |" ] \
+  || fail "ci-steps summary: a result row must be printed"
+rm -rf "$cs_dir"
+ok "ci-steps: refs rejects newline, duplicates, non-hex and >5; summary reports 結果なし when empty"
+
 # 入力検証: 範囲外・非数は起動前に終了コード 2
 for bad in 0 201 abc ""; do
   st=0
@@ -249,7 +275,7 @@ FAKECR_EOF
 chmod +x "$TMP/fake-chromium"
 mkdir -p "$TMP/cargs"
 CR_OUT="$(ARGS_DIR="$TMP/cargs" "$MEASURE" -n 2 --fandhe-bin /bin/true --skip-fandhe --chromium-bin "$TMP/fake-chromium" \
-  --chromium-extra-args "--no-sandbox --lang=en-US" --conditions idle --settle 0 2>/dev/null)" \
+  --chromium-extra-args "--no-sandbox --lang=en-US" --conditions idle --settle 0 --no-ready-check 2>/dev/null)" \
   || fail "fake chromium idle run failed"
 cat "$TMP"/cargs/args.* >"$TMP/cargs.all"
 for want in --remote-debugging-address=127.0.0.1 --remote-debugging-port=9401 --remote-debugging-port=9402 about:blank; do
@@ -286,7 +312,7 @@ if port_in_use_st 9401; then
 else
   st=0
   "$MEASURE" -n 1 --fandhe-bin /bin/true --skip-fandhe --chromium-bin "$TMP/dying-chromium" \
-    --conditions idle --settle 1 >/dev/null 2>"$TMP/dying.err" || st=$?
+    --conditions idle --settle 1 --no-ready-check >/dev/null 2>"$TMP/dying.err" || st=$?
   [ "$st" -eq 1 ] || fail "dying chromium must exit 1 (got $st)"
   grep -q 'only 0/1 chromium instances alive' "$TMP/dying.err" || fail "dying chromium: alive count error missing"
   grep -q 'FATAL: fake sandbox failure' "$TMP/dying.err" || fail "dying chromium: log tail must be on stderr"
@@ -295,13 +321,22 @@ else
   if grep -q "$(printf '\033')" "$TMP/dying.err"; then fail "control characters must be stripped from the log tail"; fi
   ok "startup failure: last 20 log lines on stderr (older lines and control characters excluded)"
 
+  # idle でも CDP の応答を待つ（起動途中の Chromium を測らない）。待たないと settle 後の生存数で落ちる
+  st=0
+  "$MEASURE" -n 1 --fandhe-bin /bin/true --skip-fandhe --chromium-bin "$TMP/dying-chromium" \
+    --conditions idle --settle 1 >/dev/null 2>"$TMP/dying-ready.err" || st=$?
+  [ "$st" -eq 1 ] || fail "dying chromium (idle, ready check) must exit 1 (got $st)"
+  grep -q 'chromium instance 1 (pid [0-9]*) exited during startup' "$TMP/dying-ready.err" \
+    || fail "idle chromium must wait for CDP readiness before sampling"
+  ok "idle chromium waits for CDP readiness"
+
   # 表示インスタンス数の上限（4 個中 3 個まで、残りは件数のみ）
   if port_in_use_st 9404; then
     echo "note: 127.0.0.1:9404 is already in use; log-tail instance cap NOT verified"
   else
     st=0
     "$MEASURE" -n 4 --fandhe-bin /bin/true --skip-fandhe --chromium-bin "$TMP/dying-chromium" \
-      --conditions idle --settle 1 >/dev/null 2>"$TMP/dying4.err" || st=$?
+      --conditions idle --settle 1 --no-ready-check >/dev/null 2>"$TMP/dying4.err" || st=$?
     [ "$st" -eq 1 ] || fail "dying chromium x4 must exit 1 (got $st)"
     [ "$(grep -c '^--- last 20 lines of chromium instance' "$TMP/dying4.err")" = 3 ] || fail "log tail must cover at most 3 instances"
     grep -q 'and 1 more dead chromium instance' "$TMP/dying4.err" || fail "remaining dead instances must be counted"
@@ -349,7 +384,7 @@ assert_chromium_tmp_cleaned() { # $1=説明
   if pgrep -f "$TMP/tmp-chromium" >/dev/null 2>&1; then fail "$1: leftover fake chromium processes"; fi
 }
 TMPDIR="$TMP/mtmp" ARGS_DIR="$TMP/targs" "$MEASURE" -n 2 --fandhe-bin /bin/true --skip-fandhe --chromium-bin "$TMP/tmp-chromium" \
-  --conditions idle --settle 1 >/dev/null 2>&1 || fail "tmp-chromium normal run failed"
+  --conditions idle --settle 1 --no-ready-check >/dev/null 2>&1 || fail "tmp-chromium normal run failed"
 assert_chromium_tmp_cleaned "normal exit"
 ok "chromium tmp dirs are created inside the work dir and removed on normal exit (unrelated dirs kept)"
 
@@ -357,7 +392,7 @@ ok "chromium tmp dirs are created inside the work dir and removed on normal exit
 # SIGINT が無視された状態で始まるため、ここでは TERM で検証する。trap は前景の sleep の終了後に走るので settle は短くする
 rm -f "$TMP"/targs/tmpdir.*
 TMPDIR="$TMP/mtmp" ARGS_DIR="$TMP/targs" "$MEASURE" -n 2 --fandhe-bin /bin/true --skip-fandhe --chromium-bin "$TMP/tmp-chromium" \
-  --conditions idle --settle 3 >/dev/null 2>&1 &
+  --conditions idle --settle 3 --no-ready-check >/dev/null 2>&1 &
 mpid=$!
 for _ in $(seq 1 100); do [ "$(find "$TMP/targs" -name 'tmpdir.*' | wc -l)" -ge 2 ] && break; sleep 0.1; done
 kill -TERM "$mpid" 2>/dev/null || true

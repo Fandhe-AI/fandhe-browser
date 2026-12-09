@@ -509,7 +509,9 @@ wait_fandhe_ready() { # 全インスタンスの /json/version 応答と待ち�
   done
 }
 
-wait_chromium_ready() { # loaded 条件で全 Chromium インスタンスの CDP 応答と所有を確認する
+# idle でも待つ。待たないと 50 個の起動途中（子プロセスがそろう前）を測ってしまう
+wait_chromium_ready() { # 全 Chromium インスタンスの CDP 応答と所有を確認する
+  [ "$NO_READY_CHECK" -eq 0 ] || return 0
   local i
   for ((i = 1; i <= N; i++)); do
     wait_cdp_ready "chromium instance $i" "${LEADERS[$((i - 1))]}" "$((CHROMIUM_PORT_BASE + i))" 0 "$WORK/log-chromium-$i.txt" || return 1
@@ -756,7 +758,7 @@ run_cycle() { # $1=target $2=condition
     fi
   done
   if [ "$target" = "fandhe" ]; then wait_fandhe_ready; fi
-  if [ "$target" = "chromium" ] && [ "$cond" = "loaded" ]; then wait_chromium_ready; fi
+  if [ "$target" = "chromium" ]; then wait_chromium_ready; fi
   # 標本化の区間: 遷移の開始から --settle の終わりまで（idle は settle のみ）
   start_peak "$target"
   if [ "$target" = "fandhe" ] && [ "$cond" = "loaded" ]; then navigate_all; fi

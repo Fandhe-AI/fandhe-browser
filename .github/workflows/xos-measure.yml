@@ -29,7 +29,8 @@ name: XOS Measure
 #                          （#1896。harness/multi-instance-memory/measure.sh）。HEAD と mim_refs の各 commit の CLI を同じ VM で
 #                          release ビルドし、fandhe-browser を idle・loaded（https://example.com/）で順に測ってから、
 #                          Chromium（ランナー同梱の Google Chrome・--no-sandbox）を 1 回だけ測る。版の間の増減を同じ VM で比べるため。
-#                          veth・NAT・netns に root が要るため、measure.sh だけを sudo で動かす（使い捨てランナー限定）
+#                          veth・NAT・netns に root が要るため、fandhe-browser の measure.sh だけを sudo で動かす
+#                          （使い捨てランナー限定）。Chromium の計測は root が要らず、通常ユーザーで動かす（#1977）
 # Windows の egress-isolation は #1401 で opt-in のループバック免除（CheckNetIsolation LoopbackExempt。ハーネスが作った
 # AppContainer の SID だけ・計測後に解除）を付ける（オーナー承認 2026-11-01。使い捨て runner に限る）。
 # macOS の egress-isolation は sudo なしの `log show` で拒否行を取る（#1402。実測で sudo・`log config` が不要と分かり、
@@ -1770,13 +1771,8 @@ jobs:
             echo "BIN_DIR=$RUNNER_TEMP/mim-bin"
             echo "MIM_TARGET_DIR=$RUNNER_TEMP/mim-target"
           } >> "$GITHUB_ENV"
-      - name: "入力の検証（mim_refs は 40 桁の SHA を 0〜5 個）"
-        run: |
-          read -r -a refs <<<"$MIM_REFS"
-          [ "${#refs[@]}" -le 5 ] || { echo "error: mim_refs accepts at most 5 commits" >&2; exit 1; }
-          for r in "${refs[@]}"; do
-            [[ "$r" =~ ^[0-9a-f]{40}$ ]] || { echo "error: mim_refs must be 40-hex SHAs (got: $r)" >&2; exit 1; }
-          done
+      - name: "入力の検証（mim_refs は 40 桁の SHA を 0〜5 個。改行・重複は拒む）"
+        run: bash harness/multi-instance-memory/ci-steps.sh refs
       - name: "node 22 以上の確認・導入（sha256 照合）"
         run: |
           if node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
@@ -1810,7 +1806,7 @@ jobs:
             cp "$MIM_TARGET_DIR/release/fandhe-browser" "$BIN_DIR/$2"
           }
           build "$GITHUB_WORKSPACE" "head-$GITHUB_SHA"
-          read -r -a refs <<<"$MIM_REFS"
+          mapfile -t refs < <(bash harness/multi-instance-memory/ci-steps.sh refs)
           for r in "${refs[@]}"; do
             git fetch --no-tags --depth 1 origin "$r"
             git worktree add --detach "$RUNNER_TEMP/mim-src/$r" "$r"
@@ -1845,22 +1841,18 @@ jobs:
           exit "$failed"
       - name: "[multi-instance-memory] Chromium の計測（idle・loaded。1 回）"
         if: ${{ !cancelled() && steps.mim-env.outcome == 'success' }}
+        # --skip-fandhe は netns・veth を使わず root が要らないため、通常ユーザーで動かす（最小権限）
         run: |
-          sudo env PATH="$PATH" bash harness/multi-instance-memory/measure.sh -n "$MIM_N" \
+          bash harness/multi-instance-memory/measure.sh -n "$MIM_N" \
             --skip-fandhe --chromium-bin "$CHROME_BIN" --chromium-extra-args "--no-sandbox" \
             --url "$MIM_URL" --out "$OUT_DIR/chromium.json"
       - name: "[multi-instance-memory] 結果表を Step Summary へ"
         if: ${{ !cancelled() && steps.mim-env.outcome == 'success' }}
         run: |
+          # fandhe の結果は sudo で書かれ root の持ち物になるため、集計・アーティファクトの前に戻す
           sudo chown -R "$(id -u):$(id -g)" "$OUT_DIR"
-          {
-            echo "| 対象 | 条件 | PSS KiB | RSS KiB | プロセス数 |"
-            echo "| ---- | ---- | ------- | ------- | ---------- |"
-            for f in "$OUT_DIR"/*.json; do
-              jq -r --arg f "$(basename "$f" .json)" \
-                '.results[] | "| \($f) | \(.condition) | \(.pss_kib) | \(.rss_kib) | \(.processes) |"' "$f"
-            done
-          } | tee "$OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          bash harness/multi-instance-memory/ci-steps.sh summary "$OUT_DIR" \
+            | tee "$OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: "[multi-instance-memory] 結果をアーティファクトへ"
         if: ${{ !cancelled() && steps.mim-env.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
