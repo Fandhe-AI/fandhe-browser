@@ -59,7 +59,8 @@ ID から SSOT（`docs/spec` の `04-behavior/`）を参照すること
   記録する。間隔は**下限**で、実際の間隔は N が大きいほど長くなる（`peak_max_gap_ms` で確かめる）。標本化は
   間欠的なので、間隔より短命の子のピークは取りこぼしうる（2026-10-12 の単体確認では 10 ms 間隔で子の PSS 最大が
   約 17 MiB）。サンプラーは測定対象と同じマシンで CPU を使う。終了済みで回収待ちの子（ゾンビ）はメモリを持たない
-  ので合算から外す。生存しているのに読めないプロセスがあれば失敗（終了コード 1）にする
+  ので合算から外す。読めなかったプロセスのうち、消失・ゾンビ・終了処理中（`/proc/<pid>/stat` の flags の
+  `PF_EXITING`）のものは合算から外して `peak_gone_reads` に数え、生存していて読めないものがあれば失敗（終了コード 1）にする
 - **Linux 専用**（`/proc/<pid>/smaps_rollup`）。macOS・Windows では終了コード 2 で終わる
 - bash・ps・awk・curl に加え、`loaded` 条件は node 22 以降（fandhe・Chromium 双方の遷移確認に使う）（npm 依存なし）
 - fandhe-browser はリリースビルドを推奨（`cargo build --release -p fandhe-browser-cli`）。
@@ -167,6 +168,7 @@ sudo env PATH="$(dirname "$(command -v node)"):$PATH" harness/multi-instance-mem
 | `results[]` | `target`（fandhe/chromium）・`condition`（idle/loaded）・`processes`（合算対象数）・`pss_kib`・`rss_kib`・`pss_per_instance_kib` |
 | `results[].peak_pss_kib` | 標本化区間の PSS 合算の最大値と、settle 後の `pss_kib` の大きい方（常に `peak_pss_kib >= pss_kib`）。`pss_kib` の意味は変えていない |
 | `results[].peak_processes` / `peak_samples` / `peak_window_ms` / `peak_max_gap_ms` | ピーク時のプロセス数・標本数・標本化区間の実測長・標本間隔の最大の実測値（取りこぼしの程度の目安） |
+| `results[].peak_gone_reads` | 標本化中に読めなかったが、消失・ゾンビ・終了処理中だったため合算から外した読み取りの件数 |
 | `results[].js_worker` | fandhe・loaded・`--page-js` のときだけ。ワーカー起動の確認結果（`confirmed_instances`・`observed_by_sampler`・`confirmed_by_reap_counter`） |
 | `page_js_enabled` / `page_js_engine` | ページ JS の有効・無効と、エンジン（`"v8"`・`"boa"`。無効時は `null`） |
 | `peak_interval_ms` | `--peak-interval-ms`（標本化の最小間隔） |

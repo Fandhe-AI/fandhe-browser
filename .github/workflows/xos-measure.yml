@@ -25,6 +25,11 @@ name: XOS Measure
 #                          npm から取るのは固定版の playwright-core だけ（integrity を検証。install script・ブラウザ本体なし）
 #   suite=puppeteer-screenshot 同じジョブで、実 Puppeteer の page.screenshot() を同じ 3 種で撮る（#1806・CDP-3・CDP-8）
 #                          npm から取るのは固定版の puppeteer-core とその推移的依存だけ（harness/puppeteer-connect/run.sh）
+#   suite=multi-instance-memory 50 インスタンスの集約メモリ（PERF-4・MEAS-6・TASK-81〔#319〕の条件）を Linux x86_64 で測る
+#                          （#1896。harness/multi-instance-memory/measure.sh）。HEAD と mim_refs の各 commit の CLI を同じ VM で
+#                          release ビルドし、fandhe-browser を idle・loaded（https://example.com/）で順に測ってから、
+#                          Chromium（ランナー同梱の Google Chrome・--no-sandbox）を 1 回だけ測る。版の間の増減を同じ VM で比べるため。
+#                          veth・NAT・netns に root が要るため、measure.sh だけを sudo で動かす（使い捨てランナー限定）
 # Windows の egress-isolation は #1401 で opt-in のループバック免除（CheckNetIsolation LoopbackExempt。ハーネスが作った
 # AppContainer の SID だけ・計測後に解除）を付ける（オーナー承認 2026-11-01。使い捨て runner に限る）。
 # macOS の egress-isolation は sudo なしの `log show` で拒否行を取る（#1402。実測で sudo・`log config` が不要と分かり、
@@ -36,7 +41,8 @@ name: XOS Measure
 #   ここで出る check-run は required に登録しない（登録すると PR で pending のままになりマージできなくなる）。
 # - ci.yml とは別 workflow にする理由: ci.yml が出す check-run はすべて required にする規約のため、非 required の
 #   補助ジョブを足せない（.claude/rules/ci.md「ジョブ構成と required checks」）。bench-competitor.yml と同じ事情。
-# - ジョブは OS × suite の明示ジョブ 11 本（egress-isolation は macOS・Windows、egress-host は ubuntu・macOS、
+# - ジョブは OS × suite の明示ジョブ 12 本（multi-instance-memory は ubuntu のみ、
+#   egress-isolation は macOS・Windows、egress-host は ubuntu・macOS、
 #   playwright-screenshot・puppeteer-screenshot は共用の 1 本で ubuntu のみ。
 #   egress-host-ubuntu だけは同じ Ubuntu 系の 2 エントリ〔ubuntu・ubuntu-noaa〕で前提ステップが同じため matrix。#1487）。
 #   required にしないので matrix でもよいが、OS ごとに前提ステップの形が
@@ -73,6 +79,15 @@ on:
           - egress-host
           - playwright-screenshot
           - puppeteer-screenshot
+          - multi-instance-memory
+      mim_refs:
+        description: "multi-instance-memory で HEAD と並べて測る commit（40 桁の SHA を空白区切りで 0〜5 個。#1896）"
+        type: string
+        required: false
+        # TASK-81（#319）の測定 commit と、そこから main までをほぼ 4 等分する 3 点（2026-10-24・11-02・11-22）
+        default: >-
+          91c218a5a4ae04f7b868bcaf935e2472d1da332c da7a6e6108d252c32f3b90d8f8792770fa39ebae
+          24bcc566177a95da56481c154ee69ec80f701ec7 969c081b97b992c3c9e53d25d080c97e5b45fa18
       repeat:
         description: "compat-practical の繰り返し回数（1〜5。cli-conformance では使わない）"
         type: string
@@ -1723,5 +1738,134 @@ jobs:
         with:
           name: ${{ inputs.suite }}-ubuntu
           path: ${{ runner.temp }}/${{ inputs.suite }}
+          retention-days: 30
+          if-no-files-found: error
+
+  # --------------------------------------------------
+  # multi-instance-memory（#1896・PERF-4・MEAS-6・TASK-81 の条件の再現）
+  # --------------------------------------------------
+  multi-instance-memory-ubuntu:
+    if: ${{ inputs.suite == 'multi-instance-memory' }}
+    runs-on: ubuntu-latest
+    # CLI の release ビルド（lto・cache なし）を最大 6 版 + 計測（fandhe 1 版 2〜3 分・Chromium 50 個 5 分ほど）
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      MIM_REFS: ${{ inputs.mim_refs }}
+      MIM_N: "50"
+      MIM_URL: https://example.com/
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: "出力先の決定（runner context は job env で使えないため GITHUB_ENV 経由）"
+        run: |
+          {
+            echo "OUT_DIR=$RUNNER_TEMP/multi-instance-memory"
+            echo "BIN_DIR=$RUNNER_TEMP/mim-bin"
+            echo "MIM_TARGET_DIR=$RUNNER_TEMP/mim-target"
+          } >> "$GITHUB_ENV"
+      - name: "入力の検証（mim_refs は 40 桁の SHA を 0〜5 個）"
+        run: |
+          read -r -a refs <<<"$MIM_REFS"
+          [ "${#refs[@]}" -le 5 ] || { echo "error: mim_refs accepts at most 5 commits" >&2; exit 1; }
+          for r in "${refs[@]}"; do
+            [[ "$r" =~ ^[0-9a-f]{40}$ ]] || { echo "error: mim_refs must be 40-hex SHAs (got: $r)" >&2; exit 1; }
+          done
+      - name: "node 22 以上の確認・導入（sha256 照合）"
+        run: |
+          if node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+            echo "node is sufficient: $(node --version)"
+            exit 0
+          fi
+          echo "node is missing or older than 22; installing v${NODE_VERSION} from nodejs.org"
+          archive="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          dir="$RUNNER_TEMP/node-dl"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/$archive" "https://nodejs.org/dist/v${NODE_VERSION}/${archive}"
+          echo "${NODE_SHA256_LINUX_X64}  $dir/$archive" | sha256sum -c -
+          tar -xJf "$dir/$archive" -C "$dir"
+          echo "$dir/node-v${NODE_VERSION}-linux-x64/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - name: "ツール・Chrome の確認"
+        run: |
+          node --version
+          for t in jq curl ip iptables unshare nsenter; do
+            command -v "$t" >/dev/null 2>&1 || { echo "error: $t is required but was not found on PATH" >&2; exit 1; }
+          done
+          [ -x /opt/google/chrome/chrome ] || { echo "error: /opt/google/chrome/chrome was not found" >&2; exit 1; }
+          echo "CHROME_BIN=/opt/google/chrome/chrome" >> "$GITHUB_ENV"
+      - name: "[cli] cargo build --release（HEAD と mim_refs の各版。target は共有）"
+        run: |
+          mkdir -p "$BIN_DIR"
+          build() { # $1=ソースのディレクトリ $2=ラベル
+            (cd "$1" && cargo build --release --locked -p fandhe-browser-cli --target-dir "$MIM_TARGET_DIR")
+            cp "$MIM_TARGET_DIR/release/fandhe-browser" "$BIN_DIR/$2"
+          }
+          build "$GITHUB_WORKSPACE" "head-$GITHUB_SHA"
+          read -r -a refs <<<"$MIM_REFS"
+          for r in "${refs[@]}"; do
+            git fetch --no-tags --depth 1 origin "$r"
+            git worktree add --detach "$RUNNER_TEMP/mim-src/$r" "$r"
+            build "$RUNNER_TEMP/mim-src/$r" "$r"
+          done
+          ls -l "$BIN_DIR"
+      - name: "[multi-instance-memory] 環境とページの記録"
+        # 以降の計測・集計は、ここまでの前提（入力・ツール・ビルド・出力先）が通ったときだけ動かす
+        id: mim-env
+        run: |
+          mkdir -p "$OUT_DIR"
+          {
+            uname -srm
+            nproc
+            grep -E 'MemTotal|MemAvailable|SwapTotal' /proc/meminfo
+            ldd --version | head -n 1
+            "$CHROME_BIN" --version
+            curl -fsS "$MIM_URL" | wc -c
+            curl -fsS "$MIM_URL" | sha256sum
+          } | tee "$OUT_DIR/environment.txt"
+      - name: "[multi-instance-memory] fandhe-browser の計測（各版 idle・loaded）"
+        run: |
+          # sudo は PATH を引き継がないため node の場所を渡す（README「前提」）
+          # 1 版の失敗で残りの版を測り損ねないよう、最後まで回してから失敗を返す
+          failed=0
+          for bin in "$BIN_DIR"/*; do
+            label="$(basename "$bin")"
+            sudo env PATH="$PATH" bash harness/multi-instance-memory/measure.sh -n "$MIM_N" \
+              --fandhe-bin "$bin" --skip-chromium --url "$MIM_URL" --out "$OUT_DIR/fandhe-$label.json" \
+              || { echo "::error::measure.sh failed for $label"; failed=1; }
+          done
+          exit "$failed"
+      - name: "[multi-instance-memory] Chromium の計測（idle・loaded。1 回）"
+        if: ${{ !cancelled() && steps.mim-env.outcome == 'success' }}
+        run: |
+          sudo env PATH="$PATH" bash harness/multi-instance-memory/measure.sh -n "$MIM_N" \
+            --skip-fandhe --chromium-bin "$CHROME_BIN" --chromium-extra-args "--no-sandbox" \
+            --url "$MIM_URL" --out "$OUT_DIR/chromium.json"
+      - name: "[multi-instance-memory] 結果表を Step Summary へ"
+        if: ${{ !cancelled() && steps.mim-env.outcome == 'success' }}
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$OUT_DIR"
+          {
+            echo "| 対象 | 条件 | PSS KiB | RSS KiB | プロセス数 |"
+            echo "| ---- | ---- | ------- | ------- | ---------- |"
+            for f in "$OUT_DIR"/*.json; do
+              jq -r --arg f "$(basename "$f" .json)" \
+                '.results[] | "| \($f) | \(.condition) | \(.pss_kib) | \(.rss_kib) | \(.processes) |"' "$f"
+            done
+          } | tee "$OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: "[multi-instance-memory] 結果をアーティファクトへ"
+        if: ${{ !cancelled() && steps.mim-env.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: multi-instance-memory-ubuntu
+          path: ${{ runner.temp }}/multi-instance-memory
           retention-days: 30
           if-no-files-found: error
