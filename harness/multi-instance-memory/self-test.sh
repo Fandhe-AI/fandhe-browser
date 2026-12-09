@@ -26,6 +26,18 @@ bash -n "$MEASURE" || fail "syntax error in measure.sh"
 if command -v node >/dev/null 2>&1; then node --check "$SCRIPT_DIR/navigate.mjs" || fail "navigate.mjs syntax"; fi
 if command -v shellcheck >/dev/null 2>&1; then shellcheck "$MEASURE" "$0" || fail "shellcheck"; fi
 
+# 読めなかったプロセスの分類: 消失・ゾンビ・終了処理中（flags の PF_EXITING=0x4）は gone、生存して読めないものは live
+eval "$(sed -n '/^classify_unread() {/,/^}/p' "$MEASURE")"
+declare -F classify_unread >/dev/null || fail "classify_unread is missing in measure.sh"
+for c in "|gone" "Z 1 1 1 0 -1 4194316|gone" "X 1 1 1 0 -1 0|gone" "R 1 1 1 0 -1 4194372 0|gone" \
+  "D 1 1 1 0 -1 4194372 0|gone" "S 1 1 1 0 -1 4194560 0|live" "R 1 1 1 0 -1 abc 0|live" "S 1|live"; do
+  got="$(classify_unread "${c%|*}")"
+  [ "$got" = "${c##*|}" ] || fail "classify_unread '${c%|*}' must be ${c##*|} (got $got)"
+done
+self_stat="$(cat /proc/self/stat)"
+[ "$(classify_unread "${self_stat##*) }")" = live ] || fail "a live, non-exiting process must be classified as live"
+ok "classify_unread: gone (vanished, zombie, PF_EXITING) / live (readable stat, not exiting)"
+
 # 入力検証: 範囲外・非数は起動前に終了コード 2
 for bad in 0 201 abc ""; do
   st=0
@@ -546,7 +558,7 @@ if pgrep -f "$TMP/recorder" >/dev/null 2>&1; then fail "leftover recorder proces
 if command -v jq >/dev/null 2>&1; then
   OUT="$("$MEASURE" -n 1 --fandhe-bin "$FAKE" --skip-chromium --conditions idle --settle 1 \
     --net-mode host --no-ready-check 2>/dev/null)" || fail "peak idle run failed"
-  jq -e '.peak_interval_ms == 50 and (.results[0] | .peak_pss_kib >= .pss_kib and .peak_samples >= 1 and .peak_processes >= 1 and .peak_window_ms >= 0 and (has("js_worker") | not))' \
+  jq -e '.peak_interval_ms == 50 and (.results[0] | .peak_pss_kib >= .pss_kib and .peak_samples >= 1 and .peak_processes >= 1 and .peak_window_ms >= 0 and .peak_gone_reads >= 0 and (has("js_worker") | not))' \
     <<<"$OUT" >/dev/null || fail "peak fields (peak_pss_kib >= pss_kib, peak_samples >= 1)"
   ok "idle: peak_pss_kib >= pss_kib, peak_samples >= 1, no js_worker key"
 fi

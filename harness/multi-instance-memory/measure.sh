@@ -275,7 +275,7 @@ NAT_RULES=()         # 追加した iptables ルール（"表 チェーン 条�
 SAMPLER_PID=""       # ピーク標本化プロセス（LEADERS には入れない）
 PEAK_FILE=""         # サンプラーの出力ファイル（$WORK 内）
 declare -a CMIN0     # 区間開始時の各リーダーの cminflt
-PK_PEAK=0; PK_PROCS=0; PK_SAMPLES=0; PK_WINDOW=0; PK_GAP=0
+PK_PEAK=0; PK_PROCS=0; PK_SAMPLES=0; PK_WINDOW=0; PK_GAP=0; PK_GONE=0
 SAMPLER_DIED=0       # stop_peak がサンプラーの早期終了を検出したら 1
 JS_WORKER_JSON=""    # 現サイクルの js_worker 断片（空なら出さない）
 IP_FORWARD_ORIG=""   # 変更前の net.ipv4.ip_forward（空なら未変更）
@@ -557,11 +557,14 @@ stat_after_comm() { # $1=pid
   s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
   printf '%s\n' "${s##*) }"
 }
-# プロセス状態（R/S/Z 等の 1 文字）。消失なら失敗
-proc_state() { # $1=pid
-  local rest
-  rest="$(stat_after_comm "$1")" || return 1
-  printf '%s\n' "${rest%% *}"
+# smaps_rollup が読めなかったプロセスの分類。$1 は stat_after_comm の出力（空なら消失）。
+# - 戻り値（標準出力）: gone（消失・ゾンビ・終了処理中）/ live（生存していて読めない。過少計上になる）
+# 終了処理中は flags の PF_EXITING（0x4）で見る。do_exit が mm を外す前に立てるため、権限で読めないものと分けられる
+classify_unread() { # $1=stat の state 以降
+  # shellcheck disable=SC2086
+  set -- $1
+  case "${1:-}" in "" | Z | X) echo gone; return ;; esac
+  if [[ "${7:-}" =~ ^[0-9]+$ ]] && (((${7} / 4) % 2 == 1)); then echo gone; else echo live; fi
 }
 # 回収済みの子のマイナーフォールト累計 cminflt（stat 第 11 フィールド = state 以降の 9 番目）
 proc_cminflt() { # $1=pid
@@ -574,19 +577,22 @@ proc_cminflt() { # $1=pid
 
 # ピーク標本化（バックグラウンド）。ティックごとに ps を 1 回だけ実行し、全リーダーのツリー（子孫＋同一
 # プロセスグループ）の PSS を合算して "S <ms> <pss> <procs> <unreadable>" を出す。ゾンビ（回収待ちの終了済み子）
-# とティック中に消えたプロセスは数えない。target が fandhe のときは、リーダー以外のツリー内プロセスの
+# とティック中に消えた・終了処理中のプロセスは数えず、件数だけ出す（classify_unread）。target が fandhe のときは、リーダー以外のツリー内プロセスの
 # environ に FANDHE_BROWSER_JS_WORKER キーがあれば "W <instance>" を出す（キーの有無のみ判定し内容は出力しない）。
 peak_sampler() { # $1=出力ファイル $2=間隔 ms $3=target、残り=リーダー PID
   trap - EXIT INT TERM   # 親の cleanup（リーダー kill・$WORK 削除）を継承して走らせない
   local out="$1" interval_ms="$2" target="$3" sp=""; shift 3
   local -A confirmed=()
   trap '[ -z "$sp" ] || kill "$sp" 2>/dev/null; exit 0' TERM
-  local leaders="$*" ms kind a b c d idx pid
+  local leaders="$*" ms kind a b c unread gone
   while :; do
     ms=$((${EPOCHREALTIME/./} / 1000))
-    while read -r kind a b c d; do
+    unread=0; gone=0
+    while read -r kind a b c; do
       case "$kind" in
-        S) printf 'S %s %s %s %s\n' "$a" "$b" "$c" "$d" >>"$out" ;;
+        S) printf 'S %s %s %s %s %s\n' "$a" "$b" "$c" "$unread" "$gone" >>"$out" ;;
+        U) # 読めなかった: a=pid。awk の出力順で同じティックの S より先に来る
+          if [ "$(classify_unread "$(stat_after_comm "$a" || true)")" = live ]; then unread=$((unread + 1)); else gone=$((gone + 1)); fi ;;
         C) # 候補: a=instance b=pid
           [ -z "${confirmed[$a]:-}" ] || continue
           if tr '\0' '\n' <"/proc/$b/environ" 2>/dev/null | grep -q '^FANDHE_BROWSER_JS_WORKER='; then
@@ -603,21 +609,17 @@ peak_sampler() { # $1=出力ファイル $2=間隔 ms $3=target、残り=リー�
         do { ch = 0
           for (i = 1; i <= n; i++) if (!(pid[i] in idx) && (ppid[i] in idx)) { idx[pid[i]] = idx[ppid[i]]; ch = 1 }
         } while (ch)
-        pss = 0; procs = 0; unread = 0
+        pss = 0; procs = 0
         for (i = 1; i <= n; i++) {
           if (!(pid[i] in idx)) continue
           if (st[i] ~ /^Z/) continue
           f = "/proc/" pid[i] "/smaps_rollup"; got = 0; v = 0
           while ((r = (getline line < f)) > 0) if (line ~ /^Pss:/) { split(line, F, " "); v = F[2]; got = 1 }
           close(f)
-          if (got) { pss += v; procs++ }
-          else {
-            sf = "/proc/" pid[i] "/stat"; ok = ((getline sl < sf) > 0); close(sf)
-            if (ok) { sub(/^.*\) /, "", sl); if (substr(sl, 1, 1) != "Z") unread++ }
-          }
+          if (got) { pss += v; procs++ } else print "U", pid[i]
           if (want_c && pid[i] != L[idx[pid[i]]]) print "C", idx[pid[i]], pid[i]
         }
-        print "S", ms, pss, procs, unread
+        print "S", ms, pss, procs
       }')
     sleep "$(awk -v m="$interval_ms" 'BEGIN{printf "%.3f", m/1000}')" &
     sp=$!
@@ -662,12 +664,12 @@ summarize_peak() {
     return 1
   fi
   line="$(awk '$1=="S" && NF>=5 {
-      t++; if (!seen || $3>peak) { peak=$3; procs=$4 } seen=1; unread+=$5
+      t++; if (!seen || $3>peak) { peak=$3; procs=$4 } seen=1; unread+=$5; gone+=$6
       if (t>1 && $2-prev>gap) gap=$2-prev
       if (t==1) first=$2
       prev=$2 }
-    END { printf "%d %d %d %d %d %d", peak, procs, t, (t>0)?prev-first:0, gap, unread }' "$PEAK_FILE" 2>/dev/null)" || { echo "error: peak sample aggregation failed" >&2; return 1; }
-  read -r PK_PEAK PK_PROCS PK_SAMPLES PK_WINDOW PK_GAP unread <<<"$line"
+    END { printf "%d %d %d %d %d %d %d", peak, procs, t, (t>0)?prev-first:0, gap, unread, gone }' "$PEAK_FILE" 2>/dev/null)" || { echo "error: peak sample aggregation failed" >&2; return 1; }
+  read -r PK_PEAK PK_PROCS PK_SAMPLES PK_WINDOW PK_GAP unread PK_GONE <<<"$line"
   [ "${PK_SAMPLES:-0}" -gt 0 ] || { echo "error: no peak samples were collected" >&2; return 1; }
   [ "$unread" -eq 0 ] || { echo "error: peak sampler found $unread unreadable smaps_rollup reads on live processes" >&2; return 1; }
 }
@@ -713,9 +715,9 @@ sample_cycle() { # $1=target $2=condition。結果を RES_* と RESULTS へ
       if v="$(awk '/^Pss:/{a=$2} /^Rss:/{b=$2} END{ if (a=="") exit 1; print a, b }' "/proc/$p/smaps_rollup" 2>/dev/null)"; then
         pss=$((pss + ${v%% *})); rss=$((rss + ${v##* })); procs=$((procs + 1))
         [ "$p" != "$leader" ] || leader_read=1
-      elif kill -0 "$p" 2>/dev/null && [ "$(proc_state "$p" 2>/dev/null || echo Z)" != "Z" ]; then
-        # ゾンビ（終了済みで親の回収待ち）はメモリを持たないため数えない
-        unreadable=$((unreadable + 1))   # 生存しているのに読めない（権限）。合算が過少になるため失敗扱い
+      elif [ "$(classify_unread "$(stat_after_comm "$p" || true)")" = live ]; then
+        # 消失・ゾンビ・終了処理中はメモリを手放しているので数えない。生存して読めない（権限）は過少計上なので失敗
+        unreadable=$((unreadable + 1))
       fi
     done < <(tree_pids "$leader")
     [ "$leader_read" -eq 1 ] || lost_leader=$((lost_leader + 1))
@@ -732,10 +734,10 @@ sample_cycle() { # $1=target $2=condition。結果を RES_* と RESULTS へ
   # peak_pss_kib は標本化の最大値と settle 後の pss_kib の大きい方（peak >= pss を常に成り立たせる）
   local peak="$PK_PEAK" peak_procs="$PK_PROCS"
   if [ "$pss" -gt "$peak" ]; then peak="$pss"; peak_procs="$procs"; fi
-  RESULTS+=("$(printf '{"target":"%s","condition":"%s","instances":%d,"processes":%d,"pss_kib":%d,"rss_kib":%d,"pss_per_instance_kib":%s,"peak_pss_kib":%d,"peak_processes":%d,"peak_samples":%d,"peak_window_ms":%d,"peak_max_gap_ms":%d%s}' \
+  RESULTS+=("$(printf '{"target":"%s","condition":"%s","instances":%d,"processes":%d,"pss_kib":%d,"rss_kib":%d,"pss_per_instance_kib":%s,"peak_pss_kib":%d,"peak_processes":%d,"peak_samples":%d,"peak_window_ms":%d,"peak_max_gap_ms":%d,"peak_gone_reads":%d%s}' \
     "$target" "$cond" "$N" "$procs" "$pss" "$rss" "$(awk -v a="$pss" -v n="$N" 'BEGIN{printf "%.1f", a/n}')" \
-    "$peak" "$peak_procs" "$PK_SAMPLES" "$PK_WINDOW" "$PK_GAP" "$JS_WORKER_JSON")")
-  log "$target/$cond: processes=$procs pss=${pss}KiB rss=${rss}KiB peak_pss=${peak}KiB (samples=$PK_SAMPLES)"
+    "$peak" "$peak_procs" "$PK_SAMPLES" "$PK_WINDOW" "$PK_GAP" "$PK_GONE" "$JS_WORKER_JSON")")
+  log "$target/$cond: processes=$procs pss=${pss}KiB rss=${rss}KiB peak_pss=${peak}KiB (samples=$PK_SAMPLES gone_reads=$PK_GONE)"
 }
 
 run_cycle() { # $1=target $2=condition
