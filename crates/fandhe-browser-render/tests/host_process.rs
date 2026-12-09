@@ -224,6 +224,23 @@ fn t_host_reported_timeout_restarts() {
     assert_eq!(count(&root.0, "spawns"), 2);
 }
 
+/// RENDER-4（#1918）: ホストが `timeout` を返してから終了していたら `Crashed` にしてブレーカーに数える。
+#[cfg(unix)]
+fn t_exit_after_host_timeout() {
+    use fandhe_browser_render::host_process::BREAKER_THRESHOLD;
+    let root = Root::new("exit-to", "exit-after-timeout");
+    let mut h = root.host(base_timeouts());
+    for n in 1..=BREAKER_THRESHOLD {
+        let e = h.load(&page(), 1).expect_err("exited");
+        assert!(matches!(e, HostProcessError::Crashed), "{e:?}");
+        assert_gone(child_pid(&root, n));
+    }
+    assert!(matches!(
+        h.load(&page(), 1),
+        Err(HostProcessError::CircuitOpen)
+    ));
+}
+
 #[cfg(unix)]
 fn t_query_timeouts() {
     let root = Root::new("hang-query", "hang-query");
@@ -2092,6 +2109,7 @@ fn main() {
             "host_reported_timeout_restarts",
             t_host_reported_timeout_restarts,
         ),
+        ("exit_after_host_timeout", t_exit_after_host_timeout),
         ("protocol_violations", t_protocol_violations),
         ("slow_shutdown", t_slow_shutdown_is_killed_after_grace),
         ("reload_on_generation_change", t_reload_on_generation_change),
