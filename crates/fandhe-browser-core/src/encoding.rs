@@ -47,7 +47,7 @@ pub enum EncodingDiagnostic {
 pub struct DecodeInfo {
     /// 採用した文字コードの WHATWG 名（例: `Shift_JIS`）。
     pub encoding: &'static str,
-    /// 採用した文字コードの出どころ。
+    /// 文字コードを決めた手がかりの出どころ。`DeclaredMismatch` で UTF-8 に切り替えても宣言の出どころのまま。
     pub source: EncodingSource,
     /// 起きた診断（出どころごとに高々 1 件）。
     pub diagnostics: Vec<EncodingDiagnostic>,
@@ -76,7 +76,7 @@ pub fn decode_html(body: &[u8], content_type: Option<&str>) -> DecodedHtml {
     let (encoding, source) = content_type
         .and_then(|c| {
             declared(
-                charset_param(c),
+                charset_param(c).as_deref(),
                 EncodingSource::ContentType,
                 &mut diagnostics,
             )
@@ -134,14 +134,51 @@ fn finish(
     }
 }
 
-/// `Content-Type` の引数から `charset` の値を取り出す（引用符は外す）。
-fn charset_param(content_type: &str) -> Option<&[u8]> {
-    content_type.split(';').skip(1).find_map(|param| {
-        let (name, value) = param.split_once('=')?;
-        name.trim()
-            .eq_ignore_ascii_case("charset")
-            .then(|| value.trim().trim_matches('"').as_bytes())
-    })
+/// `Content-Type` の最初の `charset` 引数の値を取り出す（WHATWG MIME Sniffing の引数の解析）。
+///
+/// 引用符の中の `;`・`=` は区切りにせず、`\` の次の 1 文字はそのまま値に入れる。
+fn charset_param(content_type: &str) -> Option<Vec<u8>> {
+    let bytes = content_type.as_bytes();
+    // 不変条件: `rest` は `;` で始まるか空。
+    let mut rest = bytes.get(bytes.iter().position(|b| *b == b';')?..)?;
+    while !rest.is_empty() {
+        rest = trim_start(rest.get(1..)?);
+        let name_end = rest
+            .iter()
+            .position(|b| b";=".contains(b))
+            .unwrap_or(rest.len());
+        let name = rest.get(..name_end)?;
+        rest = rest.get(name_end..)?;
+        if rest.first() != Some(&b'=') {
+            continue;
+        }
+        rest = rest.get(1..)?;
+        let value = if rest.first() == Some(&b'"') {
+            let mut value = Vec::new();
+            let mut j = 1;
+            while let Some(&b) = rest.get(j) {
+                j += 1;
+                match b {
+                    b'"' => break,
+                    b'\\' => {
+                        value.push(rest.get(j).copied().unwrap_or(b'\\'));
+                        j += 1;
+                    }
+                    _ => value.push(b),
+                }
+            }
+            rest = rest.get(j.min(rest.len())..)?;
+            value
+        } else {
+            let end = rest.iter().position(|b| *b == b';').unwrap_or(rest.len());
+            trim_end(rest.get(..end)?).to_vec()
+        };
+        rest = rest.get(rest.iter().position(|b| *b == b';').unwrap_or(rest.len())..)?;
+        if name.eq_ignore_ascii_case(b"charset") {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// 先頭 [`PRESCAN_BYTES`] から `<meta>` の宣言を探す（WHATWG HTML の prescan の簡略版）。
@@ -169,11 +206,13 @@ fn prescan(body: &[u8], diagnostics: &mut Vec<EncodingDiagnostic>) -> Option<&'s
                     _ => e,
                 });
             }
-        } else if rest.first() == Some(&b'<')
-            && rest
-                .get(1)
-                .is_some_and(|b| b"!/?".contains(b) || b.is_ascii_alphabetic())
-        {
+        } else if tag_start(rest) {
+            // 属性値の引用符の中の `>`・`<meta` を宣言と取り違えないよう、属性を読んで読み飛ばす。
+            let name_end = rest
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || *b == b'>')?;
+            i += name_end + attributes(rest.get(name_end..)?).1;
+        } else if rest.first() == Some(&b'<') && rest.get(1).is_some_and(|b| b"!/?".contains(b)) {
             i += find(rest, b">")? + 1;
         } else {
             i += 1;
@@ -289,6 +328,23 @@ fn starts_with_ci(bytes: &[u8], prefix: &[u8]) -> bool {
         .is_some_and(|b| b.eq_ignore_ascii_case(prefix))
 }
 
+/// `<` に英字か `</` に英字が続く、開始・終了タグの始まりか。
+fn tag_start(bytes: &[u8]) -> bool {
+    let name = match bytes {
+        [b'<', b'/', rest @ ..] | [b'<', rest @ ..] => rest,
+        _ => return false,
+    };
+    name.first().is_some_and(u8::is_ascii_alphabetic)
+}
+
+fn trim_end(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(0, |p| p + 1);
+    bytes.get(..end).unwrap_or_default()
+}
+
 fn trim_start(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
@@ -343,6 +399,36 @@ mod tests {
         let head = r#"<meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS">"#;
         let d = decode_html(&page(head, SJIS), None);
         assert_eq!((body_of(&d), d.info.encoding), ("日本語", "Shift_JIS"));
+    }
+
+    /// `CORE-6`: `Content-Type` の引用符の中の `;charset=` は引数にしない。引用符の中の `\` の次は値に入れる。
+    #[test]
+    fn core_6_content_type_quoted_params_are_not_split() {
+        let ct = r#"text/html; note=";charset=windows-1252;"; charset=UTF-8"#;
+        let d = decode_html(&page("", UTF8), Some(ct));
+        assert_eq!(
+            (body_of(&d), d.info.encoding, d.info.source),
+            ("日本語", "UTF-8", EncodingSource::ContentType)
+        );
+        let d = decode_html(
+            &page("", SJIS),
+            Some(r#"text/html;charset="shift\_jis" ; x=1"#),
+        );
+        assert_eq!((body_of(&d), d.info.encoding), ("日本語", "Shift_JIS"));
+    }
+
+    /// `CORE-6`: ほかのタグの属性値の中の `<meta>` は宣言にしない。
+    #[test]
+    fn core_6_meta_inside_attribute_value_is_ignored() {
+        let head = "<div title='><meta charset=windows-1252>'></div>";
+        let d = decode_html(&page(head, UTF8), None);
+        assert_eq!(
+            (body_of(&d), d.info.encoding, d.info.source),
+            ("日本語", "UTF-8", EncodingSource::Default)
+        );
+        let head = "<div title='>'><meta charset=euc-jp>";
+        let d = decode_html(&page(head, EUC), None);
+        assert_eq!((body_of(&d), d.info.encoding), ("日本語", "EUC-JP"));
     }
 
     /// `CORE-6`: BOM は `Content-Type` より優先し、本文から除く。
