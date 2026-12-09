@@ -26,13 +26,35 @@ impl Document {
     /// - `multiple`: `selected` 属性付きのすべて（既定の選択はしない）
     /// - `select` でない・範囲外の `id` は空
     pub fn selected_options(&self, select: NodeId) -> Vec<SelectedOption> {
+        self.selected_option_entries(select)
+            .into_iter()
+            .map(|(node, disabled)| SelectedOption {
+                node,
+                value: self.option_value(node),
+                disabled,
+            })
+            .collect()
+    }
+
+    /// [`Self::selected_options`] と同じ決まりで、選択中の `<option>` 要素だけを文書順で返す。
+    /// 値（子孫テキストの連結）を作らないため、走査量を自前で抑えたい呼び出し元（ai の名前付け）向け。
+    pub fn selected_option_nodes(&self, select: NodeId) -> Vec<NodeId> {
+        self.selected_option_entries(select)
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect()
+    }
+
+    /// 選択中の `<option>` と disabled かどうか（決まりは [`Self::selected_options`]）。
+    fn selected_option_entries(&self, select: NodeId) -> Vec<(NodeId, bool)> {
         if !self.is_html_element_named(select, "select") {
             return Vec::new();
         }
         let multiple = self.attribute(select, "multiple").is_some();
         let options = self.list_of_options(select);
-        let mut chosen: Vec<&(NodeId, bool)> = options
+        let mut chosen: Vec<(NodeId, bool)> = options
             .iter()
+            .copied()
             .filter(|(o, _)| self.attribute(*o, "selected").is_some())
             .collect();
         if !multiple {
@@ -40,17 +62,10 @@ impl Document {
                 chosen.drain(..chosen.len() - 1);
             }
             if chosen.is_empty() && self.select_display_size(select, multiple) == 1 {
-                chosen.extend(options.iter().find(|(_, disabled)| !disabled));
+                chosen.extend(options.iter().copied().find(|(_, disabled)| !disabled));
             }
         }
         chosen
-            .into_iter()
-            .map(|&(node, disabled)| SelectedOption {
-                node,
-                value: self.option_value(node),
-                disabled,
-            })
-            .collect()
     }
 
     /// `select` の list of options（`option` と disabled かどうか）を文書順で返す。
@@ -237,6 +252,30 @@ mod tests {
             ),
             [("b".to_string(), true)]
         );
+    }
+
+    /// CORE-5 (4): `selected_option_nodes` は `selected_options` と同じ `<option>` を返す。
+    #[test]
+    fn core_5_selected_option_nodes_match_selected_options() {
+        let parsed = parse_document(
+            "<select id=s multiple><option id=a selected>A<option>B<option id=c selected>C</select>",
+            &ParseOptions::default(),
+        )
+        .expect("parse");
+        let doc = &parsed.document;
+        let find = |sel: &str| {
+            query_selector_str(doc, doc.root(), sel)
+                .expect("selector")
+                .expect(sel)
+        };
+        let select = find("#s");
+        let nodes: Vec<_> = doc
+            .selected_options(select)
+            .into_iter()
+            .map(|o| o.node)
+            .collect();
+        assert_eq!(doc.selected_option_nodes(select), [find("#a"), find("#c")]);
+        assert_eq!(doc.selected_option_nodes(select), nodes);
     }
 
     /// CORE-5 (4): `select` でない要素は空。

@@ -524,9 +524,10 @@ pub(crate) fn is_hidden_element(doc: &Document, id: NodeId) -> bool {
 /// - テキスト系 `input`（`type` 省略・未知を含む）→ `value`。`password` は
 ///   平文がスナップショットへ漏れないよう**取り込まない**
 /// - `textarea` → 子のテキスト（現在値）
-/// - `select` → `selected` 属性を持つ最初の `option`、無ければ最初の `option` の
-///   テキスト（探索は `max_steps` の半分までを消費し、残りは候補のテキスト収集に
-///   確保する。探索が上限に達したら最初の `option` を採用し `cut` を立てる）
+/// - `select` → HTML の選択状態（core の `Document::selected_option_nodes`）の最初の
+///   `option` のテキスト。事前の探索は `max_steps` の半分までで、残りはテキスト収集に
+///   確保する。探索が上限に達したら、見えた範囲の最後の `selected`、無ければ最初の
+///   `option` を採用し `cut` を立てる
 ///
 /// `aria-valuetext` や range の値は未実装（担当 Issue 未確定）。
 fn embedded_control_text(
@@ -587,7 +588,7 @@ fn embedded_control_text(
         // ごとにしか増えないため `scan_limit` で有界になる（入力の子数に比例しない）。
         let mut stack: Vec<Children<'_>> = vec![doc.children(id)];
         let mut first: Option<NodeId> = None;
-        let mut chosen: Option<NodeId> = None;
+        let mut last_selected: Option<NodeId> = None;
         // 選択状態の探索へ予算の半分までを割り当て、残りは選択候補のテキスト収集へ
         // 確保する。後続の `option` が大量でも、確定済みの候補（最初の `option`）の
         // 名前が予算枯渇で失われないようにする。
@@ -604,16 +605,22 @@ fn embedded_control_text(
             scan.steps_used += 1;
             if is_html_element_named(doc, current, "option") {
                 if doc.attribute(current, "selected").is_some() {
-                    chosen = Some(current);
-                    break;
+                    last_selected = Some(current);
                 }
                 first.get_or_insert(current);
             } else if doc.is_element(current) {
                 stack.push(doc.children(current));
             }
         }
+        // 探索が上限内で終わったときだけ core の決まりで選ぶ。core の走査は上の探索の
+        // 部分集合（`option` の中へ降りず、値も作らない）なので、走査量は `scan_limit` 以内。
+        let chosen = if scan.cut {
+            last_selected.or(first)
+        } else {
+            doc.selected_option_nodes(id).first().copied()
+        };
         let mut out = String::new();
-        if let Some(option) = chosen.or(first) {
+        if let Some(option) = chosen {
             let inner = collect_content_text(
                 doc,
                 option,
@@ -3362,6 +3369,48 @@ mod tests {
             name(&html, "p#t2"),
             named("先頭", NameSource::AriaLabelledBy, true)
         );
+    }
+
+    /// AISNAP-1・`CORE-5` (4)（#1937）: `select` の名前は HTML の選択状態に従う。
+    /// 単一選択は `selected` の最後の 1 件、無ければ表示行数 1 のとき最初の disabled でない `option`。
+    #[test]
+    fn aisnap_1_select_name_follows_html_selectedness() {
+        let cases = [
+            (
+                "<option selected>A</option><option selected>B</option>",
+                "",
+                "数量 B",
+            ),
+            (
+                "<option disabled>A</option><option>B</option>",
+                "",
+                "数量 B",
+            ),
+            (
+                "<optgroup disabled><option>A</option></optgroup><option>B</option>",
+                "",
+                "数量 B",
+            ),
+            (
+                "<option>A</option><option>B</option>",
+                r#" size="2""#,
+                "数量",
+            ),
+            ("<option>A</option><option>B</option>", " multiple", "数量"),
+            (
+                "<option selected>A</option><option selected>B</option>",
+                " multiple",
+                "数量 A",
+            ),
+        ];
+        for (options, attrs, expected) in cases {
+            let html = format!("<button>数量 <select{attrs}>{options}</select></button>");
+            assert_eq!(
+                name(&html, "button"),
+                named(expected, NameSource::Content, false),
+                "html={html}"
+            );
+        }
     }
 
     /// AISNAP-1（TASK-11.4.1・#544）: 走査上限未満の欠落トークンが先行するだけなら後ろの実在参照から名前を得る。
