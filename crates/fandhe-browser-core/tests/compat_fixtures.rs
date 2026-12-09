@@ -160,6 +160,31 @@ fn core_1_form_values_resolve_checked_and_skip_disabled() {
     );
 }
 
+/// CORE-5 (4)・COMPAT-1・TASK-114: フォーム値の組み立てが `<select>` の選択中の
+/// `option` を値にする（入れ子の `optgroup`・選択なしの先頭・`multiple`・disabled の除外）。
+#[test]
+fn core_5_form_values_resolve_select_options() {
+    let document = parse_fixture(
+        "<form id=f>\
+         <select name=pref><optgroup label=g><option value=13>東京</option>\
+         <option value=27 selected>大阪</option></optgroup></select>\
+         <select name=size><option> M </option><option>L</option></select>\
+         <select name=tags multiple><option value=a selected>A</option><option value=b>B</option>\
+         <option value=c selected disabled>C</option><option value=d selected>D</option></select>\
+         <select name=off disabled><option value=x selected>X</option></select>\
+         </form>"
+            .as_bytes(),
+    );
+    let form = fandhe_browser_core::query_selector_str(&document, document.root(), "#f")
+        .expect("セレクタは解析できる")
+        .expect("form#f がある");
+    assert_eq!(
+        tasks::collect_form_values(&document, form),
+        [("pref", "27"), ("size", "M"), ("tags", "a"), ("tags", "d"),]
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+    );
+}
+
 /// CORE-1・TASK-26（26.1）: `sanitize_sample` が ANSI エスケープ等の制御文字を
 /// 除去し、マルチバイト文字の境界を保ったまま切り詰めることを検証する
 /// （実サイトモードで取得したテキストを端末へ出す前に必ず通す。

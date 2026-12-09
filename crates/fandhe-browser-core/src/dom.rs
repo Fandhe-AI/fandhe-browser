@@ -134,9 +134,11 @@ pub type QuirksMode = html5ever::interface::QuirksMode;
 /// 型をここで再エクスポートする。
 pub use html5ever::QualName;
 
+mod form;
 mod fragment;
 mod mutation;
 mod serialize;
+pub use form::SelectedOption;
 pub use fragment::InnerHtmlOutcome;
 pub(crate) use mutation::retained_bytes_of;
 pub use mutation::{

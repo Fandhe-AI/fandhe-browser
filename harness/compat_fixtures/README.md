@@ -86,9 +86,9 @@ fetch エラーになったタスクはそもそも比較できなかったた�
 `<form>` の送信値を組み立てる API がまだ無い
 （`dom-api-scope.md` CORE-5 (4)・未判定）。対象は `input`（text・password・
 hidden・email・search・number、または `checked` 付きの checkbox・radio）・
-`textarea` に限り、`disabled` 属性付き・`name` 属性なし・
-submit/button/reset/file/image は除外する。**`<select>` は対象外**
-（同じく CORE-5 (4)・未判定）。
+`textarea`・`select`（選択中の disabled でない `option`。core の
+`Document::selected_options`・TASK-114）に限り、`disabled` 属性付き・`name` 属性なし・
+submit/button/reset/file/image は除外する。
 
 ## 実サイトのタスク表を差し替える場合
 

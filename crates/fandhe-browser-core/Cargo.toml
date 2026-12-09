@@ -47,6 +47,8 @@ html5ever = "=0.40.1"
 reqwest = { workspace = true }
 # `fetch` の Cookie の保管（`cookie_jar`。承認の記録は root の workspace 定義）。
 cookie_store = { workspace = true }
+# HTML の文字コード判定（`encoding`。承認の記録は root の workspace 定義）。
+encoding_rs = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }

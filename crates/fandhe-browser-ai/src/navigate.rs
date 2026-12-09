@@ -442,6 +442,43 @@ mod tests {
         }
     }
 
+    /// `CORE-6`・TASK-115・MS-3: 静的モードの読み込みは `<meta charset>` の EUC-JP を UTF-8 にして確定する。
+    #[tokio::test]
+    async fn core_6_static_navigate_decodes_meta_charset() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/page", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            // 「日本語」の EUC-JP。
+            let body = b"<meta charset=\"EUC-JP\"><p>\xc6\xfc\xcb\xdc\xb8\xec</p>";
+            if let Some(mut s) = listener.incoming().flatten().next() {
+                // 要求を読み切らずに閉じると RST になり取得が失敗する。
+                let _ = std::io::BufRead::lines(std::io::BufReader::new(&s))
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .count();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        let dir = fandhe_browser_profile::test_base_dir()
+            .join(format!("fandhe-ai-charset-{}", std::process::id()));
+        let profile = fandhe_browser_profile::Profile::open(&dir).expect("profile");
+        let app = AppState::with_disabled_renderer(std::sync::Arc::new(profile));
+        let options =
+            fandhe_browser_core::FetchOptions::new().with_allow_private_network_access(true);
+        let state = AiState::with_fetch_options(std::sync::Arc::new(app), options);
+        navigate_static_mode(&state, &url).await.expect("navigated");
+        let latest = state.app().navigation().latest().expect("committed");
+        assert_eq!(latest.html(), "<meta charset=\"EUC-JP\"><p>日本語</p>");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     async fn dispatch(state: &std::sync::Arc<AiState>, raw_head: &str, body: &str) -> Value {
         use fandhe_backend_http::request::{ParseOutcome, parse_request_head};
         let ParseOutcome::Complete { head, .. } =
