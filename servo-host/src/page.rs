@@ -392,6 +392,38 @@ impl CurrentPage {
         Ok(image::imageops::crop_imm(&image, clip.x, clip.y, clip.width, clip.height).to_image())
     }
 
+    /// `load` のページの範囲 `rect`（文書の左上からの CSS px）を撮る（CLI の `screenshot --clip`。`RENDER-9`・TASK-134）。
+    /// [`Self::capture_full_page`] と同じ大きさで描いてから切り出す（下端固定の要素なども全ページの画像の同じ範囲と一致させる）。
+    /// - 負・全ページの画像からのはみ出しは `invalid_params`。丸めと大きさ 0 は [`screenshot::element_clip`]
+    /// - 範囲の下端か全ページの大きさが上限を超えれば、描画先を伸ばす前に `too_large`
+    /// - スクロールしたページは表示範囲の原点が文書の左上でないため `invalid_state`
+    fn capture_page_clip(
+        &self,
+        engine: &Engine,
+        viewport: (u32, u32),
+        rect: (f64, f64, f64, f64),
+        deadline: Instant,
+    ) -> Result<RgbaImage, PageError> {
+        let (x, y, width, height) = rect;
+        let outside = PageError::Element(ErrorKind::InvalidParams);
+        if x < 0.0 || y < 0.0 || x + width > f64::from(viewport.0) {
+            return Err(outside);
+        }
+        let clip = screenshot::element_clip(viewport, rect).map_err(PageError::Element)?;
+        let scrolled = self.evaluate(engine, "scrollX!==0||scrollY!==0".to_owned(), deadline)?;
+        if !matches!(scrolled, JSValue::Boolean(false)) {
+            return Err(PageError::Element(ErrorKind::InvalidState));
+        }
+        let value = self.evaluate(engine, layout::PAGE_HEIGHT_SCRIPT.to_owned(), deadline)?;
+        let page = layout::parse_page_height(value).map_err(|_| PageError::Script)?;
+        let size = screenshot::full_page_size(viewport, page).ok_or(PageError::TooLarge)?;
+        if y + height > f64::from(size.1) {
+            return Err(outside);
+        }
+        let image = self.capture_resized(engine, viewport, size, deadline)?;
+        Ok(image::imageops::crop_imm(&image, clip.x, clip.y, clip.width, clip.height).to_image())
+    }
+
     /// 描画先を `size` に伸ばして撮り、`viewport` へ戻す（`size == viewport` なら伸ばさない）。撮れた画像が `size` と違えば
     /// 違う範囲の画像を返さず `Capture`。
     fn capture_resized(
@@ -833,7 +865,7 @@ impl Handler for ServoHandler {
     fn features(&self) -> &'static [&'static str] {
         use crate::server::{
             MEASURE_FROZEN_SCROLL, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE,
-            SCREENSHOT_SCROLL,
+            SCREENSHOT_PAGE_CLIP, SCREENSHOT_SCROLL,
         };
         if self.interactive {
             &[SCREENSHOT_FULL_PAGE, SCREENSHOT_ELEMENT]
@@ -842,6 +874,7 @@ impl Handler for ServoHandler {
                 SCREENSHOT_FULL_PAGE,
                 SCREENSHOT_ELEMENT,
                 SCREENSHOT_CLIP,
+                SCREENSHOT_PAGE_CLIP,
                 SCREENSHOT_SCROLL,
                 MEASURE_FROZEN_SCROLL,
             ]
@@ -1181,8 +1214,8 @@ impl Handler for ServoHandler {
 
     /// 現在ページのビューポート（既定 1280x800。`set_viewport` で変わる）を PNG の base64 で返す（`RENDER-3`・TASK-38.3）。
     /// `full_page` ならページ全体（幅はビューポートのまま。[`CurrentPage::capture_full_page`]。`RENDER-9`・TASK-134）、
-    /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）、`clip` ならその範囲
-    /// （[`CurrentPage::capture_clip`]。写しだけ）。セレクタの検証を最初に行うため、未ロードでも不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
+    /// `selector` なら最初の一致要素（[`CurrentPage::capture_element`]）、`clip` ならその範囲（写しは
+    /// [`CurrentPage::capture_clip`]、`load` のページは [`CurrentPage::capture_page_clip`]。操作モードのページは受けない）。セレクタの検証を最初に行うため、未ロードでも不正なセレクタは `invalid_params`（`bounding_box` と同じ）。要素の測定と撮影は同じ期限（20 秒）の中で行う。
     fn screenshot(&mut self, p: &ScreenshotParams) -> Result<ScreenshotResult, HandlerError> {
         // `load_frozen` のページは入口で取り出してある（[`Handler::begin_request`]）。戻るときに捨てる。
         let frozen = self.frozen_shot.take();
@@ -1201,8 +1234,8 @@ impl Handler for ServoHandler {
         if frozen.is_some() && p.doc_seq.is_none() {
             return Err(HandlerError(ErrorKind::InvalidParams));
         }
-        // 範囲の撮影と動かしてからの撮影は、スクリプトを止めた写しだけで受ける（CDP-8）。
-        if frozen.is_none() && (p.clip.is_some() || p.scroll.is_some()) {
+        // 動かしてからの撮影は写しだけで受ける（CDP-8）。範囲の撮影は操作モードのページでは受けない（機密の欄。#1951）。
+        if frozen.is_none() && (p.scroll.is_some() || (p.clip.is_some() && self.interactive)) {
             return Err(HandlerError(ErrorKind::NotFrozen));
         }
         let start = self.doc_seq.get();
@@ -1210,6 +1243,7 @@ impl Handler for ServoHandler {
             return Err(HandlerError(ErrorKind::Stale));
         }
         let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
+        let is_frozen = frozen.is_some();
         // 描画先を伸ばすと動ける範囲が縮んで位置がずれるため、動かしたときは表示範囲に収まる範囲だけ撮る。
         let vh = f64::from(self.viewport.1);
         if p.scroll.is_some() && p.clip.is_some_and(|(_, y, _, h)| y + h > vh) {
@@ -1217,7 +1251,10 @@ impl Handler for ServoHandler {
         }
         let capture = || match (script, p.clip) {
             (Some(script), _) => page.capture_element(engine, self.viewport, script, deadline),
-            (None, Some(rect)) => page.capture_clip(engine, self.viewport, rect, deadline),
+            (None, Some(rect)) if is_frozen => {
+                page.capture_clip(engine, self.viewport, rect, deadline)
+            }
+            (None, Some(rect)) => page.capture_page_clip(engine, self.viewport, rect, deadline),
             (None, None) if p.full_page => page.capture_full_page(engine, self.viewport, deadline),
             (None, None) => page.capture(engine, deadline),
         };

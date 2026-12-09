@@ -214,6 +214,12 @@ pub fn fake_host() -> ! {
     {
         caps.retain(|c| c != "screenshot.element");
     }
+    // `clip` は `load` のページの範囲の撮影を載せるホストを装う（RENDER-9・TASK-134）。
+    if scenario == "clip"
+        && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
+    {
+        caps.push(json!("screenshot.page_clip"));
+    }
     // 操作モード（`--stdio --interactive`。TASK-123）。`int-no-caps` は版の古いホストを装い、載せない。
     let interactive = std::env::args().any(|a| a == "--interactive");
     if interactive && scenario != "int-no-caps" {
@@ -318,7 +324,12 @@ pub fn fake_host() -> ! {
                         extra("scroll").unwrap_or_default()
                     )
                 }
-                (None, None) => format!("screenshot full_page={}", params["full_page"]),
+                (None, None) => match params.get("clip") {
+                    Some(clip) => {
+                        format!("screenshot full_page={} clip={clip}", params["full_page"])
+                    }
+                    None => format!("screenshot full_page={}", params["full_page"]),
+                },
             },
             "load_frozen" => format!(
                 "load_frozen {} html={}",
@@ -715,9 +726,18 @@ pub fn fake_host() -> ! {
                     send_error(&mut stdout, id, kind);
                     continue;
                 }
-                // 要素の撮影は 120x18（`bounding_box` の答えを丸めた大きさ）。
+                // 範囲の撮影（RENDER-9・TASK-134）。x が 1280 以上なら、はみ出しとして `invalid_params`。
+                let clip = &params["clip"];
+                if clip["x"].as_u64().is_some_and(|x| x >= 1280) {
+                    send_error(&mut stdout, id, "invalid_params");
+                    continue;
+                }
+                // 要素の撮影は 120x18（`bounding_box` の答えを丸めた大きさ）。範囲は要求の大きさ。
                 let (width, height) = if params["selector"].is_string() {
                     (120, 18)
+                } else if let (Some(w), Some(h)) = (clip["width"].as_u64(), clip["height"].as_u64())
+                {
+                    (w, h)
                 } else if params["full_page"] == json!(true) {
                     (viewport.0, 2400)
                 } else {

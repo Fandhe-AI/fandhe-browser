@@ -299,9 +299,13 @@ pub const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
 /// `hello.capabilities` に載る、要素の撮影（`screenshot` の `selector`）の拡張名（`RENDER-9`・TASK-134・MS-12）。
 /// 載せないホスト（旧ホスト）へは要素の撮影を送らない。
 pub const SCREENSHOT_ELEMENT: &str = "screenshot.element";
-/// `hello.capabilities` に載る、範囲の撮影（`screenshot` の `clip`）の拡張名（TASK-135・`CDP-8`）。
-/// 載せないホスト（旧ホスト）へは範囲の撮影を送らない。
+/// `hello.capabilities` に載る、写しの範囲の撮影（`load_frozen` のページの `clip`）の拡張名（TASK-135・`CDP-8`）。
+/// 載せないホスト（旧ホスト）へは写しの範囲の撮影を送らない。
 pub const SCREENSHOT_CLIP: &str = "screenshot.clip";
+/// `hello.capabilities` に載る、`load` のページの範囲の撮影（[`ScreenshotParams::page_clip`]）の拡張名（`RENDER-9`・TASK-134）。
+/// [`SCREENSHOT_CLIP`] だけを載せる古いホストは `load` のページの `clip` を `invalid_state` で断るため、名前を分けて
+/// 載せないホストへは送らない（未対応とスクロールしたページの `invalid_state` を取り違えない）。
+pub const SCREENSHOT_PAGE_CLIP: &str = "screenshot.page_clip";
 /// `hello.capabilities` に載る、写しを動かして撮る・測る拡張名（`CDP-8`・#1874）。両方がそろったホストにだけ `scroll` を送る。
 pub const SCREENSHOT_SCROLL: &str = "screenshot.scroll";
 /// [`SCREENSHOT_SCROLL`] と組で使う、測る側の拡張名。
@@ -363,6 +367,19 @@ impl ScreenshotParams {
         self
     }
 
+    /// `load` のページの範囲 `[x, y, 幅, 高さ]`（文書の左上からの CSS px）を撮る（`RENDER-9`・TASK-134）。幅・高さは 1 以上。
+    /// ページの外と上限はホストが見る（全ページの画像の中だけ撮る）。[`SCREENSHOT_PAGE_CLIP`] を載せるホストだけへ送る。
+    pub fn page_clip(rect: [u32; 4]) -> Result<Self, ProtocolError> {
+        let [_, _, width, height] = rect;
+        if width == 0 || height == 0 {
+            return Err(ProtocolError::InvalidParams("clip is empty"));
+        }
+        Ok(Self {
+            clip: Some(rect),
+            ..Self::new(false)
+        })
+    }
+
     /// 最初の一致要素を撮る（セレクタは 1..=1024 バイトを検証する。JS 評価文字列へ連結しない）。
     pub fn element(selector: &str) -> Result<Self, ProtocolError> {
         validate_selector(selector)?;
@@ -383,6 +400,11 @@ impl ScreenshotParams {
     /// 要素の撮影のセレクタ（表示範囲・全ページなら `None`）。
     pub fn selector(&self) -> Option<&str> {
         self.selector.as_deref()
+    }
+
+    /// 撮る範囲 `[x, y, 幅, 高さ]`（範囲を切らないなら `None`）。
+    pub fn clip(&self) -> Option<[u32; 4]> {
+        self.clip
     }
 
     /// 撮る文書の番号（`load_frozen` のページの撮影だけ。他は `None`）。

@@ -1023,6 +1023,7 @@ fn render3_real_host_process_layer() {
             "screenshot.clip",
             "screenshot.element",
             "screenshot.full_page",
+            "screenshot.page_clip",
             "screenshot.scroll",
             "set_viewport",
             "shutdown",
