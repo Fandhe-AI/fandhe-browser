@@ -15,7 +15,7 @@
 //! 3. **[`ParseErrorPolicy::Strict`]**: パースエラーが 1 件以上あれば `Err` を返す（オプトイン）。
 //!
 //! 呼び出し文脈: `dom`（TASK-24.5）の走査 API・要素名アクセサ（[`crate::dom::Document::local_name`] 等）と `query` が使う arena を構築する前段を担う。
-//! 範囲外（将来仕様。REPAIR-3: 実装済みを装わない）: 文字コード検出（`CORE-5` (7)）・Shadow DOM（`CORE-5` (5)。`allow_declarative_shadow_roots` は常に `false`）・`<option>` の選択値解決（`CORE-5` (4)）。いずれも `TASK-25`・`MS-3`。
+//! 範囲外（将来仕様。REPAIR-3: 実装済みを装わない）: 文字コード検出（`CORE-5` (7)）・Shadow DOM（`CORE-5` (5)。`allow_declarative_shadow_roots` は常に `false`）。いずれも `TASK-25`・`MS-3`。
 
 use crate::dom::{Attribute, Document, Node, NodeData, NodeId, QuirksMode};
 use crate::error::{Error, ParseError, Result};

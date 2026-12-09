@@ -8,8 +8,8 @@
 //! （TASK-26（26.1）・MS-3）。成功率の測定・レポート化そのものは TASK-26.2 が本モジュールを呼び出して行う。
 //!
 //! [`collect_form_values`] は core の公開 API ではない計測専用の補助関数。core には `<form>` の送信値を組み立てる API が無く
-//! （`dom-api-scope.md` CORE-5 (4)。未判定）、`dom::Document` の既存アクセサ（`attributes`・`local_name`・`text_content`）
-//! だけで計測用途に限った簡易実装を行う（REPAIR-3: 実装済みを装わない。`<select>` は対象外）。
+//! （`dom-api-scope.md` CORE-5 (4)。未判定）、`dom::Document` の既存アクセサ（`attributes`・`local_name`・`text_content`・
+//! `selected_options`）だけで計測用途に限った簡易実装を行う（REPAIR-3: 実装済みを装わない）。
 
 use fandhe_browser_core::dom::{Document, NodeId};
 use fandhe_browser_core::{Error, ParseOptions, parse_document_bytes, query_selector_all_str};
@@ -223,11 +223,12 @@ pub fn sanitize_sample(input: &str) -> String {
 }
 
 /// フォーム値の組み立て（harness 専用の計測補助関数。core の公開 API では
-/// ない。CORE-5 (4)・未判定。`<select>` は対象外）。
+/// ない。CORE-5 (4)・未判定）。
 ///
 /// 対象: `input`（`type` が text・password・hidden・email・search・number、
 /// または `checked` 付きの checkbox・radio。値の既定は `on`）・`textarea`
-/// （`text_content`）。`disabled` 属性付き・`name` 属性なし・
+/// （`text_content`）・`select`（選択中の disabled でない `option` ごとに 1 件。
+/// `Document::selected_options`・TASK-114）。`disabled` 属性付き・`name` 属性なし・
 /// submit/button/reset/file/image の `input` は除外する。
 ///
 /// `form` 直下だけでなく子孫全体を対象にする（`document.descendants(form)`
@@ -278,6 +279,13 @@ pub fn collect_form_values(document: &Document, form: NodeId) -> Vec<(String, St
             "textarea" => {
                 let value = document.text_content(node).unwrap_or_default();
                 pairs.push((name.to_string(), value));
+            }
+            "select" => {
+                for option in document.selected_options(node) {
+                    if !option.disabled {
+                        pairs.push((name.to_string(), option.value));
+                    }
+                }
             }
             _ => {}
         }
