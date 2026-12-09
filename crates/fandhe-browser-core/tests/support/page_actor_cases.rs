@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fandhe_browser_core::{
-    AbortKind, Config, NavigationState, PageRunOptions, PageRunRequest, PageScriptActorOptions,
-    PageScriptError, PageScriptExecutor, PageScriptHandle, PageScriptOutcome, PageScriptSkipReason,
+    AbortKind, Config, NavigationState, PageRunRequest, PageScriptActorOptions, PageScriptError,
+    PageScriptExecutor, PageScriptHandle, PageScriptOutcome, PageScriptSkipReason, WallTimeScope,
     page_script_fetch_options,
 };
 
@@ -178,25 +178,22 @@ pub fn run(engine: &str) {
     });
 
     eprintln!("case: JS-6 wall time abort leaves no thread or child, and the actor restarts");
-    let limited = handle_with(
-        engine,
-        PageScriptActorOptions::default().with_run_options(
-            PageRunOptions::default()
-                .with_script_wall_time(Duration::from_millis(200))
-                .with_page_wall_time(Duration::from_millis(500)),
-        ),
-    );
+    // 上限は既定（スクリプト 2 秒・ページ 5 秒）。ページの時計は worker の起動と DOM shim の
+    // 注入も数えるため、上限を縮めると再起動後の確認の実行まで打ち切られ得る。
+    let limited = handle_with(engine, PageScriptActorOptions::default());
     let out = rt.block_on(
         limited.run_page_scripts(request(&state, "<body><script>for(;;){}</script></body>")),
     );
     match out {
-        Ok(PageScriptOutcome::Executed(out)) => assert!(
-            matches!(
-                out.abort().map(|a| a.kind()),
-                Some(AbortKind::WallTime { .. })
-            ),
-            "{:?}",
-            out.abort()
+        Ok(PageScriptOutcome::Executed(out)) => assert_eq!(
+            out.abort().map(|a| (a.kind().clone(), a.index())),
+            Some((
+                AbortKind::WallTime {
+                    scope: WallTimeScope::Script,
+                    limit: Duration::from_secs(2),
+                },
+                Some(0)
+            ))
         ),
         other => panic!("expected Executed, got {other:?}"),
     }

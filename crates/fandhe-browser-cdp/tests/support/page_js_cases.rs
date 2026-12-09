@@ -192,6 +192,16 @@ fn limit_handle(engine: &str, allow_loopback: bool) -> PageScriptHandle {
     )
 }
 
+/// ページ単位の実時間上限（既定 5 秒）だけで打ち切らせるハンドル（JS-6）。スクリプト単位の上限を
+/// 120 秒に上げ、空回り 1.2 秒の件が子の一時停止で 2 秒を超えても打ち切りの種別を `Page` に保つ。
+fn page_time_handle(engine: &str) -> PageScriptHandle {
+    handle_with_run(
+        engine,
+        false,
+        PageRunOptions::default().with_script_wall_time(Duration::from_secs(120)),
+    )
+}
+
 /// 任意の `[js]` 設定（TOML 断片）から作るハンドル。`execute_modules` の設定 gate を、
 /// 実行オプションで上書きせず設定だけで検証するために使う（`JS-4`・Issue #1118）。
 fn handle_from_toml(js_toml: &str, allow_loopback: bool) -> PageScriptHandle {
@@ -328,8 +338,8 @@ const LOOP_HTML: &str = "<html><body>\
     <script>while(true){}</script>\
     <script>document.body.setAttribute('data-m3','1')</script></body></html>";
 
-/// 1.2 秒ずつ空回りする 3 件（各件はスクリプト単位 2 秒未満）の後に無限ループを置く。累積 3.6 秒の
-/// 残り約 1.4 秒でページ単位 5 秒に当たり、4 件目（無限ループ）が打ち切られる。
+/// 1.2 秒ずつ空回りする 3 件の後に無限ループを置く。累積 3.6 秒の残り約 1.4 秒でページ単位 5 秒に
+/// 当たり、4 件目（無限ループ）が打ち切られる。[`page_time_handle`] で実行する。
 const PAGE_TIME_HTML: &str = "<html><body>\
     <script>var e=Date.now()+1200;while(Date.now()<e){}document.body.setAttribute('data-p1','1')</script>\
     <script>var e=Date.now()+1200;while(Date.now()<e){}document.body.setAttribute('data-p2','1')</script>\
@@ -583,7 +593,7 @@ fn actor_cases(engine: &str) {
         let started = Instant::now();
         let out = executed(actor_run(
             &rt,
-            &handle(engine, false),
+            &page_time_handle(engine),
             PAGE_TIME_HTML,
             "http://127.0.0.1:1/page",
         ));
@@ -1084,7 +1094,7 @@ mod cdp_layer {
     async fn page_wall_time(engine: &str) {
         eprintln!("case: JS-6 cumulative script time is cut at the 5s page wall time");
         let (port, _hits) = serve_routes(vec![("/slow", "html", PAGE_TIME_HTML.to_owned())]);
-        let mut on = Cdp::new(Some(handle(engine, false)));
+        let mut on = Cdp::new(Some(page_time_handle(engine)));
         let (_, elapsed) = on.navigate(&format!("http://127.0.0.1:{port}/slow")).await;
         assert!(elapsed >= Duration::from_millis(4500), "{elapsed:?}");
         assert!(elapsed <= Duration::from_secs(8), "{elapsed:?}");
