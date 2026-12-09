@@ -109,7 +109,8 @@ for (const [at, expected] of [
     [{ shot: Buffer.from("not png") }, "not a PNG (7 bytes)"],
     [{ full: new Uint8Array(0) }, "not a PNG (0 bytes)"],
     [{ fit: pngHead(800, 600), full: pngHead(800, 600) }, null],
-    [{ fit: pngHead(1024, 600) }, "expected fitted fullPage 800xany got 1024x600"],
+    [{ fit: pngHead(1024, 1500) }, "expected fitted fullPage 800x1500 got 1024x1500"],
+    [{ fit: pngHead(800, 600) }, "expected fitted fullPage 800x1500 got 800x600"],
   ]) {
     const r = await run(fake(opts));
     if (message === null) {
