@@ -4,7 +4,7 @@
 #   refs           環境変数 MIM_REFS（40 桁の SHA を空白区切りで 0〜5 個）を検証し、1 行に 1 件ずつ出す。
 #                  改行を含む入力は拒む（read が 1 行目しか読まず、後ろを黙って捨てるため）。
 #                  重複も拒む（同じ SHA の worktree は 2 つ作れず、ビルドの途中で落ちるため）
-#   summary <dir>  <dir>/*.json の results を Markdown の表で出す。JSON が 0 件なら「結果なし」と出して終了コード 1
+#   summary <dir>  <dir>/*.json の results を Markdown の表で出す。JSON が 0 件なら `no results` と出して終了コード 1
 # 終了コード: 0 成功 / 1 入力の拒否・結果なし・使用エラー
 set -euo pipefail
 
@@ -29,7 +29,7 @@ case "${1:-}" in
     shopt -s nullglob
     files=("$dir"/*.json)
     if [ "${#files[@]}" -eq 0 ]; then
-      echo "結果なし（${dir} に結果の JSON が 0 件）"
+      echo "no results (0 result JSON files in ${dir})"
       exit 1
     fi
     echo "| 対象 | 条件 | PSS KiB | RSS KiB | プロセス数 |"
