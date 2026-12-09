@@ -402,6 +402,7 @@ pub struct FrozenLayout {
     boxes: Vec<(usize, Option<BoundingBox>)>,
     viewport: (u32, u32),
     scroll: [f64; 2],
+    document_size: Option<[f64; 2]>,
 }
 
 impl FrozenLayout {
@@ -418,6 +419,7 @@ impl FrozenLayout {
             boxes,
             viewport: (0, 0),
             scroll: [0.0; 2],
+            document_size: None,
         }
     }
 
@@ -426,6 +428,19 @@ impl FrozenLayout {
     pub fn with_scroll(mut self, scroll: [f64; 2]) -> Self {
         self.scroll = scroll;
         self
+    }
+
+    /// 写しの `documentElement` の `scrollWidth`・`scrollHeight` を持たせる（既定は `None`。#1839）。
+    /// 描画実装が測った値だけを渡す（作った値・代わりの値で埋めない。`SEC-2`）。0 以上の有限の数であることは呼び出し元が検証する。
+    #[must_use]
+    pub fn with_document_size(mut self, size: Option<[f64; 2]>) -> Self {
+        self.document_size = size;
+        self
+    }
+
+    /// 写しの `documentElement` の `scrollWidth`・`scrollHeight`。測れていなければ `None`。
+    pub(crate) fn document_size(&self) -> Option<[f64; 2]> {
+        self.document_size
     }
 
     /// 測ったときの画面の大きさを持たせる（[`Self::in_viewport`] が使う）。

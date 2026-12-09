@@ -48,6 +48,8 @@ fn main() -> ExitCode {
     ));
     println!("case: CDP-8 elements outside the viewport");
     rt.block_on(cdp8_elements_outside_the_viewport(Cdp::new(&dir)));
+    println!("case: CDP-8 document size");
+    rt.block_on(cdp8_document_size_matches_full_page(Cdp::new(&dir)));
     println!("case: PROF-7 saved login");
     rt.block_on(login::prof7_login_is_kept_until_cleared(&dir.join("login")));
     let _ = std::fs::remove_dir_all(&dir);
@@ -144,6 +146,67 @@ async fn prof7_cdp_screenshots_are_separate_per_browser_context(cdp: Cdp) {
         let png = json!({"format": "png"});
         cdp.ok(&session, "Page.captureScreenshot", png).await;
         srv.assert_requests(reused);
+    }
+}
+
+/// 高さ 2000px で横にはみ出さない標準モードの文書。スクリプトは、文書の大きさの型を `#seen` に書く。
+const TALL_PAGE: &str = "<!doctype html><html><head><title>size</title><style>\
+body{margin:0;height:2000px}p{margin:0}</style></head><body><p id=seen></p>\
+<script>document.querySelector('#seen').textContent = [document.documentElement.scrollWidth, \
+document.documentElement.scrollHeight].map(v => typeof v).join();</script></body></html>";
+
+/// `CDP-8`・`SEC-2`・#1839: 受理する 2 つの引数のそれぞれで、isolated world の `documentElement` の `scrollWidth`・`scrollHeight` が
+/// 画面の幅とページ全体の撮影画像の高さに一致する。ほかの要素では読めず、main world の評価とページのスクリプトからも読めない。
+async fn cdp8_document_size_matches_full_page(cdp: Cdp) {
+    let srv = fixture::start_fixture_server(vec![fixture::FixtureRoute::html("/", TALL_PAGE)]);
+    let (target, session) = cdp.page(&cdp.state.registry().default_browser_context());
+    let evaluate = async |context: Option<&Value>, expression: &str| {
+        let mut params = json!({"expression": expression, "returnByValue": true});
+        if let Some(context) = context {
+            params["contextId"] = context.clone();
+        }
+        let mut result = cdp.ok(&session, "Runtime.evaluate", params).await;
+        assert!(result["exceptionDetails"].is_null(), "{result}");
+        result["result"]["value"].take()
+    };
+    let angle = |kind: &str| json!({"angle": 0, "type": kind});
+    let playwright = json!({"mobile": false, "width": 1280, "height": 720, "screenWidth": 1280, "screenHeight": 720,
+        "deviceScaleFactor": 1, "screenOrientation": angle("landscapePrimary")});
+    let puppeteer = json!({"mobile": false, "width": 800, "height": 600, "deviceScaleFactor": 1,
+        "screenOrientation": angle("portraitPrimary")});
+    for (metrics, (width, height)) in [(playwright, (1280, 720)), (puppeteer, (800, 600))] {
+        let case = format!("{width}x{height}");
+        cdp.ok(&session, "Emulation.setDeviceMetricsOverride", metrics)
+            .await;
+        cdp.ok(&session, "Page.navigate", json!({"url": srv.url("/")}))
+            .await;
+        let world = json!({"frameId": target.as_str(), "worldName": "u"});
+        let world = cdp.ok(&session, "Page.createIsolatedWorld", world).await;
+        let world = &world["executionContextId"];
+        let size = "[document.documentElement.scrollWidth, document.documentElement.scrollHeight, \
+            typeof document.body.scrollWidth, typeof document.body.scrollHeight]";
+        let size = evaluate(Some(world), size).await;
+        let full = cdp
+            .state
+            .app_state()
+            .capture_frozen_screenshot(FrozenArea::FullPage, Some((width, height)))
+            .expect("full page")
+            .screenshot;
+        assert_eq!((full.width, full.height), (width, 2000), "{case}");
+        let number = |i: usize| size[i].as_f64().expect("number");
+        assert_eq!(
+            [number(0), number(1)],
+            [f64::from(width), 2000.0],
+            "{case} {size}"
+        );
+        assert_eq!([&size[2], &size[3]], ["undefined", "undefined"], "{case}");
+        let types = "[document.documentElement.scrollWidth, document.documentElement.scrollHeight]\
+            .map(v => typeof v).join()";
+        let seen = "document.querySelector('#seen').textContent";
+        for expression in [types, seen] {
+            let value = evaluate(None, expression).await;
+            assert_eq!(value, "undefined,undefined", "{case} {expression}");
+        }
     }
 }
 

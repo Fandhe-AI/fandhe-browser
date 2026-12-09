@@ -13,8 +13,9 @@ function pngHead(w, h) {
   return b;
 }
 
-function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisconnect, shot = pngHead(800, 600), full = pngHead(800, 1500), clip = pngHead(640, 200) } = {}) {
+function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisconnect, shot = pngHead(800, 600), full = pngHead(800, 1500), fit = full, afterRefused = shot, clip = pngHead(640, 200) } = {}) {
   const calls = { disconnect: 0, screenshot: [], goto: [] };
+  let refused = false;
   const maybe = async (name, v) => {
     if (hangAt === name) await new Promise(() => {});
     if (lateRejectAt === name) {
@@ -36,7 +37,11 @@ function fake({ failAt, nullBody, hangAt, lateRejectAt, hangDisconnect, failDisc
     $: () => maybe("selector", nullBody ? null : {}),
     screenshot: (o) => {
       calls.screenshot.push(o);
-      return maybe("screenshot", o?.clip ? clip : o?.fullPage ? full : shot);
+      if (o?.captureBeyondViewport === false && fit instanceof Error) {
+        refused = true;
+        return Promise.reject(fit);
+      }
+      return maybe("screenshot", o?.clip ? clip : o?.captureBeyondViewport === false ? fit : o?.fullPage ? full : refused ? afterRefused : shot);
     },
   };
   const browser = {
@@ -96,18 +101,38 @@ for (const [at, expected] of [
   const f = fake();
   await run(f);
   assert.deepEqual(f.calls.goto, ["about:blank", FIXTURE_URL]);
-  assert.deepEqual(f.calls.screenshot, [undefined, { fullPage: true }, { clip: CLIP }]);
+  assert.deepEqual(f.calls.screenshot, [undefined, { fullPage: true }, { fullPage: true, captureBeyondViewport: false }, { clip: CLIP }]);
   for (const [opts, message] of [
     [{ shot: pngHead(1280, 720) }, "expected 800x600 got 1280x720"],
     [{ full: pngHead(1024, 1500) }, "expected fullPage width 800 got 1024"],
     [{ clip: pngHead(800, 600) }, "expected clip 640x200 got 800x600"],
     [{ shot: Buffer.from("not png") }, "not a PNG (7 bytes)"],
     [{ full: new Uint8Array(0) }, "not a PNG (0 bytes)"],
+    [{ fit: pngHead(800, 600), full: pngHead(800, 600) }, null],
+    [{ fit: pngHead(1024, 600) }, "expected fitted fullPage 800xany got 1024x600"],
   ]) {
     const r = await run(fake(opts));
+    if (message === null) {
+      assert.equal(r.ok, true);
+      continue;
+    }
     assert.equal(r.step, "screenshot");
     assert.deepEqual(r.error, { name: "ScreenshotMismatch", message });
   }
+}
+{
+  // captureBeyondViewport: false が ProtocolError で断られたら、続く撮影が既定の大きさのままかを見る（#1839）。
+  // ProtocolError 以外は失敗のまま返す。
+  const refused = Object.assign(new Error("Protocol error (Emulation.setDeviceMetricsOverride): bad size"), { name: "ProtocolError" });
+  const f = fake({ fit: refused });
+  const ok = await run(f);
+  assert.equal(ok.ok, true);
+  assert.deepEqual(f.calls.screenshot, [undefined, { fullPage: true }, { fullPage: true, captureBeyondViewport: false }, undefined, { clip: CLIP }]);
+  const stuck = await run(fake({ fit: refused, afterRefused: pngHead(1280, 2000) }));
+  assert.deepEqual(stuck.error, { name: "ScreenshotMismatch", message: "expected 800x600 after refused fullPage got 1280x2000" });
+  const other = await run(fake({ fit: new TypeError("boom") }));
+  assert.equal(other.step, "screenshot");
+  assert.deepEqual(other.error, { name: "TypeError", message: "boom" });
 }
 {
   // 高さを渡したときだけ fullPage の高さも見る（実ホスト。#1793）。画像は検査の前に渡す（失敗の調査に使う）。
@@ -125,7 +150,7 @@ for (const [at, expected] of [
       onShot: (name, png) => shots.push([name, png.readUInt32BE(20)]),
     });
     assert.deepEqual(r.error, error);
-    assert.deepEqual(shots, [["viewport", 600], ["full-page", 1500], ...(error ? [] : [["clip", 200]])]);
+    assert.deepEqual(shots, [["viewport", 600], ["full-page", 1500], ...(error ? [] : [["full-page-fit", 1500], ["clip", 200]])]);
   }
 }
 {

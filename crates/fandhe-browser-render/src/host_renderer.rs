@@ -459,7 +459,8 @@ impl Renderer for HostRenderer {
                 Ok::<_, RenderError>(())
             })
             .map_err(map_host_error)??;
-        let layout = FrozenLayout::new(elements, measured.styles, measured.boxes);
+        let layout = FrozenLayout::new(elements, measured.styles, measured.boxes)
+            .with_document_size(measured.document_size);
         Ok(match measured.scroll {
             Some(at) => layout.with_scroll(at),
             None => layout,

@@ -63,8 +63,12 @@
       "scroll": [
         0,
         1199.5
+      ],
+      "document_size": [
+        1280,
+        2000
       ]
     }
   },
-  "note": "要求に scroll があるときは、動かした後の実際の位置を足す"
+  "note": "要求に scroll があるときは、動かした後の実際の位置を足す。document_size は documentElement の scrollWidth・scrollHeight（文書の要素が無ければ省く）"
 }

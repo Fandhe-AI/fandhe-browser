@@ -306,6 +306,8 @@ pub fn run(engine: &str) {
     rt.block_on(element_boxes(engine));
     eprintln!("case: elements outside the viewport (#1874)");
     rt.block_on(scrolled_boxes(engine));
+    eprintln!("case: document size (#1839)");
+    rt.block_on(document_size(engine));
     eprintln!("case: DOM.describeNode / DOM.resolveNode");
     rt.block_on(dom_node(engine));
     eprintln!("case: getProperties (#1876)");
@@ -2144,7 +2146,8 @@ impl Renderer for FrameRenderer {
                 (1, None),
             ],
         )
-        .with_scroll([x, y]))
+        .with_scroll([x, y])
+        .with_document_size(Some([1280.0, 2000.5])))
     }
     fn supports_viewport(&self) -> bool {
         true
@@ -2310,6 +2313,46 @@ async fn element_boxes(engine: &str) {
     let contexts: Vec<_> = measured.iter().map(|(_, c)| c.as_deref()).collect();
     assert_eq!(contexts[..7], [None; 7]);
     assert_eq!(contexts[7..], [Some(other.as_str())]);
+}
+
+/// 文書の大きさ（`CDP-8`・`SEC-2`・#1839）: 描画実装が測った値を isolated world の `documentElement` の `scrollWidth`・
+/// `scrollHeight` だけに出す。ほかの要素・main world には無く、測れなければ例外にせず `undefined`（代わりの値で埋めない）。
+async fn document_size(engine: &str) {
+    const SIZE: &str = "[document.documentElement.scrollWidth, document.documentElement.scrollHeight, \
+        typeof document.body.scrollWidth, typeof document.querySelector('p').scrollHeight].join()";
+    const TYPES: &str = "[typeof document.documentElement.scrollWidth, typeof document.documentElement.scrollHeight].join()";
+    let cfg = Config::from_toml_str(&format!("[js]\nengine = \"{engine}\"\n")).expect("config");
+    for fail in [false, true] {
+        let r = FrameRenderer::new(false);
+        *r.fail.lock().expect("fail") = fail;
+        let mut c = Cdp::with_renderer(
+            ScriptContextHandle::new(cfg.js()),
+            RuntimeDispatcher::new().expect("dispatcher"),
+            r.clone(),
+        )
+        .with_html(BOX_HTML);
+        let (p, ctx) = c.ready().await;
+        let f = c.eval(&p, ctx, SIZE, true).await;
+        let want = if fail {
+            ",,undefined,undefined"
+        } else {
+            "1280,2000.5,undefined,undefined"
+        };
+        assert_eq!(ro(&f)["value"], want, "fail={fail} {f}");
+        let f = c.eval(&p, ctx, TYPES, true).await;
+        let want = if fail {
+            "undefined,undefined"
+        } else {
+            "number,number"
+        };
+        assert_eq!(ro(&f)["value"], want, "fail={fail} {f}");
+        let main = json!({"expression": "document.body"});
+        let f = c.call(&p, "Runtime.evaluate", main).await.pop().unwrap();
+        let body = ro(&f)["objectId"].as_str().expect("objectId").to_owned();
+        let main: u64 = body.split('.').next().unwrap().parse().expect("context");
+        let f = c.eval(&p, main, TYPES, true).await;
+        assert_eq!(ro(&f)["value"], "undefined,undefined", "fail={fail} {f}");
+    }
 }
 
 /// 画面の外の要素（`CDP-8`・`SEC-2`・`PROF-7`・#1874）: `DOM.scrollIntoViewIfNeeded` が写しを動かし、位置は isolated world の

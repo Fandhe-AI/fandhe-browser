@@ -559,6 +559,13 @@
           "maxItems": 2,
           "items": { "type": "number", "minimum": 0 }
         },
+        "document_size": {
+          "description": "描いた写しの documentElement の scrollWidth・scrollHeight [width, height]（CSS px。#1839）。文書の要素が無ければ省く。クライアントは CDP の isolated world の同じ 2 つの値にだけ返す（SEC-2。docs/decisions/2026-12-09-document-size-exception.md）。",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number", "minimum": 0 }
+        },
         "styles": { "type": "array", "maxItems": 200000, "items": { "$ref": "#/$defs/MeasuredStyle" } },
         "elements": {
           "type": "array",
