@@ -526,8 +526,8 @@ pub(crate) fn is_hidden_element(doc: &Document, id: NodeId) -> bool {
 /// - `textarea` → 子のテキスト（現在値）
 /// - `select` → HTML の選択状態（core の `Document::selected_option_nodes`）の最初の
 ///   `option` のテキスト。事前の探索は `max_steps` の半分までで、残りはテキスト収集に
-///   確保する。探索が上限に達したら、見えた範囲の最後の `selected`、無ければ最初の
-///   `option` を採用し `cut` を立てる
+///   確保する。`multiple` は最初の `selected` で確定する。単一選択で探索が上限に達したら、
+///   見えた範囲の最後の `selected`、無ければ最初の `option` を採用し `cut` を立てる
 ///
 /// `aria-valuetext` や range の値は未実装（担当 Issue 未確定）。
 fn embedded_control_text(
@@ -589,6 +589,8 @@ fn embedded_control_text(
         let mut stack: Vec<Children<'_>> = vec![doc.children(id)];
         let mut first: Option<NodeId> = None;
         let mut last_selected: Option<NodeId> = None;
+        // `multiple` は最初の `selected` で確定する（core の決まりでも文書順の先頭になる）。
+        let multiple = doc.attribute(id, "multiple").is_some();
         // 選択状態の探索へ予算の半分までを割り当て、残りは選択候補のテキスト収集へ
         // 確保する。後続の `option` が大量でも、確定済みの候補（最初の `option`）の
         // 名前が予算枯渇で失われないようにする。
@@ -606,6 +608,9 @@ fn embedded_control_text(
             if is_html_element_named(doc, current, "option") {
                 if doc.attribute(current, "selected").is_some() {
                     last_selected = Some(current);
+                    if multiple {
+                        break;
+                    }
                 }
                 first.get_or_insert(current);
             } else if doc.is_element(current) {
@@ -614,7 +619,9 @@ fn embedded_control_text(
         }
         // 探索が上限内で終わったときだけ core の決まりで選ぶ。core の走査は上の探索の
         // 部分集合（`option` の中へ降りず、値も作らない）なので、走査量は `scan_limit` 以内。
-        let chosen = if scan.cut {
+        let chosen = if multiple {
+            last_selected
+        } else if scan.cut {
             last_selected.or(first)
         } else {
             doc.selected_option_nodes(id).first().copied()
@@ -3411,6 +3418,27 @@ mod tests {
                 "html={html}"
             );
         }
+    }
+
+    /// AISNAP-1（#1937）: 探索上限を超える `select`。単一選択は見えた範囲の最後の `selected` を採り
+    /// `truncated: true`。`multiple` は最初の `selected` で確定し、後続の `option` の数で名前が変わらない。
+    #[test]
+    fn aisnap_1_select_name_beyond_scan_limit() {
+        let filler = "<option></option>".repeat(600);
+        let single = format!(
+            r#"<select id="s"><option>A</option><option selected>B</option><option selected>C</option>{filler}</select><p id="t" aria-labelledby="s">x</p>"#
+        );
+        assert_eq!(
+            name(&single, "p#t"),
+            named("C", NameSource::AriaLabelledBy, true)
+        );
+        let multiple = format!(
+            r#"<select id="s" multiple><option selected>A</option><option selected>B</option>{filler}</select><p id="t" aria-labelledby="s">x</p>"#
+        );
+        assert_eq!(
+            name(&multiple, "p#t"),
+            named("A", NameSource::AriaLabelledBy, false)
+        );
     }
 
     /// AISNAP-1（TASK-11.4.1・#544）: 走査上限未満の欠落トークンが先行するだけなら後ろの実在参照から名前を得る。
