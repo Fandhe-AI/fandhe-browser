@@ -208,9 +208,12 @@ fn prescan(body: &[u8], diagnostics: &mut Vec<EncodingDiagnostic>) -> Option<&'s
             }
         } else if tag_start(rest) {
             // 属性値の引用符の中の `>`・`<meta` を宣言と取り違えないよう、属性を読んで読み飛ばす。
-            let name_end = rest
-                .iter()
-                .position(|b| b.is_ascii_whitespace() || *b == b'>')?;
+            let name_start = if rest.get(1) == Some(&b'/') { 2 } else { 1 };
+            let name_end = name_start
+                + rest
+                    .get(name_start..)?
+                    .iter()
+                    .position(|b| b.is_ascii_whitespace() || b"/>".contains(b))?;
             i += name_end + attributes(rest.get(name_end..)?).1;
         } else if rest.first() == Some(&b'<') && rest.get(1).is_some_and(|b| b"!/?".contains(b)) {
             i += find(rest, b">")? + 1;
@@ -421,6 +424,13 @@ mod tests {
     #[test]
     fn core_6_meta_inside_attribute_value_is_ignored() {
         let head = "<div title='><meta charset=windows-1252>'></div>";
+        let d = decode_html(&page(head, UTF8), None);
+        assert_eq!(
+            (body_of(&d), d.info.encoding, d.info.source),
+            ("日本語", "UTF-8", EncodingSource::Default)
+        );
+        // `/` で区切った属性も読む（#1945）。
+        let head = "<div/title='><meta charset=windows-1252>'>";
         let d = decode_html(&page(head, UTF8), None);
         assert_eq!(
             (body_of(&d), d.info.encoding, d.info.source),
