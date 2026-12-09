@@ -540,6 +540,7 @@ pub fn fake_host() -> ! {
             // 応答が届く時にはクライアントの `try_wait` がホストの終了を観測できる（固定の待ちを使わない）。
             #[cfg(unix)]
             ("exit-after-timeout", "load") => {
+                // wait しない: ホストが先に exit(0) してゾンビになるまで孫は応答を書かないため、待つと応答が出ない。
                 #[allow(clippy::zombie_processes)]
                 let _writer = std::process::Command::new(std::env::current_exe().expect("exe"))
                     .args([
