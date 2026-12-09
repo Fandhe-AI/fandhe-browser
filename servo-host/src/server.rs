@@ -392,8 +392,11 @@ pub(crate) struct BoundingBoxResult {
 pub(crate) const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
 /// 撮影の拡張: 要素（`screenshot` の `selector`。`RENDER-9`・TASK-134・MS-12）。載せ方は [`SCREENSHOT_FULL_PAGE`] と同じ。
 pub(crate) const SCREENSHOT_ELEMENT: &str = "screenshot.element";
-/// 撮影の拡張: 範囲（`screenshot` の `clip`。写しは TASK-135・`CDP-8`、`load` のページは `RENDER-9`・TASK-134）。静的モードだけが載せる。
+/// 撮影の拡張: 写しの範囲（`load_frozen` のページの `screenshot` の `clip`。TASK-135・`CDP-8`）。静的モードだけが載せる。
 pub(crate) const SCREENSHOT_CLIP: &str = "screenshot.clip";
+/// 撮影の拡張: `load` のページの範囲（`clip`。`RENDER-9`・TASK-134）。静的モードだけが載せる。[`SCREENSHOT_CLIP`] だけを
+/// 載せる古いホストは `load` のページの `clip` を `invalid_state` で断るため、名前を分けて本体が送る先を選べるようにする。
+pub(crate) const SCREENSHOT_PAGE_CLIP: &str = "screenshot.page_clip";
 /// 写しを動かしてからの撮影と測定（`scroll`。#1874・`CDP-8`・設計 `cdp-element-screenshot.md`「ホストへの要求」）。静的モードだけ。
 pub(crate) const SCREENSHOT_SCROLL: &str = "screenshot.scroll";
 pub(crate) const MEASURE_FROZEN_SCROLL: &str = "measure_frozen.scroll";

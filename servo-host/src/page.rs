@@ -393,9 +393,10 @@ impl CurrentPage {
     }
 
     /// `load` のページの範囲 `rect`（文書の左上からの CSS px）を撮る（CLI の `screenshot --clip`。`RENDER-9`・TASK-134）。
-    /// 範囲は全ページの画像（幅は描画の幅、高さは [`Self::capture_full_page`] と同じく文書の高さと描画の高さの大きい方）の
-    /// 中だけ受け、負・はみ出しは `invalid_params`。丸め・上限（伸ばす前の `too_large`）は [`Self::capture_clip`]。
-    /// スクロールしたページは表示範囲の原点が文書の左上でないため `invalid_state`。
+    /// [`Self::capture_full_page`] と同じ大きさで描いてから切り出す（下端固定の要素なども全ページの画像の同じ範囲と一致させる）。
+    /// - 負・全ページの画像からのはみ出しは `invalid_params`。丸めと大きさ 0 は [`screenshot::element_clip`]
+    /// - 範囲の下端か全ページの大きさが上限を超えれば、描画先を伸ばす前に `too_large`
+    /// - スクロールしたページは表示範囲の原点が文書の左上でないため `invalid_state`
     fn capture_page_clip(
         &self,
         engine: &Engine,
@@ -408,16 +409,19 @@ impl CurrentPage {
         if x < 0.0 || y < 0.0 || x + width > f64::from(viewport.0) {
             return Err(outside);
         }
+        let clip = screenshot::element_clip(viewport, rect).map_err(PageError::Element)?;
         let scrolled = self.evaluate(engine, "scrollX!==0||scrollY!==0".to_owned(), deadline)?;
         if !matches!(scrolled, JSValue::Boolean(false)) {
             return Err(PageError::Element(ErrorKind::InvalidState));
         }
         let value = self.evaluate(engine, layout::PAGE_HEIGHT_SCRIPT.to_owned(), deadline)?;
         let page = layout::parse_page_height(value).map_err(|_| PageError::Script)?;
-        if y + height > page.ceil().max(f64::from(viewport.1)) {
+        let size = screenshot::full_page_size(viewport, page).ok_or(PageError::TooLarge)?;
+        if y + height > f64::from(size.1) {
             return Err(outside);
         }
-        self.capture_clip(engine, viewport, rect, deadline)
+        let image = self.capture_resized(engine, viewport, size, deadline)?;
+        Ok(image::imageops::crop_imm(&image, clip.x, clip.y, clip.width, clip.height).to_image())
     }
 
     /// 描画先を `size` に伸ばして撮り、`viewport` へ戻す（`size == viewport` なら伸ばさない）。撮れた画像が `size` と違えば
@@ -861,7 +865,7 @@ impl Handler for ServoHandler {
     fn features(&self) -> &'static [&'static str] {
         use crate::server::{
             MEASURE_FROZEN_SCROLL, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT, SCREENSHOT_FULL_PAGE,
-            SCREENSHOT_SCROLL,
+            SCREENSHOT_PAGE_CLIP, SCREENSHOT_SCROLL,
         };
         if self.interactive {
             &[SCREENSHOT_FULL_PAGE, SCREENSHOT_ELEMENT]
@@ -870,6 +874,7 @@ impl Handler for ServoHandler {
                 SCREENSHOT_FULL_PAGE,
                 SCREENSHOT_ELEMENT,
                 SCREENSHOT_CLIP,
+                SCREENSHOT_PAGE_CLIP,
                 SCREENSHOT_SCROLL,
                 MEASURE_FROZEN_SCROLL,
             ]

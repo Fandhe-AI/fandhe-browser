@@ -303,7 +303,8 @@ fn t_api_element_screenshot() {
 
 /// RENDER-9・TASK-134: 範囲の撮影は `full_page: false` と `clip` を送り、要求の大きさの画像を返す。ホストの
 /// `invalid_params`（ページの外）は `InvalidParams`。全ページ・要素との同時指定と大きさ 0 はホストへ送らずに
-/// `InvalidParams`。`screenshot.clip` を載せない旧ホストへは送らず `Unsupported`（ホストは保つ）。
+/// `InvalidParams`。`screenshot.page_clip` を載せない旧ホスト（写しの `screenshot.clip` だけを載せるものを含む）へは
+/// 送らず `Unsupported`（ホストは保つ）。
 #[cfg(unix)]
 fn t_api_clip_screenshot() {
     let (root, r) = loaded("b-clip", "clip", base_timeouts());
@@ -335,14 +336,17 @@ fn t_api_clip_screenshot() {
             r#"{"height":1,"width":1,"x":1280,"y":0}"#
         )
     );
-    let (old_root, old) = loaded("b-clip-old", "ok", base_timeouts());
-    old.load(&PageRef::new(URL_A)).expect("load");
-    let e = old
-        .capture_screenshot(&shot([10, 20, 100, 50]))
-        .expect_err("old host");
-    assert_eq!(variant(&e), "Unsupported");
-    assert_eq!(log(&old_root), format!("load {URL_A}\n"));
-    assert_eq!(count(&old_root.0, "spawns"), 1, "old host is kept");
+    // `frozen` は写しの範囲（`screenshot.clip`）だけを載せる古い静的ホスト。`load` のページの範囲は送らない。
+    for (name, scenario) in [("b-clip-old", "ok"), ("b-clip-frozen-only", "frozen")] {
+        let (old_root, old) = loaded(name, scenario, base_timeouts());
+        old.load(&PageRef::new(URL_A)).expect("load");
+        let e = old
+            .capture_screenshot(&shot([10, 20, 100, 50]))
+            .expect_err("old host");
+        assert_eq!(variant(&e), "Unsupported", "{scenario}");
+        assert_eq!(log(&old_root), format!("load {URL_A}\n"), "{scenario}");
+        assert_eq!(count(&old_root.0, "spawns"), 1, "old host is kept");
+    }
 }
 
 /// `Arc<dyn Renderer>` を複数スレッドから使える（Send + Sync。同時 in-flight 1 に直列化）。

@@ -399,7 +399,7 @@ impl Renderer for HostRenderer {
     }
 
     fn capture_screenshot(&self, options: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
-        // 範囲は 1 つだけ（RENDER-9・TASK-134）。不正な指定はホストへ送らずに断る。`screenshot.element`・`screenshot.clip` を
+        // 範囲は 1 つだけ（RENDER-9・TASK-134）。不正な指定はホストへ送らずに断る。`screenshot.element`・`screenshot.page_clip` を
         // 載せない旧ホストへは `HostProcess` が送らずに `MethodUnsupported`（→ `Unsupported`）にする。
         let params = match (&options.selector, options.full_page, options.clip) {
             (Some(selector), false, None) => {

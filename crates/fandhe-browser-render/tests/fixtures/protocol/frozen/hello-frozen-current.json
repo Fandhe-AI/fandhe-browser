@@ -25,6 +25,7 @@
         "screenshot.full_page",
         "screenshot.element",
         "screenshot.clip",
+        "screenshot.page_clip",
         "screenshot.scroll",
         "measure_frozen.scroll"
       ],

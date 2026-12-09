@@ -218,7 +218,7 @@ pub fn fake_host() -> ! {
     if scenario == "clip"
         && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
     {
-        caps.push(json!("screenshot.clip"));
+        caps.push(json!("screenshot.page_clip"));
     }
     // 操作モード（`--stdio --interactive`。TASK-123）。`int-no-caps` は版の古いホストを装い、載せない。
     let interactive = std::env::args().any(|a| a == "--interactive");

@@ -70,7 +70,8 @@ use crate::protocol::{
     LoadResult, MAX_LOAD_FROZEN_HTML_BYTES, MAX_LOAD_TIMEOUT_MS, MAX_SELECTOR_BYTES, MAX_URL_BYTES,
     MEASURE_FROZEN_SCROLL, MeasureFrozenParams, MeasureFrozenResult, Method, MethodResult,
     PROTOCOL_VERSION, ProtocolError, Request, RequestId, SCREENSHOT_CLIP, SCREENSHOT_ELEMENT,
-    SCREENSHOT_FULL_PAGE, SCREENSHOT_SCROLL, ScreenshotParams, ScreenshotResult, ViewportParams,
+    SCREENSHOT_FULL_PAGE, SCREENSHOT_PAGE_CLIP, SCREENSHOT_SCROLL, ScreenshotParams,
+    ScreenshotResult, ViewportParams,
 };
 use breaker::CircuitBreaker;
 use fandhe_browser_core::EgressIsolationMode;
@@ -1079,15 +1080,20 @@ impl HostProcess {
             .is_some_and(|h| h.capabilities.iter().any(|c| c == name))
     }
 
-    /// 要求の使う拡張（全ページの撮影は [`SCREENSHOT_FULL_PAGE`]、要素の撮影は [`SCREENSHOT_ELEMENT`]、範囲は [`SCREENSHOT_CLIP`]）をホストが `hello` に
-    /// 載せているか（RENDER-9・TASK-134）。
+    /// 要求の使う拡張をホストが `hello` に載せているか（RENDER-9・TASK-134）。全ページは [`SCREENSHOT_FULL_PAGE`]、
+    /// 要素は [`SCREENSHOT_ELEMENT`]、範囲は写しなら [`SCREENSHOT_CLIP`]・`load` のページなら [`SCREENSHOT_PAGE_CLIP`]。
     fn advertises_features(&self, request: &Request) -> bool {
         match request {
             Request::Screenshot(p) if p.selector().is_some() => {
                 self.advertises_name(SCREENSHOT_ELEMENT)
             }
             Request::Screenshot(p) if p.full_page() => self.advertises_name(SCREENSHOT_FULL_PAGE),
-            Request::Screenshot(p) if p.clip().is_some() => self.advertises_name(SCREENSHOT_CLIP),
+            Request::Screenshot(p) if p.clip().is_some() && p.doc_seq().is_some() => {
+                self.advertises_name(SCREENSHOT_CLIP)
+            }
+            Request::Screenshot(p) if p.clip().is_some() => {
+                self.advertises_name(SCREENSHOT_PAGE_CLIP)
+            }
             _ => true,
         }
     }
