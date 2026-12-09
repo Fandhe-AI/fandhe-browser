@@ -198,7 +198,8 @@ impl LayoutHost {
         }
     }
 
-    /// `(文書順番号, "rect" | "style")` か `(0, "scroll")` を受け、値を改行でつないで返す。
+    /// `(文書順番号, "rect" | "style" | "size")` か `(0, "scroll")` を受け、値を改行でつないで返す。
+    /// `"size"` は先頭の要素（`documentElement`）だけに答え、測れていなければ空文字列（#1839）。
     pub(super) fn call(&mut self, args: &[JsValue]) -> Result<JsValue, JsEngineError> {
         let fail = |m: &str| JsEngineError::EvaluationFailed(m.to_owned());
         let [JsValue::Number(order), JsValue::String(what)] = args else {
@@ -228,7 +229,15 @@ impl LayoutHost {
         let index = orders.binary_search_by(|o| (o.get() as f64).total_cmp(order));
         self.matched = Some((Arc::clone(&layout), orders));
         let index = index.map_err(|_| fail("not an element"))?;
-        let values = if what == "rect" {
+        let values = if what == "size" {
+            if index != 0 {
+                return Err(fail("not the document element"));
+            }
+            layout
+                .document_size()
+                .map(|s| s.map(|n| n.to_string()).join("\n"))
+                .unwrap_or_default()
+        } else if what == "rect" {
             // 描かれない要素の矩形はすべて 0（`getBoundingClientRect` の決まり）。
             let b = layout.rect(index);
             b.map_or([0.0; 4], |b| [b.x, b.y, b.width, b.height])

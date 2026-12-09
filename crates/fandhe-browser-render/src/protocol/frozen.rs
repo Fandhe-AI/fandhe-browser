@@ -253,6 +253,8 @@ pub struct MeasureFrozenResult {
     pub(crate) boxes: Vec<(usize, Option<BoundingBox>)>,
     /// 測ったときの実際の位置。要求に `scroll` があるときだけ返る（有無の照合は [`crate::host_process`]）。
     pub(crate) scroll: Option<[f64; 2]>,
+    /// `documentElement` の `scrollWidth`・`scrollHeight`（#1839）。返さないホスト・文書の要素が無いときは `None`。
+    pub(crate) document_size: Option<[f64; 2]>,
 }
 
 impl fmt::Debug for MeasureFrozenResult {
@@ -352,11 +354,17 @@ pub(super) fn parse_measure_frozen(
         Some(Value::Array(a)) => Some(lengths::<2>(a, 0)?),
         _ => return Err(bad("invalid scroll")),
     };
+    let document_size = match obj.get("document_size") {
+        None => None,
+        Some(Value::Array(a)) => Some(lengths::<2>(a, 0)?),
+        _ => return Err(bad("invalid document size")),
+    };
     Ok(MeasureFrozenResult {
         doc_seq: doc_seq_field(obj)?,
         styles,
         boxes,
         scroll,
+        document_size,
     })
 }
 
@@ -464,6 +472,22 @@ mod tests {
         scrolled["scroll"] = serde_json::json!([0, 1199.5]);
         let scrolled = parse_measure_frozen(scrolled.as_object().unwrap()).unwrap();
         assert_eq!(scrolled.scroll, Some([0.0, 1199.5]));
+        // #1839: 文書の大きさは 0 以上の数 2 つだけを受け、無ければ `None`（作らない）。
+        assert_eq!(r.document_size, None);
+        for (size, want) in [
+            (serde_json::json!([1280, 2000.5]), Some([1280.0, 2000.5])),
+            (serde_json::json!([1280, -1]), None),
+            (serde_json::json!([1280]), None),
+            (serde_json::json!(null), None),
+        ] {
+            let mut v = measured();
+            v["document_size"] = size.clone();
+            let got = parse_measure_frozen(v.as_object().unwrap()).map(|r| r.document_size);
+            match want {
+                Some(_) => assert_eq!(got.ok(), Some(want), "{size}"),
+                None => assert!(got.is_err(), "{size}"),
+            }
+        }
         assert_eq!(
             format!("{r:?}"),
             "MeasureFrozenResult { doc_seq: 3, elements: 2, .. }"

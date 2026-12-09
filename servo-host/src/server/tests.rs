@@ -1348,6 +1348,7 @@ impl Handler for FrozenHandler {
             ],
             elements,
             scroll: scroll.map(|[x, y]| [x as f64, y as f64 - 0.5]),
+            document_size: Some([1280.0, 2000.0]),
         })
     }
     fn discard_snapshot(&mut self) {

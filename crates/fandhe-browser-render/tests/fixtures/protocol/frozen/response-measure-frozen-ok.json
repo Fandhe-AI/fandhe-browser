@@ -59,8 +59,12 @@
           30,
           10
         ]
+      ],
+      "document_size": [
+        1280,
+        2000
       ]
     }
   },
-  "note": "描かれない要素は [style] だけ。cursor の url() と、変形がかかる要素の edges は null"
+  "note": "描かれない要素は [style] だけ。cursor の url() と、変形がかかる要素の edges は null。document_size は documentElement の scrollWidth・scrollHeight（文書の要素が無ければ省く）"
 }

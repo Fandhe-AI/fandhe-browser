@@ -334,6 +334,8 @@ pub(crate) struct Measured {
     pub elements: Vec<MeasuredElement>,
     /// 動かした後に読んだ実際の位置（要求に `scroll` があるときだけ）。
     pub scroll: Option<[f64; 2]>,
+    /// `documentElement` の `scrollWidth`・`scrollHeight`（#1839）。文書の要素が無ければ `None`。
+    pub document_size: Option<[f64; 2]>,
 }
 
 /// 要素の見た目。`None` は決まりに合わない値（`cursor: url(…)` など）・測れない幅。
@@ -792,6 +794,9 @@ fn dispatch<H: Handler>(h: &mut H, id: u64, req: &Request) -> (Value, &'static s
             let mut result = json!({ "doc_seq": doc_seq, "styles": styles, "elements": elements });
             if let Some(scroll) = r.scroll {
                 result["scroll"] = json!(scroll);
+            }
+            if let Some(size) = r.document_size {
+                result["document_size"] = json!(size);
             }
             result
         }),

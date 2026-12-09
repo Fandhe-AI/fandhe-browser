@@ -921,6 +921,8 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | 表示範囲に収まる、等倍・整数の範囲（文書の座標） | どちらでも | その範囲 |
 | `x`・`y` が 0、大きさが `null`、等倍 | `false`・省略 | ページ全体（Playwright の `fullPage`） |
 
+Playwright の `fullPage` が送る大きさが `null` になる理由と、測るときに増える待ちは [cdp-screenshot-frozen-render.md](./cdp-screenshot-frozen-render.md#表示範囲と全ページ)（#1839）。
+
 受けないとき（画像は返さない）:
 
 | 条件 | 応答 |

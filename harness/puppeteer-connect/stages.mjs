@@ -6,7 +6,8 @@
 // UA・フィンガープリントを変えるオプションは渡さない（SEC-2）。
 // screenshot 段階は fixtureUrl（ループバック http の fixture ページ）へ遷移してから、表示範囲・fullPage・clip の
 // page.screenshot()（Page.captureScreenshot。TASK-135・CDP-8）が PNG を返し、表示範囲は既定の大きさ（800x600）、
-// fullPage は幅が同じ、clip は指定した大きさであることを IHDR で確かめる。about:blank の写しは描画層が http・https 以外として断るため撮れない
+// fullPage は幅が同じ、clip は指定した大きさであることを IHDR で確かめる。captureBeyondViewport: false の fullPage は
+// ページ全体の画像か ProtocolError のどちらかで、断られた後の撮影が既定の大きさのままであることも見る。about:blank の写しは描画層が http・https 以外として断るため撮れない
 // （専用の経路は作らない。RENDER-3）。要素の撮影は cdp が未対応のため試さない。
 
 const MAX_LEN = 500;
@@ -112,6 +113,28 @@ export async function runStages({
       }
       if (fullPageHeight !== undefined && full.height !== fullPageHeight) {
         throw mismatch(`expected fullPage height ${fullPageHeight} got ${full.height}`);
+      }
+      // captureBeyondViewport: false は測った文書の大きさへ setViewport する（#1839）。受理しない大きさなら
+      // ProtocolError で断られ、続く撮影は既定の表示範囲のまま。画像が返るならページ全体の大きさ。
+      let fitPng = null;
+      try {
+        fitPng = await page.screenshot({ fullPage: true, captureBeyondViewport: false });
+      } catch (e) {
+        if (e?.name !== "ProtocolError") throw e;
+      }
+      if (fitPng === null) {
+        const afterPng = await page.screenshot();
+        onShot("after-refused", afterPng);
+        const after = pngSize(afterPng);
+        if (after.width !== VIEWPORT.width || after.height !== VIEWPORT.height) {
+          throw mismatch(`expected ${VIEWPORT.width}x${VIEWPORT.height} after refused fullPage got ${after.width}x${after.height}`);
+        }
+      } else {
+        onShot("full-page-fit", fitPng);
+        const fit = pngSize(fitPng);
+        if (fit.width !== VIEWPORT.width || (fullPageHeight !== undefined && fit.height !== fullPageHeight)) {
+          throw mismatch(`expected fitted fullPage ${VIEWPORT.width}x${fullPageHeight ?? "any"} got ${fit.width}x${fit.height}`);
+        }
       }
       const clipPng = await page.screenshot({ clip: CLIP });
       onShot("clip", clipPng);

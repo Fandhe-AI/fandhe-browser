@@ -1,5 +1,6 @@
 // js_shim/isolated_layout.js: isolated world だけに足す `getBoundingClientRect`・`getComputedStyle`・`isConnected`・`scrollX`・
-// `scrollY`（ビヘイビア CDP-8・SEC-2・#1790。設計 docs/design/cdp-element-screenshot.md「ページ内の API」）。
+// `scrollY`・`documentElement` の `scrollWidth`・`scrollHeight`（ビヘイビア CDP-8・SEC-2・#1790・#1839。
+// 設計 docs/design/cdp-element-screenshot.md「ページ内の API」）。
 //
 // 役割: 要素の文書順番号をネイティブ関数 `__fandheLayout` へ渡し、写しの実測値を返す。測れないとき・断るときは例外。
 // 呼び出し元: core の `script_context`（isolated world の評価環境だけ）。dom.js の後に 1 回だけ評価する。
@@ -69,6 +70,27 @@
         Object.defineProperty(global, name, {
             get: function () {
                 return Number(native(0, 'scroll').split('\n')[axis]);
+            },
+            configurable: true,
+            enumerable: true
+        });
+    });
+
+    // 写しの文書の大きさ（Puppeteer の fullPage が測る）。`documentElement` だけに答え、ほかの要素と測れないときは
+    // undefined（代わりの値で埋めない。決定記録 2026-12-09-document-size-exception）。
+    ['scrollWidth', 'scrollHeight'].forEach(function (name, axis) {
+        Object.defineProperty(global.Element.prototype, name, {
+            get: function () {
+                if (this !== global.document.documentElement) {
+                    return undefined;
+                }
+                var v;
+                try {
+                    v = read(this, 'size')[axis];
+                } catch (e) {
+                    return undefined;
+                }
+                return v ? Number(v) : undefined;
             },
             configurable: true,
             enumerable: true

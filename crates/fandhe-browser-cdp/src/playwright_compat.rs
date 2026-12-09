@@ -1242,7 +1242,7 @@ pub(crate) fn require_host_session(ctx: &CommandContext<'_>) -> Result<TargetId,
 ///   - 等倍で整数の範囲（大きさは 1 以上）。文書の座標のまま返し、今の表示範囲に収まるかは core が撮るときに見る。
 ///     収まる範囲は `captureBeyondViewport` で画像が変わらないため、どちらの値でも受ける（Puppeteer は `true` を付ける）
 ///   - 大きさが `null` のもの（`{x:0,y:0,width:null,height:null,scale:1}`）は、`captureBeyondViewport:false` のときだけ
-///     ページ全体。Playwright の `fullPage` が送る（本体の JS はレイアウトの大きさを持たず、文書の `scrollWidth` などから測る大きさが `null` になる）
+///     ページ全体。Playwright の `fullPage` が送る（本体の JS は `body` の `scrollWidth` などを返さず、測る大きさが `null` になる）
 /// - `captureBeyondViewport:true` は `clip` なしのときページ全体（Puppeteer の `fullPage`）
 ///
 /// 大きさは変えない（`set_viewport` を呼ばない。`SEC-2`）。

@@ -186,6 +186,7 @@ pub(crate) fn inspect_script() -> String {
 /// まとめた見た目の値の長さだけを足す（実際の応答より必ず小さい。残りはフレーム長の検査が断る）。
 /// 線の無い枠（`border-style` が `none`・`hidden`）は、計算値の幅が残っていても 0 にする。幅が px で決まらない要素と、平行移動以外の変形の
 /// 指定がある要素・その子孫は `edges` を `null` にする（変形が効かない行内の要素も含む。測れない値を作らない側に倒す）。
+/// 3 つ目は `documentElement` の `scrollWidth`・`scrollHeight`（#1839。文書の要素が無ければ `null`）。
 const MEASURE_FN: &str = concat!(
     walk_prelude!(),
     r#"function fn(o, p) { var d = D(o, p); if (!d || typeof d.value !== "function") { throw new TypeError("method"); } return d.value; }
@@ -224,7 +225,10 @@ var done = each(function(n) {
   var r = drawn && R(boundingRect, n, []);
   els.push(drawn ? [i, R(rx, r, []), R(ry, r, []), R(rw, r, []), R(rh, r, [])] : [i]);
 });
-return done ? [styles, els] : {tooLarge: true};
+var root = R(get(Document.prototype, "documentElement"), doc, []);
+var size = root === null ? null :
+  [R(get(Element.prototype, "scrollWidth"), root, []), R(get(Element.prototype, "scrollHeight"), root, [])];
+return done ? [styles, els, size] : {tooLarge: true};
 })"#
 );
 
@@ -277,13 +281,21 @@ pub(crate) fn parse_scrolled_measured(value: JSValue) -> Result<Measured, DomErr
     })
 }
 
-/// 測定スクリプトの戻り値（`[見た目の並び, 要素の並び]`）を検証して [`Measured`] にする。
+/// 測定スクリプトの戻り値（`[見た目の並び, 要素の並び, 文書の大きさ]`）を検証して [`Measured`] にする。
 pub(crate) fn parse_measured(value: JSValue) -> Result<Measured, DomError> {
     let mut it = script_items(value)?.into_iter();
-    let (Some(JSValue::Array(styles)), Some(JSValue::Array(elements)), None) =
-        (it.next(), it.next(), it.next())
+    let (Some(JSValue::Array(styles)), Some(JSValue::Array(elements)), Some(size), None) =
+        (it.next(), it.next(), it.next(), it.next())
     else {
         return Err(DomError::Malformed);
+    };
+    let document_size = match size {
+        JSValue::Null => None,
+        v => Some(
+            numbers::<2>(&v)
+                .filter(|p| p.iter().all(|n| *n >= 0.0))
+                .ok_or(DomError::Malformed)?,
+        ),
     };
     let count = styles.len();
     Ok(Measured {
@@ -296,6 +308,7 @@ pub(crate) fn parse_measured(value: JSValue) -> Result<Measured, DomError> {
             .map(|v| measured_element(v, count).ok_or(DomError::Malformed))
             .collect::<Result<_, _>>()?,
         scroll: None,
+        document_size,
     })
 }
 
@@ -659,12 +672,14 @@ mod tests {
             let s = |v: &str| JSValue::String(v.to_owned());
             JSValue::Array(vec![s("block"), s("visible"), JSValue::Null, edges])
         };
-        let wrap = |style: JSValue, element: JSValue| {
+        let wrap_sized = |style: JSValue, element: JSValue, size: JSValue| {
             JSValue::Array(vec![
                 JSValue::Array(vec![style]),
                 JSValue::Array(vec![element]),
+                size,
             ])
         };
+        let wrap = |style, element| wrap_sized(style, element, n(&[800.0, 2000.0]));
         let mut edges = [1.0; 12];
         edges[0] = -1.0;
         assert_eq!(
@@ -681,8 +696,12 @@ mod tests {
                     rect: Some([-1.5, 2.0, 3.0, 0.0]),
                 }],
                 scroll: None,
+                document_size: Some([800.0, 2000.0]),
             })
         );
+        // 文書の要素が無ければ大きさは無い（作らない）。
+        let no_root = parse_measured(wrap_sized(style(JSValue::Null), n(&[0.0]), JSValue::Null));
+        assert_eq!(no_root.map(|m| m.document_size), Ok(None));
         let mut negative_border = [0.0; 12];
         negative_border[4] = -1.0;
         let none = || style(JSValue::Null);
@@ -696,6 +715,10 @@ mod tests {
             wrap(none(), n(&[0.0, 1.0])),
             wrap(none(), n(&[0.0, 0.0, 0.0, -1.0, 0.0])),
             wrap(none(), n(&[0.0, f64::NAN, 0.0, 1.0, 0.0])),
+            // 文書の大きさの欠け・負・数の数の違い。
+            JSValue::Array(vec![JSValue::Array(vec![]), JSValue::Array(vec![])]),
+            wrap_sized(none(), n(&[0.0]), n(&[800.0, -1.0])),
+            wrap_sized(none(), n(&[0.0]), n(&[800.0])),
             JSValue::Null,
         ] {
             assert_eq!(parse_measured(bad), Err(DomError::Malformed));
