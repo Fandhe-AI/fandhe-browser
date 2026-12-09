@@ -949,6 +949,8 @@ Playwright・Puppeteer に共通。実際に撮った結果は[撮影の対応�
 | Puppeteer の `page.screenshot({ fullPage: true })` | 成功（800×2000） | 成功（800×2000） |
 | Puppeteer の `page.screenshot({ clip })` | 成功（640×200） | 成功（640×200） |
 | Puppeteer の `elementHandle.screenshot()` | 未対応（2026-12-04・`152133fe`） | 未実施 |
+| コマンドの `screenshot`（表示範囲） | 成功（1280×800。2026-12-09・`209641e6`） | 成功（1280×800。2026-12-09） |
+| コマンドの `screenshot --full-page` | 成功（1280×3509。2026-12-09・`209641e6`） | 成功（1280×3535。2026-12-09） |
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 
 `locator.screenshot()` は、今の画面の大きさで要素を測って撮る（`SEC-2`）。大きさは全ページで 1 つのため、既定の `newPage` の後は
@@ -964,12 +966,17 @@ FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> PLAYWRIGHT_SHOT_DIR=<PNG �
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> bash harness/puppeteer-connect/run.sh <PNG の保存先>
 # Mac の要素の撮影
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot --selector p https://example.com/ <出力先>.png
+# Mac のコマンドの表示範囲と全ページ
+FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot https://example.com/ <出力先>.png
+FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot --full-page https://www.rust-lang.org/ <出力先>.png
 # Ubuntu の Playwright（表示範囲と fullPage）
 gh workflow run xos-measure.yml --ref test/1806-playwright-headless-shots -f suite=playwright-screenshot
 # Ubuntu の Playwright の clip と、locator.screenshot()（画面の外の要素）
 gh workflow run xos-measure.yml --ref main -f suite=playwright-screenshot
 # Ubuntu の要素の撮影
 gh workflow run xos-measure.yml --ref test/1806-headless-element-shot -f suite=playwright-screenshot
+# Ubuntu のコマンドの表示範囲と全ページ
+gh workflow run xos-measure.yml --ref test/1806-headless-cmd-viewport-fullpage -f suite=playwright-screenshot
 # Ubuntu の Playwright の locator.screenshot()（viewport: null）
 gh workflow run xos-measure.yml --ref feat/1790-cdp-element-screenshot -f suite=playwright-screenshot
 # Ubuntu の Playwright の locator.screenshot()（既定の画面サイズ）
@@ -978,6 +985,7 @@ gh workflow run xos-measure.yml --ref feat/1790-element-screenshot-default-viewp
 gh workflow run xos-measure.yml --ref ci/1806-puppeteer-screenshot-ubuntu -f suite=puppeteer-screenshot
 ```
 
-Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）・[run 47057687133](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47057687133)（Puppeteer。`7f2afe96`）・[run 47141526494](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47141526494)（`locator.screenshot()`。#1864 の `2f4356cc`）・[run 47152292986](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47152292986)（既定の画面サイズの `locator.screenshot()`。#1865 の `2247384c`）・[run 47269250299](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47269250299)（画面の外の要素の `locator.screenshot()`。画面より大きい `body` を断ることも確かめた。main の `2b013f4c`）
+Ubuntu の結果: [run 47036480820](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47036480820)（`clip` の対応前）・[run 47044670501](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47044670501)（`clip`。main の `88bb43b1`）・[run 47046998737](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47046998737)（要素の撮影。`b3d1a511`）・[run 47057687133](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47057687133)（Puppeteer。`7f2afe96`）・[run 47141526494](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47141526494)（`locator.screenshot()`。#1864 の `2f4356cc`）・[run 47152292986](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47152292986)（既定の画面サイズの `locator.screenshot()`。#1865 の `2247384c`）・[run 47269250299](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/47269250299)（画面の外の要素の `locator.screenshot()`。画面より大きい `body` を断ることも確かめた。main の `2b013f4c`）・[run 48296752352](https://github.com/Fandhe-AI/fandhe-browser/actions/runs/48296752352)（コマンドの表示範囲と全ページ。`fad10a5d`）
 
 要素の撮影が Mac より高いのは、文字の折り返しが 4 行になったため（字体の違いによると推定）。
+コマンドの全ページが Mac より 26px 高いのも、字体の違いによると推定する。Ubuntu の表示範囲では、漢字の 1 行が四角で写った（runner に CJK の字体が無いため）。

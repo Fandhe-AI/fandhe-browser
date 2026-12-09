@@ -20,7 +20,8 @@ name: XOS Measure
 #                          ubuntu-22.04 は Servo の freetype 要件を満たせず不使用
 #   suite=playwright-screenshot 画面のない Ubuntu で、実 Playwright の page.screenshot()（表示範囲・fullPage・clip）を実 Servo ホストで撮り、
 #                          PNG をアーティファクトに残す（#1806・TASK-135・CDP-8・RENDER-9。harness/playwright-connect/real_host.rs）
-#                          続けてコマンドの screenshot --selector で https://example.com/ の要素を撮る（RENDER-9）
+#                          続けてコマンドの screenshot で https://example.com/ の表示範囲と要素、
+#                          https://www.rust-lang.org/ の全ページを撮る（RENDER-9）
 #                          npm から取るのは固定版の playwright-core だけ（integrity を検証。install script・ブラウザ本体なし）
 #   suite=puppeteer-screenshot 同じジョブで、実 Puppeteer の page.screenshot() を同じ 3 種で撮る（#1806・CDP-3・CDP-8）
 #                          npm から取るのは固定版の puppeteer-core とその推移的依存だけ（harness/puppeteer-connect/run.sh）
@@ -1681,6 +1682,23 @@ jobs:
             cargo run --locked -p fandhe-browser-cli -- \
             screenshot --selector p https://example.com/ "$SHOT_DIR/element.png"
           (cd "$SHOT_DIR" && file -- element.png) | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
+      # 表示範囲と全ページは Mac の実測と同じページ。全ページは高さのある外のページを撮る。
+      - name: "[playwright-screenshot] コマンドで表示範囲を撮影（screenshot）"
+        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' }}
+        timeout-minutes: 15
+        run: |
+          FANDHE_BROWSER_RENDER_HOST="$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" \
+            cargo run --locked -p fandhe-browser-cli -- \
+            screenshot https://example.com/ "$SHOT_DIR/viewport-cli.png"
+          (cd "$SHOT_DIR" && file -- viewport-cli.png) | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: "[playwright-screenshot] コマンドで全ページを撮影（screenshot --full-page）"
+        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' }}
+        timeout-minutes: 15
+        run: |
+          FANDHE_BROWSER_RENDER_HOST="$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" \
+            cargo run --locked -p fandhe-browser-cli -- \
+            screenshot --full-page https://www.rust-lang.org/ "$SHOT_DIR/full-page-cli.png"
+          (cd "$SHOT_DIR" && file -- full-page-cli.png) | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: "[puppeteer-screenshot] 実 Puppeteer で撮影"
         if: ${{ inputs.suite == 'puppeteer-screenshot' }}
         run: |
