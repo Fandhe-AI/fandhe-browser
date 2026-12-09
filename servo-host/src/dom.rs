@@ -225,10 +225,11 @@ var done = each(function(n) {
   var r = drawn && R(boundingRect, n, []);
   els.push(drawn ? [i, R(rx, r, []), R(ry, r, []), R(rw, r, []), R(rh, r, [])] : [i]);
 });
+if (!done) { return {tooLarge: true}; }
 var root = R(get(Document.prototype, "documentElement"), doc, []);
-var size = root === null ? null :
+var docSize = root === null ? null :
   [R(get(Element.prototype, "scrollWidth"), root, []), R(get(Element.prototype, "scrollHeight"), root, [])];
-return done ? [styles, els, size] : {tooLarge: true};
+return [styles, els, docSize];
 })"#
 );
 
