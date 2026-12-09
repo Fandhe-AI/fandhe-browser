@@ -20,7 +20,8 @@ name: XOS Measure
 #                          ubuntu-22.04 は Servo の freetype 要件を満たせず不使用
 #   suite=playwright-screenshot 画面のない Ubuntu で、実 Playwright の page.screenshot()（表示範囲・fullPage・clip）を実 Servo ホストで撮り、
 #                          PNG をアーティファクトに残す（#1806・TASK-135・CDP-8・RENDER-9。harness/playwright-connect/real_host.rs）
-#                          続けてコマンドの screenshot で https://example.com/ の表示範囲と要素、https://www.rust-lang.org/ の全ページを撮る（RENDER-9）
+#                          続けてコマンドの screenshot で https://example.com/ の表示範囲と要素、
+#                          https://www.rust-lang.org/ の全ページを撮る（RENDER-9）
 #                          npm から取るのは固定版の playwright-core だけ（integrity を検証。install script・ブラウザ本体なし）
 #   suite=puppeteer-screenshot 同じジョブで、実 Puppeteer の page.screenshot() を同じ 3 種で撮る（#1806・CDP-3・CDP-8）
 #                          npm から取るのは固定版の puppeteer-core とその推移的依存だけ（harness/puppeteer-connect/run.sh）
