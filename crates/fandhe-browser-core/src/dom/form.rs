@@ -5,6 +5,7 @@
 
 use super::{Children, Document, HTML_NAMESPACE_URI, NodeData, NodeId};
 use crate::selector::html_local_name_eq;
+use std::num::IntErrorKind;
 
 /// 選択中の `<option>` 1 件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +71,10 @@ impl Document {
 
     /// `select` の list of options（`option` と disabled かどうか）を文書順で返す。
     /// 子を事前に全件確保せず、`Children` のスタックで辿る（入れ子の `select` は降りない）。
+    /// 歩数は [`Document::descendants`] と同じく `node_count` までで、壊れた arena でも止まる。
     fn list_of_options(&self, select: NodeId) -> Vec<(NodeId, bool)> {
         let mut out = Vec::new();
+        let mut remaining_steps = self.node_count();
         // 各段: 子のイテレータと、その段が disabled の optgroup の中か。
         let mut stack: Vec<(Children<'_>, bool)> = vec![(self.children(select), false)];
         while let Some((top, in_disabled_group)) = stack.last_mut() {
@@ -80,6 +83,10 @@ impl Document {
                 stack.pop();
                 continue;
             };
+            let Some(rest) = remaining_steps.checked_sub(1) else {
+                break;
+            };
+            remaining_steps = rest;
             if self.is_html_element_named(node, "option") {
                 let disabled = in_disabled_group || self.attribute(node, "disabled").is_some();
                 out.push((node, disabled));
@@ -100,7 +107,12 @@ impl Document {
             let v = v.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);
             let v = v.strip_prefix('+').unwrap_or(v);
             let digits = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
-            v.get(..digits)?.parse::<u64>().ok()
+            // 数字だけなので失敗は空か桁あふれ。桁あふれは大きな正の数として飽和させる。
+            match v.get(..digits)?.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(e) if *e.kind() == IntErrorKind::PosOverflow => Some(u64::MAX),
+                Err(_) => None,
+            }
         });
         match parsed {
             Some(n) if n > 0 => n,
@@ -110,17 +122,23 @@ impl Document {
     }
 
     /// `option` の値: `value` 属性、無ければテキスト（`script` の中を除く子孫の Text を連結し、ASCII 空白を除いて畳む）。
+    /// 歩数は `node_count` まで（[`Self::list_of_options`] と同じ）。
     fn option_value(&self, option: NodeId) -> String {
         if let Some(v) = self.attribute(option, "value") {
             return v.to_string();
         }
         let mut text = String::new();
+        let mut remaining_steps = self.node_count();
         let mut stack = vec![self.children(option)];
         while let Some(top) = stack.last_mut() {
             let Some(node) = top.next() else {
                 stack.pop();
                 continue;
             };
+            let Some(rest) = remaining_steps.checked_sub(1) else {
+                break;
+            };
+            remaining_steps = rest;
             match self.node_data(node) {
                 Some(NodeData::Text { contents }) => text.push_str(contents),
                 Some(NodeData::Element { name, .. }) if &*name.local != "script" => {
@@ -225,6 +243,15 @@ mod tests {
         );
     }
 
+    /// CORE-5 (4): `u64` を超える `size` は大きな正の数として扱い、既定の選択をしない。
+    #[test]
+    fn core_5_display_size_overflow_saturates() {
+        assert!(
+            values("<select id=s size=99999999999999999999999><option value=a>A</select>")
+                .is_empty()
+        );
+    }
+
     /// CORE-5 (4): `multiple` は `selected` 付きをすべて文書順で返し、既定の選択はしない。
     #[test]
     fn core_5_multiple_returns_all_selected() {
@@ -276,6 +303,37 @@ mod tests {
             .collect();
         assert_eq!(doc.selected_option_nodes(select), [find("#a"), find("#c")]);
         assert_eq!(doc.selected_option_nodes(select), nodes);
+    }
+
+    /// CORE-5 (4): 子が自身を指す壊れた arena でも、option の列挙と値の連結は `node_count` 歩で止まる。
+    #[test]
+    fn core_5_corrupted_cyclic_arena_walk_terminates() {
+        let mut parsed = parse_document(
+            "<select id=s><optgroup id=g><option id=o>A<b id=b>B</b></option></optgroup></select>",
+            &ParseOptions::default(),
+        )
+        .expect("parse");
+        let doc = &mut parsed.document;
+        let find = |doc: &crate::dom::Document, sel: &str| {
+            query_selector_str(doc, doc.root(), sel)
+                .expect("selector")
+                .expect(sel)
+        };
+        let (select, group, option, b) = (
+            find(doc, "#s"),
+            find(doc, "#g"),
+            find(doc, "#o"),
+            find(doc, "#b"),
+        );
+        doc.nodes[group.index()].children.push(group);
+        doc.nodes[b.index()].children.push(b);
+
+        let options = doc.selected_option_nodes(select);
+        assert_eq!(options.first(), Some(&option));
+        assert!(options.len() <= doc.node_count());
+        let value = doc.option_value(option);
+        assert!(value.starts_with("ABB"), "{value}");
+        assert!(value.len() <= doc.node_count(), "{value}");
     }
 
     /// CORE-5 (4): `select` でない要素は空。
