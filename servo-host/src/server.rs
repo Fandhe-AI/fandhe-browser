@@ -392,7 +392,7 @@ pub(crate) struct BoundingBoxResult {
 pub(crate) const SCREENSHOT_FULL_PAGE: &str = "screenshot.full_page";
 /// 撮影の拡張: 要素（`screenshot` の `selector`。`RENDER-9`・TASK-134・MS-12）。載せ方は [`SCREENSHOT_FULL_PAGE`] と同じ。
 pub(crate) const SCREENSHOT_ELEMENT: &str = "screenshot.element";
-/// 撮影の拡張: 範囲（`screenshot` の `clip`。TASK-135・`CDP-8`）。`load_frozen` を持つ静的モードだけが載せる。
+/// 撮影の拡張: 範囲（`screenshot` の `clip`。写しは TASK-135・`CDP-8`、`load` のページは `RENDER-9`・TASK-134）。静的モードだけが載せる。
 pub(crate) const SCREENSHOT_CLIP: &str = "screenshot.clip";
 /// 写しを動かしてからの撮影と測定（`scroll`。#1874・`CDP-8`・設計 `cdp-element-screenshot.md`「ホストへの要求」）。静的モードだけ。
 pub(crate) const SCREENSHOT_SCROLL: &str = "screenshot.scroll";

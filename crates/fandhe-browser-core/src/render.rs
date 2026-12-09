@@ -943,6 +943,10 @@ pub struct ScreenshotOptions {
     /// untrusted の値で、長さ（1〜1024 バイト）は描画実装が送る前に検証する。`full_page` との同時指定は
     /// 描画実装が [`RenderError::InvalidParams`] で断る（どちらかを黙って選ばない）。
     pub selector: Option<String>,
+    /// 撮る範囲 `[x, y, 幅, 高さ]`（文書の左上からの CSS px。`RENDER-9`・TASK-134）。`None` は範囲を切らない。
+    /// 全ページの画像の中だけ撮り、ページの外・上限超えは描画実装が断る。`full_page`・`selector` との同時指定は
+    /// [`RenderError::InvalidParams`]。ai・mcp の撮影は設定しない（#1951）。
+    pub clip: Option<[u32; 4]>,
 }
 
 impl ScreenshotOptions {
@@ -968,6 +972,12 @@ impl ScreenshotOptions {
     /// 最初の一致要素だけを撮るよう指定する（`RENDER-9`・TASK-134）。cli の `screenshot --selector` から使う。
     pub fn with_selector(mut self, selector: impl Into<String>) -> Self {
         self.selector = Some(selector.into());
+        self
+    }
+
+    /// 範囲 `[x, y, 幅, 高さ]` だけを撮るよう指定する（`RENDER-9`・TASK-134）。cli から使う口は未実装（#1950）。
+    pub fn with_clip(mut self, clip: [u32; 4]) -> Self {
+        self.clip = Some(clip);
         self
     }
 }
@@ -1379,13 +1389,19 @@ mod tests {
             options,
             ScreenshotOptions {
                 full_page: true,
-                selector: None
+                selector: None,
+                clip: None
             }
         );
         let element = ScreenshotOptions::new().with_selector("#a");
         assert_eq!(
             (element.full_page, element.selector.as_deref()),
             (false, Some("#a"))
+        );
+        let clip = ScreenshotOptions::new().with_clip([10, 20, 100, 50]);
+        assert_eq!(
+            (clip.full_page, clip.selector, clip.clip),
+            (false, None, Some([10, 20, 100, 50]))
         );
     }
 

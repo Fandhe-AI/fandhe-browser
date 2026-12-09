@@ -399,14 +399,17 @@ impl Renderer for HostRenderer {
     }
 
     fn capture_screenshot(&self, options: &ScreenshotOptions) -> Result<Screenshot, RenderError> {
-        // 範囲は 1 つだけ（RENDER-9・TASK-134）。不正な指定はホストへ送らずに断る。`screenshot.element` を載せない
-        // 旧ホストへは `HostProcess` が送らずに `MethodUnsupported`（→ `Unsupported`）にする。
-        let params = match (&options.selector, options.full_page) {
-            (Some(_), true) => return Err(RenderError::InvalidParams),
-            (Some(selector), false) => {
+        // 範囲は 1 つだけ（RENDER-9・TASK-134）。不正な指定はホストへ送らずに断る。`screenshot.element`・`screenshot.clip` を
+        // 載せない旧ホストへは `HostProcess` が送らずに `MethodUnsupported`（→ `Unsupported`）にする。
+        let params = match (&options.selector, options.full_page, options.clip) {
+            (Some(selector), false, None) => {
                 ScreenshotParams::element(selector).map_err(|_| RenderError::InvalidParams)?
             }
-            (None, full_page) => ScreenshotParams::new(full_page),
+            (None, false, Some(rect)) => {
+                ScreenshotParams::page_clip(rect).map_err(|_| RenderError::InvalidParams)?
+            }
+            (None, full_page, None) => ScreenshotParams::new(full_page),
+            _ => return Err(RenderError::InvalidParams),
         };
         let result = self.call(Request::Screenshot(params))?;
         let MethodResult::Screenshot(shot) = result else {

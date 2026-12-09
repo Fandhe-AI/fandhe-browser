@@ -363,6 +363,19 @@ impl ScreenshotParams {
         self
     }
 
+    /// `load` のページの範囲 `[x, y, 幅, 高さ]`（文書の左上からの CSS px）を撮る（`RENDER-9`・TASK-134）。幅・高さは 1 以上。
+    /// ページの外と上限はホストが見る（全ページの画像の中だけ撮る）。`screenshot.clip` を載せるホストだけへ送る。
+    pub fn page_clip(rect: [u32; 4]) -> Result<Self, ProtocolError> {
+        let [_, _, width, height] = rect;
+        if width == 0 || height == 0 {
+            return Err(ProtocolError::InvalidParams("clip is empty"));
+        }
+        Ok(Self {
+            clip: Some(rect),
+            ..Self::new(false)
+        })
+    }
+
     /// 最初の一致要素を撮る（セレクタは 1..=1024 バイトを検証する。JS 評価文字列へ連結しない）。
     pub fn element(selector: &str) -> Result<Self, ProtocolError> {
         validate_selector(selector)?;
@@ -383,6 +396,11 @@ impl ScreenshotParams {
     /// 要素の撮影のセレクタ（表示範囲・全ページなら `None`）。
     pub fn selector(&self) -> Option<&str> {
         self.selector.as_deref()
+    }
+
+    /// 撮る範囲 `[x, y, 幅, 高さ]`（範囲を切らないなら `None`）。
+    pub fn clip(&self) -> Option<[u32; 4]> {
+        self.clip
     }
 
     /// 撮る文書の番号（`load_frozen` のページの撮影だけ。他は `None`）。

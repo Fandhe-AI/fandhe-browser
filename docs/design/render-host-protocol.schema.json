@@ -199,7 +199,7 @@
           "maxLength": 1024
         },
         "clip": {
-          "description": "撮る範囲（ビューポート相対の CSS px）。load_frozen のページだけが受け、load のページは invalid_state。capabilities に screenshot.clip を載せるホストだけが受ける。full_page: true・selector とは同時に指定できない。丸め・はみ出し・上限の扱いは selector と同じ（TASK-135・CDP-8）。",
+          "description": "撮る範囲（CSS px）。load_frozen のページはビューポート相対、load のページは文書の左上からの値（RENDER-9・TASK-134）。load のページは全ページの画像（幅はビューポート・高さはページとビューポートの大きい方）に収まる範囲だけを受け、負の値・はみ出しは invalid_params、上限超えは too_large、スクロールしたページと操作モードのページは invalid_state。capabilities に screenshot.clip を載せるホストだけが受ける。full_page: true・selector とは同時に指定できない。丸め・上限の扱いは selector と同じ（TASK-135・CDP-8）。",
           "type": "object",
           "additionalProperties": false,
           "required": ["x", "y", "width", "height"],

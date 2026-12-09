@@ -301,6 +301,50 @@ fn t_api_element_screenshot() {
     assert_eq!(count(&old_root.0, "spawns"), 1, "old host is kept");
 }
 
+/// RENDER-9・TASK-134: 範囲の撮影は `full_page: false` と `clip` を送り、要求の大きさの画像を返す。ホストの
+/// `invalid_params`（ページの外）は `InvalidParams`。全ページ・要素との同時指定と大きさ 0 はホストへ送らずに
+/// `InvalidParams`。`screenshot.clip` を載せない旧ホストへは送らず `Unsupported`（ホストは保つ）。
+#[cfg(unix)]
+fn t_api_clip_screenshot() {
+    let (root, r) = loaded("b-clip", "clip", base_timeouts());
+    r.load(&PageRef::new(URL_A)).expect("load");
+    let shot = |rect| ScreenshotOptions::new().with_clip(rect);
+    let s = r
+        .capture_screenshot(&shot([10, 20, 100, 50]))
+        .expect("clip");
+    assert_eq!((s.width, s.height, s.data), (100, 50, PNG_SIG.to_vec()));
+    let e = r
+        .capture_screenshot(&shot([1280, 0, 1, 1]))
+        .expect_err("outside");
+    assert_eq!(variant(&e), "InvalidParams");
+    for bad in [
+        shot([0, 0, 10, 10]).with_full_page(true),
+        shot([0, 0, 10, 10]).with_selector("#a"),
+        shot([0, 0, 0, 10]),
+        shot([0, 0, 10, 0]),
+    ] {
+        let e = r.capture_screenshot(&bad).expect_err("invalid");
+        assert_eq!(variant(&e), "InvalidParams", "{bad:?}");
+    }
+
+    assert_eq!(
+        log(&root),
+        format!(
+            "load {URL_A}\nscreenshot full_page=false clip={}\nscreenshot full_page=false clip={}\n",
+            r#"{"height":50,"width":100,"x":10,"y":20}"#,
+            r#"{"height":1,"width":1,"x":1280,"y":0}"#
+        )
+    );
+    let (old_root, old) = loaded("b-clip-old", "ok", base_timeouts());
+    old.load(&PageRef::new(URL_A)).expect("load");
+    let e = old
+        .capture_screenshot(&shot([10, 20, 100, 50]))
+        .expect_err("old host");
+    assert_eq!(variant(&e), "Unsupported");
+    assert_eq!(log(&old_root), format!("load {URL_A}\n"));
+    assert_eq!(count(&old_root.0, "spawns"), 1, "old host is kept");
+}
+
 /// `Arc<dyn Renderer>` を複数スレッドから使える（Send + Sync。同時 in-flight 1 に直列化）。
 #[cfg(unix)]
 fn t_api_shared_across_threads() {
@@ -891,6 +935,7 @@ fn main() {
         ("renderer_final_url", t_renderer_final_url_rechecked),
         ("api_roundtrip_concrete", t_api_roundtrip_concrete),
         ("api_element_screenshot", t_api_element_screenshot),
+        ("api_clip_screenshot", t_api_clip_screenshot),
         ("api_shared_across_threads", t_api_shared_across_threads),
         ("api_timeouts", t_api_timeouts),
         ("api_protocol_violations", t_api_protocol_violations),

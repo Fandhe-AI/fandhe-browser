@@ -668,6 +668,97 @@ fn render9_element_screenshot_clips_and_restores() {
     let _ = srv.join();
 }
 
+/// RENDER-9・TASK-134: `load` のページの範囲の撮影（CLI の `--clip`）は、全ページの画像（幅 1280・高さは文書の 20000）の
+/// 中だけ撮り、下へはみ出す範囲は描画先を伸ばして写す。負・右や下へのはみ出しは `invalid_params`、上限超えは `too_large`
+/// で、どれも続くビューポートの撮影を変えない。
+#[test]
+fn render9_load_page_clip_stays_within_full_page() {
+    use serde_json::{Value, json};
+    let (port, srv, stop) = serve_http_with(ELEMENT_BODY, false);
+    let mut h = spawn(&["--stdio"]);
+    let _hello = h.recv();
+    let mut id = 0;
+    load_page(&mut h, &mut id, &format!("http://127.0.0.1:{port}/element"));
+    let clip = |x: f64, y: f64, width: f64, height: f64| -> Value {
+        json!({"clip": {"x": x, "y": y, "width": width, "height": height}})
+    };
+    let blue = |p: [u8; 4]| p[2] > 200 && p[0] < 60 && p[1] < 60;
+    // `#a` は (10, 20) から 100x50 の赤、`#low` は (0, 1500) から 200x100 の青。
+    for (params, size, red, is_blue) in [
+        (clip(10.0, 20.0, 100.0, 50.0), (100, 50), true, false),
+        (clip(0.0, 1500.0, 200.0, 100.0), (200, 100), false, true),
+        (clip(1270.0, 1590.0, 10.0, 10.0), (10, 10), false, false),
+    ] {
+        let r = request_with(&mut h, &mut id, "screenshot", &params);
+        let img = png_of(&r);
+        assert_eq!((img.width(), img.height()), size, "{params}");
+        let mid = img.get_pixel(size.0 / 2, size.1 / 2).0;
+        assert_eq!(
+            (is_red(mid), blue(mid)),
+            (red, is_blue),
+            "{params}: {mid:?}"
+        );
+    }
+    for (params, kind) in [
+        (clip(-1.0, 0.0, 10.0, 10.0), "invalid_params"),
+        (clip(0.0, -1.0, 10.0, 10.0), "invalid_params"),
+        (clip(1271.0, 0.0, 10.0, 10.0), "invalid_params"),
+        (clip(0.0, 19_991.0, 10.0, 10.0), "invalid_params"),
+        (clip(0.0, 16_384.0, 10.0, 1.0), "too_large"),
+        (clip(0.0, 0.0, 0.0, 10.0), "not_actionable"),
+    ] {
+        let r = request_with(&mut h, &mut id, "screenshot", &params);
+        assert_eq!(r["error"]["kind"], kind, "{params}: {r}");
+        let r = request_with(&mut h, &mut id, "screenshot", &json!({}));
+        assert_eq!(
+            (&r["result"]["width"], &r["result"]["height"]),
+            (&json!(1280), &json!(800)),
+            "{r}"
+        );
+    }
+    // `#low` へスクロールしたページは、文書の座標で撮れないため断る。
+    load_page(
+        &mut h,
+        &mut id,
+        &format!("http://127.0.0.1:{port}/element#low"),
+    );
+    let r = request_with(
+        &mut h,
+        &mut id,
+        "screenshot",
+        &clip(0.0, 1500.0, 200.0, 100.0),
+    );
+    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    finish_host(h, id + 1);
+    let _ = stop.send(());
+    let _ = srv.join();
+}
+
+/// RENDER-9・#1951: 操作モードのページは範囲の撮影を断り、描画先を変えない。
+#[test]
+fn interactive_screenshot_refuses_clip() {
+    use serde_json::json;
+    let (l, port) = bind_loopback();
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "/c".to_owned(),
+        ("text/html", ELEMENT_BODY.as_bytes().to_vec()),
+    );
+    let _stop = serve_routes(l, std::sync::Arc::new(m));
+    let (proxy, _pstop) = serve_forwarding_proxy();
+    let (mut h, mut id, _) = interactive_page(&format!("http://127.0.0.1:{port}/c"), proxy);
+    let clip = json!({"clip": {"x": 10, "y": 20, "width": 100, "height": 50}});
+    let r = request_with(&mut h, &mut id, "screenshot", &clip);
+    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
+    let r = request_with(&mut h, &mut id, "screenshot", &json!({}));
+    assert_eq!(
+        (&r["result"]["width"], &r["result"]["height"]),
+        (&json!(1280), &json!(800)),
+        "{r}"
+    );
+    finish_host(h, id + 1);
+}
+
 /// ページから見える大きさ（`innerWidth`・`screen.*`）を、それぞれ同じ幅・高さの箱にする fixture。
 const SCREEN_BODY: &str = "<html><head><title>screen</title></head><body style=\"margin:0\">\
 <div id=\"inner\" style=\"position:fixed\"></div><div id=\"screen\" style=\"position:fixed\"></div>\
@@ -4312,7 +4403,7 @@ fn s4_frozen_full_page_does_not_run_resize_handlers() {
 
 /// TASK-135・`CDP-8`: 写しの範囲の撮影。外側の画素へ丸め、左・上へはみ出した部分は切り、下へはみ出した部分は描画先を伸ばして
 /// 写す（`resize` のハンドラは動かない）。写る部分なしは `not_actionable`、上限超えは `too_large`。どう終わっても 1 回でページを
-/// 閉じる。スクリプトが動く `load` のページは `invalid_state` で断り、ページは残る。
+/// 閉じる。`load` のページの範囲の撮影は `render9_load_page_clip_stays_within_full_page`。
 #[test]
 fn cdp8_frozen_clip_crops_and_checks_bounds() {
     use serde_json::json;
@@ -4368,12 +4459,6 @@ fn cdp8_frozen_clip_crops_and_checks_bounds() {
         let r = request_with(&mut h, &mut id, "screenshot", &params);
         assert_eq!(r["error"]["kind"], kind, "{params}: {r}");
     }
-    load_page(&mut h, &mut id, &url);
-    let params = clip(10.0, 20.0, 100.0, 50.0);
-    let r = request_with(&mut h, &mut id, "screenshot", &params);
-    assert_eq!(r["error"]["kind"], "invalid_state", "{r}");
-    let r = request_with(&mut h, &mut id, "screenshot", &json!({}));
-    assert_eq!(r["result"]["width"], 1280, "{}", r["error"]);
 
     finish_host(h, id + 1);
     let _ = stop.send(());

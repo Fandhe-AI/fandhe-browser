@@ -1079,7 +1079,7 @@ impl HostProcess {
             .is_some_and(|h| h.capabilities.iter().any(|c| c == name))
     }
 
-    /// 要求の使う拡張（全ページの撮影は [`SCREENSHOT_FULL_PAGE`]、要素の撮影は [`SCREENSHOT_ELEMENT`]）をホストが `hello` に
+    /// 要求の使う拡張（全ページの撮影は [`SCREENSHOT_FULL_PAGE`]、要素の撮影は [`SCREENSHOT_ELEMENT`]、範囲は [`SCREENSHOT_CLIP`]）をホストが `hello` に
     /// 載せているか（RENDER-9・TASK-134）。
     fn advertises_features(&self, request: &Request) -> bool {
         match request {
@@ -1087,6 +1087,7 @@ impl HostProcess {
                 self.advertises_name(SCREENSHOT_ELEMENT)
             }
             Request::Screenshot(p) if p.full_page() => self.advertises_name(SCREENSHOT_FULL_PAGE),
+            Request::Screenshot(p) if p.clip().is_some() => self.advertises_name(SCREENSHOT_CLIP),
             _ => true,
         }
     }
