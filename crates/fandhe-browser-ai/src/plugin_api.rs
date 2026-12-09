@@ -20,7 +20,7 @@
 //! - 新規依存を避けるため serde の derive は使わず、`serde_json::Value` から手動で抽出する
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use fandhe_browser_core::static_navigation::CommitGate;
 use fandhe_browser_core::{AppState, FetchOptions, Fetcher};
@@ -652,9 +652,11 @@ pub struct AiState {
     /// `/ai/snapshot` 同士は読み取りどうしで重ならない（同期の直列化は [`SyncTracker`] のロック）。
     /// ロックの順は「操作 → 同期 → 描画ゲート → `HostRenderer` → ナビゲーション」。
     operation: std::sync::RwLock<()>,
-    /// 静的モードの `/ai/navigate` の取得器（接続プール。#1630・`AISNAP-16`）。cdp の `Page.navigate` と同じ既定の
-    /// `FetchOptions`（内部アドレスを拒否する）で作る。作れなかったら `None` で、静的モードは `internal_error`。
-    fetcher: Option<Fetcher>,
+    /// 静的モードの `/ai/navigate` の取得器の設定。cdp の `Page.navigate` と同じ既定の `FetchOptions`（内部アドレスを拒否する）。
+    fetch_options: FetchOptions,
+    /// 静的モードの取得器（接続プール。#1630・`AISNAP-16`）。TLS の設定を持ち 1 インスタンスあたり数百 KiB を使うため、
+    /// 初めて使うときに `fetch_options` で 1 回だけ作る（`PERF-4`）。作れなかったら `None` で、静的モードは `internal_error`。
+    fetcher: OnceLock<Option<Fetcher>>,
     /// 静的モードの世代の払い出しと確定の直列化（core の `navigate_static` の `gate`。cdp のゲートとは別で、
     /// 同じ `AppState::navigation()` の世代の審判は core の `NavigationState` が行う）。
     commit_gate: CommitGate,
@@ -674,7 +676,8 @@ impl AiState {
             app,
             sync: SyncTracker::new(),
             operation: std::sync::RwLock::new(()),
-            fetcher: Fetcher::new(options).ok(),
+            fetch_options: options,
+            fetcher: OnceLock::new(),
             commit_gate: CommitGate::default(),
             #[cfg(feature = "plugin-registry")]
             plugins: PluginRegistry::new(),
@@ -692,9 +695,19 @@ impl AiState {
     }
 
     /// 静的モードの取得器（作れなかったら `None`）。プロファイルの Cookie を使うなら、cdp と同じ
-    /// `AppState::profile_fetcher` を返す（`PROF-7`・TASK-116・MS-3）。
+    /// `AppState::profile_fetcher` を返す（`PROF-7`・TASK-116・MS-3）。そうでなければ初回の呼び出しで作る。
     pub(crate) fn fetcher(&self) -> Option<&Fetcher> {
-        self.app.profile_fetcher().or(self.fetcher.as_ref())
+        self.app.profile_fetcher().or_else(|| {
+            self.fetcher
+                .get_or_init(|| Fetcher::new(self.fetch_options.clone()).ok())
+                .as_ref()
+        })
+    }
+
+    /// 静的モードの取得器を作り終えたか（遅延生成の試験用）。
+    #[cfg(test)]
+    pub(crate) fn fetcher_built(&self) -> bool {
+        self.fetcher.get().is_some()
     }
 
     /// 静的モードの確定の直列化。
