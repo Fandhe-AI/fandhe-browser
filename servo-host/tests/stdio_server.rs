@@ -4249,8 +4249,10 @@ fn inspect_dom_too_large_closes_frozen_page() {
     let _hello = h.recv();
     let mut id = 0;
     let url = format!("http://127.0.0.1:{port}/p");
-    let attrs: String = (0..80).map(|i| format!(" a{i}")).collect();
-    let many = format!("<body>{}</body>", format!("<i{attrs}></i>").repeat(15_000));
+    // 見積もりは要素 1 つで名前 + 64、値の空の属性 1 つで名前 + 8。`<p a0 a1 a2>` は 1 つ 95 で、14 万個で応答の上限
+    // （12 MiB）を超える約 13.3 MB（要素の上限 20 万未満）。debug ビルドの Servo の解析と検査は要素・属性の数で伸び、
+    // `load_frozen` の期限（30 s）に近づくため、見積もりの大きい要素で数を抑える。
+    let many = format!("<body>{}</body>", "<p a0 a1 a2>".repeat(140_000));
     let escaped = format!(
         "<body><i title=\"{}\"></i></body>",
         "\u{1}".repeat(2_200_000)
