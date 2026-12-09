@@ -132,8 +132,9 @@ export async function runStages({
       } else {
         onShot("full-page-fit", fitPng);
         const fit = pngSize(fitPng);
-        if (fit.width !== VIEWPORT.width || (fullPageHeight !== undefined && fit.height !== fullPageHeight)) {
-          throw mismatch(`expected fitted fullPage ${VIEWPORT.width}x${fullPageHeight ?? "any"} got ${fit.width}x${fit.height}`);
+        // 直前の fullPage と同じ大きさを求める。fullPageHeight があれば full はそれと一致済みなので、指定の有無で検査は変わらない。
+        if (fit.width !== VIEWPORT.width || fit.height !== full.height) {
+          throw mismatch(`expected fitted fullPage ${VIEWPORT.width}x${full.height} got ${fit.width}x${fit.height}`);
         }
       }
       const clipPng = await page.screenshot({ clip: CLIP });
