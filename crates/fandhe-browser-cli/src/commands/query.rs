@@ -394,7 +394,7 @@ pub(crate) async fn query_with(
         FetchedPage::Blank => return Err(QueryError::NoDocument),
         FetchedPage::Fetched(r) => r,
     };
-    let html = response.body_text_lossy();
+    let html = response.html_text().text;
     let parsed = parse_document(&html, &ParseOptions::default()).map_err(QueryError::Parse)?;
     let values = query_document(&parsed.document, &options.mode, &options.selector)?;
     Ok(QueryOutput { values })

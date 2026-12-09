@@ -1151,6 +1151,35 @@ async fn core_1_fetch_body_text_lossy_replaces_invalid_utf8() {
     assert_eq!(ok.body_text_lossy(), "a\u{FFFD}b");
 }
 
+/// CORE-6（TASK-115・MS-3）: `Content-Type` の charset が Shift_JIS の本文を、`html_text()` が
+/// U+FFFD を出さずに読む（`body_text_lossy()` は文字コードを判定しない）。
+#[tokio::test]
+async fn core_6_fetch_html_text_decodes_shift_jis_by_content_type() {
+    // 「日本語」の Shift_JIS。
+    const RAW_BODY: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    let port = spawn_loopback_server(|mut stream| {
+        drain_request_head(&mut stream);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=Shift_JIS\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            RAW_BODY.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&RAW_BODY);
+    });
+
+    let fetcher = Fetcher::new(loopback_allowed_options()).expect("Fetcher::new が失敗しないこと");
+    let ok = fetcher
+        .get(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .expect("正常応答が得られるはず");
+    let decoded = ok.html_text();
+    assert_eq!(decoded.text, "日本語");
+    assert_eq!(decoded.info.encoding, "Shift_JIS");
+    assert_eq!(decoded.info.diagnostics, []);
+}
+
 /// Cookie の試験の見本サーバー。本文に、受け取った `Cookie` ヘッダの値（無ければ `-`）を返す。
 ///
 /// `/login` は Cookie を発行して `/home` へ送り、`/home` は Cookie が無ければ 401、`/logout` は
