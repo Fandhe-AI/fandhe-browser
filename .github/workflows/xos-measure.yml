@@ -1657,6 +1657,7 @@ jobs:
         run: |
           echo "SERVO_HOST_TARGET_DIR=$RUNNER_TEMP/servo-host-release" >> "$GITHUB_ENV"
           echo "SHOT_DIR=$RUNNER_TEMP/$SUITE" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/$SUITE"
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
@@ -1664,7 +1665,10 @@ jobs:
         run: bash scripts/release-host-env.sh ubuntu
       - name: "[servo-host] cargo build --release"
         run: cargo build --manifest-path servo-host/Cargo.toml --locked --release --target-dir "$SERVO_HOST_TARGET_DIR"
+      # 前提（画面が無いことの確認・$SHOT_DIR を作る・ホストのビルド）は既定の success() で順に走るため、
+      # この手順の成功はそれらすべての成功を表す。コマンドの撮影はこれだけを条件にし、Playwright の撮影の成否からは独立させる。
       - name: "[servo-host] --selftest"
+        id: selftest
         run: '"$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" --selftest'
       - name: "[playwright-screenshot] 実 Playwright で撮影"
         if: ${{ inputs.suite == 'playwright-screenshot' }}
@@ -1675,7 +1679,7 @@ jobs:
       # コマンドは手元（ループバック）のページを拒否するため、外のページを撮る（SEC-2・RENDER-3）。
       # 期限は、止まったときにジョブごと打ち切られて次のアーティファクト保存が走らなくなるのを防ぐ。
       - name: "[playwright-screenshot] コマンドで要素を撮影（screenshot --selector）"
-        if: ${{ inputs.suite == 'playwright-screenshot' }}
+        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' && steps.selftest.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           FANDHE_BROWSER_RENDER_HOST="$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" \
@@ -1683,7 +1687,7 @@ jobs:
             screenshot --selector p https://example.com/ "$SHOT_DIR/element.png"
           (cd "$SHOT_DIR" && file -- element.png) | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: "[playwright-screenshot] コマンドで範囲を撮影（screenshot --clip）"
-        if: ${{ inputs.suite == 'playwright-screenshot' }}
+        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' && steps.selftest.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           FANDHE_BROWSER_RENDER_HOST="$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" \
@@ -1692,7 +1696,7 @@ jobs:
           (cd "$SHOT_DIR" && file -- clip-cli.png) | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
       # 表示範囲と全ページは Mac の実測と同じページ。全ページは高さのある外のページを撮る。
       - name: "[playwright-screenshot] コマンドで表示範囲を撮影（screenshot）"
-        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' }}
+        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' && steps.selftest.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           FANDHE_BROWSER_RENDER_HOST="$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" \
@@ -1700,7 +1704,7 @@ jobs:
             screenshot https://example.com/ "$SHOT_DIR/viewport-cli.png"
           (cd "$SHOT_DIR" && file -- viewport-cli.png) | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: "[playwright-screenshot] コマンドで全ページを撮影（screenshot --full-page）"
-        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' }}
+        if: ${{ !cancelled() && inputs.suite == 'playwright-screenshot' && steps.selftest.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           FANDHE_BROWSER_RENDER_HOST="$SERVO_HOST_TARGET_DIR/release/fandhe-browser-servo-host" \
