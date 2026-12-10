@@ -56,7 +56,7 @@ pub(crate) fn renderer_from_process(
     )
 }
 
-/// [`renderer_from_process`] に `load` の上限（ミリ秒）と許す宛先の一覧を渡す版。`screenshot` と `launch`（一覧つき）が呼ぶ。
+/// [`renderer_from_process`] に `load` の上限（ミリ秒）と許す宛先の一覧を渡す版。`screenshot` が呼ぶ。
 ///
 /// - `load_timeout_ms`: 1〜`MAX_LOAD_TIMEOUT_MS` で、範囲は呼び出し側の引数解析が検証済み（範囲外は `load` 時に render 側が拒否する）。
 ///   `None` はホスト既定
@@ -74,6 +74,51 @@ pub(crate) fn renderer_for_screenshot(
         egress,
         IsolationProbe::System,
     )
+}
+
+/// AI API 用（一覧なし）と CDP 用（一覧あり）の描画実装の組。
+pub(crate) type RendererPair = (Arc<dyn Renderer>, Arc<dyn Renderer>);
+
+/// 一覧つきの `launch` の描画実装の組（AI API 用の一覧なし, CDP 用の一覧あり）を作る（`CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+///
+/// ホストの解決・隔離の判定・版の照合は 1 回だけ行い、警告の通知先を 2 つで共有する（`Unisolated` の警告を 1 回に抑える）。
+pub(crate) fn renderers_for_listed_launch(
+    configured: Option<&Path>,
+    allowed_targets: AllowedTargets,
+    egress: EgressIsolationMode,
+) -> Result<RendererPair, StartupError> {
+    renderers_for_listed_launch_inner(configured, allowed_targets, egress, IsolationProbe::System)
+}
+
+/// [`renderers_for_listed_launch`] の本体。`version_probe` は [`renderer_from_process_inner`] と同じ注入点。
+fn renderers_for_listed_launch_inner(
+    configured: Option<&Path>,
+    allowed_targets: AllowedTargets,
+    egress: EgressIsolationMode,
+    version_probe: IsolationProbe,
+) -> Result<RendererPair, StartupError> {
+    let warning = isolation_warning_sink();
+    let version_config = HostVersionRunConfig::new(egress)
+        .with_isolation_probe(version_probe)
+        .with_isolation_warning(Arc::clone(&warning));
+    let resolved = resolve_host_binary_from_process(configured);
+    let plain = select_renderer_checked_with(
+        resolved.clone(),
+        egress,
+        probe_system,
+        |b| version::check_host_version(b, &version_config),
+        None,
+        AllowedTargets::default(),
+        Arc::clone(&warning),
+    )?;
+    // 判定と照合は上で済んでいる（失敗ならここへ来ない。`Disabled` なら両方とも無効レンダラー）。
+    let listed = select_renderer_with(
+        resolved,
+        |binary| production_config(binary, egress, warning),
+        None,
+        allowed_targets,
+    )?;
+    Ok((plain, listed))
 }
 
 /// 2 つの公開入口の共通部。`version_probe` は版の検査の隔離可否の判定元で、本番は `System`
@@ -539,6 +584,44 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// `CDP-8`・`RENDER-3`: 一覧つきの `launch` の組は、版の照合（`--version`）を 1 回だけ行う。
+    #[cfg(unix)]
+    #[test]
+    fn cdp8_listed_launch_checks_host_version_once() {
+        let tmp = TempDir::new();
+        let host = recording_host(&tmp.owned, env!("CARGO_PKG_VERSION"));
+        let targets = AllowedTargets::new([fandhe_browser_core::AllowedTarget::parse(
+            "http://127.0.0.1:8080",
+        )
+        .unwrap()]);
+        let mut result = None;
+        for _ in 0..20 {
+            let r = renderers_for_listed_launch_inner(
+                Some(&host),
+                targets.clone(),
+                EgressIsolationMode::BestEffort,
+                IsolationProbe::Unavailable(EgressIsolationUnavailable::SandboxToolNotFound),
+            );
+            // 書いた直後のスクリプトの実行は ETXTBSY で失敗し得る（上の試験と同じ再試行）。
+            if matches!(
+                r,
+                Err(StartupError::RenderHostVersion(
+                    HostVersionError::SpawnFailed(std::io::ErrorKind::ExecutableFileBusy)
+                ))
+            ) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            result = Some(r);
+            break;
+        }
+        result
+            .expect("retries exhausted")
+            .expect("matching version builds both renderers");
+        let log = std::fs::read_to_string(tmp.owned.join("args.log")).unwrap();
+        assert_eq!(log, "--version\n");
     }
 
     /// `RENDER-3`・#1553: 版の検査が「隔離できない」と報告したら、既存の隔離エラーと同じ文言の起動エラーになる。

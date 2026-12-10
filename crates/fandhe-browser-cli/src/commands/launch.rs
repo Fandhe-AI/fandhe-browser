@@ -154,17 +154,16 @@ pub(crate) fn start_server(
     // 設定キーは core の `Config` に未定義のため `None` 固定（REPAIR-3。後続課題で config から渡す）。
     // 解決できてもホストはここでは起動しない（`HostRenderer` は初回の描画要求で遅延起動する）。
     let egress = config.rendering().egress_isolation();
-    let renderer = render_host::renderer_from_process(None, egress)?;
     // 一覧つきの起動は CDP 用に一覧つきの描画実装を作り、AI API には一覧なしの方を回す（`server::ListedLaunch`）。
     let (renderer, listed) = if options.allowed_targets.is_empty() {
-        (renderer, None)
+        (render_host::renderer_from_process(None, egress)?, None)
     } else {
         let targets = AllowedTargets::new(options.allowed_targets.iter().copied());
-        let cdp_renderer =
-            render_host::renderer_for_screenshot(None, None, targets.clone(), egress)?;
+        let (ai_renderer, cdp_renderer) =
+            render_host::renderers_for_listed_launch(None, targets.clone(), egress)?;
         let listed = server::ListedLaunch {
             targets,
-            ai_renderer: renderer,
+            ai_renderer,
         };
         (cdp_renderer, Some(listed))
     };
