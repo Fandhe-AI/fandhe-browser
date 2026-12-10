@@ -8,7 +8,9 @@
 //! - 木 A はホストと同じく `noscript` の中身をテキストとして読む（`scripting_enabled = true`）。別に `false` でもパースして
 //!   検査し、ホストが `noscript` の中身を要素として描いても見落とさない（T-4。その場合は 7 の比較でも断る）
 //! - 7 で検査をやり直さず木 A との一致を求めるのは、ホストから見えない木（closed の shadow root）があるため
+//! - 伏せる欄の値は検査の前に [`blank_copy`] で空にし、検査・比較・描画はすべて空にした後の写しで行う
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::dom::{Document, NodeId};
@@ -18,6 +20,49 @@ use crate::interactive::{
 };
 use crate::parse::{ParseOptions, parse_document};
 use crate::render::{FrozenDom, FrozenElement, RenderError};
+
+/// 写しの中の伏せる欄の値を空にした HTML を返す（`RENDER-9`・`AISNAP-19`・`CDP-8`・TASK-134・MS-12・#1963）。
+///
+/// - 対象: 伏せる判定（スナップショットと同じ `sensitivity`）が `Plain` でない `input` の `value` と `textarea` の中身
+/// - 戻り値: 空にする値が無ければ `html` のまま、あれば木を直してシリアライズし直した HTML
+/// - エラー: 上限超えは [`RenderError::TooLarge`]、直すと quirks mode が変われば [`RenderError::NotCapturable`]
+/// - 前提: 写しではスクリプトが走らない。往復で現れる欄は空にしないため、撮影の経路は戻り値の方を検査して描く
+pub fn blank_copy(html: &str) -> Result<Cow<'_, str>, RenderError> {
+    if html.len() > MAX_INTERACTIVE_HTML_BYTES {
+        return Err(RenderError::TooLarge);
+    }
+    let mut document = parse(html, true)?;
+    let targets: Vec<NodeId> = document
+        .descendants(document.root())
+        .filter(|&id| match document.local_name(id) {
+            Some(name @ ("input" | "textarea")) => {
+                sensitivity(&document, id, name) != Sensitivity::Plain
+                    && (document
+                        .attribute(id, "value")
+                        .is_some_and(|v| !v.is_empty())
+                        || document.children(id).next().is_some())
+            }
+            _ => false,
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(Cow::Borrowed(html));
+    }
+    for id in targets {
+        document
+            .remove_attribute(id, "value")
+            .and_then(|_| document.set_text_content(id, ""))
+            .map_err(|_| RenderError::NotCapturable)?;
+    }
+    let blanked = document
+        .serialize_html()
+        .map_err(|_| RenderError::TooLarge)?
+        .into_html();
+    if parse(&blanked, true)?.quirks_mode() != document.quirks_mode() {
+        return Err(RenderError::NotCapturable);
+    }
+    Ok(Cow::Owned(blanked))
+}
 
 /// 写しを検査し、木 A の要素の並びを返す（流れ 4）。断る文書なら描画層へ何も送らせない。
 pub(crate) fn inspect_copy(html: &str) -> Result<Vec<FrozenElement>, RenderError> {
@@ -250,5 +295,61 @@ mod tests {
                 "{dom:?}"
             );
         }
+    }
+
+    /// `RENDER-9`・`AISNAP-19`・`CDP-8`・TASK-134・#1963: 伏せる欄（判定できない欄を含む）の `value` と `textarea` の中身だけを
+    /// 空にし、ほかの欄・文書はそのまま。空にする値が無ければ同じ文字列を返す。
+    #[test]
+    fn render9_blank_copy_empties_sensitive_values() {
+        let long = "x ".repeat(1024);
+        let html = format!(
+            r#"<!DOCTYPE html><input type=password value=S1><input autocomplete="one-time-code" value="S2"><textarea autocomplete="cc-number">S3</textarea><input autocomplete="{long}" value=S4><textarea autocomplete="new-password">
+S5</textarea><input name=q value=keep><textarea>keep2</textarea><script>document.querySelector('input').value='S6'</script>"#
+        );
+        let blanked = blank_copy(&html).unwrap();
+        for secret in ["S1", "S2", "S3", "S4", "S5"] {
+            assert!(!blanked.contains(secret), "{secret}: {blanked}");
+        }
+        for kept in [
+            "value=\"keep\"",
+            ">keep2</textarea>",
+            "value='S6'",
+            "<!DOCTYPE html>",
+        ] {
+            assert!(blanked.contains(kept), "{kept}: {blanked}");
+        }
+        assert!(blanked.contains("<input type=\"password\">"), "{blanked}");
+        // 空にした写しをもう一度通しても変わらない（値の残りが無い）。
+        assert!(matches!(blank_copy(&blanked).unwrap(), Cow::Borrowed(_)));
+
+        for plain in [
+            "<p>a</p><input name=q value=v><textarea>t</textarea>",
+            "<input type=password><textarea autocomplete=cc-number></textarea>",
+            r#"<input type=password value="">"#,
+            "<template><input type=password value=s></template>",
+        ] {
+            assert!(
+                matches!(blank_copy(plain).unwrap(), Cow::Borrowed(s) if s == plain),
+                "{plain}"
+            );
+        }
+    }
+
+    /// `RENDER-9`・#1963: 直すと quirks mode が変わる写し（識別子つきの古い DOCTYPE）は断り、変わらない写しは空にする。
+    /// 上限を超える写しは読まずに断る。
+    #[test]
+    fn render9_blank_copy_refuses_changed_quirks_mode() {
+        let legacy = r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><input type=password value=s>"#;
+        assert!(matches!(
+            blank_copy(legacy),
+            Err(RenderError::NotCapturable)
+        ));
+        let quirks = blank_copy("<input type=password value=s>").unwrap();
+        assert_eq!(
+            quirks,
+            "<html><head></head><body><input type=\"password\"></body></html>"
+        );
+        let big = "a".repeat(MAX_INTERACTIVE_HTML_BYTES + 1);
+        assert!(matches!(blank_copy(&big), Err(RenderError::TooLarge)));
     }
 }

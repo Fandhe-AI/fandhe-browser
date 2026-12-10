@@ -510,9 +510,16 @@ fn inflate(data: &[u8]) -> Vec<u8> {
     }
 }
 
-/// 8bit RGBA・非インターレースの PNG を復号して (x, y) の画素を返す。IDAT を連結して zlib を剥がし、
-/// 行フィルタ（None/Sub/Up/Average/Paeth）を戻す。
+/// 8bit RGBA・非インターレースの PNG を復号して (x, y) の画素を返す。
 fn png_pixel(png: &[u8], x: usize, y: usize) -> [u8; 4] {
+    let (w, img) = png_rgba(png);
+    let o = (y * w + x) * 4;
+    [img[o], img[o + 1], img[o + 2], img[o + 3]]
+}
+
+/// 8bit RGBA・非インターレースの PNG を復号して、幅と画素の並びを返す。IDAT を連結して zlib を剥がし、
+/// 行フィルタ（None/Sub/Up/Average/Paeth）を戻す。
+fn png_rgba(png: &[u8]) -> (usize, Vec<u8>) {
     assert_eq!(
         png.get(24..29),
         Some(&[8u8, 6, 0, 0, 0][..]),
@@ -568,8 +575,7 @@ fn png_pixel(png: &[u8], x: usize, y: usize) -> [u8; 4] {
             img[r * stride + i] = cur.wrapping_add(pred);
         }
     }
-    let o = y * stride + x * 4;
-    [img[o], img[o + 1], img[o + 2], img[o + 3]]
+    (w, img)
 }
 
 /// RENDER-3: load・screenshot・visibility・bounding_box が実ホストで具体値どおりに返る。
@@ -704,6 +710,53 @@ fn cdp8_real_host_frozen_capture_matches_tree_a() {
     assert_eq!((shot.width, shot.height), (80, 30));
     assert_eq!(png_pixel(&shot.data, 40, 5), top);
     assert_ne!(png_pixel(&shot.data, 40, 20), top);
+    assert_eq!(srv.accepted(), 0);
+}
+
+/// 値の入った伏せる欄（赤い文字）と、ふつうの `input`（緑）・`textarea`（青）のページ。スクリプトが走れば伏せる欄の値が戻る。
+const BLANK_BODY: &str = "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>blank</title>\
+<style>body{margin:0}input,textarea{display:block;width:1200px;height:160px;font:120px monospace;border:0;padding:0;\
+background:#fff;resize:none;overflow:hidden}.s{color:#f00}.p{color:#0f0}.t{color:#00f}</style></head><body>\
+<input class=\"s\" autocomplete=\"one-time-code\" value=\"WWWW\">\
+<textarea class=\"s\" autocomplete=\"cc-number\">WWWW</textarea>\
+<input class=\"s\" type=\"password\" value=\"WWWW\">\
+<input class=\"p\" name=\"q\" value=\"WWWW\">\
+<textarea class=\"t\">WWWW</textarea>\
+<script>for(const e of document.querySelectorAll('.s'))e.value='WWWW'</script>\
+</body></html>";
+
+/// `RENDER-9`・`AISNAP-19`・`CDP-8`・TASK-134・MS-12・#1963: core が伏せる欄の値を空にした写し（`frozen::blank_copy`）を
+/// 実 Servo で描くと、その欄の値の画素（赤）が出ない。ふつうの欄の値（緑・青）は描かれるため、文字が描ける環境で見ている。
+/// 写しではスクリプトが走らないため、値を戻すスクリプトがあっても空のまま。ホストの DOM も空にした後の木（`value` が無い）。
+#[test]
+fn render9_real_host_frozen_copy_blanks_sensitive_values() {
+    let srv = Server::start(false);
+    let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
+    let r: &dyn Renderer = &concrete;
+    let html = fandhe_browser_core::frozen::blank_copy(BLANK_BODY).expect("blank");
+    let capture = FrozenCapture::new(srv.url("/blank"), html, FrozenArea::Viewport);
+    let mut fields = Vec::new();
+    let shot = r
+        .capture_frozen_screenshot(&capture, &mut |dom| {
+            fields = dom
+                .elements
+                .iter()
+                .filter(|e| matches!(e.local_name.as_str(), "input" | "textarea"))
+                .map(|e| e.attrs.iter().any(|(n, _)| n == "value"))
+                .collect();
+            Ok(())
+        })
+        .expect("frozen capture");
+    assert_eq!(fields, [false, false, false, true, false]);
+    assert_eq!((shot.width, shot.height), (1280, 800));
+    let (_, img) = png_rgba(&shot.data);
+    let count =
+        |want: fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().filter(|p| want(p)).count();
+    let red = count(|p| p[0] > 150 && p[1] < 100 && p[2] < 100);
+    let green = count(|p| p[1] > 150 && p[0] < 100 && p[2] < 100);
+    let blue = count(|p| p[2] > 150 && p[0] < 100 && p[1] < 100);
+    assert_eq!(red, 0);
+    assert!(green > 1000 && blue > 1000, "green {green} blue {blue}");
     assert_eq!(srv.accepted(), 0);
 }
 
