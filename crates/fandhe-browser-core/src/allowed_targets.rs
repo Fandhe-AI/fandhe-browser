@@ -2,9 +2,7 @@
 //!
 //! SSRF の既定の拒否の例外として、起動する人が明示した宛先だけを開くための型。一覧は作った後に変えられない
 //! （足す・広げる API を持たない）。空の一覧は従来どおりの拒否と同じ。
-//!
-//! 実装範囲（`REPAIR-3`）: 型・構築時の拒否・照合だけ。取得の検査点（`fetch`・主フレームの検査・名前解決）には
-//! まだつないでいない。取得の口はこの一覧を受け取らず、内側の宛先は従来どおり断る。
+//! 取得の検査点へは `FetchOptions::with_allowed_targets` で渡す（主フレームとサブリソースの扱いは `fetch` の冒頭）。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -12,11 +10,12 @@ use std::sync::Arc;
 use reqwest::Url;
 
 use crate::error::{Error, Result};
+use crate::fetch::embedded_ipv4_matches;
 
 /// 一覧の 1 件の宛先の host。名前は `localhost` だけを受ける。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetHost {
-    /// 名前解決せずループバック（`127.0.0.1`・`::1`）として扱う名前。守るのは取得の検査点の側（未接続）。
+    /// 名前解決せず `127.0.0.1`・`::1` に固定する（`fetch` の `SafeResolver`）。
     Localhost,
     Ip(IpAddr),
 }
@@ -97,7 +96,7 @@ fn is_unlistable(ip: IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_unicast_link_local()
                 || v6.is_multicast()
-                || has_embedded_ipv4(v6)
+                || (!v6.is_loopback() && embedded_ipv4_matches(v6, |_| true))
                 || CLOUD_METADATA_V6.contains(&v6)
         }
     }
@@ -107,17 +106,6 @@ fn is_unlistable_v4(v4: Ipv4Addr) -> bool {
     let first = v4.octets()[0];
     // 0.0.0.0/8・169.254.0.0/16・224.0.0.0/4（マルチキャスト）と 240.0.0.0/4（予約・ブロードキャスト）
     first == 0 || v4.is_link_local() || first >= 224 || CLOUD_METADATA_V4.contains(&v4)
-}
-
-/// IPv4 を埋め込む形の IPv6 か（`fetch::is_disallowed_embedded_ipv4` と同じ形の一覧。`::1` は除く）。
-fn has_embedded_ipv4(v6: Ipv6Addr) -> bool {
-    let [s0, s1, s2, s3, s4, s5, ..] = v6.segments();
-    let head_zero = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0;
-    (head_zero && s4 == 0 && (s5 == 0 || s5 == 0xffff) && !v6.is_loopback()) // ::/96・::ffff:0:0/96
-        || (head_zero && s4 == 0xffff && s5 == 0) // ::ffff:0:0:0/96
-        || (s0 == 0x0064 && s1 == 0xff9b) // NAT64（/96 とローカル用 /48）
-        || s0 == 0x2002 // 6to4
-        || (s0 == 0x2001 && s1 == 0) // Teredo
 }
 
 /// 起動時に許す宛先の一覧（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。既定（[`Default`]）は空。
@@ -142,8 +130,6 @@ impl AllowedTargets {
     ///
     /// host は `localhost` ちょうど（`localhost.`・`*.localhost` は一致しない）か、
     /// 正規化後の IP のリテラルの値で比べる（`[::ffff:127.0.0.1]` は `127.0.0.1` と一致しない）。
-    // 取得の検査点へつなぐまでは試験だけが呼ぶ。つないだら `expect` が満たされず警告になり、外し忘れない。
-    #[cfg_attr(not(test), expect(dead_code, reason = "not wired into fetch yet"))]
     pub(crate) fn permits(&self, url: &Url) -> bool {
         let https = match url.scheme() {
             "http" => false,
@@ -167,6 +153,11 @@ impl AllowedTargets {
         self.0
             .iter()
             .any(|t| t.https == https && t.host == host && t.port == port)
+    }
+
+    /// 一覧に `localhost` があるか（`fetch` の `SafeResolver` がループバックに固定して通すかの判定）。
+    pub(crate) fn has_localhost(&self) -> bool {
+        self.0.iter().any(|t| t.host == TargetHost::Localhost)
     }
 }
 
@@ -206,6 +197,11 @@ mod tests {
             (
                 "http://[fd00:ec2::253]:80",
                 target(false, ip("fd00:ec2::253"), 80),
+            ),
+            // NAT64 のうち /96 と 1::/48 以外は、fetch が公開扱いにするのと同じく埋め込みと見なさない。
+            (
+                "http://[64:ff9b:2::1]:80",
+                target(false, ip("64:ff9b:2::1"), 80),
             ),
         ] {
             assert_eq!(AllowedTarget::parse(input).ok(), Some(expected), "{input}");
