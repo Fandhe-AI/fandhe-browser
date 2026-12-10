@@ -1,6 +1,6 @@
 //! スクリーンショット取得コマンド `screenshot`（TASK-47.5・`CLI-1`・MS-5）。
 //!
-//! `screenshot [--full-page | --selector <CSS> | --clip <X,Y,W,H>] [--timeout <SECONDS>] [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
+//! `screenshot [--full-page | --selector <CSS> | --clip <X,Y,W,H>] [--timeout <SECONDS>] [--allowed-target <TARGET>]... [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
 //! `HostRenderer`）へ URL を 1 回読み込ませ、PNG を `OUTPUT` に書いて 1 行を stdout へ出し終了する（one-shot。理由は navigate.rs と同じで
 //! 実行中の `launch` や直前の `navigate` のページは参照できない）。取得は描画ホストが行うので `navigate::fetch_page` は使わない（`CLI-1`。`cfg(target_os)` 分岐は置かない）。
 //!
@@ -19,6 +19,8 @@
 //!   セレクタは untrusted で、長さ 1〜1024 バイトを解析時に確かめ、表示に含めない。ホストが `hello` で対応を示さなければ代わりに撮らず失敗する
 //! - `--clip X,Y,WIDTH,HEIGHT`（`RENDER-9`・TASK-134）: 文書の左上からの範囲だけを撮る（`--full-page`・`--selector` とは排他）。
 //!   全ページの画像の外は断る。ホストが `screenshot.page_clip` を載せなければ代わりに撮らず失敗する
+//! - `--allowed-target <TARGET>`（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）: 既定で断る内側の宛先のうち、開いてよいものを
+//!   1 件ずつ足す（[`take_allowed_target`]）。指定した起動では主フレームを一覧の中に限る。一覧はこの引数だけで決める
 //! - 未対応: `--timeout=<N>` 形式・上書きオプション・stdout への出力（`-`）・スケール・`screenshot --help`
 //! - DNS 名がプライベート IP へ解決される場合とリバインディングは `HostRenderer` の既知の制約（設計 `servo-host-design.md` §2.5・§13）
 
@@ -27,10 +29,10 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
-use fandhe_browser_core::check_network_target_url;
 use fandhe_browser_core::render::{
     ImageFormat, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
 };
+use fandhe_browser_core::{AllowedTarget, AllowedTargets, check_main_frame_url};
 use fandhe_browser_render::protocol::{
     MAX_IMAGE_DIM, MAX_LOAD_TIMEOUT_MS, MAX_URL_BYTES, ScreenshotParams,
 };
@@ -66,6 +68,53 @@ pub(crate) struct ScreenshotCommandOptions {
     pub(crate) selector: Option<String>,
     /// 撮る範囲 `[x, y, 幅, 高さ]`（`--clip`。`RENDER-9`）。値は解析時に検証済み。`full_page`・`selector` とは排他。
     pub(crate) clip: Option<[u32; 4]>,
+    /// 開いてよい内側の宛先（`--allowed-target`。`RENDER-3`・`SEC-2`・TASK-134・MS-12）。空なら従来どおり断る。
+    pub(crate) allowed_targets: Vec<AllowedTarget>,
+}
+
+impl ScreenshotCommandOptions {
+    /// 起動引数の一覧を core の型にする（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+    fn allowed_targets(&self) -> AllowedTargets {
+        AllowedTargets::new(self.allowed_targets.iter().copied())
+    }
+}
+
+/// `--allowed-target` のオプション名。
+const ALLOWED_TARGET_OPTION: &str = "--allowed-target";
+/// `--allowed-target` の値の名前（欠落エラーの表示用）。
+const ALLOWED_TARGET_VALUE_NAME: &str = "TARGET";
+/// `--allowed-target` の件数の上限。
+const MAX_ALLOWED_TARGETS: usize = 16;
+/// `--allowed-target` の値の長さの上限（バイト）。正しい値は最長でも 60 バイトに満たない。
+const MAX_ALLOWED_TARGET_BYTES: usize = 128;
+
+/// `--allowed-target <TARGET>` を 1 つ消費する（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。該当しなければ `Ok(false)`。
+///
+/// - 書式・入れられない宛先の判定: core の [`AllowedTarget::parse`]（`http(s)://<localhost|IP>:<port>`）
+/// - エラー: 値の欠落・件数（[`MAX_ALLOWED_TARGETS`]）や長さ（[`MAX_ALLOWED_TARGET_BYTES`]）の超過・解釈できない値。
+///   上限は解釈・確保の前に見る。値は表示しない
+fn take_allowed_target<'a>(
+    arg: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    targets: &mut Vec<AllowedTarget>,
+) -> Result<bool, UsageError> {
+    if arg != ALLOWED_TARGET_OPTION {
+        return Ok(false);
+    }
+    let value = iter
+        .next()
+        .ok_or(UsageError::MissingArgument(ALLOWED_TARGET_VALUE_NAME))?;
+    if value.starts_with('-') {
+        return Err(UsageError::MissingArgument(ALLOWED_TARGET_VALUE_NAME));
+    }
+    let invalid = UsageError::InvalidOptionValue {
+        option: ALLOWED_TARGET_OPTION,
+    };
+    if targets.len() >= MAX_ALLOWED_TARGETS || value.len() > MAX_ALLOWED_TARGET_BYTES {
+        return Err(invalid);
+    }
+    targets.push(AllowedTarget::parse(value).map_err(|_| invalid)?);
+    Ok(true)
 }
 
 /// `--selector` のオプション名。
@@ -237,6 +286,7 @@ pub(crate) fn parse_screenshot_args(
     let mut full_page = false;
     let mut selector = None;
     let mut clip = None;
+    let mut allowed_targets = Vec::new();
     // 先に指定された撮る範囲のオプション名。
     let mut area = None;
     let mut iter = args.as_slice().iter();
@@ -248,7 +298,9 @@ pub(crate) fn parse_screenshot_args(
         if profile::take_profile_dir(arg, &mut iter, &mut profile)? {
             continue;
         }
-        if take_timeout(arg, &mut iter, &mut load_timeout_ms)? {
+        if take_timeout(arg, &mut iter, &mut load_timeout_ms)?
+            || take_allowed_target(arg, &mut iter, &mut allowed_targets)?
+        {
             continue;
         }
         if take_selector(arg, &mut iter, &mut selector)? {
@@ -286,6 +338,7 @@ pub(crate) fn parse_screenshot_args(
         full_page,
         selector,
         clip,
+        allowed_targets,
     })
 }
 
@@ -504,8 +557,12 @@ impl ScreenshotOutput {
 }
 
 /// URL の事前検証。長さ → `about:blank` → scheme・IP リテラル・localhost（SSRF 既定拒否）。
-/// ネットワークには出ない。
-pub(crate) fn precheck_url(url: &str) -> Result<(), ScreenshotError> {
+/// ネットワークには出ない。`allowed_targets` が空でなければ、主フレームとして一覧の中に限る
+/// （core の `check_main_frame_url`。`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+pub(crate) fn precheck_url(
+    url: &str,
+    allowed_targets: &AllowedTargets,
+) -> Result<(), ScreenshotError> {
     if url.len() > MAX_URL_BYTES {
         return Err(ScreenshotError::Navigate(NavigateError::UrlTooLong {
             limit: MAX_URL_BYTES,
@@ -514,7 +571,7 @@ pub(crate) fn precheck_url(url: &str) -> Result<(), ScreenshotError> {
     if url == "about:blank" {
         return Err(ScreenshotError::NoDocument);
     }
-    check_network_target_url(url, false)
+    check_main_frame_url(url, false, allowed_targets)
         .map_err(|e| ScreenshotError::Navigate(NavigateError::Fetch(e)))?;
     // render の `LoadParams` は authority 内の `@` を拒否する（userinfo 禁止）。同じ条件で事前に弾き、
     // ホスト起動後の汎用 `rendering failed` にしない。資格情報の値は表示しない。
@@ -539,7 +596,7 @@ pub(crate) fn capture_with(
     renderer: &dyn Renderer,
     options: &ScreenshotCommandOptions,
 ) -> Result<(Screenshot, String), ScreenshotError> {
-    precheck_url(&options.url)?;
+    precheck_url(&options.url, &options.allowed_targets())?;
     let load = renderer
         .load(&PageRef::new(options.url.clone()))
         .map_err(ScreenshotError::Render)?;
@@ -603,7 +660,8 @@ fn run(args: CommandArgs) -> Result<CommandOutcome, CommandError> {
         .map_err(|e| CommandError::Screenshot(ScreenshotError::OutputPath(e)))?;
     // プロファイル指定の検証（終了コード 2）も副作用・ホスト起動の前に確定させる。
     profile::build_store(&options.profile)?;
-    precheck_url(&options.url)?;
+    let allowed_targets = options.allowed_targets();
+    precheck_url(&options.url, &allowed_targets)?;
     // `[rendering] egress_isolation` を読む。読まないと `required` が黙って無視される抜け穴になる
     // （RENDER-3・#1436）。`launch` と同じ設定ファイル（`FANDHE_BROWSER_CONFIG`）を使うため、
     // 不正な設定はここでも起動エラーになる（ホストを起動する前）。
@@ -611,9 +669,11 @@ fn run(args: CommandArgs) -> Result<CommandOutcome, CommandError> {
     // 指定時のみ開き、コマンド終了までロックを保持する（出力ファイルの書き込みより前）。
     let _profile = profile::open_explicit(&options.profile)?;
     // `--timeout` は `load` の上限だけを変える（スクリーンショット段階の 20 秒は変えない）。
-    let renderer = render_host::renderer_from_process_with_load_timeout(
+    // 一覧は主フレームの検査と egress プロキシ・ホストの読み込み検査へ届く（`HostRendererConfig::with_allowed_targets`）。
+    let renderer = render_host::renderer_for_screenshot(
         None,
         options.load_timeout_ms,
+        allowed_targets,
         config.rendering().egress_isolation(),
     )?;
     let (shot, final_url) = capture_with(&*renderer, &options)?;
@@ -653,6 +713,7 @@ mod tests {
             full_page: false,
             selector: None,
             clip: None,
+            allowed_targets: Vec::new(),
         }
     }
 
@@ -743,6 +804,7 @@ mod tests {
             full_page: false,
             selector: None,
             clip: None,
+            allowed_targets: Vec::new(),
         };
         assert_eq!(
             parse_screenshot_args(&args(&["https://a.example/", "o.png"])).unwrap(),
@@ -1350,7 +1412,7 @@ mod tests {
             assert!(mock.loads.lock().unwrap().is_empty());
         }
         assert!(matches!(
-            precheck_url("file:///etc/passwd").unwrap_err(),
+            precheck_url("file:///etc/passwd", &AllowedTargets::default()).unwrap_err(),
             ScreenshotError::Navigate(NavigateError::Fetch(Error::DisallowedScheme { .. }))
         ));
         for url in [
@@ -1364,9 +1426,119 @@ mod tests {
             assert!(mock.loads.lock().unwrap().is_empty());
         }
         assert!(matches!(
-            precheck_url("http://127.0.0.1:9/").unwrap_err(),
+            precheck_url("http://127.0.0.1:9/", &AllowedTargets::default()).unwrap_err(),
             ScreenshotError::Navigate(NavigateError::Fetch(Error::DisallowedAddress { .. }))
         ));
+    }
+
+    fn targets_of(v: &[&str]) -> Result<Vec<String>, UsageError> {
+        let mut all = vec!["u", "o"];
+        all.extend_from_slice(v);
+        let o = parse_screenshot_args(&args(&all))?;
+        Ok(o.allowed_targets.iter().map(ToString::to_string).collect())
+    }
+
+    /// `CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: `--allowed-target` は繰り返せ、core の正規形で持つ。未指定は空の一覧。
+    #[test]
+    fn render3_screenshot_parse_allowed_targets() {
+        assert_eq!(targets_of(&[]), Ok(vec![]));
+        assert_eq!(
+            targets_of(&[
+                "--allowed-target",
+                "http://LOCALHOST:3000/",
+                "--allowed-target",
+                "https://[::1]:8443",
+                "--allowed-target",
+                "http://192.168.0.10:8080",
+            ]),
+            Ok(vec![
+                "http://localhost:3000".to_owned(),
+                "https://[::1]:8443".to_owned(),
+                "http://192.168.0.10:8080".to_owned(),
+            ])
+        );
+        let o = parse_screenshot_args(&args(&["--", "--allowed-target", "o"])).expect("ok");
+        assert_eq!(o.url, "--allowed-target");
+        assert!(o.allowed_targets.is_empty());
+    }
+
+    /// `CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: 入れられない宛先・ポートの無い指定・上限超えは起動前に usage エラー。
+    #[test]
+    fn render3_screenshot_parse_rejects_invalid_allowed_targets() {
+        let invalid = Err(UsageError::InvalidOptionValue {
+            option: "--allowed-target",
+        });
+        for bad in [
+            "http://localhost",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:3000-3001",
+            "http://127.0.0.1:*",
+            "http://*:3000",
+            "http://0.0.0.0:3000",
+            "http://[::]:3000",
+            "http://169.254.169.254:80",
+            "http://[fe80::1]:3000",
+            "http://224.0.0.1:3000",
+            "http://[::ffff:127.0.0.1]:3000",
+            "http://example.com:3000",
+            "http://app.localhost:3000",
+            "ftp://127.0.0.1:21",
+            "http://127.0.0.1:3000/path",
+        ] {
+            assert_eq!(targets_of(&["--allowed-target", bad]), invalid, "{bad}");
+        }
+        let long = format!(
+            "http://127.0.0.1:{}3000",
+            "0".repeat(MAX_ALLOWED_TARGET_BYTES)
+        );
+        assert_eq!(targets_of(&["--allowed-target", &long]), invalid);
+        let many: Vec<&str> =
+            ["--allowed-target", "http://127.0.0.1:3000"].repeat(MAX_ALLOWED_TARGETS + 1);
+        assert_eq!(targets_of(&many), invalid);
+        assert_eq!(
+            targets_of(&many[2..]).map(|t| t.len()),
+            Ok(MAX_ALLOWED_TARGETS)
+        );
+        for missing in [
+            &["--allowed-target"][..],
+            &["--allowed-target", "--full-page"],
+        ] {
+            assert_eq!(
+                targets_of(missing),
+                Err(UsageError::MissingArgument("TARGET"))
+            );
+        }
+    }
+
+    /// `CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧の宛先は撮れる。ポート違い・一覧外（公開先を含む）は読み込む前に断る。
+    #[test]
+    fn render3_screenshot_capture_is_limited_to_allowed_targets() {
+        let mut options = opts("http://127.0.0.1:3000/");
+        options.allowed_targets = vec![AllowedTarget::parse("http://127.0.0.1:3000").unwrap()];
+        let mock = Mock::ok();
+        capture_with(&mock, &options).expect("listed target");
+        assert_eq!(*mock.loads.lock().unwrap(), ["http://127.0.0.1:3000/"]);
+        for url in [
+            "http://127.0.0.1:3001/",
+            "https://127.0.0.1:3000/",
+            "http://localhost:3000/",
+            "https://a.example/",
+        ] {
+            options.url = url.to_owned();
+            let mock = Mock::ok();
+            let err = capture_with(&mock, &options).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ScreenshotError::Navigate(NavigateError::Fetch(
+                        Error::DisallowedAddress { .. }
+                    ))
+                ),
+                "{url}: {err:?}"
+            );
+            assert!(mock.loads.lock().unwrap().is_empty(), "{url}");
+        }
     }
 
     /// `CLI-1`: 書き込みはバイト列どおりで、既存ファイルは上書きしない。

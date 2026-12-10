@@ -27,6 +27,7 @@ OS 間で違ってよいのは、spec が OS 固有と定める点だけ。具�
 | `screenshot --selector <CSS>` | 実装済み（`RENDER-9`・#1624）。最初の一致要素だけを撮る。撮れることの確認は描画ホストが要るため範囲外。`--full-page` との同時指定の拒否は cli の結合テストで扱う |
 | `screenshot --clip <X,Y,WIDTH,HEIGHT>` | 実装済み（`RENDER-9`・#1950）。文書の左上からの範囲だけを撮る。撮れることの確認は描画ホストが要るため範囲外。値の検証と `--full-page`・`--selector` との同時指定の拒否は cli の単体テスト・結合テストで扱う |
 | `screenshot --timeout <SECONDS>` | 実装済み（#1301）。`load` の上限（1〜60 秒）。実際に上限が効くことの確認は遅いページが要るため範囲外で、引数検証だけを `CT-SHOT-E4` で扱う |
+| `screenshot --allowed-target <URL>` | 実装済み（`CLI-1`・`RENDER-3`・`SEC-2`・#1959）。SSRF の既定拒否の例外として、`http(s)://<localhost\|IP>:<port>` の組だけを許す（繰り返し可・16 件まで）。撮れることの確認は描画ホストが要るため `cdp_real_host` で扱い、引数の検証と一覧の外の拒否は cli の単体テスト・結合テストで扱う |
 | プロファイルの Cookie の保存・送出 | 実装済み（TASK-116・`PROF-7`）。`--profile-dir` を付けた `navigate`・`query`（URL 指定）と `launch` が使う。`screenshot` は使わない。Cookie を発行するページが要るため範囲外で、cli の単体テストで扱う |
 | 名前でのプロファイル選択 | `XOS-9`・TASK-62 |
 | ページ JS の実行 | 対象外 |

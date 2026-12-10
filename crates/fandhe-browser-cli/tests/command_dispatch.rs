@@ -383,6 +383,46 @@ fn cli1_screenshot_is_wired_and_reports_rendering_unavailable_without_host() {
     assert!(!std::path::Path::new(&target).exists());
 }
 
+/// `CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: `--allowed-target` の宛先は URL の検査を通ってホストの解決まで届く。
+/// ポート違い・一覧外は URL の検査で断り、入れられない宛先・ポート無しは usage エラー（終了コード 2）で、どれもファイルを作らない。
+#[test]
+fn render3_screenshot_allowed_target_is_checked_before_host_resolution() {
+    let dir = OutDir::new("allowed");
+    let target = dir.file("out.png");
+    let listed = ["--allowed-target", "http://127.0.0.1:3000"];
+    let cases: [(&[&str], &str, i32, &str); 5] = [
+        (
+            &listed,
+            "http://127.0.0.1:3000/",
+            1,
+            "rendering is not available",
+        ),
+        (&listed, "http://127.0.0.1:3001/", 1, "not allowed"),
+        (&listed, "https://a.example/", 1, "not allowed"),
+        (
+            &["--allowed-target", "http://169.254.169.254:80"],
+            "http://169.254.169.254/",
+            2,
+            "invalid value for option '--allowed-target'",
+        ),
+        (
+            &["--allowed-target", "http://localhost"],
+            "http://localhost/",
+            2,
+            "invalid value for option '--allowed-target'",
+        ),
+    ];
+    for (i, (options, url, code, needle)) in cases.into_iter().enumerate() {
+        let mut args = vec!["screenshot"];
+        args.extend_from_slice(options);
+        args.extend([url, target.as_str()]);
+        let out = run(&format!("shot-allowed-{i}"), &args);
+        assert_eq!(out.code, Some(code), "{url}: {}", out.stderr);
+        assert!(out.stderr.contains(needle), "{url}: {}", out.stderr);
+        assert!(!std::path::Path::new(&target).exists());
+    }
+}
+
 #[test]
 fn cli1_screenshot_full_page_duplicate_is_rejected_before_host_resolution() {
     // `--full-page`（RENDER-9）の重複指定は usage エラー（終了コード 2）で、ホストを解決せずファイルを作らない。
