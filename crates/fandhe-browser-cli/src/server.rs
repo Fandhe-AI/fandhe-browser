@@ -1116,7 +1116,7 @@ pub(crate) mod tests {
         }
 
         /// `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧つきの起動では CDP だけが一覧の宛先を開け、ポート違いは断る。
-        /// AI API は同じ宛先を断り、CDP が開いた文書も読めない（AI API の経路は空の一覧で判定する）。
+        /// AI API は同じ宛先を断り、CDP が開いた文書も読めず撮れない（AI API の経路は空の一覧で判定する）。
         #[tokio::test]
         async fn cdp8_listed_launch_opens_target_only_for_cdp() {
             use crate::commands::test_support::serve_once;
@@ -1210,6 +1210,25 @@ pub(crate) mod tests {
                 (status2, v["code"].as_str()),
                 (400, Some("invalid_params")),
                 "{resp}"
+            );
+            // `AISNAP-19`・`RENDER-9`: AI API の撮影も、CDP が開いた一覧の宛先の文書を撮らない。
+            let (status3, _, shot) = blocking(move || {
+                http(
+                    addr,
+                    format!(
+                        "POST /ai/screenshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                         Content-Type: application/json\r\nContent-Length: 2\r\n\
+                         Connection: close\r\n\r\n{{}}",
+                        addr.port()
+                    ),
+                )
+            })
+            .await;
+            let v: Value = serde_json::from_str(&shot).unwrap();
+            assert_eq!(
+                (status3, v["code"].as_str()),
+                (409, Some("no_navigation")),
+                "{shot}"
             );
         }
 

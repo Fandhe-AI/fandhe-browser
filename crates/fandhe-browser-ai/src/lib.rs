@@ -28,6 +28,7 @@ mod login;
 pub mod navigate;
 pub mod plugin_api;
 pub mod retention;
+mod screenshot;
 pub mod snapshot;
 pub mod wait;
 
