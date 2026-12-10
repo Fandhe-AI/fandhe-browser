@@ -31,7 +31,7 @@ impl AllowedTarget {
     ///
     /// - 受ける: scheme は `http`・`https`、host は `localhost` か IP のリテラル（IPv6 は `[]` 付き）、明示した 1 つのポート、末尾の `/` は任意
     /// - 断る（[`Error::InvalidInput`]）: ポートの省略・`0`・範囲・ワイルドカード、`localhost` 以外の名前（`*.localhost`・`localhost.` を含む）、
-    ///   パス・userinfo・クエリ、未指定アドレス・`0.0.0.0/8`・リンクローカル（`169.254.169.254` を含む）・マルチキャストと予約・IPv4 を埋め込んだ IPv6
+    ///   パス・userinfo・クエリ、未指定アドレス・`0.0.0.0/8`・リンクローカル（`169.254.169.254` を含む）・クラウドの管理用・マルチキャストと予約・IPv4 を埋め込んだ IPv6
     pub fn parse(target: &str) -> Result<Self> {
         let invalid = || Error::InvalidInput {
             message: "allowed target must be http(s)://<localhost|IP literal>:<port>".to_string(),
@@ -70,7 +70,23 @@ impl AllowedTarget {
     }
 }
 
-/// 一覧に書けないアドレス（未指定・リンクローカル〔クラウドの管理用を含む〕・マルチキャスト・IPv4 の埋め込み）。
+/// リンクローカルの外にあるクラウドの管理用のアドレス（各社の公式資料に載るもの）。
+///
+/// Alibaba Cloud ECS のメタデータ（`100.100.100.200`）と Azure の WireServer（`168.63.129.16`）。
+const CLOUD_METADATA_V4: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(100, 100, 100, 200),
+    Ipv4Addr::new(168, 63, 129, 16),
+];
+
+/// IPv6 のクラウドの管理用のアドレス。AWS IMDS（`fd00:ec2::254`）・Google Compute Engine（`fd20:ce::254`）・
+/// OCI（`fd00:c1::a9fe:a9fe`）のメタデータ。
+const CLOUD_METADATA_V6: [Ipv6Addr; 3] = [
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+];
+
+/// 一覧に書けないアドレス（未指定・リンクローカル・クラウドの管理用・マルチキャスト・IPv4 の埋め込み）。
 fn is_unlistable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_unlistable_v4(v4),
@@ -79,6 +95,7 @@ fn is_unlistable(ip: IpAddr) -> bool {
                 || v6.is_unicast_link_local()
                 || v6.is_multicast()
                 || has_embedded_ipv4(v6)
+                || CLOUD_METADATA_V6.contains(&v6)
         }
     }
 }
@@ -86,7 +103,7 @@ fn is_unlistable(ip: IpAddr) -> bool {
 fn is_unlistable_v4(v4: Ipv4Addr) -> bool {
     let first = v4.octets()[0];
     // 0.0.0.0/8・169.254.0.0/16・224.0.0.0/4（マルチキャスト）と 240.0.0.0/4（予約・ブロードキャスト）
-    first == 0 || v4.is_link_local() || first >= 224
+    first == 0 || v4.is_link_local() || first >= 224 || CLOUD_METADATA_V4.contains(&v4)
 }
 
 /// IPv4 を埋め込む形の IPv6 か（`fetch::is_disallowed_embedded_ipv4` と同じ形の一覧。`::1` は除く）。
@@ -182,6 +199,14 @@ mod tests {
             ),
             ("http://[::1]:8080", target(false, ip("::1"), 8080)),
             ("http://10.0.0.5:80", target(false, ip("10.0.0.5"), 80)),
+            (
+                "http://100.100.100.201:80",
+                target(false, ip("100.100.100.201"), 80),
+            ),
+            (
+                "http://[fd00:ec2::253]:80",
+                target(false, ip("fd00:ec2::253"), 80),
+            ),
         ] {
             assert_eq!(AllowedTarget::parse(input).ok(), Some(expected), "{input}");
         }
@@ -232,6 +257,12 @@ mod tests {
             "http://[64:ff9b::7f00:1]:80",
             "http://[2002:7f00:1::]:80",
             "http://[2001:0:7f00:1::]:80",
+            "http://100.100.100.200:80",
+            "http://168.63.129.16:80",
+            "http://[fd00:ec2::254]:80",
+            "http://[FD00:EC2:0::254]:80",
+            "http://[fd20:ce::254]:80",
+            "http://[fd00:c1::a9fe:a9fe]:80",
         ] {
             assert!(
                 matches!(
