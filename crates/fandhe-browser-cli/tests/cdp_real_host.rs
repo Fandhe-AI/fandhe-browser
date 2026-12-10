@@ -1,5 +1,5 @@
 //! CDP・AI API の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・MS-3・#1811 と、`CDP-8`・`SEC-2`・TASK-135・MS-12・#1874
-//! と、`PROF-7`・TASK-139・MS-11・#1622）。
+//! と、`PROF-7`・TASK-139・MS-11・#1622 と、`CLI-1`・`RENDER-3`・TASK-134・MS-12・#1959）。
 //!
 //! cdp は render に依存できないため、両方に依存する cli に置く。ホストバイナリが要るため `test = false` で、`servo-host-ubuntu` が
 //! 明示実行する。`FANDHE_BROWSER_RENDER_HOST` が無ければ失敗する（飛ばさない）。JS ワーカーの役を兼ねるため独自の `main` を持つ。
@@ -52,9 +52,41 @@ fn main() -> ExitCode {
     rt.block_on(cdp8_document_size_matches_full_page(Cdp::new(&dir)));
     println!("case: PROF-7 saved login");
     rt.block_on(login::prof7_login_is_kept_until_cleared(&dir.join("login")));
+    println!("case: RENDER-3 CLI screenshot of an allowed target");
+    render3_cli_screenshot_reaches_allowed_target(&dir.join("shot"));
     let _ = std::fs::remove_dir_all(&dir);
     println!("cdp_real_host: all cases passed");
     ExitCode::SUCCESS
+}
+
+/// `CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: `screenshot --allowed-target` で、一覧に載せたループバックのページを実ホストで撮れる。
+/// ページの画像も egress プロキシを通って届く。
+fn render3_cli_screenshot_reaches_allowed_target(dir: &std::path::Path) {
+    let srv = context_server::ContextServer::start();
+    let url = srv.url();
+    let output = dir.join("listed.png");
+    std::fs::create_dir_all(dir).expect("dir");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fandhe-browser"))
+        .args([
+            "screenshot",
+            "--allowed-target",
+            url.trim_end_matches('/'),
+            &url,
+        ])
+        .arg(&output)
+        .env_remove("FANDHE_BROWSER_CONFIG")
+        .output()
+        .expect("cli");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.trim_end().ends_with(&format!(" url={url}")),
+        "{stdout}"
+    );
+    let png = std::fs::read(&output).expect("png");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
+    srv.assert_requests(false);
 }
 
 struct TokioExecutor;

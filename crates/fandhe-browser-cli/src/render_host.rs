@@ -8,8 +8,9 @@
 //! 遅延起動とは別の短命プロセスで、`HostProcess` と同じ egress 隔離の下で動く（プロキシなし・送信先なし。`required` で
 //! 隔離できなければ実行しない）。ページ読み込み経路の起動引数（`--stdio`）は変えない。
 //!
-//! `load` の上限（`HostRendererConfig::with_load_timeout_ms`・設計 `servo-host-design.md` §2.4）は `screenshot --timeout`
-//! （TASK-47.5・`CLI-1`）だけが [`renderer_from_process_with_load_timeout`] 経由で渡す。他の入口は `None`（ホスト既定の 30 秒）。
+//! `load` の上限（`HostRendererConfig::with_load_timeout_ms`・設計 `servo-host-design.md` §2.4）と許す宛先の一覧
+//! （`HostRendererConfig::with_allowed_targets`。`RENDER-3`・`SEC-2`・TASK-134・MS-12）は `screenshot --timeout`・`--allowed-target`
+//! （TASK-47.5・`CLI-1`）だけが [`renderer_for_screenshot`] 経由で渡す。他の入口は `None`（ホスト既定の 30 秒）と空の一覧。
 //!
 //! # スタブについて（REPAIR-3）
 //!
@@ -22,8 +23,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fandhe_browser_core::EgressIsolationMode;
 use fandhe_browser_core::render::{DisabledRenderer, Renderer};
+use fandhe_browser_core::{AllowedTargets, EgressIsolationMode};
 use fandhe_browser_render::host_process::{
     EgressIsolationUnavailable, EgressIsolationWarning, HostBinary, HostProcessConfig,
     HostProcessError, HostVersionRunConfig, IsolationProbe, egress_isolation_warning_message,
@@ -46,19 +47,33 @@ pub(crate) fn renderer_from_process(
     configured: Option<&Path>,
     egress: EgressIsolationMode,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
-    renderer_from_process_inner(configured, None, egress, IsolationProbe::System)
+    renderer_from_process_inner(
+        configured,
+        None,
+        AllowedTargets::default(),
+        egress,
+        IsolationProbe::System,
+    )
 }
 
-/// [`renderer_from_process`] に `load` の上限（ミリ秒）を渡す版。`screenshot --timeout` が呼ぶ。
+/// [`renderer_from_process`] に `load` の上限（ミリ秒）と許す宛先の一覧を渡す版。`screenshot` が呼ぶ。
 ///
-/// `load_timeout_ms` は 1〜`MAX_LOAD_TIMEOUT_MS` で、範囲の検証は呼び出し側の引数解析が済ませている
-/// （範囲外は `load` 時に render 側が拒否する）。`None` はホスト既定。
-pub(crate) fn renderer_from_process_with_load_timeout(
+/// - `load_timeout_ms`: 1〜`MAX_LOAD_TIMEOUT_MS` で、範囲は呼び出し側の引数解析が検証済み（範囲外は `load` 時に render 側が拒否する）。
+///   `None` はホスト既定
+/// - `allowed_targets`: 起動引数 `--allowed-target` だけから作った一覧（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）
+pub(crate) fn renderer_for_screenshot(
     configured: Option<&Path>,
     load_timeout_ms: Option<u32>,
+    allowed_targets: AllowedTargets,
     egress: EgressIsolationMode,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
-    renderer_from_process_inner(configured, load_timeout_ms, egress, IsolationProbe::System)
+    renderer_from_process_inner(
+        configured,
+        load_timeout_ms,
+        allowed_targets,
+        egress,
+        IsolationProbe::System,
+    )
 }
 
 /// 2 つの公開入口の共通部。`version_probe` は版の検査の隔離可否の判定元で、本番は `System`
@@ -69,6 +84,7 @@ pub(crate) fn renderer_from_process_with_load_timeout(
 fn renderer_from_process_inner(
     configured: Option<&Path>,
     load_timeout_ms: Option<u32>,
+    allowed_targets: AllowedTargets,
     egress: EgressIsolationMode,
     version_probe: IsolationProbe,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
@@ -82,6 +98,7 @@ fn renderer_from_process_inner(
         probe_system,
         |b| version::check_host_version(b, &version_config),
         load_timeout_ms,
+        allowed_targets,
         warning,
     )
 }
@@ -145,6 +162,7 @@ pub(crate) fn select_renderer_checked(
         probe,
         check_version,
         load_timeout_ms,
+        AllowedTargets::default(),
         isolation_warning_sink(),
     )
 }
@@ -159,6 +177,7 @@ fn select_renderer_checked_with(
     probe: impl FnOnce() -> Result<(), EgressIsolationUnavailable>,
     check_version: impl FnOnce(&HostBinary) -> Result<(), HostVersionError>,
     load_timeout_ms: Option<u32>,
+    allowed_targets: AllowedTargets,
     warning: WarningSink,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
     if resolved.is_ok() && egress == EgressIsolationMode::Required {
@@ -174,6 +193,7 @@ fn select_renderer_checked_with(
         resolved,
         |binary| production_config(binary, egress, warning),
         load_timeout_ms,
+        allowed_targets,
     )
 }
 
@@ -190,31 +210,36 @@ pub(crate) fn select_renderer(
     resolved: Result<HostBinary, HostProcessError>,
     make_config: impl FnOnce(HostBinary) -> HostProcessConfig,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
-    select_renderer_with(resolved, make_config, None)
+    select_renderer_with(resolved, make_config, None, AllowedTargets::default())
 }
 
-/// [`select_renderer`] に `load` の上限（ミリ秒。`None` はホスト既定）を足した版。
+/// [`select_renderer`] に `load` の上限（ミリ秒。`None` はホスト既定）と許す宛先の一覧を足した版。
 pub(crate) fn select_renderer_with(
     resolved: Result<HostBinary, HostProcessError>,
     make_config: impl FnOnce(HostBinary) -> HostProcessConfig,
     load_timeout_ms: Option<u32>,
+    allowed_targets: AllowedTargets,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
     match resolved {
         Ok(binary) => Ok(Arc::new(HostRenderer::new(host_renderer_config(
             make_config(binary),
             load_timeout_ms,
+            allowed_targets,
         )))),
         Err(HostProcessError::Disabled) => Ok(Arc::new(DisabledRenderer::new())),
         Err(e) => Err(StartupError::RenderHost(e)),
     }
 }
 
-/// 子プロセス設定と `load` の上限から `HostRenderer` の設定を作る（テストが設定値を直接確かめられるよう分離）。
+/// 子プロセス設定・`load` の上限・許す宛先の一覧から `HostRenderer` の設定を作る（テストが設定値を直接確かめられるよう分離）。
 fn host_renderer_config(
     process: HostProcessConfig,
     load_timeout_ms: Option<u32>,
+    allowed_targets: AllowedTargets,
 ) -> HostRendererConfig {
-    HostRendererConfig::new(process).with_load_timeout_ms(load_timeout_ms)
+    HostRendererConfig::new(process)
+        .with_load_timeout_ms(load_timeout_ms)
+        .with_allowed_targets(allowed_targets)
 }
 
 #[cfg(test)]
@@ -476,6 +501,7 @@ mod tests {
                     let r = renderer_from_process_inner(
                         Some(p),
                         with_timeout.then_some(1_000),
+                        AllowedTargets::default(),
                         EgressIsolationMode::BestEffort,
                         IsolationProbe::Unavailable(
                             EgressIsolationUnavailable::SandboxToolNotFound,
@@ -597,9 +623,31 @@ mod tests {
             (Some(30_000), "load_timeout_ms: Some(30000)"),
             (Some(60_000), "load_timeout_ms: Some(60000)"),
         ] {
-            let config = host_renderer_config(HostProcessConfig::new(binary()), given);
+            let config =
+                host_renderer_config(HostProcessConfig::new(binary()), given, Default::default());
             let text = format!("{config:?}");
             assert!(text.contains(shown), "{text}");
+        }
+    }
+
+    /// `CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧は `HostRenderer` の主フレームの検査まで届く。
+    /// 一覧外（公開先・ポート違い）の `load` はホストを起動する前に断る。
+    #[test]
+    fn render3_allowed_targets_reach_host_renderer() {
+        let binary = resolve_host_binary(Some(&std::env::current_exe().unwrap()), None, None)
+            .expect("absolute existing path resolves");
+        let list = AllowedTargets::new([fandhe_browser_core::AllowedTarget::parse(
+            "http://127.0.0.1:3000",
+        )
+        .unwrap()]);
+        let renderer =
+            select_renderer_with(Ok(binary), HostProcessConfig::new, None, list).unwrap();
+        for url in ["https://example.com/", "http://127.0.0.1:3001/"] {
+            let page = fandhe_browser_core::render::PageRef::new(url);
+            assert!(
+                matches!(renderer.load(&page), Err(RenderError::Internal(r)) if r == "url rejected"),
+                "{url}"
+            );
         }
     }
 
@@ -610,6 +658,7 @@ mod tests {
             Err(HostProcessError::Disabled),
             HostProcessConfig::new,
             Some(60_000),
+            AllowedTargets::default(),
         )
         .expect("disabled is not an error");
         let page = fandhe_browser_core::render::PageRef::new("https://a.example/");
@@ -619,7 +668,12 @@ mod tests {
         ));
         let relative = resolve_host_binary(Some(Path::new("relative-host")), None, None);
         assert!(matches!(
-            select_renderer_with(relative, HostProcessConfig::new, Some(60_000)),
+            select_renderer_with(
+                relative,
+                HostProcessConfig::new,
+                Some(60_000),
+                AllowedTargets::default()
+            ),
             Err(StartupError::RenderHost(
                 HostProcessError::InvalidHostBinary(InvalidBinaryReason::NotAbsolute)
             ))

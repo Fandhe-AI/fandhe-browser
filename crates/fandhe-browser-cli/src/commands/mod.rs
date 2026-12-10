@@ -377,6 +377,11 @@ fn write_help(out: &mut impl Write, registry: &Registry<'_>) -> io::Result<()> {
         "  {:<18} Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)",
         "--timeout SECONDS"
     )?;
+    writeln!(
+        out,
+        "  {:<18} Also allow http(s)://<localhost|IP>:<port>; repeatable, up to 16",
+        "--allowed-target URL"
+    )?;
     writeln!(out)?;
     writeln!(out, "Query options:")?;
     writeln!(
@@ -675,7 +680,7 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(
             text.contains(
-                "Screenshot options:\n  --full-page        Capture the whole page height (default: the viewport only)\n  --selector CSS     Capture only the first element matching CSS (not with --full-page)\n  --clip X,Y,W,H     Capture only this area, in CSS px from the page's top-left (not with --full-page or --selector)\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)"
+                "Screenshot options:\n  --full-page        Capture the whole page height (default: the viewport only)\n  --selector CSS     Capture only the first element matching CSS (not with --full-page)\n  --clip X,Y,W,H     Capture only this area, in CSS px from the page's top-left (not with --full-page or --selector)\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)\n  --allowed-target URL Also allow http(s)://<localhost|IP>:<port>; repeatable, up to 16"
             ),
             "{text}"
         );
