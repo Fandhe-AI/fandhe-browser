@@ -2,7 +2,7 @@
 //!
 //! `crate::ws::BrowserSessionHandler` が受けた WS テキストフレームを [`Dispatcher::dispatch`] へ渡し、
 //! 返った [`DispatchOutcome`]（レスポンス 1 件とイベント列）を JSON 文字列にして送り返す。
-//! トランスポートの型は参照しない（フレームとの変換は ws.rs）。メソッドは [`builtin_handlers`] に登録する。
+//! トランスポートの型は参照しない（フレームとの変換は ws.rs）。メソッドは [`builtin_handlers_with`] に登録する。
 //! 由来: `Page.navigate`（TASK-42.2）・`DOM.getDocument`（TASK-42.4）・`DOM.querySelector`（TASK-42.5）・`Browser.*`・`Target.*`（TASK-43.3）・
 //! `Emulation.setDeviceMetricsOverride` 等（TASK-133）・`Page.createIsolatedWorld`（TASK-44.6）・`Runtime.evaluate`・`releaseObject`（TASK-44.7）。
 //!
@@ -424,18 +424,19 @@ impl std::error::Error for DispatcherError {}
 /// 登録済みハンドラ表。
 type HandlerTable = Vec<(&'static str, Box<dyn CommandHandler>)>;
 
-/// 組込みハンドラ表。`Page.navigate`（TASK-42.2）・`DOM.getDocument`（TASK-42.4）・
-/// `DOM.querySelector`（TASK-42.5）・`DOM.requestChildNodes`（#657）・`Browser.getVersion`（TASK-43.3a）・
-/// `Target.getTargetInfo`（TASK-43.3b）・`Target.setAutoAttach`・`Browser.setDownloadBehavior`（TASK-43.3c。実体に接続済み）・`Target.createBrowserContext`（TASK-43.3d）・`Target.getBrowserContexts`（#1323）・`Target.setDiscoverTargets`（#1324）・`Target.closeTarget`（TASK-43.3h）・`Target.createTarget`・`Runtime.runIfWaitingForDebugger`（TASK-43.3e）・`Page.enable`・`Page.getFrameTree`（TASK-43.3i・#1037）・`Log.enable`・`Runtime.enable`・`Network.enable`（TASK-43.3j・#1038）・`Performance.enable`・`Audits.enable`（#1326）・`Page.setLifecycleEventsEnabled`（TASK-43.3k・#1039）・`Page.addScriptToEvaluateOnNewDocument`（空 source と sourceURL コメントだけの source のみ。TASK-43.3l・#1040・#1325）・`Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia`（TASK-43.3m・#1041）・`Emulation.setDeviceMetricsOverride`・`clearDeviceMetricsOverride`・`setTouchEmulationEnabled`（TASK-133・#1623。既定の 2 組のみ）・`Page.createIsolatedWorld`（TASK-44.6・#1217）・`Runtime.evaluate`・`Runtime.releaseObject`（TASK-44.7・#1218。isolated world のみ）を登録済み（`CDP-1`・`CDP-2`）。
-///
-/// `Page.navigate` は既定の `FetchOptions`（内部アドレス拒否）で `Fetcher` を構築する。
+/// 組込みハンドラ表（試験用。`Page.navigate` は既定の `FetchOptions` で一覧なし）。
+#[cfg(test)]
 pub(crate) fn builtin_handlers() -> Result<HandlerTable, DispatcherError> {
     builtin_handlers_with(FetchOptions::default())
 }
 
-/// [`builtin_handlers`] の `Page.navigate` が使う `FetchOptions` を差し替えられる版。
-/// 本番経路は常に [`builtin_handlers`]（内部アドレス拒否）を使い、緩めた設定を渡すのは
-/// feature `test-support` の結合テスト入口だけ（`CDP-2`・TASK-44.3・SSRF 防御）。
+/// 組込みハンドラ表。`Page.navigate`（TASK-42.2）・`DOM.getDocument`（TASK-42.4）・
+/// `DOM.querySelector`（TASK-42.5）・`DOM.requestChildNodes`（#657）・`Browser.getVersion`（TASK-43.3a）・
+/// `Target.getTargetInfo`（TASK-43.3b）・`Target.setAutoAttach`・`Browser.setDownloadBehavior`（TASK-43.3c。実体に接続済み）・`Target.createBrowserContext`（TASK-43.3d）・`Target.getBrowserContexts`（#1323）・`Target.setDiscoverTargets`（#1324）・`Target.closeTarget`（TASK-43.3h）・`Target.createTarget`・`Runtime.runIfWaitingForDebugger`（TASK-43.3e）・`Page.enable`・`Page.getFrameTree`（TASK-43.3i・#1037）・`Log.enable`・`Runtime.enable`・`Network.enable`（TASK-43.3j・#1038）・`Performance.enable`・`Audits.enable`（#1326）・`Page.setLifecycleEventsEnabled`（TASK-43.3k・#1039）・`Page.addScriptToEvaluateOnNewDocument`（空 source と sourceURL コメントだけの source のみ。TASK-43.3l・#1040・#1325）・`Emulation.setFocusEmulationEnabled`・`Emulation.setEmulatedMedia`（TASK-43.3m・#1041）・`Emulation.setDeviceMetricsOverride`・`clearDeviceMetricsOverride`・`setTouchEmulationEnabled`（TASK-133・#1623。既定の 2 組のみ）・`Page.createIsolatedWorld`（TASK-44.6・#1217）・`Runtime.evaluate`・`Runtime.releaseObject`（TASK-44.7・#1218。isolated world のみ）を登録済み（`CDP-1`・`CDP-2`）。
+///
+/// - 本番経路が渡すのは既定値か、起動引数の一覧だけを足した値（[`crate::server::endpoints_with_allowed_targets`]。
+///   `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）
+/// - 内部アドレスを広く許す設定を渡すのは feature `test-support` の結合テスト入口だけ（`CDP-2`・TASK-44.3・SSRF 防御）
 pub(crate) fn builtin_handlers_with(fetch: FetchOptions) -> Result<HandlerTable, DispatcherError> {
     let navigate = PageNavigate::new(fetch).map_err(|_| DispatcherError::HandlerInit)?;
     Ok(vec![
@@ -602,14 +603,14 @@ pub(crate) struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// 組込みハンドラ表（[`builtin_handlers`]）から構築する。ws.rs の接続設定から呼ばれる。
+    /// 組込みハンドラ表（[`builtin_handlers`]。一覧なし）から構築する。本番は [`Self::builtin_with`] を使う。
+    #[cfg(test)]
     pub fn builtin() -> Result<Self, DispatcherError> {
         Self::from_handlers(builtin_handlers()?)
     }
 
-    /// 組込みハンドラ表を `Page.navigate` の `FetchOptions` 差し替え付きで構築する
-    /// （feature `test-support` の結合テスト入口専用。`CDP-2`・TASK-44.3）。
-    #[cfg(feature = "test-support")]
+    /// 組込みハンドラ表を `Page.navigate` の `FetchOptions` 差し替え付きで構築する（渡してよい値は
+    /// [`builtin_handlers_with`]。`CDP-2`・`CDP-8`・TASK-44.3・TASK-134）。
     pub fn builtin_with(fetch: FetchOptions) -> Result<Self, DispatcherError> {
         Self::from_handlers(builtin_handlers_with(fetch)?)
     }

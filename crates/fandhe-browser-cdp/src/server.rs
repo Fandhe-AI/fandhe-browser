@@ -8,7 +8,7 @@
 //! # スタブについて
 //!
 //! `/json/*` ルータ（[`router`]。TASK-41.3）と `/devtools/browser/{id}` の WS 受け口設定
-//! （[`browser_websocket_config`]。TASK-41.4。公開入口は [`endpoints`]）は実装済み。WS のメッセージハンドラは
+//! （[`browser_websocket_config_with`]。TASK-41.4。公開入口は [`endpoints`]）は実装済み。WS のメッセージハンドラは
 //! [`crate::protocol`] のディスパッチャへ委譲する（TASK-42.1）。組込みメソッドは `protocol::builtin_handlers` の登録表を参照（`Page.*`・`DOM.*`・
 //! Playwright 互換の `Browser.*`・`Target.*` の一部。残りは未実装で `-32601`。REPAIR-3）。
 //! 初期ターゲット（`about:blank`）の自動作成は行わず、後続タスクの判断に委ねる。
@@ -25,7 +25,7 @@ use fandhe_backend_core::plugin_websocket::{
 use fandhe_backend_http::request::RequestHead;
 use fandhe_backend_http::response::Response;
 use fandhe_backend_routes::Router;
-use fandhe_browser_core::AppState;
+use fandhe_browser_core::{AllowedTargets, AppState, FetchOptions};
 
 use crate::conn_state::ConnectionScoped;
 use crate::discovery::{self, Authority, BROWSER_WS_PATH_PATTERN, HostError};
@@ -212,13 +212,26 @@ impl CdpEndpoints {
 
 /// ルータと WebSocket 設定を一体で構築する（`CDP-1`・TASK-41.3・41.4）。
 ///
-/// 個別構築の [`router`]・[`browser_websocket_config`] は非公開で、`webSocketDebuggerUrl` を
+/// 個別構築の [`router`]・[`browser_websocket_config_with`] は非公開で、`webSocketDebuggerUrl` を
 /// 返しながら WebSocket が未配線という状態を公開 API から作れないようにする。
 pub fn endpoints(state: &Arc<CdpState>) -> Result<CdpEndpoints, WsConfigError> {
-    let websocket = browser_websocket_config(state)?;
+    endpoints_with_allowed_targets(state, AllowedTargets::default())
+}
+
+/// [`endpoints`] に、起動時に許す内側の宛先の一覧を渡す版（`CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+///
+/// - 前提: 一覧は起動引数だけから作る。一覧は `Page.navigate` の取得器（全 browser context）にだけ届き、
+///   どの CDP メソッドからも読めず変えられない
+/// - 一覧が空なら [`endpoints`] と同じ。一覧の外の主フレーム（ポート違い・リダイレクト先を含む）は従来どおり断る
+pub fn endpoints_with_allowed_targets(
+    state: &Arc<CdpState>,
+    allowed_targets: AllowedTargets,
+) -> Result<CdpEndpoints, WsConfigError> {
+    let fetch = FetchOptions::default().with_allowed_targets(allowed_targets);
+    let dispatcher = Dispatcher::builtin_with(fetch).map_err(|_| WsConfigError::Dispatcher)?;
     Ok(CdpEndpoints {
         router: router(Arc::clone(state)),
-        websocket,
+        websocket: browser_websocket_config_with(state, dispatcher)?,
     })
 }
 
@@ -248,7 +261,7 @@ const JSON_CONTENT_TYPE: &str = "application/json; charset=UTF-8";
 /// （DNS rebinding 対策。[`crate::discovery`]）、違反は 400 / 403 を返す。
 ///
 /// `Router` は WebSocket を運べないため、`/devtools/browser/{id}` は
-/// [`browser_websocket_config`] を `Server::websocket` へ渡して受ける。両者は公開 API の
+/// [`browser_websocket_config_with`] を `Server::websocket` へ渡して受ける。両者は公開 API の
 /// [`endpoints`] が一体で構築する（本関数単体は非公開）。
 /// cli は `Router::merge` で AI API のルータと合成する。本関数は bind・アクセス制御
 /// （loopback 限定。`SEC-4`）を行わない。`/json/version` の `webSocketDebuggerUrl` は
@@ -289,7 +302,7 @@ fn version_response(state: &CdpState, head: &RequestHead) -> Response {
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// [`browser_websocket_config`] の構築エラー。
+/// [`browser_websocket_config_with`] の構築エラー。
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WsConfigError {
@@ -342,15 +355,7 @@ pub(crate) const WS_MAX_FRAME_SIZE: usize = WS_MAX_MESSAGE_SIZE;
 /// メッセージハンドラは [`crate::protocol`] のディスパッチャへ委譲する（TASK-42.1）。
 /// bind・loopback 限定（`SEC-4`）・同時接続数上限は cli / core 側の責務。
 /// 受信メッセージ・フレームの上限は [`WS_MAX_MESSAGE_SIZE`]・[`WS_MAX_FRAME_SIZE`]（`CDP-7`）。
-pub(crate) fn browser_websocket_config(
-    state: &Arc<CdpState>,
-) -> Result<WebSocketConfig, WsConfigError> {
-    let dispatcher = Dispatcher::builtin().map_err(|_| WsConfigError::Dispatcher)?;
-    browser_websocket_config_with(state, dispatcher)
-}
-
-/// [`browser_websocket_config`] のディスパッチャ差し替え版。本番は組込み表の
-/// [`browser_websocket_config`] 経由のみで、差し替えは `test-support` の入口が使う。
+/// ディスパッチャは呼び出し側が渡す（本番は [`endpoints_with_allowed_targets`] の組込み表、差し替えは `test-support` の入口）。
 pub(crate) fn browser_websocket_config_with(
     state: &Arc<CdpState>,
     dispatcher: Dispatcher,

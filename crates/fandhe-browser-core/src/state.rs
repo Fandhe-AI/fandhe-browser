@@ -3,6 +3,8 @@
 //! `fandhe-browser-cli`（TASK-41.5。`server` モジュールが生成し、ai ルータへも同じ `Arc` を共有する。TASK-19.3）が `Profile::open` の結果と描画ハンドルから [`AppState`] を 1 つ生成し、
 //! `Arc<AppState>` として `fandhe-browser-cdp`（TASK-41.2。状態型が内包）と `fandhe-browser-ai` のルータへ同じインスタンスを渡す。共有型を下位の core に置くことで、ai と cdp の間に依存を作らずに
 //! 同一ブラウザインスタンスの状態を参照できる（`self-repair-design.md`「crate 間の依存方向と `AppState` の配置」決定 1・4）。関連ビヘイビア: `RENDER-1`（描画ハンドルの保持と既定の [`DisabledRenderer`]）・`PROF-1`（[`Profile`] の共有）。
+//! 例外: `launch --allowed-target` の起動では、cli が AI API 用に別の `AppState`（同じ [`Profile`]・空の一覧）を作る。
+//! CDP にだけ許した宛先の文書を AI API から読ませないため（`CDP-8`・`SEC-2`）。
 //!
 //! ## 含めないもの
 //!
@@ -1499,6 +1501,7 @@ impl std::error::Error for InteractiveLoadError {}
 /// `Clone` は実装しない。共有は常に `Arc<AppState>` で行い、単一インスタンスであることを
 /// 型の上で保つ（`AISNAP-6`）。1 つの `AppState` は 1 つの [`Profile`] に対応し、
 /// プロファイル間でデータを共有する経路は持たない（`PROF-1`）。
+/// `launch --allowed-target` の起動だけは AI API 用の別インスタンスがある（モジュール doc の「例外」）。
 pub struct AppState {
     navigation: NavigationState,
     /// 操作モードを許すか（既定 false。設定キー `[rendering] interactive` を cli が [`AppState::with_interactive`]

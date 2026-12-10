@@ -88,12 +88,13 @@ const MAX_ALLOWED_TARGETS: usize = 16;
 /// `--allowed-target` の値の長さの上限（バイト）。正しい値は最長でも 60 バイトに満たない。
 const MAX_ALLOWED_TARGET_BYTES: usize = 128;
 
-/// `--allowed-target <TARGET>` を 1 つ消費する（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。該当しなければ `Ok(false)`。
+/// `--allowed-target <TARGET>` を 1 つ消費する（`CLI-1`・`CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。該当しなければ `Ok(false)`。
+/// `screenshot` と `launch` が共有する。
 ///
 /// - 書式・入れられない宛先の判定: core の [`AllowedTarget::parse`]（`http(s)://<localhost|IP>:<port>`）
 /// - エラー: 値の欠落・件数（[`MAX_ALLOWED_TARGETS`]）や長さ（[`MAX_ALLOWED_TARGET_BYTES`]）の超過・解釈できない値。
 ///   上限は解釈・確保の前に見る。値は表示しない
-fn take_allowed_target<'a>(
+pub(super) fn take_allowed_target<'a>(
     arg: &str,
     iter: &mut impl Iterator<Item = &'a String>,
     targets: &mut Vec<AllowedTarget>,

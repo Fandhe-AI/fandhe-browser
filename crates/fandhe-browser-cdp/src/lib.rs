@@ -12,7 +12,7 @@
 //! cli での組み立て・起動（TASK-41.5、`MS-3`）も実装済み。
 //! 実装済みを装う公開 API・ダミー実装は置かない（`code-comment-style.md`・REPAIR-3）。
 //!
-//! - JSON-RPC ディスパッチャ（`protocol.rs`。TASK-42.1）の組込みメソッドは `Dispatcher::builtin` が正本
+//! - JSON-RPC ディスパッチャ（`protocol.rs`。TASK-42.1）の組込みメソッドは `Dispatcher::builtin_with` が正本
 //!   （`Page.navigate`〔TASK-42.2〕・`DOM.*`〔TASK-42.4・TASK-42.5〕・`Browser.*`・`Target.*`〔TASK-43.3〕・
 //!   `Runtime.*` の一部〔TASK-44.6・TASK-44.7・TASK-44.8〕。`CDP-1`/`CDP-2`/`CDP-3`/`CDP-5`/`CDP-7`、MS-4）。
 //!   ダウンロードの実行系と `Target.disposeBrowserContext` は未実装。
@@ -34,7 +34,7 @@ mod ws;
 
 /// 結合テスト専用の薄い入口（feature `test-support`・`#[doc(hidden)]`）。ループバック取得を許可した
 /// `Page.navigate`・`DOM.getDocument`・`DOM.querySelector`・`DOM.requestChildNodes` だけのディスパッチャを公開 API 越しに駆動する。
-/// 本番の組込み表（`Dispatcher::builtin`）は内部アドレスを拒否するため、実ページ JS 実行の
+/// 本番の組込み表は内部アドレスを拒否する（起動引数の一覧の宛先だけを除く）ため、実ページ JS 実行の
 /// 成功経路（`PageScriptOutcome::Executed`）を CDP の入口から検証する唯一の手段として置く
 /// （`JS-4`・`CDP-1`）。既定ビルドには含まれない。
 #[cfg(feature = "test-support")]
@@ -178,7 +178,9 @@ pub mod test_support {
 }
 
 pub use method_log::{MethodCounts, ReceivedMethodsSnapshot};
-pub use server::{CdpEndpoints, CdpState, WsConfigError, endpoints};
+pub use server::{
+    CdpEndpoints, CdpState, WsConfigError, endpoints, endpoints_with_allowed_targets,
+};
 pub use target::{
     BrowserContextId, BrowserId, CdpStateError, MAX_BROWSER_CONTEXTS, MAX_SESSIONS, MAX_TARGETS,
     SessionId, TargetId, TargetInfo, TargetKind, TargetRegistry,

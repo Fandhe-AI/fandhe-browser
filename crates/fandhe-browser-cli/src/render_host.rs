@@ -56,7 +56,7 @@ pub(crate) fn renderer_from_process(
     )
 }
 
-/// [`renderer_from_process`] に `load` の上限（ミリ秒）と許す宛先の一覧を渡す版。`screenshot` が呼ぶ。
+/// [`renderer_from_process`] に `load` の上限（ミリ秒）と許す宛先の一覧を渡す版。`screenshot` と `launch`（一覧つき）が呼ぶ。
 ///
 /// - `load_timeout_ms`: 1〜`MAX_LOAD_TIMEOUT_MS` で、範囲は呼び出し側の引数解析が検証済み（範囲外は `load` 時に render 側が拒否する）。
 ///   `None` はホスト既定
@@ -273,6 +273,7 @@ mod tests {
             renderer,
             false,
             &[],
+            &fandhe_browser_core::AllowedTargets::default(),
         )
         .unwrap();
         commit_page(&app);
@@ -345,6 +346,7 @@ mod tests {
             renderer,
             false,
             &[],
+            &fandhe_browser_core::AllowedTargets::default(),
         )
         .unwrap();
         commit_page(&app);
