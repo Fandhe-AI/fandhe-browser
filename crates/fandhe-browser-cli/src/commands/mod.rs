@@ -355,6 +355,11 @@ fn write_help(out: &mut impl Write, registry: &Registry<'_>) -> io::Result<()> {
         "  {:<18} Listen on 127.0.0.1:PORT (default 9333; 0 lets the OS choose)",
         "--port PORT"
     )?;
+    writeln!(
+        out,
+        "  {:<18} Let CDP open only http(s)://<localhost|IP>:<port> TARGETs as the page; repeatable, up to 16",
+        "--allowed-target TARGET"
+    )?;
     writeln!(out)?;
     writeln!(out, "Screenshot options:")?;
     writeln!(
@@ -379,8 +384,8 @@ fn write_help(out: &mut impl Write, registry: &Registry<'_>) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "  {:<18} Also allow http(s)://<localhost|IP>:<port>; repeatable, up to 16",
-        "--allowed-target URL"
+        "  {:<18} Open only http(s)://<localhost|IP>:<port> TARGETs as the page; repeatable, up to 16",
+        "--allowed-target TARGET"
     )?;
     writeln!(out)?;
     writeln!(out, "Query options:")?;
@@ -680,7 +685,25 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(
             text.contains(
-                "Screenshot options:\n  --full-page        Capture the whole page height (default: the viewport only)\n  --selector CSS     Capture only the first element matching CSS (not with --full-page)\n  --clip X,Y,W,H     Capture only this area, in CSS px from the page's top-left (not with --full-page or --selector)\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)\n  --allowed-target URL Also allow http(s)://<localhost|IP>:<port>; repeatable, up to 16"
+                "Screenshot options:\n  --full-page        Capture the whole page height (default: the viewport only)\n  --selector CSS     Capture only the first element matching CSS (not with --full-page)\n  --clip X,Y,W,H     Capture only this area, in CSS px from the page's top-left (not with --full-page or --selector)\n  --timeout SECONDS  Page load limit in seconds, 1-60 (default 30; screenshot step is fixed)\n  --allowed-target TARGET Open only http(s)://<localhost|IP>:<port> TARGETs as the page; repeatable, up to 16"
+            ),
+            "{text}"
+        );
+    }
+
+    /// `CLI-1`・`CDP-8`・TASK-134: launch の `--allowed-target` は CDP だけに効くと読める行を載せる。
+    #[test]
+    fn cli1_help_lists_launch_options() {
+        let registry = Registry {
+            default: default_ok,
+            commands: COMMANDS,
+        };
+        let mut out = Vec::new();
+        dispatch(os(&["--help"]), &registry, &mut out).expect("help succeeds");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains(
+                "Launch options:\n  --port PORT        Listen on 127.0.0.1:PORT (default 9333; 0 lets the OS choose)\n  --allowed-target TARGET Let CDP open only http(s)://<localhost|IP>:<port> TARGETs as the page; repeatable, up to 16\n"
             ),
             "{text}"
         );

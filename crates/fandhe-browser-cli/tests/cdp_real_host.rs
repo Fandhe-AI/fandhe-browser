@@ -1,5 +1,5 @@
 //! CDP・AI API の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・MS-3・#1811 と、`CDP-8`・`SEC-2`・TASK-135・MS-12・#1874
-//! と、`PROF-7`・TASK-139・MS-11・#1622 と、`CLI-1`・`RENDER-3`・TASK-134・MS-12・#1959）。
+//! と、`PROF-7`・TASK-139・MS-11・#1622 と、`CLI-1`・`RENDER-3`・TASK-134・MS-12・#1959・#1960）。
 //!
 //! cdp は render に依存できないため、両方に依存する cli に置く。ホストバイナリが要るため `test = false` で、`servo-host-ubuntu` が
 //! 明示実行する。`FANDHE_BROWSER_RENDER_HOST` が無ければ失敗する（飛ばさない）。JS ワーカーの役を兼ねるため独自の `main` を持つ。
@@ -10,6 +10,8 @@ mod context_server;
 mod fixture;
 #[path = "../../fandhe-browser-render/tests/support/interactive_host.rs"]
 mod interactive_host;
+#[path = "cdp_real_host/launch.rs"]
+mod launch;
 #[path = "cdp_real_host/login.rs"]
 mod login;
 
@@ -54,6 +56,8 @@ fn main() -> ExitCode {
     rt.block_on(login::prof7_login_is_kept_until_cleared(&dir.join("login")));
     println!("case: RENDER-3 CLI screenshot of an allowed target");
     render3_cli_screenshot_reaches_allowed_target(&dir.join("shot"));
+    println!("case: CDP-8 launch with an allowed target");
+    launch::cdp8_launch_captures_allowed_target(&dir.join("launch"));
     let _ = std::fs::remove_dir_all(&dir);
     println!("cdp_real_host: all cases passed");
     ExitCode::SUCCESS

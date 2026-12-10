@@ -14,9 +14,11 @@
 //! - `launch --help`: ハンドラは出力先を受け取らないため未対応（`--help` は未知のオプション扱い。
 //!   トップレベルの `--help` に `launch` が載る）
 
+use fandhe_browser_core::{AllowedTarget, AllowedTargets};
 use fandhe_browser_profile::ProfileStore;
 
 use super::profile::{self, ProfileSelection};
+use super::screenshot::take_allowed_target;
 use super::{CommandArgs, CommandError, CommandOutcome, CommandSpec, UsageError};
 use crate::server::{self, StartupError};
 use crate::{render_host, startup_config};
@@ -36,6 +38,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) addr: std::net::SocketAddr,
     /// プロファイルの選択。
     pub(crate) profile: ProfileSelection,
+    /// `--allowed-target` の一覧（CDP の取得・撮影だけに渡す。`CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+    pub(crate) allowed_targets: Vec<AllowedTarget>,
 }
 
 impl Default for LaunchOptions {
@@ -43,6 +47,7 @@ impl Default for LaunchOptions {
         Self {
             addr: server::DEFAULT_ADDR,
             profile: ProfileSelection::OsDefault,
+            allowed_targets: Vec::new(),
         }
     }
 }
@@ -91,7 +96,7 @@ fn take_port<'a>(
     Ok(true)
 }
 
-/// `launch` の引数を解析する（副作用なし）。受け付けるのは `--profile-dir <PATH>` と `--port <PORT>`。
+/// `launch` の引数を解析する（副作用なし）。受け付けるのは `--profile-dir <PATH>`・`--port <PORT>`・`--allowed-target <TARGET>`。
 /// 待ち受け IP は 127.0.0.1 固定で、ホストやアドレスを指定する手段は設けない（SEC-4）。
 pub(crate) fn parse_launch_args(args: &CommandArgs) -> Result<LaunchOptions, UsageError> {
     let mut options = LaunchOptions::default();
@@ -101,7 +106,9 @@ pub(crate) fn parse_launch_args(args: &CommandArgs) -> Result<LaunchOptions, Usa
         if take_port(arg, &mut iter, &mut port)? {
             continue;
         }
-        if profile::take_profile_dir(arg, &mut iter, &mut options.profile)? {
+        if profile::take_profile_dir(arg, &mut iter, &mut options.profile)?
+            || take_allowed_target(arg, &mut iter, &mut options.allowed_targets)?
+        {
             continue;
         }
         return Err(if arg.starts_with('-') {
@@ -146,7 +153,20 @@ pub(crate) fn start_server(
     // 描画ホストの解決も bind より前に行う。不正なパスはサーバーを起動せず非 0 終了させる（fail-closed）。
     // 設定キーは core の `Config` に未定義のため `None` 固定（REPAIR-3。後続課題で config から渡す）。
     // 解決できてもホストはここでは起動しない（`HostRenderer` は初回の描画要求で遅延起動する）。
-    let renderer = render_host::renderer_from_process(None, config.rendering().egress_isolation())?;
+    let egress = config.rendering().egress_isolation();
+    // 一覧つきの起動は CDP 用に一覧つきの描画実装を作り、AI API には一覧なしの方を回す（`server::ListedLaunch`）。
+    let (renderer, listed) = if options.allowed_targets.is_empty() {
+        (render_host::renderer_from_process(None, egress)?, None)
+    } else {
+        let targets = AllowedTargets::new(options.allowed_targets.iter().copied());
+        let (ai_renderer, cdp_renderer) =
+            render_host::renderers_for_listed_launch(None, targets.clone(), egress)?;
+        let listed = server::ListedLaunch {
+            targets,
+            ai_renderer,
+        };
+        (cdp_renderer, Some(listed))
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -158,6 +178,7 @@ pub(crate) fn start_server(
         server::default_router_factories(),
         &config,
         renderer,
+        listed,
     ))
 }
 
@@ -303,6 +324,49 @@ mod tests {
             parse_launch_args(&args(&["--port", "1", "--port", "2"])),
             Err(UsageError::UnexpectedArgument("--port".into()))
         );
+    }
+
+    /// `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: `--allowed-target` は screenshot と同じ書式・上限で積み、既定は空。
+    #[test]
+    fn cdp8_launch_accepts_allowed_targets() {
+        assert!(
+            parse_launch_args(&args(&[]))
+                .unwrap()
+                .allowed_targets
+                .is_empty()
+        );
+        let o = parse_launch_args(&args(&[
+            "--allowed-target",
+            "http://127.0.0.1:3000",
+            "--port",
+            "0",
+            "--allowed-target",
+            "http://localhost:8080",
+        ]))
+        .expect("ok");
+        let want = ["http://127.0.0.1:3000", "http://localhost:8080"]
+            .map(|t| AllowedTarget::parse(t).unwrap());
+        assert_eq!(o.allowed_targets, want);
+        let invalid = UsageError::InvalidOptionValue {
+            option: "--allowed-target",
+        };
+        for bad in [
+            "http://localhost",
+            "http://169.254.169.254:80",
+            "file:///x:1",
+        ] {
+            assert_eq!(
+                parse_launch_args(&args(&["--allowed-target", bad])),
+                Err(invalid.clone()),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_launch_args(&args(&["--allowed-target"])),
+            Err(UsageError::MissingArgument("TARGET"))
+        );
+        let many: Vec<&str> = ["--allowed-target", "http://127.0.0.1:1"].repeat(17);
+        assert_eq!(parse_launch_args(&args(&many)), Err(invalid));
     }
 
     #[test]

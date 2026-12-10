@@ -2,6 +2,7 @@
 //!
 //! `main` から呼ばれ、プロファイルを開いて core の `AppState` を 1 つ生成し、cdp のルータ・WS 受け口（`fandhe_browser_cdp::endpoints`）と
 //! AI API ルータ（TASK-19.3。[`default_router_factories`] が返す [`RouterFactory`] 経由）を同じ `Arc<AppState>` から同一リスナーへ載せて待ち受ける。
+//! `launch --allowed-target` の起動だけは、AI API へ別の `AppState` を渡す（[`ai_app_state`]・`CDP-8`）。
 //! 依存方向は cli → cdp / ai / core / profile の一方向（`self-repair-design.md` 決定 3）。
 //!
 //! # スタブについて（REPAIR-3）
@@ -26,9 +27,11 @@ use std::sync::Arc;
 
 use fandhe_backend_core::server::{BoundServer, Server};
 use fandhe_backend_routes::{Router, RouterMergeError};
-use fandhe_browser_cdp::{CdpState, WsConfigError, endpoints};
+use fandhe_browser_cdp::{CdpState, WsConfigError, endpoints_with_allowed_targets};
 use fandhe_browser_core::render::Renderer;
-use fandhe_browser_core::{AppState, Config, FetchOptions, PageScriptHandle, ScriptContextHandle};
+use fandhe_browser_core::{
+    AllowedTargets, AppState, Config, FetchOptions, PageScriptHandle, ScriptContextHandle,
+};
 use fandhe_browser_profile::{ProfileError, ProfileStore, RootSource};
 use fandhe_browser_render::host_process::{EgressIsolationUnavailable, HostProcessError};
 
@@ -194,6 +197,7 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
         Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
         false,
         &[],
+        &AllowedTargets::default(),
     )
 }
 
@@ -216,6 +220,7 @@ pub(crate) fn open_app_state(store: &dyn ProfileStore) -> Result<Arc<AppState>, 
 ///
 /// プロファイルを明示したときだけ、Cookie を保存・送出する（`PROF-7`・TASK-116・MS-3）。`login_origins` は設定キー
 /// `[profile] login_origins`（操作モードのログインを保存してよいオリジン。`PROF-7`・TASK-139・MS-11）。
+/// `allowed_targets` は Cookie を使う取得器の一覧（CDP 用の状態だけが起動引数の一覧を渡す。`RENDER-3`・TASK-134）。
 pub(crate) fn open_app_state_with(
     store: &dyn ProfileStore,
     page_scripts: PageScriptHandle,
@@ -223,6 +228,7 @@ pub(crate) fn open_app_state_with(
     renderer: Arc<dyn Renderer>,
     interactive: bool,
     login_origins: &[String],
+    allowed_targets: &AllowedTargets,
 ) -> Result<Arc<AppState>, StartupError> {
     let source = store
         .resolve_root()
@@ -237,7 +243,8 @@ pub(crate) fn open_app_state_with(
     if source != RootSource::Explicit {
         return Ok(Arc::new(app));
     }
-    app.with_profile_cookies(FetchOptions::default(), warn_cookies_not_saved)
+    let fetch = FetchOptions::default().with_allowed_targets(allowed_targets.clone());
+    app.with_profile_cookies(fetch, warn_cookies_not_saved)
         .map(Arc::new)
         .map_err(StartupError::Cookies)
 }
@@ -261,6 +268,7 @@ pub(crate) fn open_app_state_from_config(
     store: &dyn ProfileStore,
     config: &Config,
     renderer: Arc<dyn Renderer>,
+    allowed_targets: &AllowedTargets,
 ) -> Result<Arc<AppState>, StartupError> {
     open_app_state_with(
         store,
@@ -269,7 +277,36 @@ pub(crate) fn open_app_state_from_config(
         renderer,
         config.rendering().interactive(),
         config.profile().login_origins(),
+        allowed_targets,
     )
+}
+
+/// `launch --allowed-target` を指定した起動の材料（`CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+pub(crate) struct ListedLaunch {
+    /// 起動引数だけから作った一覧（`launch` は空でないときだけ作る）。CDP の取得器と CDP 用の描画実装だけに届く。
+    pub(crate) targets: AllowedTargets,
+    /// AI API 用の描画実装（空の一覧で作ったもの）。
+    pub(crate) ai_renderer: Arc<dyn Renderer>,
+}
+
+/// AI API（`/ai/*`）用の `AppState` を作る（`CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+///
+/// - 一覧なし: CDP と同じ `AppState` を共有する（`AISNAP-6`）
+/// - 一覧あり: 同じプロファイルで、遷移状態と描画実装（空の一覧）を CDP と分ける。描画実装だけを分けても、共有の遷移状態から
+///   CDP が開いた一覧の宛先の文書を AI API が読めるため（AGENTS.md「SSRF」: AI API の経路は空の一覧で判定する）
+/// - 一覧ありの AI 側は操作モードを起動せず、プロファイルの Cookie も使わない（同じ保存先を 2 つの保管が上書きし合わないため）
+fn ai_app_state(
+    cdp: &Arc<AppState>,
+    config: &Config,
+    listed: Option<&ListedLaunch>,
+) -> Arc<AppState> {
+    let Some(listed) = listed else {
+        return Arc::clone(cdp);
+    };
+    let app = AppState::new(Arc::clone(cdp.profile()), Arc::clone(&listed.ai_renderer))
+        .with_page_scripts(crate::page_scripts::handle_from_config(config.js()))
+        .with_script_contexts(ScriptContextHandle::new(config.js()));
+    Arc::new(app)
 }
 
 /// loopback 以外（`0.0.0.0`・`::`・LAN アドレス）を bind 前に拒否する。
@@ -284,31 +321,46 @@ fn ensure_loopback(addr: SocketAddr) -> Result<SocketAddr, StartupError> {
 /// CDP のルータ・WS 受け口と追加ルータを合成した `Server` を組み立てる。
 ///
 /// cdp の `endpoints` は `(router, ws)` を必ず対で `Server` へ渡す契約。追加ルータは
-/// 同じ `Arc<AppState>` を渡したファクトリから作り、ルート重複は `RouteConflict` にする。
+/// `ai_app` を渡したファクトリから作り、ルート重複は `RouteConflict` にする。
+/// `allowed_targets` は CDP の取得器だけに渡す（[`ai_app_state`]・`RENDER-3`・TASK-134）。
 fn assemble(
     app: &Arc<AppState>,
+    ai_app: &Arc<AppState>,
     extra: Vec<RouterFactory>,
+    allowed_targets: AllowedTargets,
 ) -> Result<(Server, Arc<CdpState>), StartupError> {
     let cdp = Arc::new(CdpState::new(Arc::clone(app)));
-    let (mut router, ws) = endpoints(&cdp)
+    let (mut router, ws) = endpoints_with_allowed_targets(&cdp, allowed_targets)
         .map_err(StartupError::WebSocketConfig)?
         .into_parts();
     for factory in extra {
         router = router
-            .merge(factory(Arc::clone(app)))
+            .merge(factory(Arc::clone(ai_app)))
             .map_err(StartupError::RouteConflict)?;
     }
     Ok((Server::new().handler(router).websocket(ws), cdp))
 }
 
-/// loopback 検査 → 組み立て → bind。`run` とテストから呼ばれる。
+/// 一覧なしで CDP と追加ルータが `app` を共有する [`bind_with`]（テスト用）。
+#[cfg(test)]
 async fn bind(
     app: &Arc<AppState>,
     addr: SocketAddr,
     extra: Vec<RouterFactory>,
 ) -> Result<(BoundServer, Arc<CdpState>), StartupError> {
+    bind_with(app, app, addr, extra, AllowedTargets::default()).await
+}
+
+/// loopback 検査 → 組み立て → bind。`run` とテストから呼ばれる。
+async fn bind_with(
+    app: &Arc<AppState>,
+    ai_app: &Arc<AppState>,
+    addr: SocketAddr,
+    extra: Vec<RouterFactory>,
+    allowed_targets: AllowedTargets,
+) -> Result<(BoundServer, Arc<CdpState>), StartupError> {
     let addr = ensure_loopback(addr)?;
-    let (server, cdp) = assemble(app, extra)?;
+    let (server, cdp) = assemble(app, ai_app, extra, allowed_targets)?;
     let bound = server.bind(addr).await.map_err(StartupError::Bind)?;
     Ok((bound, cdp))
 }
@@ -316,6 +368,24 @@ async fn bind(
 /// 起動通知 1 行を組み立てる。ポート 0 指定時も `local` は OS 割り当て後の実アドレス（`CLI-3`・#823。暫定形式）。
 pub(crate) fn listening_line(local: SocketAddr, browser_id: &str) -> String {
     format!("DevTools listening on ws://{local}/devtools/browser/{browser_id}")
+}
+
+/// プロファイルを開き、CDP 用と AI API 用の状態を組んで bind する（[`run`] の本体。`listed` は [`ai_app_state`]）。
+async fn bind_from_config(
+    store: &dyn ProfileStore,
+    addr: SocketAddr,
+    extra: Vec<RouterFactory>,
+    config: &Config,
+    renderer: Arc<dyn Renderer>,
+    listed: Option<ListedLaunch>,
+) -> Result<(BoundServer, Arc<CdpState>), StartupError> {
+    let targets = listed
+        .as_ref()
+        .map(|l| l.targets.clone())
+        .unwrap_or_default();
+    let app = open_app_state_from_config(store, config, renderer, &targets)?;
+    let ai_app = ai_app_state(&app, config, listed.as_ref());
+    bind_with(&app, &ai_app, addr, extra, targets).await
 }
 
 /// プロファイルを開いてサーバーを起動し、終了まで待つ（`main` から呼ばれる）。
@@ -328,9 +398,9 @@ pub(crate) async fn run(
     extra: Vec<RouterFactory>,
     config: &Config,
     renderer: Arc<dyn Renderer>,
+    listed: Option<ListedLaunch>,
 ) -> Result<(), StartupError> {
-    let app = open_app_state_from_config(store, config, renderer)?;
-    let (bound, cdp) = bind(&app, addr, extra).await?;
+    let (bound, cdp) = bind_from_config(store, addr, extra, config, renderer, listed).await?;
     let local = bound.local_addr().map_err(StartupError::Bind)?;
     eprintln!("{}", listening_line(local, cdp.browser_id().as_str()));
     bound.run().await.map_err(StartupError::Serve)
@@ -624,6 +694,7 @@ pub(crate) mod tests {
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
                 false,
                 &[],
+                &AllowedTargets::default(),
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -653,6 +724,7 @@ pub(crate) mod tests {
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
                 false,
                 &[],
+                &AllowedTargets::default(),
             )
             .unwrap();
             let (bound, cdp) = bind(&app, "127.0.0.1:0".parse().unwrap(), vec![])
@@ -1043,6 +1115,123 @@ pub(crate) mod tests {
             assert_eq!(after["tree"]["name"], "Example Domain");
         }
 
+        /// `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧つきの起動では CDP だけが一覧の宛先を開け、ポート違いは断る。
+        /// AI API は同じ宛先を断り、CDP が開いた文書も読めない（AI API の経路は空の一覧で判定する）。
+        #[tokio::test]
+        async fn cdp8_listed_launch_opens_target_only_for_cdp() {
+            use crate::commands::test_support::serve_once;
+            use fandhe_browser_core::AllowedTarget;
+
+            let port = serve_once(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\n\
+                 Connection: close\r\n\r\n<title>Listed</title>",
+            );
+            let target = format!("http://127.0.0.1:{port}");
+            let targets = AllowedTargets::new([AllowedTarget::parse(&target).unwrap()]);
+            let config = Config::from_toml_str("").unwrap();
+            let dir = TempDir::new();
+            let disabled = || -> Arc<dyn Renderer> {
+                Arc::new(fandhe_browser_core::render::DisabledRenderer::new())
+            };
+            let listed = ListedLaunch {
+                targets,
+                ai_renderer: disabled(),
+            };
+            let (bound, cdp) = bind_from_config(
+                &FixedStore(dir.path.clone()),
+                "127.0.0.1:0".parse().unwrap(),
+                default_router_factories(),
+                &config,
+                disabled(),
+                Some(listed),
+            )
+            .await
+            .unwrap();
+            let addr = bound.local_addr().unwrap();
+            tokio::spawn(bound.run());
+            let id = cdp.browser_id().as_str().to_string();
+
+            let other = port.checked_add(1).unwrap_or(1);
+            let (ok, denied) = blocking(move || {
+                let mut s = ws_connect(addr, &id);
+                let nav = |s: &mut TcpStream, n: u32, url: &str| {
+                    ws_send_text(
+                        s,
+                        &format!(
+                            r#"{{"id":{n},"method":"Page.navigate","params":{{"url":"{url}"}}}}"#
+                        ),
+                    );
+                    loop {
+                        let v = ws_read_json(s);
+                        if v["id"] == n {
+                            return v;
+                        }
+                    }
+                };
+                let ok = nav(&mut s, 1, &format!("{target}/"));
+                let denied = nav(&mut s, 2, &format!("http://127.0.0.1:{other}/"));
+                (ok, denied)
+            })
+            .await;
+            assert!(ok["result"].get("errorText").is_none(), "{ok}");
+            assert_eq!(denied["result"]["errorText"], "net::ERR_ACCESS_DENIED");
+            let cdp_url = cdp
+                .app_state()
+                .navigation()
+                .latest()
+                .expect("latest")
+                .url()
+                .to_string();
+            assert_eq!(cdp_url, format!("http://127.0.0.1:{port}/"));
+
+            let (status, _, body) = blocking(move || get(addr, "/ai/snapshot")).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                (status, v["code"].as_str()),
+                (409, Some("no_navigation")),
+                "{body}"
+            );
+            let nav_body = format!(r#"{{"url":"http://127.0.0.1:{port}/"}}"#);
+            let (status2, _, resp) = blocking(move || {
+                http(
+                    addr,
+                    format!(
+                        "POST /ai/navigate HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                         Content-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{nav_body}",
+                        addr.port(),
+                        nav_body.len()
+                    ),
+                )
+            })
+            .await;
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(
+                (status2, v["code"].as_str()),
+                (400, Some("invalid_params")),
+                "{resp}"
+            );
+        }
+
+        /// `CDP-8`・`AISNAP-6`・TASK-134: 一覧なしの起動は AI API と CDP が同じ状態を共有し、一覧つきは分ける。
+        #[test]
+        fn cdp8_ai_state_is_shared_only_without_list() {
+            let dir = TempDir::new();
+            let app = open_app_state(&FixedStore(dir.path.clone())).unwrap();
+            // 操作モードを許す設定でも、一覧つきの AI 側では無効になることを確かめる。
+            let config = Config::from_toml_str("[rendering]\ninteractive = true\n").unwrap();
+            assert!(config.rendering().interactive());
+            assert!(Arc::ptr_eq(&ai_app_state(&app, &config, None), &app));
+            let listed = ListedLaunch {
+                targets: AllowedTargets::default(),
+                ai_renderer: Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+            };
+            let ai = ai_app_state(&app, &config, Some(&listed));
+            assert!(!Arc::ptr_eq(&ai, &app));
+            assert!(Arc::ptr_eq(ai.profile(), app.profile()));
+            assert!(!ai.interactive_allowed());
+        }
+
         #[tokio::test]
         async fn cdp1_extra_router_conflict_is_rejected() {
             let dir = TempDir::new();
@@ -1127,6 +1316,7 @@ pub(crate) mod tests {
                     &FixedStore(dir.path.clone()),
                     &config,
                     Arc::clone(&renderer) as Arc<dyn Renderer>,
+                    &AllowedTargets::default(),
                 )
                 .unwrap();
                 let (bound, _cdp) = bind(
@@ -1183,6 +1373,7 @@ pub(crate) mod tests {
                 &support::FixedStore(dir.path.clone()),
                 &config,
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+                &AllowedTargets::default(),
             )
             .unwrap();
             assert_eq!(app.interactive_allowed(), want, "{toml:?}");
@@ -1204,6 +1395,7 @@ pub(crate) mod tests {
                 &support::FixedStore(dir.path.clone()),
                 &config,
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new()),
+                &AllowedTargets::default(),
             )
             .unwrap();
             let g = app.navigation().current_generation();
