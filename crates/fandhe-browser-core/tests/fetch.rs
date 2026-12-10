@@ -10,8 +10,6 @@
 //!
 //! ## 既知の未検証経路（TASK-24.3 の範囲外。将来仕様）
 //!
-//! - `Policy::custom` の `RedirectMarker::DisallowedAddress` 分岐: 既定ではループバックサーバーへの初回接続の時点で拒否され、`true` にするとリダイレクト先も一律に許可されるため、
-//!   「初回は許可・リダイレクト先だけ内部アドレス」の組み合わせをループバックサーバーだけでは再現できない
 //! - `connect_timeout` 単体: 到達不能な非ルーティングアドレスは内部アドレス扱いで送信前に拒否され、opt-in しても実際の到達性は環境（CI ランナーのネットワーク構成）に依存してフレーキーになるため見送る
 //! - 実 TLS ハンドシェイクの結合テスト: 証明書生成の dev 依存が必要（dependency-policy.md によりユーザー承認なしに追加できない）
 //! - `map_reqwest_error` の `TooManyConcurrentDnsResolutions` 経由の結合経路: 単体テスト（`fetch.rs` の `mod tests`）で確認済み
@@ -23,6 +21,7 @@ use std::time::Duration;
 
 use fandhe_browser_core::error::Error;
 use fandhe_browser_core::fetch::{FetchOptions, Fetcher};
+use fandhe_browser_core::{AllowedTarget, AllowedTargets};
 
 /// 接続からリクエストヘッダ（`\r\n\r\n` まで）を読み捨てる。
 ///
@@ -1427,4 +1426,180 @@ async fn prof_5_prof_7_cookies_stay_in_profile_and_are_deleted_with_it() {
     assert_eq!(kept, (200, "sid=kept".to_string()));
     assert_eq!(other, (401, "-".to_string()));
     assert_eq!(deleted, (401, "-".to_string()));
+}
+
+/// 200 を返すサーバーを起動する。`GET /go?<Location>` には 302 で `<Location>` へ送る。
+fn spawn_redirecting_server() -> u16 {
+    spawn_loopback_server(|mut stream| {
+        let mut buf = [0u8; 1024];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+        let path = head.split(' ').nth(1).unwrap_or("/");
+        let response = match path.strip_prefix("/go?") {
+            Some(location) => format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            None => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            }
+        };
+        let _ = stream.write_all(response.as_bytes());
+    })
+}
+
+/// `targets` だけを許す取得器（`session_cookies` で主フレームの取得の経路を切り替える）。
+fn listed_fetcher(targets: &[String], allow_private: bool, session_cookies: bool) -> Fetcher {
+    let targets = AllowedTargets::new(
+        targets
+            .iter()
+            .map(|t| AllowedTarget::parse(t).expect("valid target")),
+    );
+    let options = FetchOptions::new()
+        .with_allow_private_network_access(allow_private)
+        .with_allowed_targets(targets)
+        .with_session_cookies(session_cookies);
+    Fetcher::new(options).expect("Fetcher::new")
+}
+
+fn assert_disallowed<T: std::fmt::Debug>(result: Result<T, Error>, expected: &str) {
+    match result {
+        Err(Error::DisallowedAddress { address }) => assert_eq!(address, expected),
+        other => panic!("{expected} として断られるはず: {other:?}"),
+    }
+}
+
+/// 名前解決の検査で断られたこと（`localhost` の解決先の順は OS で違うため、ループバックのどちらかを受ける）。
+fn assert_resolved_loopback_disallowed<T: std::fmt::Debug>(result: Result<T, Error>) {
+    match result {
+        Err(Error::DisallowedAddress { address }) => {
+            assert!(
+                ["127.0.0.1", "::1"].contains(&address.as_str()),
+                "{address}"
+            )
+        }
+        other => panic!("ループバックとして断られるはず: {other:?}"),
+    }
+}
+
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧の (IP, port) だけを開き、ポート違い・scheme 違い・一覧に無い名前と、
+/// リダイレクトで一覧の外の内側へ出る先は断る。主フレームの経路（Cookie なし・あり）とサブリソースで同じ。
+#[tokio::test]
+async fn render_3_fetch_opens_only_listed_ip_and_port() {
+    let listed = spawn_redirecting_server();
+    let other = spawn_redirecting_server();
+    for session_cookies in [false, true] {
+        let fetcher = listed_fetcher(
+            &[format!("http://127.0.0.1:{listed}")],
+            false,
+            session_cookies,
+        );
+        let ok = fetcher
+            .get(&format!("http://127.0.0.1:{listed}/"))
+            .await
+            .expect("一覧の宛先は開けるはず");
+        assert_eq!((ok.status(), ok.body()), (200, &b"ok"[..]));
+        let sub = fetcher
+            .get_with_max_body(&format!("http://127.0.0.1:{listed}/"), 1024)
+            .await
+            .expect("一覧の宛先はサブリソースでも開けるはず");
+        assert_eq!(sub.status(), 200);
+        let go = |to: String| format!("http://127.0.0.1:{listed}/go?{to}");
+        for url in [
+            format!("http://127.0.0.1:{other}/"),
+            format!("https://127.0.0.1:{listed}/"),
+            go(format!("http://127.0.0.1:{other}/")),
+        ] {
+            assert_disallowed(fetcher.get(&url).await, "127.0.0.1");
+            assert_disallowed(fetcher.get_with_max_body(&url, 1024).await, "127.0.0.1");
+        }
+        // 一覧に無い名前は、解決先が一覧の (IP, port) でも断る（主フレームは一覧、サブリソースは名前解決の検査）。
+        let name = format!("http://localhost:{listed}/");
+        assert_disallowed(fetcher.get(&name).await, "localhost");
+        assert_resolved_loopback_disallowed(fetcher.get_with_max_body(&name, 1024).await);
+    }
+}
+
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧の `localhost` はループバックに固定して開く。ポート違いと
+/// `a.localhost`・`localhost.` は断る。
+#[tokio::test]
+async fn render_3_fetch_opens_listed_localhost_only_by_exact_name_and_port() {
+    let listed = spawn_redirecting_server();
+    let other = spawn_redirecting_server();
+    for session_cookies in [false, true] {
+        let fetcher = listed_fetcher(
+            &[format!("http://localhost:{listed}")],
+            false,
+            session_cookies,
+        );
+        let ok = fetcher
+            .get(&format!(
+                "http://localhost:{listed}/go?http://localhost:{listed}/"
+            ))
+            .await
+            .expect("一覧の localhost とその中のリダイレクトは開けるはず");
+        assert_eq!(ok.status(), 200);
+        let other_port = format!("http://localhost:{other}/");
+        assert_disallowed(fetcher.get(&other_port).await, "localhost");
+        assert_disallowed(
+            fetcher.get_with_max_body(&other_port, 1024).await,
+            "localhost",
+        );
+        // 一覧の localhost から別ポートの localhost へのリダイレクトも、主フレーム・サブリソースとも断る。
+        let go_other = format!("http://localhost:{listed}/go?http://localhost:{other}/");
+        assert_disallowed(fetcher.get(&go_other).await, "localhost");
+        assert_disallowed(
+            fetcher.get_with_max_body(&go_other, 1024).await,
+            "localhost",
+        );
+        // サブリソースでの名前解決の結果は OS で違う（解決できない環境がある）ため、主フレームだけを確かめる。
+        for host in ["a.localhost", "localhost."] {
+            assert_disallowed(fetcher.get(&format!("http://{host}:{listed}/")).await, host);
+        }
+    }
+}
+
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧を指定すると、主フレーム（`get`・`validate_main_frame_url`）は最初の URL と
+/// リダイレクト先の両方で一覧の外を公開先も含めて断る。サブリソースとページ内の取得は、一覧の宛先から公開先へ
+/// 転送されても今の検査のまま通す。一覧が空なら主フレームも今と同じ。
+/// 公開先の代わりに、内側を許す設定で一覧に無いループバックのサーバーを使う。
+#[tokio::test]
+async fn render_3_main_frame_only_is_limited_to_listed_targets() {
+    let listed = spawn_redirecting_server();
+    let public = spawn_redirecting_server();
+    let public_url = format!("http://127.0.0.1:{public}/");
+    let to_public = format!("http://127.0.0.1:{listed}/go?{public_url}");
+    for session_cookies in [false, true] {
+        let limited = listed_fetcher(
+            &[format!("http://127.0.0.1:{listed}")],
+            true,
+            session_cookies,
+        );
+        assert_disallowed(limited.get(&public_url).await, "127.0.0.1");
+        assert_disallowed(limited.validate_main_frame_url(&public_url), "127.0.0.1");
+        assert_disallowed(limited.get(&to_public).await, "127.0.0.1");
+        limited
+            .validate_url(&public_url)
+            .expect("サブリソースの事前検査は公開先を通すはず");
+        let sub = limited
+            .get_with_max_body(&to_public, 1024)
+            .await
+            .expect("サブリソースは公開先への転送を今の検査のまま通すはず");
+        assert_eq!((sub.status(), sub.body()), (200, &b"ok"[..]));
+        let page = limited
+            .get_for_page_net(
+                &format!("http://127.0.0.1:{listed}/go?/"),
+                1024,
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("ページ内の取得は同じオリジンへの転送を通すはず");
+        assert_eq!(page.status(), 200);
+
+        let unlimited = listed_fetcher(&[], true, session_cookies);
+        let page = unlimited
+            .get(&to_public)
+            .await
+            .expect("一覧が空なら主フレームは今と同じに通すはず");
+        assert_eq!((page.status(), page.body()), (200, &b"ok"[..]));
+    }
 }

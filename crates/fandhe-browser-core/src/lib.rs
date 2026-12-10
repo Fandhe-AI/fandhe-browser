@@ -18,7 +18,7 @@
 //!   ページ内 JS の `__dom.op` を `Document` へ転送するブリッジ（操作名ディスパッチ・ID 検証・上限）・`install_dom_shim` で注入する JS shim（DOM 操作以外の op は未実装）
 //! - [`page_runner`]・[`event_loop`]（`JS-4`・`JS-6`・`JS-7`・TASK-109・TASK-110・MS-6）: inline `<script>` を文書順に実行して変更後の HTML を返す。`src` 取得・DOMContentLoaded / load・仮想時間のタイマーキュー・実時間上限まで実装済み
 //! - [`page_actor`]（`JS-4`・`JS-6`・`JS-1`・TASK-112・MS-6）: ページスクリプトを専用スレッドで実行するアクター（`AppState` が保持し、cdp の `navigate_gated` へ接続済み）。[`page_net`]（`JS-8`・`JS-6`・TASK-111・MS-6）: ページ内 `fetch` / `XMLHttpRequest` の GET 最小版（GET 以外・ヘッダ・CORS は未実装）
-//! - [`allowed_targets`]（`RENDER-3`・`SEC-2`・TASK-134・MS-12）: 起動時に許す内側の宛先の一覧の型・構築時の拒否・照合。取得の検査点へは未接続
+//! - [`allowed_targets`]（`RENDER-3`・`SEC-2`・TASK-134・MS-12）: 起動時に許す内側の宛先の一覧の型・構築時の拒否・照合。`fetch` の検査点へ接続済み（CLI・CDP・render の入口からはまだ渡さない）
 
 pub mod allowed_targets;
 pub mod base64;
@@ -81,8 +81,9 @@ pub use event_loop::{
     EventLoopLimits, MAX_TIMER_DELAY_MS,
 };
 pub use fetch::{
-    FetchOptions, FetchResponse, Fetcher, USER_AGENT, UrlOrigin, check_network_target_url,
-    is_disallowed_address, url_origin,
+    FetchOptions, FetchResponse, Fetcher, USER_AGENT, UrlOrigin, check_main_frame_url,
+    check_network_target_url, check_network_target_url_with_targets, is_disallowed_address,
+    url_origin,
 };
 // js crate のワーカー入口をそのまま再エクスポートする（ラッパーを挟まない）。ラッパーで
 // マーカー設定時にも `None` を返すと fail-closed が崩れるため（security.md・`JS-2`・#513）。

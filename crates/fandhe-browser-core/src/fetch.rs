@@ -8,6 +8,9 @@
 //! - 接続先アドレス（初回・各リダイレクト先の双方、DNS 解決結果・IP リテラル host の双方）がループバック・プライベート等の内部アドレスなら、
 //!   [`FetchOptions::allow_private_network_access`] が `false`（既定）のとき拒否する（DNS 名は [`SafeResolver`]、IP リテラルは [`reject_disallowed_address`]。
 //!   IP リテラルは hyper-util が DNS 解決を経由せず直接使うため `SafeResolver` だけでは検出できない）。`localhost` への到達に正当な用途があるため、呼び出し側が明示的に opt-in できる。
+//! - 起動時に許す宛先の一覧（[`AllowedTargets`]。`RENDER-3`・`SEC-2`・TASK-134・MS-12）に (scheme, host, port) が一致する URL は、同じ検査点で通す。
+//!   一覧が空でなければ、主フレーム（[`Fetcher::get`]・[`check_main_frame_url`]）だけは公開先を含め一覧の外を断る。
+//!   主フレーム・サブリソース・ページ内の取得は別の `Client` で、リダイレクトの検査も別に持つ（主フレームの制限をサブリソースへ及ぼさない）。
 //! - 外部入力の経路（レスポンスヘッダ・本文）で `unwrap`/`expect`/添字アクセスを使わない。
 //! - DNS 解決（[`SafeResolver`]）は名前解決のたびに専用の OS スレッドを生成するため、同時実行数に [`MAX_CONCURRENT_DNS_RESOLUTIONS`] の上限を設け、
 //!   上限到達時は新規スレッドを生成せず [`crate::Error::TooManyConcurrentDnsResolutions`] を返す（無制限なスレッド生成による DoS を防ぐ）。
@@ -28,6 +31,7 @@ use reqwest::header::{COOKIE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Url};
 
+use crate::allowed_targets::AllowedTargets;
 use crate::blocking::run_blocking;
 use crate::cookie_jar::{CookieJar, SaveFailureHook, Saving};
 use crate::error::{Error, Result};
@@ -83,6 +87,8 @@ pub struct FetchOptions {
     /// ため、呼び出し側が明示的に `true` を設定すれば許可できる。既定は
     /// 安全側（拒否）に倒す。
     pub allow_private_network_access: bool,
+    /// 起動時に許す内側の宛先（既定は空）。[`FetchOptions::with_allowed_targets`] で渡す。
+    allowed_targets: AllowedTargets,
     /// 操作レコードの記録先（`REPAIR-9`・`TASK-10.2.1`）。既定は無効。
     recorder: RecorderHandle,
     session_cookies: bool,
@@ -96,6 +102,7 @@ impl Default for FetchOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             allow_private_network_access: false,
+            allowed_targets: AllowedTargets::default(),
             recorder: RecorderHandle::default(),
             session_cookies: false,
         }
@@ -167,6 +174,21 @@ impl FetchOptions {
         self
     }
 
+    /// 起動時に許す内側の宛先の一覧を設定する（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+    ///
+    /// - 前提: 一覧は起動引数だけから作る。AI API・MCP の経路の取得器には渡さない（空のまま）
+    /// - 主フレームは [`Fetcher::get`]・[`Fetcher::validate_main_frame_url`]、サブリソースはそれ以外の取得の口を使う
+    #[must_use]
+    pub fn with_allowed_targets(mut self, allowed_targets: AllowedTargets) -> Self {
+        self.allowed_targets = allowed_targets;
+        self
+    }
+
+    /// 起動時に許す内側の宛先の一覧（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。描画ホストの検査へ同じ一覧を渡すために使う。
+    pub fn allowed_targets(&self) -> &AllowedTargets {
+        &self.allowed_targets
+    }
+
     /// 各フィールドが `Fetcher::new` で受理できる値かを検証する
     /// （ゼロ値は「即座に失敗する設定」であり呼び出し側の誤りである
     /// 可能性が高いため、`InvalidInput` として早期に拒否する）。
@@ -201,6 +223,9 @@ pub const USER_AGENT: &str = concat!("fandhe-browser/", env!("CARGO_PKG_VERSION"
 /// `cdp` の `Page.navigate` ハンドラ・将来の CLI から生成・保持され、
 /// [`Fetcher::get`] を介して呼び出される想定（TASK-24.2・CORE-1）。
 pub struct Fetcher {
+    /// 主フレーム（[`Fetcher::get`]）専用。一覧が空なら `client` と同じ。
+    main_frame_client: Client,
+    /// サブリソース（[`Fetcher::get_with_max_body`]）専用。
     client: Client,
     /// ページ内取得専用。リダイレクト先が最初の要求と別オリジンなら送信前に打ち切る。
     page_client: Client,
@@ -429,31 +454,36 @@ fn is_ipv6_site_local(v6: Ipv6Addr) -> bool {
 ///   egress は netns 隔離（RENDER-3）など別の層でも抑える前提とする
 /// - ISATAP（`…:0:5efe:a.b.c.d`）: ISATAP ルーター宛ての通信で、埋め込まれた IPv4 へ直接は届かないため対象外
 fn is_disallowed_embedded_ipv4(v6: Ipv6Addr) -> bool {
+    embedded_ipv4_matches(v6, is_disallowed_ipv4)
+}
+
+/// IPv6 に埋め込まれた IPv4 のどれかが `pred` を満たすか（形式の一覧は [`is_disallowed_embedded_ipv4`]）。
+///
+/// - 戻り値: 埋め込みの形でなければ `false`。IPv4 の位置が決まらない NAT64 ローカル用 /48 は `pred` によらず `true`
+/// - 一覧の構築時の拒否（`allowed_targets`）と fetch の拒否が同じ分類を使うための唯一の判定
+pub(crate) fn embedded_ipv4_matches(v6: Ipv6Addr, pred: impl Fn(Ipv4Addr) -> bool) -> bool {
     let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
     let v4 = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
     let tail_zero = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0;
     if tail_zero && (s5 == 0 || s5 == 0xffff) {
-        return is_disallowed_ipv4(v4(s6, s7));
+        return pred(v4(s6, s7));
     }
     if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0 {
         // IPv4-translated `::ffff:0:0:0/96`（RFC 2765・RFC 6145）
-        return is_disallowed_ipv4(v4(s6, s7));
+        return pred(v4(s6, s7));
     }
     if s0 == 0x0064 && s1 == 0xff9b {
         if s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 {
-            return is_disallowed_ipv4(v4(s6, s7));
+            return pred(v4(s6, s7));
         }
-        if s2 == 0x0001 {
-            // ローカル用 /48 は丸ごと拒否（プレフィクス長が不定で IPv4 位置が決まらない）
-            return true;
-        }
-        return false;
+        // ローカル用 /48 は丸ごと該当（プレフィクス長が不定で IPv4 位置が決まらない）
+        return s2 == 0x0001;
     }
     if s0 == 0x2002 {
-        return is_disallowed_ipv4(v4(s1, s2));
+        return pred(v4(s1, s2));
     }
     if s0 == 0x2001 && s1 == 0 {
-        return is_disallowed_ipv4(v4(s2, s3)) || is_disallowed_ipv4(v4(s6 ^ 0xffff, s7 ^ 0xffff));
+        return pred(v4(s2, s3)) || pred(v4(s6 ^ 0xffff, s7 ^ 0xffff));
     }
     false
 }
@@ -502,15 +532,28 @@ pub fn is_disallowed_address(ip: IpAddr) -> bool {
 /// （`Cargo.toml`: tokio は結合テスト用の dev-dependency のみ。dependency-policy.md によりユーザー承認なしにランタイム依存へ昇格できない）ため `spawn_blocking` は使えない。
 /// 代わりに [`resolve_blocking`] が `std::thread::spawn` の専用 OS スレッドへオフロードし、[`BlockingDnsFuture`]（`std` のみの最小限の oneshot future）で
 /// 非同期に結果を受け取り、呼び出し元の非同期ランタイムのスレッドをブロックしない。
+///
+/// 一覧に `localhost` があれば、名前がちょうど `localhost` のときだけ `127.0.0.1`・`::1` に固定して通す（hosts を経由しない）。
+/// ポートの一致は [`reject_disallowed_address`] が確かめる。ほかの名前は一覧によらず内側なら断る。
 struct SafeResolver {
     allow_private_network_access: bool,
+    /// 一覧に `localhost` があるか（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+    allow_listed_localhost: bool,
 }
 
 impl Resolve for SafeResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow_private_network_access = self.allow_private_network_access;
         let host = name.as_str().to_string();
+        let listed_localhost = self.allow_listed_localhost && host == "localhost";
         Box::pin(async move {
+            if listed_localhost {
+                let addrs = [
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                ];
+                return Ok(Box::new(addrs.into_iter()) as Addrs);
+            }
             let addrs = resolve_blocking(host).await?;
             if !allow_private_network_access
                 && let Some(addr) = addrs.iter().find(|addr| is_disallowed_address(addr.ip()))
@@ -630,12 +673,25 @@ fn resolve_blocking(host: String) -> BlockingDnsFuture {
     BlockingDnsFuture(state)
 }
 
-/// リダイレクトの検査を作る。`same_origin_only` が真なら、リダイレクト先が最初の要求と
-/// 別オリジンの時点で [`Error::CrossOriginRedirect`] として打ち切る（ページ内取得用。
-/// 送信前に検査するため、別オリジンへ要求が出ない。`JS-8`・`SEC-2`）。
-fn redirect_policy(options: &FetchOptions, same_origin_only: bool) -> Policy {
+/// 取得の口の種類。口ごとに `Client` とリダイレクトの検査を分ける（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// 主フレーム（[`Fetcher::get`]）。一覧が空でなければ各リダイレクト先も一覧の中に限る。
+    MainFrame,
+    /// サブリソース（`src` の取得）。公開先へのリダイレクトは一覧の有無によらず通す。
+    Subresource,
+    /// ページ内の取得・module。別オリジンへのリダイレクトを打ち切る（`JS-8`・`SEC-2`）。
+    PageSameOrigin,
+}
+
+/// `route` のリダイレクトの検査を作る。
+///
+/// - [`Route::PageSameOrigin`]: リダイレクト先が最初の要求と別オリジンなら送信前に [`Error::CrossOriginRedirect`]
+/// - [`Route::MainFrame`]: 各リダイレクト先に [`reject_main_frame_outside_targets`] も通す
+fn redirect_policy(options: &FetchOptions, route: Route) -> Policy {
     let max_redirects = options.max_redirects;
     let allow_private_network_access = options.allow_private_network_access;
+    let allowed_targets = options.allowed_targets.clone();
     Policy::custom(move |attempt| {
         if attempt.previous().len() > max_redirects {
             return attempt.error(RedirectMarker::TooManyRedirects {
@@ -654,7 +710,7 @@ fn redirect_policy(options: &FetchOptions, same_origin_only: bool) -> Policy {
         // scheme 検査より後に置く。先に origin を比べると `file:`/`ftp:` 等の
         // Location が `CrossOriginRedirect` に化け、`DisallowedScheme` の分類が
         // 遮られる（origin は scheme を含むため必ず不一致になる）。
-        if same_origin_only
+        if route == Route::PageSameOrigin
             && attempt
                 .previous()
                 .first()
@@ -662,17 +718,23 @@ fn redirect_policy(options: &FetchOptions, same_origin_only: bool) -> Policy {
         {
             return attempt.error(RedirectMarker::CrossOriginRedirect);
         }
-        // `SafeResolver` は DNS 名の解決結果しか検証しない（IP リテラル
-        // host は hyper-util が DNS 解決を経由せず直接使うため）。
-        // リダイレクト先の host が IP リテラルの場合はここで直接検証する
-        // （`reject_disallowed_address` のドキュメント参照）。
-        if let Some(ip) = url_ip_literal(attempt.url())
-            && !allow_private_network_access
-            && is_disallowed_address(ip)
-        {
-            return attempt.error(RedirectMarker::DisallowedAddress {
-                address: ip.to_string(),
-            });
+        // IP リテラルと一覧のポートは `SafeResolver` では見えないため、要求の前と同じ URL の検査を通す。
+        let mut checked = reject_disallowed_address(
+            attempt.url(),
+            allow_private_network_access,
+            &allowed_targets,
+        );
+        if route == Route::MainFrame {
+            checked = checked
+                .and_then(|()| reject_main_frame_outside_targets(attempt.url(), &allowed_targets));
+        }
+        if let Err(err) = checked {
+            let address = match err {
+                Error::DisallowedAddress { address } => address,
+                // 上の 2 つの検査は DisallowedAddress しか返さない。変わっても拒否は保つ。
+                other => other.to_string(),
+            };
+            return attempt.error(RedirectMarker::DisallowedAddress { address });
         }
         attempt.follow()
     })
@@ -682,6 +744,7 @@ fn redirect_policy(options: &FetchOptions, same_origin_only: bool) -> Policy {
 fn build_client(options: &FetchOptions, redirect_policy: Policy) -> Result<Client> {
     let resolver = Arc::new(SafeResolver {
         allow_private_network_access: options.allow_private_network_access,
+        allow_listed_localhost: options.allowed_targets.has_localhost(),
     });
     let client = ClientBuilder::new()
         .timeout(options.timeout)
@@ -731,8 +794,14 @@ impl Fetcher {
         ensure_crypto_provider_installed();
         options.validate()?;
 
-        let client = build_client(&options, redirect_policy(&options, false))?;
-        let page_client = build_client(&options, redirect_policy(&options, true))?;
+        let client = build_client(&options, redirect_policy(&options, Route::Subresource))?;
+        // 一覧が空なら主フレームの検査は何もしないため、同じ接続プールを使う。
+        let main_frame_client = if options.allowed_targets.is_empty() {
+            client.clone()
+        } else {
+            build_client(&options, redirect_policy(&options, Route::MainFrame))?
+        };
+        let page_client = build_client(&options, redirect_policy(&options, Route::PageSameOrigin))?;
         let cookies = if options.session_cookies {
             Some(CookieSession {
                 client: build_client(&options, Policy::none())?,
@@ -743,6 +812,7 @@ impl Fetcher {
         };
 
         Ok(Self {
+            main_frame_client,
             client,
             page_client,
             cookies,
@@ -797,12 +867,18 @@ impl Fetcher {
     /// - `Content-Length` が `max_body_bytes` を超えるなら本文を読まずに [`Error::ResponseTooLarge`]（(a) 事前検査）。ヘッダが無い・嘘の値でも、
     ///   `chunk()` による逐次読み込み中に蓄積サイズを `checked_add` で検査し、上限超過時点で同じエラーを返す（(b) ストリーミング検査）
     /// - 4xx/5xx は `Err` にせず `Ok` で返す（404 ページ等もパース対象になり得るため、判断は呼び出し側に委ねる）
+    /// - 主フレームの取得の口（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。一覧（[`AllowedTargets`]）が空でなければ、最初の URL と
+    ///   各リダイレクト先を一覧の中に限る。サブリソースには使わず [`Fetcher::get_with_max_body`] などを使う
     pub async fn get(&self, url: &str) -> Result<FetchResponse> {
         // 無効時は Instant::now() も呼ばない。
         let start = self.options.recorder.is_enabled().then(Instant::now);
-        let result = match &self.cookies {
-            Some(session) => self.get_with_cookies(session, url).await,
-            None => self.get_inner(url, u64::MAX, false, None, false).await,
+        let result = match (self.validate_main_frame_url(url), &self.cookies) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(session)) => self.get_with_cookies(session, url).await,
+            (Ok(()), None) => {
+                self.get_inner(url, u64::MAX, false, None, Route::MainFrame)
+                    .await
+            }
         };
         if let Some(start) = start {
             self.options
@@ -819,7 +895,9 @@ impl Fetcher {
     /// ページランナーの `src` 取得が呼ぶ）。超過時は [`Error::ResponseTooLarge`]（`limit` は実効上限）。
     pub async fn get_with_max_body(&self, url: &str, max_body_bytes: u64) -> Result<FetchResponse> {
         let start = self.options.recorder.is_enabled().then(Instant::now);
-        let result = self.get_inner(url, max_body_bytes, true, None, false).await;
+        let result = self
+            .get_inner(url, max_body_bytes, true, None, Route::Subresource)
+            .await;
         if let Some(start) = start {
             self.options
                 .recorder
@@ -848,7 +926,13 @@ impl Fetcher {
         }
         let start = self.options.recorder.is_enabled().then(Instant::now);
         let result = self
-            .get_inner(url, max_body_bytes, false, Some(deadline), true)
+            .get_inner(
+                url,
+                max_body_bytes,
+                false,
+                Some(deadline),
+                Route::PageSameOrigin,
+            )
             .await;
         if let Some(start) = start {
             self.options
@@ -882,7 +966,13 @@ impl Fetcher {
         }
         let start = self.options.recorder.is_enabled().then(Instant::now);
         let result = self
-            .get_inner(url, max_body_bytes, true, Some(deadline), true)
+            .get_inner(
+                url,
+                max_body_bytes,
+                true,
+                Some(deadline),
+                Route::PageSameOrigin,
+            )
             .await;
         if let Some(start) = start {
             self.options
@@ -897,12 +987,30 @@ impl Fetcher {
     /// [`Fetcher::get`] が送信前に行う検査（解析・scheme・アドレス）と同一で、cdp の
     /// `Page.navigate` が共有状態を変更する前に不正 URL を弾くために呼ぶ（`CDP-1`・`SEC-2`）。
     /// DNS 解決後のアドレス検査はここでは行わない（取得時の resolver が担う）。
+    /// サブリソースの事前検査で、一覧（[`AllowedTargets`]）の宛先は通し、公開先は一覧の外でも通す。
     pub fn validate_url(&self, url: &str) -> Result<()> {
         let parsed = Url::parse(url).map_err(|source| Error::InvalidInput {
             message: format!("invalid URL: {source}"),
         })?;
         reject_disallowed_scheme(&parsed)?;
-        reject_disallowed_address(&parsed, self.options.allow_private_network_access)
+        reject_disallowed_address(
+            &parsed,
+            self.options.allow_private_network_access,
+            &self.options.allowed_targets,
+        )
+    }
+
+    /// 主フレームとして開く URL の事前検査（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+    ///
+    /// [`Fetcher::validate_url`] に加え、一覧（[`AllowedTargets`]）が空でなければ一覧の外の URL を公開先も含めて
+    /// [`Error::DisallowedAddress`] で断る。一覧が空なら [`Fetcher::validate_url`] と同じ。
+    /// 未接続。CDP の `Page.navigate`（#1960）・CLI の `navigate`（#1959）が、共有状態を変える前に呼ぶ予定。
+    pub fn validate_main_frame_url(&self, url: &str) -> Result<()> {
+        self.validate_url(url)?;
+        let parsed = Url::parse(url).map_err(|source| Error::InvalidInput {
+            message: format!("invalid URL: {source}"),
+        })?;
+        reject_main_frame_outside_targets(&parsed, &self.options.allowed_targets)
     }
 
     /// URL を解析し、userinfo（`user:pass@host`）を除去した文字列を返す。
@@ -930,7 +1038,7 @@ impl Fetcher {
         max_body_bytes: u64,
         drop_oversized_error_body: bool,
         deadline: Option<Duration>,
-        same_origin_only: bool,
+        route: Route,
     ) -> Result<FetchResponse> {
         // 実効上限は設定値と呼び出し単位の上限の小さい方（受信中に強制する）。
         let limit = self.options.max_body_bytes.min(max_body_bytes);
@@ -938,12 +1046,16 @@ impl Fetcher {
             message: format!("invalid URL: {source}"),
         })?;
         reject_disallowed_scheme(&parsed)?;
-        reject_disallowed_address(&parsed, self.options.allow_private_network_access)?;
+        reject_disallowed_address(
+            &parsed,
+            self.options.allow_private_network_access,
+            &self.options.allowed_targets,
+        )?;
 
-        let client = if same_origin_only {
-            &self.page_client
-        } else {
-            &self.client
+        let client = match route {
+            Route::MainFrame => &self.main_frame_client,
+            Route::Subresource => &self.client,
+            Route::PageSameOrigin => &self.page_client,
         };
         let mut request = client.get(parsed);
         if let Some(deadline) = deadline {
@@ -991,7 +1103,13 @@ impl Fetcher {
         let mut redirects = 0;
         let response = loop {
             reject_disallowed_scheme(&url)?;
-            reject_disallowed_address(&url, self.options.allow_private_network_access)?;
+            reject_disallowed_address(
+                &url,
+                self.options.allow_private_network_access,
+                &self.options.allowed_targets,
+            )?;
+            // `get` からだけ呼ばれる主フレームの取得のため、各リダイレクト先も一覧の中に限る。
+            reject_main_frame_outside_targets(&url, &self.options.allowed_targets)?;
             // 全体タイムアウトはリダイレクトをまたいで 1 つ。
             let remaining = self.options.timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -1206,9 +1324,21 @@ fn url_ip_literal(url: &Url) -> Option<IpAddr> {
 /// 経路）ため、[`Resolve::resolve`] は一切呼ばれない。そのため IP リテラル
 /// host は本関数で個別に検証する必要がある（`Fetcher::get` の初回リクエスト
 /// と `Policy::custom` のリダイレクト先の両方から呼ぶ）。
-fn reject_disallowed_address(url: &Url, allow_private_network_access: bool) -> Result<()> {
-    if allow_private_network_access {
+///
+/// 一覧（[`AllowedTargets`]）に (scheme, host, port) が一致する URL は通す。host がちょうど `localhost` で一致しないのに
+/// 一覧に `localhost` があるときは、[`SafeResolver`] がループバックを通してしまうため、ここで断る。
+fn reject_disallowed_address(
+    url: &Url,
+    allow_private_network_access: bool,
+    allowed_targets: &AllowedTargets,
+) -> Result<()> {
+    if allow_private_network_access || allowed_targets.permits(url) {
         return Ok(());
+    }
+    if url.host_str() == Some("localhost") && allowed_targets.has_localhost() {
+        return Err(Error::DisallowedAddress {
+            address: "localhost".to_string(),
+        });
     }
     if let Some(ip) = url_ip_literal(url)
         && is_disallowed_address(ip)
@@ -1233,12 +1363,32 @@ fn reject_disallowed_address(url: &Url, allow_private_network_access: bool) -> R
 /// 残存リスク（クライアント側では防げない。設計 §2.5・§13 のオーナー判断事項）: DNS 名が
 /// プライベート IP に解決される場合、DNS リバインディング、ホスト内部のサブリソース取得。
 pub fn check_network_target_url(url: &str, allow_private_network_access: bool) -> Result<String> {
+    check_network_target_url_with_targets(
+        url,
+        allow_private_network_access,
+        &AllowedTargets::default(),
+    )
+}
+
+/// [`check_network_target_url`] に起動時に許す宛先の一覧を加えた、サブリソース用の検査（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+///
+/// - 内側のアドレスは一覧に (scheme, host, port) が一致するときだけ通す。`localhost.`・`*.localhost` は一覧があっても断る
+/// - 公開先は一覧の外でも通す。主フレームには [`check_main_frame_url`] を使う
+/// - AI API・MCP の経路は一覧を扱わないため、[`check_network_target_url`]（空の一覧）を使う
+pub fn check_network_target_url_with_targets(
+    url: &str,
+    allow_private_network_access: bool,
+    allowed_targets: &AllowedTargets,
+) -> Result<String> {
     let parsed = Url::parse(url).map_err(|source| Error::InvalidInput {
         message: format!("invalid URL: {source}"),
     })?;
     reject_disallowed_scheme(&parsed)?;
-    reject_disallowed_address(&parsed, allow_private_network_access)?;
-    if !allow_private_network_access && let Some(host) = parsed.host_str() {
+    reject_disallowed_address(&parsed, allow_private_network_access, allowed_targets)?;
+    if !allow_private_network_access
+        && !allowed_targets.permits(&parsed)
+        && let Some(host) = parsed.host_str()
+    {
         let host = host.trim_end_matches('.');
         if host == "localhost" || host.ends_with(".localhost") {
             return Err(Error::DisallowedAddress {
@@ -1247,6 +1397,40 @@ pub fn check_network_target_url(url: &str, allow_private_network_access: bool) -
         }
     }
     Ok(parsed.to_string())
+}
+
+/// 主フレームとして開く URL の検査（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。描画ホストの最初の URL・最終 URL・遷移先に使う。
+///
+/// - 戻り値: [`check_network_target_url_with_targets`] と同じ正規化済みの URL（userinfo は残す。除くのは呼び出し側）
+/// - エラー: 一覧が空でなく (scheme, host, port) が一覧に無ければ、公開先も含めて [`Error::DisallowedAddress`]。
+///   `allow_private_network_access` が真でも一覧の制限は外さない
+/// - 未接続。描画ホストへの入口（render の `HostRenderer`。#1958）が呼ぶ予定
+pub fn check_main_frame_url(
+    url: &str,
+    allow_private_network_access: bool,
+    allowed_targets: &AllowedTargets,
+) -> Result<String> {
+    let checked =
+        check_network_target_url_with_targets(url, allow_private_network_access, allowed_targets)?;
+    let parsed = Url::parse(&checked).map_err(|source| Error::InvalidInput {
+        message: format!("invalid URL: {source}"),
+    })?;
+    reject_main_frame_outside_targets(&parsed, allowed_targets)?;
+    Ok(checked)
+}
+
+/// 一覧を指定した起動で、主フレームの URL を一覧の中に限る（決定記録 `docs/decisions/2026-12-10-local-app-and-mcp-capture.md`）。
+///
+/// 一覧が空なら何もしない。公開先も断るのは、一覧を指定した起動で一覧の外のページを主フレームとして開かないため。
+fn reject_main_frame_outside_targets(url: &Url, allowed_targets: &AllowedTargets) -> Result<()> {
+    if allowed_targets.is_empty() || allowed_targets.permits(url) {
+        return Ok(());
+    }
+    let address = match url_ip_literal(url) {
+        Some(ip) => ip.to_string(),
+        None => url.host_str().unwrap_or_default().to_string(),
+    };
+    Err(Error::DisallowedAddress { address })
 }
 
 /// `Fetcher::new` のリダイレクトポリシー（`Policy::custom`）が発火しない
@@ -1811,6 +1995,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let resolver = SafeResolver {
             allow_private_network_access: false,
+            allow_listed_localhost: false,
         };
         let name: Name = "ff02::1".parse().expect("valid resolver name");
         match resolver.resolve(name).await {
@@ -1841,6 +2026,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let resolver = SafeResolver {
             allow_private_network_access: false,
+            allow_listed_localhost: false,
         };
         let name: Name = "127.0.0.1".parse().expect("valid resolver name");
         // `Addrs`（`Ok` 側の型）は `Iterator` トレイトオブジェクトで `Debug`
@@ -1868,6 +2054,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let resolver = SafeResolver {
             allow_private_network_access: true,
+            allow_listed_localhost: false,
         };
         let name: Name = "127.0.0.1".parse().expect("valid resolver name");
         let mut addrs = resolver
@@ -1878,6 +2065,51 @@ mod tests {
             addrs.next().map(|addr| addr.ip()),
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧の `localhost` は名前がちょうど `localhost` のときだけ OS に問わず
+    /// ループバックの 2 つに固定して通す。ほかの名前（ここでは IP の文字列で代える）は一覧があっても内側なら断る。
+    #[tokio::test]
+    // DNS_CONCURRENCY_TEST_LOCK は単一スレッドのランタイムでテスト間を直列にするだけ（上の試験と同じ）。
+    #[allow(clippy::await_holding_lock)]
+    async fn render_3_safe_resolver_fixes_only_listed_localhost() {
+        let _guard = DNS_CONCURRENCY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let resolve = |allow_listed_localhost: bool, name: &'static str| {
+            let resolver = SafeResolver {
+                allow_private_network_access: false,
+                allow_listed_localhost,
+            };
+            resolver.resolve(name.parse().expect("valid name"))
+        };
+        let addrs: Vec<IpAddr> = match resolve(true, "localhost").await {
+            Ok(addrs) => addrs.map(|addr| addr.ip()).collect(),
+            Err(err) => panic!("一覧の localhost は通るはず: {err}"),
+        };
+        assert_eq!(
+            addrs,
+            [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
+        );
+        match resolve(true, "127.0.0.1").await {
+            Ok(_) => panic!("localhost 以外の名前は一覧があっても断られるはず"),
+            Err(err) => assert_eq!(
+                err.downcast_ref::<DisallowedAddressMarker>()
+                    .map(|marker| marker.address),
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            ),
+        }
+        match resolve(false, "localhost").await {
+            Ok(_) => panic!("一覧に localhost が無ければ断られるはず"),
+            Err(err) => assert!(
+                err.downcast_ref::<DisallowedAddressMarker>()
+                    .is_some_and(|marker| marker.address.is_loopback()),
+                "unexpected error: {err}"
+            ),
+        }
     }
 
     /// CORE-1: `resolve_blocking` は
@@ -2082,7 +2314,7 @@ mod tests {
     #[test]
     fn core_1_reject_disallowed_address_bypassed_when_opted_in() {
         let loopback = Url::parse("http://127.0.0.1:8080/").expect("valid URL");
-        match reject_disallowed_address(&loopback, false) {
+        match reject_disallowed_address(&loopback, false, &AllowedTargets::default()) {
             Ok(()) => panic!("既定ではループバック IP リテラルは拒否されるはず"),
             Err(Error::DisallowedAddress { address }) => {
                 assert_eq!(address, "127.0.0.1");
@@ -2090,17 +2322,17 @@ mod tests {
             Err(other) => panic!("unexpected error: {other:?}"),
         }
         assert!(
-            reject_disallowed_address(&loopback, true).is_ok(),
+            reject_disallowed_address(&loopback, true, &AllowedTargets::default()).is_ok(),
             "opt-in 時はループバック IP リテラルが許可されるはず"
         );
 
         let domain = Url::parse("http://example.com/").expect("valid URL");
         assert!(
-            reject_disallowed_address(&domain, false).is_ok(),
+            reject_disallowed_address(&domain, false, &AllowedTargets::default()).is_ok(),
             "DNS 名の host は allow=false でも Ok（SafeResolver が別途検証する）はず"
         );
         assert!(
-            reject_disallowed_address(&domain, true).is_ok(),
+            reject_disallowed_address(&domain, true, &AllowedTargets::default()).is_ok(),
             "DNS 名の host は allow=true でも Ok のはず"
         );
     }
@@ -2139,5 +2371,77 @@ mod tests {
             check_network_target_url("http://2130706433/", true).expect("ok"),
             "http://127.0.0.1/"
         );
+    }
+
+    fn targets(list: &[&str]) -> AllowedTargets {
+        use crate::allowed_targets::AllowedTarget;
+        AllowedTargets::new(
+            list.iter()
+                .map(|t| AllowedTarget::parse(t).expect("valid target")),
+        )
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧を指定すると、主フレームの検査は一覧の外の公開先も断る（内側を許す設定でも同じ）。
+    /// サブリソースの検査は公開先を通し、一覧が空なら主フレームの検査も今と同じ。戻り値は userinfo を残す。
+    #[test]
+    fn render_3_check_main_frame_url_limits_to_list_only_when_listed() {
+        let listed = targets(&["http://localhost:3000"]);
+        let empty = AllowedTargets::default();
+        assert_eq!(
+            check_main_frame_url("http://u:p@localhost:3000/a", false, &listed).expect("ok"),
+            "http://u:p@localhost:3000/a"
+        );
+        for allow_private in [false, true] {
+            for (url, address) in [
+                ("https://example.com/", "example.com"),
+                ("http://93.184.215.14/", "93.184.215.14"),
+                (
+                    "http://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/",
+                    "2606:2800:21f:cb07:6820:80da:af6b:8b2c",
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        check_main_frame_url(url, allow_private, &listed),
+                        Err(Error::DisallowedAddress { address: ref a }) if a == address
+                    ),
+                    "{url}"
+                );
+                let sub = check_network_target_url_with_targets(url, allow_private, &listed);
+                assert_eq!(sub.expect("サブリソースは公開先を通す"), url);
+                let main = check_main_frame_url(url, allow_private, &empty);
+                assert_eq!(main.expect("一覧が空なら今と同じ"), url);
+            }
+        }
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧に一致する URL だけを通し、ポート違い・`localhost` の表記ゆれ・一覧に無い内側は断る。
+    #[test]
+    fn render_3_check_network_target_url_with_targets_table() {
+        let listed = targets(&["http://localhost:3000", "http://127.0.0.1:8080"]);
+        let check = |url| check_network_target_url_with_targets(url, false, &listed);
+        assert_eq!(
+            check("http://localhost:3000/a").expect("ok"),
+            "http://localhost:3000/a"
+        );
+        assert_eq!(
+            check("http://2130706433:8080/").expect("ok"),
+            "http://127.0.0.1:8080/"
+        );
+        for (url, address) in [
+            ("http://localhost:3001/", "localhost"),
+            ("https://localhost:3000/", "localhost"),
+            ("http://localhost.:3000/", "localhost"),
+            ("http://a.localhost:3000/", "localhost"),
+            ("http://127.0.0.1:3000/", "127.0.0.1"),
+            ("http://[::ffff:127.0.0.1]:8080/", "::ffff:127.0.0.1"),
+            ("http://169.254.169.254:8080/", "169.254.169.254"),
+        ] {
+            assert!(
+                matches!(check(url), Err(Error::DisallowedAddress { address: ref a }) if a == address),
+                "{url}: {:?}",
+                check(url)
+            );
+        }
     }
 }
