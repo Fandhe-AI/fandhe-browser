@@ -1,4 +1,4 @@
-//! 登録 → 一覧 → navigate → snapshot を 1 セッションで通す結合テスト（TASK-94.6・PLUG-2・PLUG-3・PLUG-4・MS-9）。
+//! 登録 → 一覧 → navigate → snapshot → screenshot を 1 セッションで通す結合テスト（TASK-94.6・PLUG-2・PLUG-3・PLUG-4・MS-9）。
 //! 操作モードの navigate → click → fill → wait_for の通しと、click・fill・wait_for の入力検証・失敗応答も扱う
 //! （TASK-132・PLUG-11・MS-11）。
 //!
@@ -214,6 +214,9 @@ fn tool_names(list: &Value) -> Vec<String> {
     v
 }
 
+/// 幅 2・高さ 3 の PNG の頭（シグネチャと IHDR の幅・高さまで）の base64。
+const PNG_2X3: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAADerb4=";
+
 const ENVELOPE: &str = r#"{"url":"https://example.com/","tree":{"role":"document","name":"Example"},"truncated":false}"#;
 
 /// PLUG-2 / PLUG-3 / PLUG-4 / TASK-94.6: 登録 → 一覧 → navigate → snapshot を 1 セッションで通す。
@@ -223,6 +226,13 @@ fn plug3_plug4_full_flow_register_navigate_snapshot_in_one_session() {
         common::REGISTER_OK.as_bytes().to_vec(),
         http("200 OK", r#"{"ok":true,"url":"https://example.com/"}"#),
         http("200 OK", ENVELOPE),
+        http(
+            "200 OK",
+            &format!(r#"{{"ok":true,"generation":5,"data":"{PNG_2X3}"}}"#),
+        ),
+        http("409 Conflict", r#"{"code":"redacted","message":"SECRET"}"#),
+        // 読み取り上限（4 MiB）を超える応答は、確保の前に打ち切られ image_too_large になる。
+        http("200 OK", &"x".repeat(4 * 1024 * 1024 + 1)),
     ]);
     let mut s = McpSession::spawn(&addr);
     s.initialize();
@@ -245,7 +255,14 @@ fn plug3_plug4_full_flow_register_navigate_snapshot_in_one_session() {
     let list = s.request(2, "tools/list", json!({}));
     assert_eq!(
         tool_names(&list),
-        vec!["click", "fill", "navigate", "snapshot", "wait_for"]
+        vec![
+            "click",
+            "fill",
+            "navigate",
+            "screenshot",
+            "snapshot",
+            "wait_for"
+        ]
     );
     assert_eq!(declared, tool_names(&list));
 
@@ -269,6 +286,27 @@ fn plug3_plug4_full_flow_register_navigate_snapshot_in_one_session() {
     assert_eq!(tree["tree"]["role"], "document");
     assert_eq!(tree["truncated"], false);
 
+    // AISNAP-19 / TASK-134: 撮影は幅・高さの text と PNG の image を返す。
+    let shot = s.request(
+        5,
+        "tools/call",
+        json!({"name":"screenshot","arguments":{"full_page":true}}),
+    );
+    assert_ne!(shot["isError"], true);
+    let size: Value =
+        serde_json::from_str(shot["content"][0]["text"].as_str().expect("text")).expect("json");
+    assert_eq!(size, json!({"ok":true,"generation":5,"width":2,"height":3}));
+    assert_eq!(shot["content"][1]["mimeType"], "image/png");
+    assert_eq!(shot["content"][1]["data"], PNG_2X3);
+    let redacted = s.request(6, "tools/call", json!({"name":"screenshot","arguments":{}}));
+    assert_eq!(redacted["isError"], true);
+    assert_eq!(redacted["structuredContent"]["status"], 409);
+    assert_eq!(redacted["structuredContent"]["code"], "redacted");
+    assert!(!redacted.to_string().contains("SECRET"));
+    let large = s.request(7, "tools/call", json!({"name":"screenshot","arguments":{}}));
+    assert_eq!(large["isError"], true);
+    assert_eq!(large["structuredContent"]["code"], "image_too_large");
+
     let (code, _) = s.finish();
     assert_eq!(code, Some(0));
 
@@ -290,6 +328,20 @@ fn plug3_plug4_full_flow_register_navigate_snapshot_in_one_session() {
         snap_req.starts_with("GET /ai/snapshot HTTP/1.1\r\n"),
         "{snap_req}"
     );
+    let shot_req = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("screenshot req");
+    assert!(
+        shot_req.starts_with("POST /ai/screenshot HTTP/1.1\r\n"),
+        "{shot_req}"
+    );
+    assert!(shot_req.ends_with(r#"{"full_page":true}"#), "{shot_req}");
+    for _ in 0..2 {
+        let req = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("screenshot req");
+        assert!(req.ends_with(r#"{"full_page":false}"#), "{req}");
+    }
     assert!(extra.recv_timeout(Duration::from_millis(300)).is_err());
 }
 

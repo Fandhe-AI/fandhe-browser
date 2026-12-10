@@ -16,12 +16,14 @@
 //! navigate（TASK-94.3）はホストの `POST /ai/navigate` を `host.rs` 経由で呼ぶ。
 //! snapshot（TASK-94.4・PLUG-4）はホストの `GET /ai/snapshot` を同様に呼ぶ。
 //! click・fill（TASK-132・PLUG-11）はホストの `POST /ai/act` を、wait_for は `POST /ai/wait` を同様に呼ぶ。
+//! screenshot（AISNAP-19・RENDER-9・TASK-134）はホストの `POST /ai/screenshot` を同様に呼ぶ。
 
 mod act;
 mod host;
 mod limit;
 mod navigate;
 mod register;
+mod screenshot;
 mod server;
 mod snapshot;
 mod wait;

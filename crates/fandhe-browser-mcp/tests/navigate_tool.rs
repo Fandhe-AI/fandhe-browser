@@ -141,7 +141,7 @@ fn plug3_tools_list_exposes_navigate() {
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
     let list = &msgs.iter().find(|m| m["id"] == 2).expect("list")["result"]["tools"];
-    assert_eq!(list.as_array().map(Vec::len), Some(5));
+    assert_eq!(list.as_array().map(Vec::len), Some(6));
     let nav = list
         .as_array()
         .and_then(|a| a.iter().find(|t| t["name"] == "navigate"))
