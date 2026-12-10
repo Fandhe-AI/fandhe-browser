@@ -687,4 +687,114 @@ mod unix_tests {
             assert!(read_head(&mut *c).starts_with("HTTP/1.1 502 "));
         }
     }
+
+    fn listed(targets: &[String]) -> EgressProxyConfig {
+        use fandhe_browser_core::{AllowedTarget, AllowedTargets};
+        let list = targets.iter().map(|t| AllowedTarget::parse(t).unwrap());
+        EgressProxyConfig::default().with_allowed_targets(AllowedTargets::new(list))
+    }
+
+    fn status(p: &EgressProxy, host: &str, port: u16) -> (String, Box<dyn Rw>) {
+        let mut c = open(p.endpoint());
+        c.write_all(connect_req(host, port).as_bytes()).unwrap();
+        (read_head(&mut *c), c)
+    }
+
+    /// RENDER-3・SEC-2・TASK-134: 一覧の IP の宛先だけ内側でも届き、同じ IP の一覧外のポートは 403。
+    #[test]
+    fn render_3_listed_ip_reaches_and_unlisted_port_is_denied() {
+        let e = echo();
+        let other = echo();
+        let port = e.addr.port();
+        let p = EgressProxy::start(
+            EgressEndpoint::LoopbackTcp,
+            listed(&[format!("http://127.0.0.1:{port}")]),
+        )
+        .unwrap();
+        let (head, mut c) = status(&p, "127.0.0.1", port);
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        roundtrip(&mut *c);
+        let (head, _) = status(&p, "127.0.0.1", other.addr.port());
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(other.accepted.load(Ordering::SeqCst), 0);
+    }
+
+    /// RENDER-3・SEC-2・TASK-134: 一覧に無い名前は、一覧の IP・ポートへ解決されても 403。
+    #[test]
+    fn sec_2_unlisted_name_resolving_to_listed_ip_is_denied() {
+        let e = echo();
+        let port = e.addr.port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg =
+            listed(&[format!("http://127.0.0.1:{port}")]).with_resolver(Arc::new(FixedResolver {
+                addrs: vec![e.addr],
+                calls: Arc::clone(&calls),
+            }));
+        let p = EgressProxy::start(EgressEndpoint::LoopbackTcp, cfg).unwrap();
+        let (head, _) = status(&p, "rebind.test", port);
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(e.accepted.load(Ordering::SeqCst), 0);
+    }
+
+    /// RENDER-3・TASK-134: `localhost` は解決器（OS の hosts）を呼ばず 127.0.0.1・::1 に固定。
+    /// 一覧にあれば届き、一覧外のポートは 403。
+    #[test]
+    fn render_3_localhost_is_fixed_without_resolver() {
+        let e = echo();
+        let other = echo();
+        let port = e.addr.port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg =
+            listed(&[format!("http://localhost:{port}")]).with_resolver(Arc::new(FixedResolver {
+                addrs: vec![SocketAddr::new("192.0.2.1".parse().unwrap(), port)],
+                calls: Arc::clone(&calls),
+            }));
+        let p = EgressProxy::start(EgressEndpoint::LoopbackTcp, cfg).unwrap();
+        let (head, mut c) = status(&p, "LocalHost", port);
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        roundtrip(&mut *c);
+        let (head, _) = status(&p, "localhost", other.addr.port());
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        // 一覧は IP の `127.0.0.1` と `localhost` を混ぜない。
+        let (head, _) = status(&p, "127.0.0.1", port);
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(e.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(other.accepted.load(Ordering::SeqCst), 0);
+    }
+
+    /// RENDER-3: 一覧が空でも `localhost` は解決器を呼ばず固定（内部アドレスを許す設定で届く）。
+    #[test]
+    fn render_3_localhost_is_fixed_with_empty_list() {
+        let e = echo();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg = allow_private().with_resolver(Arc::new(FixedResolver {
+            addrs: vec![SocketAddr::new("192.0.2.1".parse().unwrap(), 9)],
+            calls: Arc::clone(&calls),
+        }));
+        let p = EgressProxy::start(EgressEndpoint::LoopbackTcp, cfg).unwrap();
+        let (head, mut c) = status(&p, "localhost", e.addr.port());
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        roundtrip(&mut *c);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// RENDER-3・TASK-134: 一覧があっても、一覧外の名前で公開側へ解決される宛先（サブリソース）は今のまま通る。
+    /// 公開側は注入ポリシーで loopback を許可して模す。
+    #[test]
+    fn render_3_list_keeps_public_subresources() {
+        let e = echo();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg = listed(&["http://localhost:1".to_owned()])
+            .with_address_policy(Arc::new(FnPolicy(|ip| ip.is_loopback())))
+            .with_resolver(Arc::new(FixedResolver {
+                addrs: vec![e.addr],
+                calls: Arc::clone(&calls),
+            }));
+        let p = EgressProxy::start(EgressEndpoint::LoopbackTcp, cfg).unwrap();
+        let (head, mut c) = status(&p, "cdn.test", e.addr.port());
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        roundtrip(&mut *c);
+    }
 }

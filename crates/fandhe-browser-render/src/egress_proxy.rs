@@ -7,6 +7,7 @@
 //! - 宛先の名前解決はプロキシ自身が行い、解決した**全** IP を core の [`fandhe_browser_core::is_disallowed_address`]（CORE-1）で検査する。
 //!   1 つでも拒否対象なら 403 で閉じ、検査済みの `SocketAddr` にそのまま接続する（名前を引き直さない）
 //! - `allow_private_network_access`（意味は core の `FetchOptions` と同じ。既定 false）が true のときだけ内部アドレスを許す。ポートは制限しない
+//! - 起動時に許す宛先の一覧と `localhost` の固定解決は [`EgressProxyConfig::with_allowed_targets`] を参照
 //! - 確立後のバイト列は改変せず双方向に転送する。ヘッダの付加・書き換えはしない（SEC-2）
 //! - 待ち受けは Linux では UDS、macOS では `127.0.0.1:0` の TCP を呼び出し側が選ぶ（[`EgressEndpoint::platform_default`]）。
 //!   Windows は未対応（[`EgressProxyError::UnsupportedPlatform`]）
@@ -25,6 +26,8 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+use fandhe_browser_core::AllowedTargets;
 
 #[cfg(unix)]
 mod counters;
@@ -184,6 +187,7 @@ pub struct EgressProxyConfig {
     pub allow_private_network_access: bool,
     /// 上限値。
     pub limits: EgressProxyLimits,
+    allowed_targets: AllowedTargets,
     policy: Option<Arc<dyn EgressAddressPolicy>>,
     resolver: Option<Arc<dyn EgressResolver>>,
 }
@@ -194,6 +198,19 @@ impl EgressProxyConfig {
     #[must_use]
     pub fn with_allow_private_network_access(mut self, allow: bool) -> Self {
         self.allow_private_network_access = allow;
+        self
+    }
+
+    /// 起動時に許す宛先の一覧を設定する（既定は空。`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+    ///
+    /// - 前提: 起動引数だけから作った一覧（`HostRenderer` が `load` の検査と同じ一覧を渡す）
+    /// - 効果: 一覧の IP のリテラル・`localhost` とポートが一致する CONNECT だけ、内部アドレスでも許す。
+    ///   名前（`localhost` を除く）は一覧と照合せず、内部アドレスへ解決されたら断る
+    /// - `localhost` は一覧の有無によらず名前解決せず `127.0.0.1`・`::1` に固定する（OS の hosts に依らない）
+    /// - 管理用のアドレスは一覧に書けない（core の `AllowedTarget::parse`）ため、ここでも開かない
+    #[must_use]
+    pub fn with_allowed_targets(mut self, targets: AllowedTargets) -> Self {
+        self.allowed_targets = targets;
         self
     }
 

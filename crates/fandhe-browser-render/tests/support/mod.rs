@@ -378,12 +378,17 @@ pub fn fake_host() -> ! {
                 );
                 continue;
             }
-            ("redirect-private", "load") => {
+            ("redirect-private" | "redirect-public", "load") => {
                 append(&root.join("loads"), "x");
+                let final_url = if scenario == "redirect-private" {
+                    "http://127.0.0.1/"
+                } else {
+                    "https://example.com/"
+                };
                 send(
                     &mut stdout,
                     id,
-                    json!({"final_url": "http://127.0.0.1/", "status": 200}),
+                    json!({"final_url": final_url, "status": 200}),
                 );
                 continue;
             }
@@ -873,7 +878,7 @@ pub fn assert_gone(pid: u32) {
 /// 偽ホストとして再実行された場合は `fake_host` で終了しない。通常実行なら何もしない。
 ///
 /// 隔離のラッパー越しに起動された場合は、`HOST_ARGS` に egress オプションが 1 組続く
-/// （`--egress-relay-uds <path>`・`--egress-proxy-port <port>`。#1436）。
+/// （`--egress-relay-uds <path>`・`--egress-proxy-port <port>`。#1436）。その後ろに起動時の一覧の組が続くことがある。
 pub fn maybe_run_fake_host() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [arg, id, after @ ..] = args.as_slice()
@@ -903,7 +908,13 @@ pub fn maybe_run_fake_host() {
     let is_host = args.get(..base).is_some_and(|a| a == HOST_ARGS)
         && match args.get(base..) {
             Some([]) => true,
-            Some([opt, _]) => opt == "--egress-relay-uds" || opt == "--egress-proxy-port",
+            // 起動時の一覧は egress の後ろに `--allowed-target <url>` の組で続く（TASK-134）。
+            Some([opt, _, targets @ ..]) => {
+                (opt == "--egress-relay-uds" || opt == "--egress-proxy-port")
+                    && targets
+                        .chunks(2)
+                        .all(|c| c.len() == 2 && c[0] == "--allowed-target")
+            }
             _ => false,
         };
     if is_host {

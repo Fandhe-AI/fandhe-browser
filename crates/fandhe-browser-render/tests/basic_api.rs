@@ -211,6 +211,54 @@ fn t_renderer_final_url_rechecked() {
 }
 
 const URL_A: &str = "https://example.com/a";
+
+/// RENDER-3・SEC-2・TASK-134・MS-12: 一覧つきの起動は主フレーム（最初の URL・写しの URL・`final_url`）を一覧に限る。
+/// 一覧外は公開先でもホストへ送らず断る。一覧が空の既定は `t_renderer_rejects_urls` が見る。
+#[cfg(unix)]
+fn t_renderer_allowed_targets() {
+    use fandhe_browser_core::{AllowedTarget, AllowedTargets};
+    let listed = |root: &Root| {
+        let list =
+            AllowedTargets::new([AllowedTarget::parse("http://127.0.0.1:80").expect("target")]);
+        HostRenderer::new(
+            HostRendererConfig::new(root.config(base_timeouts())).with_allowed_targets(list),
+        )
+    };
+    let root = Root::new("r-listed", "ok");
+    let r = listed(&root);
+    for url in [
+        "https://example.com/",
+        "http://127.0.0.1:81/",
+        "http://localhost/",
+    ] {
+        let e = r.load(&PageRef::new(url)).expect_err(url);
+        assert_eq!(variant(&e), "Internal", "{url}");
+    }
+    let (shot, seen) = frozen(&r, URL_A, FROZEN_HTML, VIEW, false);
+    assert_eq!(variant(&shot.expect_err("frozen outside list")), "Internal");
+    assert!(seen.is_empty());
+    assert_eq!(
+        count(&root.0, "spawns"),
+        0,
+        "rejected URLs never spawn the host"
+    );
+    let page = r.load(&PageRef::new("http://127.0.0.1/")).expect("listed");
+    assert_eq!(page.final_url(), "http://127.0.0.1/");
+    assert_eq!(log(&root), "load http://127.0.0.1/\n");
+
+    let root = Root::new("r-listed-redirect", "redirect-public");
+    let r = listed(&root);
+    let e = r
+        .load(&PageRef::new("http://127.0.0.1/"))
+        .expect_err("final_url outside list");
+    assert_eq!(variant(&e), "Internal");
+    assert_eq!(count(&root.0, "loads"), 1, "rejected after the host loaded");
+    let e = r
+        .capture_screenshot(&ScreenshotOptions::new())
+        .expect_err("after");
+    assert_eq!(variant(&e), "PageNotLoaded", "rejected page is dropped");
+}
+
 #[cfg(unix)]
 const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -937,6 +985,7 @@ fn main() {
         ("renderer_host_failures", t_renderer_host_failures),
         ("renderer_untrusted", t_renderer_untrusted_responses),
         ("renderer_final_url", t_renderer_final_url_rechecked),
+        ("renderer_allowed_targets", t_renderer_allowed_targets),
         ("api_roundtrip_concrete", t_api_roundtrip_concrete),
         ("api_element_screenshot", t_api_element_screenshot),
         ("api_clip_screenshot", t_api_clip_screenshot),

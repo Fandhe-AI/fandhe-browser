@@ -4,6 +4,7 @@
 //! （足す・広げる API を持たない）。空の一覧は従来どおりの拒否と同じ。
 //! 取得の検査点へは `FetchOptions::with_allowed_targets` で渡す（主フレームとサブリソースの扱いは `fetch` の冒頭）。
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -72,6 +73,21 @@ impl AllowedTarget {
     }
 }
 
+/// 正規形（`http://localhost:3000`・`http://127.0.0.1:8080`・`https://[::1]:8443`）で書く。
+///
+/// render が Servo ホストへ起動引数 `--allowed-target` で渡す形（`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。
+/// ホストの `servo-host/src/allowed.rs` がこの形だけを受ける。
+impl fmt::Display for AllowedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.https { "https" } else { "http" };
+        match self.host {
+            TargetHost::Localhost => write!(f, "{scheme}://localhost:{}", self.port),
+            TargetHost::Ip(IpAddr::V4(v4)) => write!(f, "{scheme}://{v4}:{}", self.port),
+            TargetHost::Ip(IpAddr::V6(v6)) => write!(f, "{scheme}://[{v6}]:{}", self.port),
+        }
+    }
+}
+
 /// リンクローカルの外にあるクラウドの管理用のアドレス（各社の公式資料に載るもの）。
 ///
 /// Alibaba Cloud ECS のメタデータ（`100.100.100.200`）と Azure の WireServer（`168.63.129.16`）。
@@ -121,6 +137,11 @@ impl AllowedTargets {
         Self(targets.into_iter().collect())
     }
 
+    /// 一覧の宛先を順に返す（読むだけ。render が Servo ホストへ渡す。`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。
+    pub fn iter(&self) -> impl Iterator<Item = &AllowedTarget> {
+        self.0.iter()
+    }
+
     /// 一覧が空か。
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -158,6 +179,25 @@ impl AllowedTargets {
     /// 一覧に `localhost` があるか（`fetch` の `SafeResolver` がループバックに固定して通すかの判定）。
     pub(crate) fn has_localhost(&self) -> bool {
         self.0.iter().any(|t| t.host == TargetHost::Localhost)
+    }
+
+    /// 接続先の IP のリテラルとポートが一覧の IP の宛先のどれかと一致するか（`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+    ///
+    /// render の egress プロキシの CONNECT 用。CONNECT は scheme を運ばないため scheme は比べない。
+    /// IP は値で比べ、`localhost` の宛先とは一致しない（`[::ffff:127.0.0.1]` も `127.0.0.1` と一致しない）。
+    pub fn permits_ip_port(&self, ip: IpAddr, port: u16) -> bool {
+        self.0
+            .iter()
+            .any(|t| t.host == TargetHost::Ip(ip) && t.port == port)
+    }
+
+    /// 一覧に `localhost` とポート `port` の宛先があるか（`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+    ///
+    /// render の egress プロキシの CONNECT 用（scheme は比べない）。呼び出し側は名前解決せず `127.0.0.1`・`::1` に固定する。
+    pub fn permits_localhost_port(&self, port: u16) -> bool {
+        self.0
+            .iter()
+            .any(|t| t.host == TargetHost::Localhost && t.port == port)
     }
 }
 
@@ -293,5 +333,45 @@ mod tests {
         assert!(!permits(&list, "http://127.0.0.2:8080/"));
         assert!(!permits(&[], "http://localhost:3000/"));
         assert!(permits(&["http://127.0.0.1:80"], "http://127.0.0.1/"));
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-38: 正規形で書き、書いたものを読み直すと同じ宛先になる（Servo ホストへ渡す形）。
+    #[test]
+    fn render_3_allowed_target_display_is_canonical_and_round_trips() {
+        for (input, shown) in [
+            ("http://LocalHost:03000/", "http://localhost:3000"),
+            ("https://127.0.0.1:8443", "https://127.0.0.1:8443"),
+            ("http://[0:0:0:0:0:0:0:1]:9000", "http://[::1]:9000"),
+            ("http://[fd00:ec2::253]:80", "http://[fd00:ec2::253]:80"),
+        ] {
+            let target = AllowedTarget::parse(input).unwrap();
+            assert_eq!(target.to_string(), shown, "{input}");
+            assert_eq!(AllowedTarget::parse(shown).unwrap(), target, "{input}");
+        }
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-38: egress プロキシ用の照合は (IP, port) と (localhost, port) で、scheme を比べない。
+    #[test]
+    fn render_3_permits_ip_port_and_localhost_port_ignore_scheme() {
+        let targets = AllowedTargets::new(
+            [
+                "https://127.0.0.1:8443",
+                "http://localhost:3000",
+                "http://[::1]:9000",
+            ]
+            .iter()
+            .map(|t| AllowedTarget::parse(t).unwrap()),
+        );
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(targets.permits_ip_port(ip("127.0.0.1"), 8443));
+        assert!(targets.permits_ip_port(ip("::1"), 9000));
+        assert!(!targets.permits_ip_port(ip("127.0.0.1"), 3000));
+        assert!(!targets.permits_ip_port(ip("::1"), 3000));
+        assert!(!targets.permits_ip_port(ip("::ffff:127.0.0.1"), 8443));
+        assert!(!targets.permits_ip_port(ip("127.0.0.2"), 8443));
+        assert!(targets.permits_localhost_port(3000));
+        assert!(!targets.permits_localhost_port(8443));
+        assert!(!AllowedTargets::default().permits_localhost_port(3000));
+        assert!(!AllowedTargets::default().permits_ip_port(ip("127.0.0.1"), 8443));
     }
 }

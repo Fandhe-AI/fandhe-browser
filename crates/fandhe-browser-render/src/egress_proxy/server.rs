@@ -12,7 +12,7 @@
 //! [`super::MAX_RESOLVER_THREADS`] で有界。
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use fandhe_browser_core::AllowedTargets;
 
 use super::counters::{Counters, Event};
 use super::request::{ConnectTarget, Host, Reject, parse_connect, read_request_head};
@@ -122,6 +124,7 @@ impl Listener {
 /// 全スレッドが共有する状態。
 struct Shared {
     limits: EgressProxyLimits,
+    allowed_targets: AllowedTargets,
     policy: Arc<dyn EgressAddressPolicy>,
     resolver: Arc<dyn EgressResolver>,
     counters: Counters,
@@ -400,6 +403,7 @@ pub(super) fn start(
         config.resolver.unwrap_or_else(|| Arc::new(SystemResolver));
     let shared = Arc::new(Shared {
         limits: config.limits,
+        allowed_targets: config.allowed_targets,
         policy,
         resolver,
         counters: Counters::default(),
@@ -486,6 +490,27 @@ fn reject_response(conn: &mut Conn, reject: Reject, shared: &Shared) {
     write_status(conn, code, reason);
 }
 
+/// `localhost` の固定の解決先（OS の hosts に依らない。core の `SafeResolver` と同じ）。
+fn localhost_addrs(port: u16) -> Vec<SocketAddr> {
+    vec![
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+    ]
+}
+
+/// CONNECT の host を字面で起動時の一覧と照合する（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+///
+/// 一致するのは一覧の IP のリテラルか `localhost` で、ポートも同じときだけ。ほかの名前は一致させず、
+/// 解決先が一覧の IP でも内部アドレスなら断る（名前で内側へ回る道を作らない）。
+fn listed(target: &ConnectTarget, targets: &AllowedTargets) -> bool {
+    match &target.host {
+        Host::Ip(ip) => targets.permits_ip_port(*ip, target.port),
+        Host::Name(name) => {
+            name.eq_ignore_ascii_case("localhost") && targets.permits_localhost_port(target.port)
+        }
+    }
+}
+
 /// 解決・全 IP 検査・接続。成功なら接続済みの上流を返す。失敗時は応答済みで `None`。
 fn connect_upstream(
     target: &ConnectTarget,
@@ -494,6 +519,7 @@ fn connect_upstream(
 ) -> Option<TcpStream> {
     let addrs: Vec<SocketAddr> = match &target.host {
         Host::Ip(ip) => vec![SocketAddr::new(*ip, target.port)],
+        Host::Name(name) if name.eq_ignore_ascii_case("localhost") => localhost_addrs(target.port),
         Host::Name(name) => match resolve_with_deadline(name, target.port, shared) {
             Resolved::Addrs(v) => v,
             Resolved::Failed => {
@@ -507,9 +533,11 @@ fn connect_upstream(
             }
         },
     };
-    // 解決した全 IP を検査し、1 つでも拒否対象なら上流へ一切接続しない
+    // 一覧に無ければ解決した全 IP を検査し、1 つでも拒否対象なら上流へ一切接続しない
     // （DNS リバインディング・混在応答対策。security.md「SSRF」）。
-    if addrs.iter().any(|a| !shared.policy.is_allowed(a.ip())) {
+    if !listed(target, &shared.allowed_targets)
+        && addrs.iter().any(|a| !shared.policy.is_allowed(a.ip()))
+    {
         shared.counters.bump(Event::DeniedAddress);
         write_status(conn, 403, "Forbidden");
         return None;
