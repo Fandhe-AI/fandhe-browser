@@ -16,6 +16,7 @@
 //! - `POST /ai/navigate`（TASK-127・`AISNAP-16`・TASK-131・MS-11）の検査と失敗の写像は [`crate::navigate`]。前段の検査は register と同じ
 //!   （Host → `Origin` 付きは 403 → JSON でなければ 415）。未ナビゲート時は 409 `no_navigation`（TASK-19.2・`AISNAP-14`）。結合テストは cli の `server.rs`（TASK-19.4）
 //! - `POST /ai/login/save`・`/ai/login/clear`（`PROF-7`・TASK-139・MS-11）の本体は `login` モジュール。前段の検査は navigate と同じ
+//! - `POST /ai/screenshot`（`AISNAP-19`・`RENDER-9`・TASK-134・MS-12）の本体は `screenshot` モジュール。前段の検査は navigate と同じ
 //! - プラグイン: `AiState`（TASK-92.2）が登録を保持する。`GET /ai/plugins`（TASK-92.4）は申告値（`runtime`・`language`。PLUG-6・TASK-98.1）を
 //!   そのまま返すだけで接続・権限付与は意味せず、ページングは無い（上限 `MAX_PLUGINS`。正式スキーマは TASK-92.5）。register（TASK-92.3）は申告値の保持のみでプロセスの起動・接続・権限付与は行わず、状態を変更する POST のため cross-site 登録を防ぐ目的で
 //!   `Origin` 付きを一律拒否し JSON を必須とする（CORS 許可ヘッダは付けない）。パースは [`ParseOptions::default`] の上限に従い（深さは `MAX_TREE_DEPTH` 以下）、巨大文書ではその間要求処理を占有する
@@ -38,6 +39,7 @@ use crate::navigate::{NavigateError, navigate_interactive, navigate_static_mode,
 use crate::plugin_api::AiState;
 #[cfg(feature = "plugin-registry")]
 use crate::plugin_api::{ManifestError, PluginManifest, PluginRegistry, RegistryError};
+use crate::screenshot;
 use crate::snapshot::{CheckedState, DataLeafKind, Node, Snapshot, TableSummary, build_snapshot};
 use crate::wait::{MAX_WAIT_BODY_BYTES, WaitError, wait};
 use fandhe_browser_core::blocking::run_blocking;
@@ -218,16 +220,26 @@ pub fn router_with_state(state: Arc<AiState>) -> Router {
                 }
             }
         });
-    for (path, handle) in [
-        ("/ai/login/save", login::save as login::Handler),
-        ("/ai/login/clear", login::clear),
+    for (path, handle, invalid) in [
+        (
+            "/ai/login/save",
+            login::save as login::Handler,
+            login::INVALID_PARAMS,
+        ),
+        ("/ai/login/clear", login::clear, login::INVALID_PARAMS),
+        (
+            "/ai/screenshot",
+            screenshot::capture,
+            screenshot::INVALID_PARAMS,
+        ),
     ] {
         let state = Arc::clone(&login_state);
         router = router.route_async("POST", path, move |head, body| {
-            // 前段の検査は navigate と同じ（`PROF-7`・`SEC-4`・TASK-139・MS-11）。断る要求の本文は複製しない。
+            // 前段の検査は navigate と同じ（`PROF-7`・`SEC-4`・TASK-139・MS-11。撮影は `AISNAP-19`・TASK-134）。
+            // 断る要求の本文は複製しない。上限・`Failure` は login と撮影で共有する。
             let pre = post_precheck(head).and_then(|()| {
                 if body.len() > MAX_LOGIN_BODY_BYTES {
-                    Err(login_error_response(login::INVALID_PARAMS))
+                    Err(login_error_response(invalid))
                 } else {
                     Ok(body.to_vec())
                 }

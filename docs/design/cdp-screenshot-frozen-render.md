@@ -188,7 +188,7 @@ PR 1・2 はホストの中で閉じ、本体からはまだ呼ばれない。PR
 
 - AGENTS.md「撮影の守りの範囲」の変更（変えない・狭めない）
 - 操作モードの文書の撮影（ページのスクリプトが動いている文書を、止めて描き直すと画素が今の画面と変わる。別に設計する）
-- CLI の `screenshot`・`POST /ai/screenshot` を本書の流れへ移すかの決定（別の issue で決める）
+- CLI の `screenshot`・`POST /ai/screenshot` を本書の流れへ移すかの決定（`docs/decisions/2026-12-10-local-app-and-mcp-capture.md` で決めた）
 - 要素の撮影（`DOM.getBoxModel`。Playwright はその前に本体の JS に無い `getComputedStyle` などを呼ぶ）、JPEG・WebP、
   `Page.getLayoutMetrics` の大きさ（#1756 の「やらないこと」のまま）
 - 伏せる対象の値だけを消して撮る形（AGENTS.md は欄がある文書を断ると決めている）
