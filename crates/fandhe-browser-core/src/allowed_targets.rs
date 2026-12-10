@@ -4,6 +4,7 @@
 //! （足す・広げる API を持たない）。空の一覧は従来どおりの拒否と同じ。
 //! 取得の検査点へは `FetchOptions::with_allowed_targets` で渡す（主フレームとサブリソースの扱いは `fetch` の冒頭）。
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -72,6 +73,21 @@ impl AllowedTarget {
     }
 }
 
+/// 正規形（`http://localhost:3000`・`http://127.0.0.1:8080`・`https://[::1]:8443`）で書く。
+///
+/// render が Servo ホストへ起動引数 `--allowed-target` で渡す形（`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。
+/// ホストの `servo-host/src/allowed.rs` がこの形だけを受ける。
+impl fmt::Display for AllowedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.https { "https" } else { "http" };
+        match self.host {
+            TargetHost::Localhost => write!(f, "{scheme}://localhost:{}", self.port),
+            TargetHost::Ip(IpAddr::V4(v4)) => write!(f, "{scheme}://{v4}:{}", self.port),
+            TargetHost::Ip(IpAddr::V6(v6)) => write!(f, "{scheme}://[{v6}]:{}", self.port),
+        }
+    }
+}
+
 /// リンクローカルの外にあるクラウドの管理用のアドレス（各社の公式資料に載るもの）。
 ///
 /// Alibaba Cloud ECS のメタデータ（`100.100.100.200`）と Azure の WireServer（`168.63.129.16`）。
@@ -119,6 +135,11 @@ impl AllowedTargets {
     /// `targets` から一覧を作る（重複は残してよい）。
     pub fn new(targets: impl IntoIterator<Item = AllowedTarget>) -> Self {
         Self(targets.into_iter().collect())
+    }
+
+    /// 一覧の宛先を順に返す（読むだけ。render が Servo ホストへ渡す。`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。
+    pub fn iter(&self) -> impl Iterator<Item = &AllowedTarget> {
+        self.0.iter()
     }
 
     /// 一覧が空か。
@@ -312,6 +333,21 @@ mod tests {
         assert!(!permits(&list, "http://127.0.0.2:8080/"));
         assert!(!permits(&[], "http://localhost:3000/"));
         assert!(permits(&["http://127.0.0.1:80"], "http://127.0.0.1/"));
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-38: 正規形で書き、書いたものを読み直すと同じ宛先になる（Servo ホストへ渡す形）。
+    #[test]
+    fn render_3_allowed_target_display_is_canonical_and_round_trips() {
+        for (input, shown) in [
+            ("http://LocalHost:03000/", "http://localhost:3000"),
+            ("https://127.0.0.1:8443", "https://127.0.0.1:8443"),
+            ("http://[0:0:0:0:0:0:0:1]:9000", "http://[::1]:9000"),
+            ("http://[fd00:ec2::253]:80", "http://[fd00:ec2::253]:80"),
+        ] {
+            let target = AllowedTarget::parse(input).unwrap();
+            assert_eq!(target.to_string(), shown, "{input}");
+            assert_eq!(AllowedTarget::parse(shown).unwrap(), target, "{input}");
+        }
     }
 
     /// `RENDER-3`・`SEC-2`・TASK-38: egress プロキシ用の照合は (IP, port) と (localhost, port) で、scheme を比べない。

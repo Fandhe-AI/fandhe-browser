@@ -8,9 +8,21 @@
 //! 方針: 許可と判定したときだけ読み込みを素通し（drop）にする。drop は許可になるため、
 //! それ以外の分岐は必ず拒否へ倒す（fail-closed）。拒否は `cancel()` ではなく空の 200 で終える
 //! （`cancel()` だと iframe・主フレームが Complete に届かず撮影できない）。
-//! 検査点に渡る URL は最初の URL で、リダイレクト先は見えない（リダイレクト先の scheme は Servo 側が別途 http(s) に限る）。
+//! Servo はリダイレクトの各段の URL もこの検査点へ渡す（servo-net の `main_fetch` が段ごとに問い合わせる）。
+//! 起動時に許す宛先の一覧（`allowed`）があれば、主フレームを一覧に限り、一覧の内側の宛先は scheme まで照合する（TASK-134）。
 
 use std::rc::Rc;
+use std::sync::OnceLock;
+
+use crate::allowed::AllowedTargets;
+
+/// 起動時に許す宛先の一覧。`main` が起動引数から 1 回だけ設定し、後から変える口は無い。未設定は空と同じ。
+static ALLOWED_TARGETS: OnceLock<AllowedTargets> = OnceLock::new();
+
+/// 一覧を設定する（`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。2 回目以降は何もしない（起動後に広げない）。
+pub(crate) fn set_allowed_targets(targets: AllowedTargets) {
+    let _ = ALLOWED_TARGETS.set(targets);
+}
 
 use servo::{ServoDelegate, WebResourceLoad, WebResourceResponse};
 
@@ -49,6 +61,8 @@ pub(crate) fn navigation_allowed(url: &str) -> bool {
 
 /// 読み込みを検査し、許可でなければ空の応答で終わらせる。
 ///
+/// 起動時の一覧があれば [`AllowedTargets::permits_load`] も通す（主フレームのリダイレクト・ページのスクリプトによる遷移も、
+/// 取得の前にここで断る。`RENDER-3`・`SEC-2`・TASK-134）。
 /// WebSocket は scheme が http(s) に書き換わって届くため URL では見分けられない。ハンドシェイクの
 /// `Upgrade`・`Sec-WebSocket-Key` ヘッダ（ページのスクリプトは付けられない禁止ヘッダ）で見分けて拒否し、
 /// egress 隔離ありで WebSocket が使えない挙動と揃える（`RENDER-3`）。
@@ -56,7 +70,10 @@ pub(crate) fn check(load: WebResourceLoad) {
     let req = load.request();
     let is_websocket =
         req.headers.contains_key("upgrade") || req.headers.contains_key("sec-websocket-key");
-    if url_allowed(req.url.as_str()) && !is_websocket {
+    let listed = ALLOWED_TARGETS
+        .get()
+        .is_none_or(|t| t.permits_load(req.url.as_url(), req.is_for_main_frame));
+    if url_allowed(req.url.as_str()) && !is_websocket && listed {
         return; // drop は許可
     }
     // servo 0.8.0 から `WebResourceResponse::new` は `ServoUrl` でなく `url::Url` を取る。

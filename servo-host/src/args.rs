@@ -1,9 +1,9 @@
 //! Servo ホストの起動引数の検査（Servo 非依存の純関数）。
 //!
 //! 役割: `main` が受け取る argv を固定形式の許可リストで検査し、検証済みの [`Command`] へ写す
-//! （SEC-2・RENDER-3・TASK-38・#1435。設計 §2.6）。URL や任意文字列は受け取らず、受理するのは
-//! 1〜65535 の 10 進ポートと、正規化済みの絶対 UDS パスだけ。値はエラーメッセージに含めない
-//! （ログ注入・機密露出の回避）。
+//! （SEC-2・RENDER-3・TASK-38・#1435。設計 §2.6）。任意の URL や文字列は受け取らず、受理するのは
+//! 1〜65535 の 10 進ポートと、正規化済みの絶対 UDS パスと、起動時に許す宛先の正規形（`allowed`。TASK-134）だけ。
+//! 値はエラーメッセージに含めない（ログ注入・機密露出の回避）。
 //!
 //! 呼び出し元は `main`。`--egress-proxy-port`（macOS の隔離中と、隔離なしの unix 向け）・`--egress-relay-uds`（Linux 向け）は
 //! 本体の egress 隔離（#1436 が付与）が渡す。proxy の場所は `engine::LoopbackProxy` として
@@ -11,6 +11,8 @@
 //! `--egress-relay-uds` は `bwrap --unshare-net` で包むときだけ渡す前提（`relay` のモジュール doc。#1444）。
 
 use std::fmt;
+
+use crate::allowed::{AllowedTarget, AllowedTargets};
 use std::num::NonZeroU16;
 #[cfg(unix)]
 use std::path::{Component, Path, PathBuf};
@@ -27,8 +29,8 @@ pub(crate) enum Command {
     Version,
     /// `--selftest`
     Selftest,
-    /// `--stdio`（egress の指定つき）
-    Stdio(Egress),
+    /// `--stdio`（egress の指定と、起動時に許す宛先の一覧つき。一覧は egress の指定が要る）
+    Stdio(Egress, AllowedTargets),
     /// `--stdio --interactive`（操作モード。egress の指定が必須で、[`Egress::None`] は持たない）。
     ///
     /// 操作モードのメソッド（`dom_snapshot` 等）を受け付ける。本体は実際の隔離状態が `Isolated` で
@@ -72,6 +74,10 @@ pub(crate) enum ArgError {
     DuplicateOption,
     /// `--interactive` に egress の指定が無い（設計 §14.1。fail-closed）。
     InteractiveRequiresEgress,
+    /// `--allowed-target` の値が本体の正規形ではない。
+    InvalidAllowedTarget,
+    /// `--allowed-target` に egress の指定が無い（内側へ届くかを egress プロキシが決める前提。fail-closed）。
+    AllowedTargetsRequireEgress,
     /// このプラットフォームでは中継を使えない。
     #[cfg(not(unix))]
     RelayUnsupported,
@@ -98,6 +104,14 @@ impl fmt::Display for ArgError {
                 f,
                 "--interactive requires --egress-proxy-port or --egress-relay-uds"
             ),
+            Self::InvalidAllowedTarget => write!(
+                f,
+                "allowed target must be http(s)://<localhost|IP literal>:<port> in canonical form"
+            ),
+            Self::AllowedTargetsRequireEgress => write!(
+                f,
+                "--allowed-target requires --egress-proxy-port or --egress-relay-uds"
+            ),
             #[cfg(not(unix))]
             Self::RelayUnsupported => {
                 write!(f, "--egress-relay-uds is not supported on this platform")
@@ -111,11 +125,13 @@ impl std::error::Error for ArgError {}
 const OPT_PORT: &str = "--egress-proxy-port";
 const OPT_UDS: &str = "--egress-relay-uds";
 const OPT_INTERACTIVE: &str = "--interactive";
+const OPT_ALLOWED_TARGET: &str = "--allowed-target";
 
 /// argv（プログラム名を除く）を検査して [`Command`] にする。
 ///
 /// `--version`・`--selftest` は単独のみ。`--stdio` は先頭必須で、直後に `--interactive` を 1 つだけ置ける。
 /// 後続は egress オプション（名前と値の別引数）を 0 または 1 組だけ受け付ける（`--interactive` のときは 1 組が必須）。
+/// `--interactive` でないときだけ、その後ろに `--allowed-target <url>` を 0 組以上置ける（egress の指定が必須。TASK-134）。
 /// `--opt=value` 形式は受け付けない。
 pub(crate) fn parse(args: &[String]) -> Result<Command, ArgError> {
     match args {
@@ -125,7 +141,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Command, ArgError> {
             Egress::None => Err(ArgError::InteractiveRequiresEgress),
             egress => Ok(Command::StdioInteractive(egress)),
         },
-        [a, rest @ ..] if a == "--stdio" => parse_egress(rest).map(Command::Stdio),
+        [a, rest @ ..] if a == "--stdio" => {
+            let split = rest
+                .iter()
+                .position(|r| r == OPT_ALLOWED_TARGET)
+                .unwrap_or(rest.len());
+            let (egress, targets) = rest.split_at(split);
+            let egress = parse_egress(egress)?;
+            let targets = parse_allowed_targets(targets)?;
+            if egress == Egress::None && !targets.is_empty() {
+                return Err(ArgError::AllowedTargetsRequireEgress);
+            }
+            Ok(Command::Stdio(egress, targets))
+        }
         _ => Err(ArgError::Usage),
     }
 }
@@ -158,6 +186,23 @@ fn parse_egress(rest: &[String]) -> Result<Egress, ArgError> {
     } else {
         parse_relay(value)
     }
+}
+
+/// `--allowed-target <url>` の組の並びを一覧にする。組以外・正規形でない値は断る。
+fn parse_allowed_targets(args: &[String]) -> Result<AllowedTargets, ArgError> {
+    let mut targets = Vec::new();
+    for pair in args.chunks(2) {
+        match pair {
+            [name, value] if name == OPT_ALLOWED_TARGET => {
+                targets.push(AllowedTarget::parse(value).ok_or(ArgError::InvalidAllowedTarget)?)
+            }
+            [name] if name == OPT_ALLOWED_TARGET => {
+                return Err(ArgError::MissingValue(OPT_ALLOWED_TARGET));
+            }
+            _ => return Err(ArgError::Usage),
+        }
+    }
+    Ok(AllowedTargets::new(targets))
 }
 
 /// 正規形の 10 進ポート（先頭 0・符号・空白なし）だけを受理する。
@@ -228,14 +273,17 @@ mod tests {
     fn accepts_valid_forms() {
         assert_eq!(p(&["--version"]), Ok(Command::Version));
         assert_eq!(p(&["--selftest"]), Ok(Command::Selftest));
-        assert_eq!(p(&["--stdio"]), Ok(Command::Stdio(Egress::None)));
+        assert_eq!(
+            p(&["--stdio"]),
+            Ok(Command::Stdio(Egress::None, AllowedTargets::default()))
+        );
         assert_eq!(
             p(&["--stdio", "--egress-proxy-port", "8080"]),
-            Ok(Command::Stdio(port(8080)))
+            Ok(Command::Stdio(port(8080), AllowedTargets::default()))
         );
         assert_eq!(
             p(&["--stdio", "--egress-proxy-port", "65535"]),
-            Ok(Command::Stdio(port(65535)))
+            Ok(Command::Stdio(port(65535), AllowedTargets::default()))
         );
     }
 
@@ -244,9 +292,10 @@ mod tests {
     fn accepts_relay_uds() {
         assert_eq!(
             p(&["--stdio", "--egress-relay-uds", "/run/x/proxy.sock"]),
-            Ok(Command::Stdio(Egress::RelayUds(PathBuf::from(
-                "/run/x/proxy.sock"
-            ))))
+            Ok(Command::Stdio(
+                Egress::RelayUds(PathBuf::from("/run/x/proxy.sock")),
+                AllowedTargets::default()
+            ))
         );
         let exact = format!("/{}", "a".repeat(UDS_PATH_MAX_BYTES - 1));
         assert!(p(&["--stdio", "--egress-relay-uds", &exact]).is_ok());
@@ -386,6 +435,85 @@ mod tests {
             !ArgError::InteractiveRequiresEgress
                 .to_string()
                 .contains("8080")
+        );
+    }
+
+    /// RENDER-3・SEC-2・TASK-38・TASK-134・MS-12: 一覧は egress の指定の後ろに `--allowed-target <url>` の組で受け、
+    /// egress の指定なし・操作モード・正規形でない値・組の崩れは断る。
+    #[test]
+    fn render_3_allowed_targets_follow_egress() {
+        let listed = |targets: &[&str]| {
+            AllowedTargets::new(
+                targets
+                    .iter()
+                    .map(|t| AllowedTarget::parse(t).unwrap())
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            p(&[
+                "--stdio",
+                "--egress-proxy-port",
+                "8080",
+                "--allowed-target",
+                "http://localhost:3000",
+                "--allowed-target",
+                "https://[::1]:8443"
+            ]),
+            Ok(Command::Stdio(
+                port(8080),
+                listed(&["http://localhost:3000", "https://[::1]:8443"])
+            ))
+        );
+        assert_eq!(
+            p(&["--stdio", "--allowed-target", "http://localhost:3000"]),
+            Err(ArgError::AllowedTargetsRequireEgress)
+        );
+        assert_eq!(
+            p(&[
+                "--stdio",
+                "--egress-proxy-port",
+                "8080",
+                "--allowed-target",
+                "http://LocalHost:3000/"
+            ]),
+            Err(ArgError::InvalidAllowedTarget)
+        );
+        assert_eq!(
+            p(&["--stdio", "--egress-proxy-port", "8080", "--allowed-target"]),
+            Err(ArgError::MissingValue("--allowed-target"))
+        );
+        for bad in [
+            &[
+                "--stdio",
+                "--interactive",
+                "--egress-proxy-port",
+                "8080",
+                "--allowed-target",
+                "http://localhost:3000",
+            ][..],
+            &[
+                "--stdio",
+                "--allowed-target",
+                "http://localhost:3000",
+                "--egress-proxy-port",
+                "8080",
+            ],
+            &[
+                "--stdio",
+                "--egress-proxy-port",
+                "8080",
+                "--allowed-target",
+                "http://localhost:3000",
+                "extra",
+            ],
+        ] {
+            assert_eq!(p(bad), Err(ArgError::Usage), "{bad:?}");
+        }
+        assert!(
+            !ArgError::InvalidAllowedTarget
+                .to_string()
+                .contains("LocalHost")
         );
     }
 

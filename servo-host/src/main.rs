@@ -12,6 +12,8 @@
 //!   `page::ServoHandler` で実装する。`--egress-proxy-port <port>`（macOS の隔離中と、隔離なしの unix 向け）・`--egress-relay-uds <path>`
 //!   （Linux 向け。netns 内の `relay` が `127.0.0.1` で待ち受けて UDS へ転送）のどちらか 1 つを足すと、Servo の proxy pref を
 //!   `http://127.0.0.1:<port>` に向ける（`args` が検証。RENDER-3・SEC-2。設計 §2.6）。
+//! - `--stdio ... --allowed-target <url>`（0 組以上。egress の指定が必須）: 起動時に許す宛先の一覧。読み込みの検査（`guard`）が
+//!   主フレームを一覧に限り、一覧の内側の宛先は scheme まで照合する（`allowed`。RENDER-3・SEC-2・TASK-134）。
 //! - `--stdio --interactive`: 上に加えて操作モードのメソッド（`dom_snapshot`。TASK-122）を受け付ける。egress の指定が必須
 //!   （`args`。設計 §14.1）。DOM の直列化のスクリプトと結果の解釈は Servo 非依存の `dom` が担う。
 //! - それ以外: 標準エラーに示し、非ゼロで終了する（固定の許可リスト。SEC-2）。
@@ -20,6 +22,7 @@
 //! PNG エンコードと base64 化は `screenshot`、可視性・境界ボックスのスクリプトと結果解釈は `layout`（どちらも Servo 非依存）が担う。
 
 mod act;
+mod allowed;
 mod args;
 mod dom;
 mod engine;
@@ -90,7 +93,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Selftest) => run_selftest(),
-        Ok(Command::Stdio(egress)) => run_stdio(egress, false),
+        Ok(Command::Stdio(egress, targets)) => {
+            guard::set_allowed_targets(targets);
+            run_stdio(egress, false)
+        }
         Ok(Command::StdioInteractive(egress)) => run_stdio(egress, true),
         Err(e) => {
             eprintln!("error: {e}");

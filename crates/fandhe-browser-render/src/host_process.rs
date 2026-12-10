@@ -1681,6 +1681,7 @@ impl HostProcess {
         if self.config.interactive {
             insert_interactive_flag(&mut launch.args);
         }
+        push_allowed_targets(&mut launch.args, &self.config.allowed_targets);
         let mut cmd = Command::new(&launch.program);
         cmd.args(&launch.args)
             .env_clear()
@@ -1895,6 +1896,18 @@ impl Drop for HostProcess {
 fn insert_interactive_flag(args: &mut Vec<OsString>) {
     if let Some(i) = args.iter().position(|a| a == "--stdio") {
         args.insert(i + 1, OsString::from("--interactive"));
+    }
+}
+
+/// 起動時に許す宛先の一覧を `--allowed-target <url>` の組で引数の末尾に足す（`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。
+///
+/// - 前提: どの起動経路でもホストの引数は argv の末尾にあり、ホストは egress の指定の後ろでだけこの組を受ける
+/// - 効果: ホストの読み込みの検査が主フレームを一覧に限り、一覧の内側の宛先は scheme まで照合する
+///   （egress プロキシの CONNECT は scheme を見られないため）。空なら何も足さない（従来の引数のまま）
+fn push_allowed_targets(args: &mut Vec<OsString>, targets: &AllowedTargets) {
+    for target in targets.iter() {
+        args.push(OsString::from("--allowed-target"));
+        args.push(OsString::from(target.to_string()));
     }
 }
 

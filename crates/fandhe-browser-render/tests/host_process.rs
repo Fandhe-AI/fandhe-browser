@@ -311,6 +311,40 @@ fn t_slow_shutdown_is_killed_after_grace() {
     assert_gone(child_pid(&root, 1));
 }
 
+/// RENDER-3・SEC-2・TASK-38・TASK-134・MS-12: 起動時の一覧は egress の指定の後ろに `--allowed-target <url>` の組で
+/// 正規形のまま渡る（ホストの読み込みの検査が主フレームと scheme を照合する）。一覧が空なら付かない（`t_dump_env_args_cwd`）。
+#[cfg(unix)]
+fn t_dump_args_allowed_targets() {
+    use fandhe_browser_core::{AllowedTarget, AllowedTargets};
+    let root = Root::new("dump-allowed", "dump");
+    let list = AllowedTargets::new(
+        ["http://LocalHost:3000/", "https://[0:0:0:0:0:0:0:1]:8443"]
+            .map(|t| AllowedTarget::parse(t).expect("target")),
+    );
+    let mut h = HostProcess::new(root.config(base_timeouts()).with_allowed_targets(list));
+    h.load(&page(), 1).expect("load");
+    let obs: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.0.join("obs-dump.json")).unwrap())
+            .unwrap();
+    let args: Vec<&str> = obs["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(args[..2], ["--stdio", "--egress-proxy-port"], "{args:?}");
+    assert_eq!(
+        args[3..],
+        [
+            "--allowed-target",
+            "http://localhost:3000",
+            "--allowed-target",
+            "https://[::1]:8443"
+        ],
+        "{args:?}"
+    );
+}
+
 #[cfg(unix)]
 fn t_dump_env_args_cwd() {
     let root = Root::new("dump", "dump");
@@ -2166,6 +2200,7 @@ fn main() {
     }
     #[cfg(unix)]
     tests.push(("dump_env_args_cwd", t_dump_env_args_cwd));
+    tests.push(("dump_args_allowed_targets", t_dump_args_allowed_targets));
     tests.push((
         "interactive_requires_isolation",
         t_interactive_requires_isolation,
