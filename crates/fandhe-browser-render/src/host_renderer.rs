@@ -11,8 +11,8 @@
 //!
 //! - ホストの応答は untrusted。フレーム長・画像寸法は codec・protocol が確保前に検証済みで、本モジュールは base64 の出力サイズ（確保前）と PNG シグネチャを追加で検査する。
 //!   期待と違う結果 variant・不正な画像は [`RenderError::ProtocolMismatch`] にし、成功を装わない。
-//! - `load` の送信前に URL の到達先を core の [`check_network_target_url`] で検査する（scheme・IP リテラル・`localhost`）。ホストが返した `final_url`（クラッシュ後の再ロード分を含む）も
-//!   同じ検査を通し、userinfo を含む URL は拒否する。Servo 内部のリダイレクトやサブリソース取得の部分的な緩和にすぎず、DNS 名がプライベート IP に解決される場合・DNS リバインディングは防げない（設計 §2.5・§13 のオーナー判断待ち）。
+//! - `load` の送信前に URL の到達先を core の [`check_main_frame_url`] で検査する（scheme・IP リテラル・`localhost`・起動時に許す宛先の一覧）。ホストが返した `final_url`（クラッシュ後の再ロード分を含む）も
+//!   同じ検査を通し、userinfo を含む URL は拒否する。一覧を指定した起動では主フレームを一覧の中に限る（`RENDER-3`・`SEC-2`・TASK-134・MS-12）。Servo 内部のリダイレクトやサブリソース取得の部分的な緩和にすぎず、DNS 名がプライベート IP に解決される場合・DNS リバインディングは防げない（設計 §2.5・§13 のオーナー判断待ち）。
 //! - 失敗した `load` のあとは「現在のページ」を捨て、以降の描画系は [`RenderError::PageNotLoaded`]（前ページの描画を返さない。fail-closed）。
 //! - ホストの起動世代の管理とクラッシュ後の再ロードは [`HostProcess::call_on_page`] が担い、本型はナビゲーション世代だけを持つ。UA・ヘッダ・ビューポート等の識別面を変える設定は持たない（SEC-2）。
 //! - 未実装・暫定: URL 拒否専用の `RenderError` variant は無く（core の公開 API 変更になるため）、拒否は [`RenderError::Internal`] の固定文言（URL・アドレスは含めない）。
@@ -24,7 +24,6 @@ use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fandhe_browser_core::check_network_target_url;
 use fandhe_browser_core::interactive::{HostDomSnapshot, InteractivePageId};
 use fandhe_browser_core::render::{
     ActAction, ActOutcome, ActRequest, BoundingBox, ElementRef, ElementVisibility, FrozenArea,
@@ -32,6 +31,7 @@ use fandhe_browser_core::render::{
     PageCookies, PageLoad, PageRef, RenderError, Renderer, Screenshot, ScreenshotOptions,
     WaitCondition as CoreWaitCondition, WaitOutcome, WaitRequest,
 };
+use fandhe_browser_core::{AllowedTargets, check_main_frame_url};
 
 use crate::host_process::{HostProcess, HostProcessConfig, HostProcessError};
 use crate::protocol::{
@@ -52,6 +52,7 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 pub struct HostRendererConfig {
     process: HostProcessConfig,
     allow_private_network_access: bool,
+    allowed_targets: AllowedTargets,
     load_timeout_ms: Option<u32>,
 }
 
@@ -61,6 +62,7 @@ impl HostRendererConfig {
         Self {
             process,
             allow_private_network_access: false,
+            allowed_targets: AllowedTargets::default(),
             load_timeout_ms: None,
         }
     }
@@ -68,6 +70,16 @@ impl HostRendererConfig {
     /// loopback・プライベート IP・`localhost` への `load` を許可するか（既定 false）。
     pub fn with_allow_private_network_access(mut self, allow: bool) -> Self {
         self.allow_private_network_access = allow;
+        self
+    }
+
+    /// 起動時に許す宛先の一覧（既定は空。`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+    ///
+    /// - 前提: 起動引数だけから作った一覧。AI API・MCP の経路には渡さない（空の一覧で判定する）
+    /// - 効果: 主フレーム（`load`・写し・`final_url`）を一覧の中に限り、egress プロキシは一覧の宛先だけ内部アドレスでも通す。
+    ///   一覧が空でなければ操作モードを起動しない
+    pub fn with_allowed_targets(mut self, targets: AllowedTargets) -> Self {
+        self.allowed_targets = targets;
         self
     }
 
@@ -99,6 +111,7 @@ pub struct HostRenderer {
     /// ロックを待たずに書けるよう、ロックの外に置き、[`Self::lock`] で両方のホストへ写す（RENDER-8・TASK-133）。
     viewport: AtomicU64,
     allow_private_network_access: bool,
+    allowed_targets: AllowedTargets,
     load_timeout_ms: Option<u32>,
 }
 
@@ -119,10 +132,11 @@ impl HostRenderer {
 
     /// 設定から作る。ホストは最初の `load` で起動する。
     pub fn new(config: HostRendererConfig) -> Self {
-        // egress プロキシの内部アドレス判定と `load` の URL 検査を同じ設定値にそろえる（SSRF。
+        // egress プロキシの内部アドレス判定と `load` の URL 検査を同じ設定値・一覧にそろえる（SSRF。
         // 食い違うと片方だけが許す経路ができる）。
         let mut process = config.process;
         process.allow_private_network_access = config.allow_private_network_access;
+        process.allowed_targets = config.allowed_targets.clone();
         let interactive = process.clone().with_interactive(true);
         Self {
             inner: Mutex::new(Inner {
@@ -134,6 +148,7 @@ impl HostRenderer {
             }),
             viewport: AtomicU64::new(pack(ViewportParams::DEFAULT)),
             allow_private_network_access: config.allow_private_network_access,
+            allowed_targets: config.allowed_targets,
             load_timeout_ms: config.load_timeout_ms,
         }
     }
@@ -180,7 +195,8 @@ impl HostRenderer {
         // 読み込みに失敗した操作モードのホストが残っていれば止める（同時に動かすホストは 1 つ。`load` と同じ）。
         inner.interactive.stop();
         // 主フレームの文書は写しに差し替えるが、CSS・画像などはホストが取得するため `load` と同じ到達先の検査をする。
-        let url = check_network_target_url(&capture.url, self.allow_private_network_access)
+        let url = self
+            .check_main_frame(&capture.url)
             .map_err(|_| internal("url rejected"))?;
         if capture.html.len() > MAX_LOAD_FROZEN_HTML_BYTES {
             return Err(RenderError::TooLarge);
@@ -211,10 +227,9 @@ impl HostRenderer {
             ..
         } = &mut *inner;
         let page = current.as_ref().ok_or(RenderError::PageNotLoaded)?;
-        let allow = self.allow_private_network_access;
         let mut rejected = false;
         let result = process.call_on_page_checked(page, *nav_generation, request, |loaded| {
-            if validate_final_url(loaded.final_url(), allow).is_err() {
+            if self.validate_final_url(loaded.final_url()).is_err() {
                 rejected = true;
                 // 送信中止の目印。呼び出し側は `rejected` を見て写像する。
                 return Err(HostProcessError::InvalidRequest);
@@ -227,15 +242,37 @@ impl HostRenderer {
         }
         result.map_err(map_host_error)
     }
+
+    /// 主フレームとして開く URL の検査（core の [`check_main_frame_url`]。`RENDER-3`・`SEC-2`・TASK-134・MS-12）。
+    fn check_main_frame(&self, url: &str) -> fandhe_browser_core::Result<String> {
+        check_main_frame_url(
+            url,
+            self.allow_private_network_access,
+            &self.allowed_targets,
+        )
+    }
+
+    /// ホストが返した `final_url` を検査して正規化済み文字列を返す。
+    ///
+    /// [`Self::check_main_frame`] に加え、userinfo（`user:pass@host`）を含む URL は
+    /// 拒否する（untrusted な応答の資格情報を `PageLoad` へ載せない。core の fetch は除去するが、
+    /// 本 crate は URL パーサーを持たないため拒否で代える）。
+    fn validate_final_url(&self, raw: &str) -> Result<String, ()> {
+        validate_final_url(
+            raw,
+            self.allow_private_network_access,
+            &self.allowed_targets,
+        )
+    }
 }
 
-/// ホストが返した `final_url` を検査して正規化済み文字列を返す。
-///
-/// core の [`check_network_target_url`] に加え、userinfo（`user:pass@host`）を含む URL は
-/// 拒否する（untrusted な応答の資格情報を `PageLoad` へ載せない。core の fetch は除去するが、
-/// 本 crate は URL パーサーを持たないため拒否で代える）。
-fn validate_final_url(raw: &str, allow_private: bool) -> Result<String, ()> {
-    let url = check_network_target_url(raw, allow_private).map_err(|_| ())?;
+/// [`HostRenderer::validate_final_url`] の本体（設定を引数で受ける）。
+fn validate_final_url(
+    raw: &str,
+    allow_private: bool,
+    targets: &AllowedTargets,
+) -> Result<String, ()> {
+    let url = check_main_frame_url(raw, allow_private, targets).map_err(|_| ())?;
     let after_scheme = url.split_once("://").map(|(_, r)| r).ok_or(())?;
     let authority = after_scheme
         .split(['/', '?', '#', '\\'])
@@ -382,7 +419,8 @@ impl Renderer for HostRenderer {
         if page.url() == "about:blank" {
             return Err(RenderError::PageNotLoaded);
         }
-        let url = check_network_target_url(page.url(), self.allow_private_network_access)
+        let url = self
+            .check_main_frame(page.url())
             .map_err(|_| internal("url rejected"))?;
         let params = LoadParams::new(&url, self.load_timeout_ms)
             .map_err(|_| internal("invalid load parameters"))?;
@@ -392,7 +430,8 @@ impl Renderer for HostRenderer {
             .load(&params, generation)
             .map_err(map_host_error)?;
         // ホストが返した最終 URL も同じポリシーで再検査する（Servo 内部リダイレクトの部分的な緩和）。
-        let final_url = validate_final_url(result.final_url(), self.allow_private_network_access)
+        let final_url = self
+            .validate_final_url(result.final_url())
             .map_err(|_| internal("final url rejected"))?;
         inner.current = Some(params);
         Ok(PageLoad::new(final_url))
@@ -534,7 +573,8 @@ impl Renderer for HostRenderer {
             .ok_or_else(|| internal("navigation generation overflow"))?;
         let generation = inner.nav_generation;
 
-        let url = check_network_target_url(page.url(), self.allow_private_network_access)
+        let url = self
+            .check_main_frame(page.url())
             .map_err(|_| internal("url rejected"))?;
         let params = LoadParams::new(&url, self.load_timeout_ms)
             .map_err(|_| internal("invalid load parameters"))?;
@@ -549,7 +589,8 @@ impl Renderer for HostRenderer {
                 }
                 e => map_host_error(e),
             })?;
-        let final_url = validate_final_url(result.final_url(), self.allow_private_network_access)
+        let final_url = self
+            .validate_final_url(result.final_url())
             .map_err(|_| internal("final url rejected"))?;
         let info = result.page().ok_or(RenderError::ProtocolMismatch)?;
         let id = InteractivePageId::new(info.session(), info.doc_seq())
@@ -571,7 +612,8 @@ impl Renderer for HostRenderer {
             return Err(RenderError::ProtocolMismatch);
         };
         // 現在の URL も `load` の最終 URL と同じ検査にかける（要約・CDP に出るため。userinfo を拒否する）。
-        let url = validate_final_url(d.url(), self.allow_private_network_access)
+        let url = self
+            .validate_final_url(d.url())
             .map_err(|_| internal("snapshot url rejected"))?;
         let id = InteractivePageId::new(d.page().session(), d.page().doc_seq())
             .map_err(|_| RenderError::ProtocolMismatch)?;
@@ -598,8 +640,7 @@ impl Renderer for HostRenderer {
             return Err(RenderError::ProtocolMismatch);
         };
         // 検査した値と渡す値を同じにするため、正規化で変わる URL も断る。
-        if validate_final_url(c.url(), self.allow_private_network_access).as_deref() != Ok(c.url())
-        {
+        if self.validate_final_url(c.url()).as_deref() != Ok(c.url()) {
             return Err(internal("cookies url rejected"));
         }
         let id = InteractivePageId::new(c.page().session(), c.page().doc_seq())
@@ -861,8 +902,9 @@ mod tests {
     /// SEC: ホストの `final_url` は userinfo を含むと拒否し、不許可アドレスも拒否する。
     #[test]
     fn render_3_final_url_rejects_userinfo_and_private() {
+        let none = AllowedTargets::default();
         assert_eq!(
-            validate_final_url("https://example.com/a", false),
+            validate_final_url("https://example.com/a", false, &none),
             Ok("https://example.com/a".to_owned())
         );
         for bad in [
@@ -871,10 +913,32 @@ mod tests {
             "http://127.0.0.1/",
             "file:///etc/passwd",
         ] {
-            assert_eq!(validate_final_url(bad, false), Err(()), "{bad}");
+            assert_eq!(validate_final_url(bad, false, &none), Err(()), "{bad}");
         }
         // userinfo 風の文字列がパス・クエリにあるだけなら許可する。
-        assert!(validate_final_url("https://example.com/p?x=a@b", false).is_ok());
+        assert!(validate_final_url("https://example.com/p?x=a@b", false, &none).is_ok());
+    }
+
+    /// RENDER-3・SEC-2・TASK-134: 一覧つきでは `final_url` を一覧に限る（公開先も断る）。userinfo は一覧でも断る。
+    #[test]
+    fn render_3_final_url_limited_to_allowed_targets() {
+        let list = AllowedTargets::new([fandhe_browser_core::AllowedTarget::parse(
+            "http://localhost:3000",
+        )
+        .expect("target")]);
+        assert_eq!(
+            validate_final_url("http://localhost:3000/a", false, &list),
+            Ok("http://localhost:3000/a".to_owned())
+        );
+        for bad in [
+            "https://example.com/",
+            "http://localhost:3001/",
+            "http://127.0.0.1:3000/",
+            "http://u@localhost:3000/",
+        ] {
+            assert_eq!(validate_final_url(bad, false, &list), Err(()), "{bad}");
+            assert_eq!(validate_final_url(bad, true, &list), Err(()), "{bad}");
+        }
     }
 
     /// 入力検証で拒否された `load` も現在のページを捨て、以降の描画系は `PageNotLoaded` になる。

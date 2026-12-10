@@ -378,12 +378,17 @@ pub fn fake_host() -> ! {
                 );
                 continue;
             }
-            ("redirect-private", "load") => {
+            ("redirect-private" | "redirect-public", "load") => {
                 append(&root.join("loads"), "x");
+                let final_url = if scenario == "redirect-private" {
+                    "http://127.0.0.1/"
+                } else {
+                    "https://example.com/"
+                };
                 send(
                     &mut stdout,
                     id,
-                    json!({"final_url": "http://127.0.0.1/", "status": 200}),
+                    json!({"final_url": final_url, "status": 200}),
                 );
                 continue;
             }

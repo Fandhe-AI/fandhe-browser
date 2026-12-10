@@ -159,6 +159,25 @@ impl AllowedTargets {
     pub(crate) fn has_localhost(&self) -> bool {
         self.0.iter().any(|t| t.host == TargetHost::Localhost)
     }
+
+    /// 接続先の IP のリテラルとポートが一覧の IP の宛先のどれかと一致するか（`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+    ///
+    /// render の egress プロキシの CONNECT 用。CONNECT は scheme を運ばないため scheme は比べない。
+    /// IP は値で比べ、`localhost` の宛先とは一致しない（`[::ffff:127.0.0.1]` も `127.0.0.1` と一致しない）。
+    pub fn permits_ip_port(&self, ip: IpAddr, port: u16) -> bool {
+        self.0
+            .iter()
+            .any(|t| t.host == TargetHost::Ip(ip) && t.port == port)
+    }
+
+    /// 一覧に `localhost` とポート `port` の宛先があるか（`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+    ///
+    /// render の egress プロキシの CONNECT 用（scheme は比べない）。呼び出し側は名前解決せず `127.0.0.1`・`::1` に固定する。
+    pub fn permits_localhost_port(&self, port: u16) -> bool {
+        self.0
+            .iter()
+            .any(|t| t.host == TargetHost::Localhost && t.port == port)
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +312,30 @@ mod tests {
         assert!(!permits(&list, "http://127.0.0.2:8080/"));
         assert!(!permits(&[], "http://localhost:3000/"));
         assert!(permits(&["http://127.0.0.1:80"], "http://127.0.0.1/"));
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-38: egress プロキシ用の照合は (IP, port) と (localhost, port) で、scheme を比べない。
+    #[test]
+    fn render_3_permits_ip_port_and_localhost_port_ignore_scheme() {
+        let targets = AllowedTargets::new(
+            [
+                "https://127.0.0.1:8443",
+                "http://localhost:3000",
+                "http://[::1]:9000",
+            ]
+            .iter()
+            .map(|t| AllowedTarget::parse(t).unwrap()),
+        );
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(targets.permits_ip_port(ip("127.0.0.1"), 8443));
+        assert!(targets.permits_ip_port(ip("::1"), 9000));
+        assert!(!targets.permits_ip_port(ip("127.0.0.1"), 3000));
+        assert!(!targets.permits_ip_port(ip("::1"), 3000));
+        assert!(!targets.permits_ip_port(ip("::ffff:127.0.0.1"), 8443));
+        assert!(!targets.permits_ip_port(ip("127.0.0.2"), 8443));
+        assert!(targets.permits_localhost_port(3000));
+        assert!(!targets.permits_localhost_port(8443));
+        assert!(!AllowedTargets::default().permits_localhost_port(3000));
+        assert!(!AllowedTargets::default().permits_ip_port(ip("127.0.0.1"), 8443));
     }
 }

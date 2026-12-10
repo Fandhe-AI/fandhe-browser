@@ -40,6 +40,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use fandhe_browser_core::AllowedTargets;
+
 pub use breaker::{BREAKER_COOLDOWN, BREAKER_THRESHOLD, BREAKER_WINDOW};
 pub use env::{FORCED_ENV_NAMES, PASSTHROUGH_ENV_NAMES};
 pub use isolation::{
@@ -138,7 +140,8 @@ pub enum TimeoutPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InteractiveUnavailable {
-    /// `allow_private_network_access = true` との併用。
+    /// `allow_private_network_access = true`、または起動時に許す宛先の一覧（空でない）との併用。
+    /// どちらも内側の宛先を開く設定で、呼び出し側の扱い（操作モードを使わない）が同じため 1 つにまとめる。
     PrivateNetworkAllowed,
     /// 実際の隔離状態が `Isolated` でない（隔離なしへ降格した。理由つき）。
     NotIsolated(EgressIsolationUnavailable),
@@ -401,6 +404,9 @@ pub struct HostProcessConfig {
     /// 内部アドレス宛てをプロキシが許すか（既定 false）。`HostRenderer` が自身の
     /// `allow_private_network_access` と同じ値を書き込み、`load` の URL 検査と食い違わないようにする。
     pub allow_private_network_access: bool,
+    /// 起動時に許す宛先の一覧（既定は空。`RENDER-3`・`SEC-2`・TASK-134・MS-12）。`HostRenderer` が `load` の URL 検査と同じ一覧を
+    /// 書き込み、プロキシへ渡す。空でなければ操作モードを起動しない（[`InteractiveUnavailable::PrivateNetworkAllowed`]）。
+    pub allowed_targets: AllowedTargets,
     /// 隔離可否の判定元（既定 [`IsolationProbe::System`]。差し替えはテスト用）。
     pub isolation_probe: IsolationProbe,
     /// 操作モード（既定 false。[`HostProcessConfig::with_interactive`]）。
@@ -457,6 +463,7 @@ impl HostProcessConfig {
             rss_poll_interval: rss::RSS_POLL_INTERVAL,
             egress_isolation: EgressIsolationMode::default(),
             allow_private_network_access: false,
+            allowed_targets: AllowedTargets::default(),
             isolation_probe: IsolationProbe::default(),
             interactive: false,
             isolation_warning: IsolationWarning::default(),
@@ -496,9 +503,14 @@ impl HostProcessConfig {
         self.allow_private_network_access = allow;
         self
     }
+    /// 起動時に許す宛先の一覧を差し替える（[`HostProcessConfig::allowed_targets`]）。
+    pub fn with_allowed_targets(mut self, targets: AllowedTargets) -> Self {
+        self.allowed_targets = targets;
+        self
+    }
     /// 隔離可否の判定元を差し替える（テスト用。本番は既定の `System`）。
     /// 操作モードにする（TASK-123・設計 §14.1）。ホストを `--stdio --interactive` で起動し、
-    /// 実際の隔離状態が `Isolated` で `allow_private_network_access = false` のときだけ起動する
+    /// 実際の隔離状態が `Isolated` で `allow_private_network_access = false`・許す宛先の一覧が空のときだけ起動する
     /// （満たさなければ [`HostProcessError::InteractiveUnavailable`]。隔離なしへ黙って落とさない）。
     /// 操作モードでは、ホストの破棄・再起動の後にページを読み直さず [`HostProcessError::SessionLost`] を返す。
     pub fn with_interactive(mut self, interactive: bool) -> Self {
@@ -1508,7 +1520,8 @@ impl HostProcess {
             return Err(self.fail_spawn());
         }
         let proxy_config = EgressProxyConfig::default()
-            .with_allow_private_network_access(self.config.allow_private_network_access);
+            .with_allow_private_network_access(self.config.allow_private_network_access)
+            .with_allowed_targets(self.config.allowed_targets.clone());
         let proxy = match EgressProxy::start(EgressEndpoint::LoopbackTcp, proxy_config) {
             Ok(p) => p,
             Err(e) => return Err(self.proxy_start_failed(&e)),
@@ -1597,7 +1610,8 @@ impl HostProcess {
             (Sandbox::Bwrap { .. }, None) => return Err(self.fail_spawn()),
         };
         let proxy_config = EgressProxyConfig::default()
-            .with_allow_private_network_access(self.config.allow_private_network_access);
+            .with_allow_private_network_access(self.config.allow_private_network_access)
+            .with_allowed_targets(self.config.allowed_targets.clone());
         // 隔離が使える環境でプロキシだけ起動できないときは、隔離なしへ落とさず失敗にする。
         let proxy = match EgressProxy::start(endpoint, proxy_config) {
             Ok(p) => p,
@@ -1641,7 +1655,11 @@ impl HostProcess {
     }
 
     fn spawn(&mut self) -> Result<(), HostProcessError> {
-        if self.config.interactive && self.config.allow_private_network_access {
+        // 一覧を指定した起動も、内部アドレスを許す設定と同じく操作モードを起動しない
+        // （C1。docs/decisions/2026-12-10-local-app-and-mcp-capture.md）。
+        if self.config.interactive
+            && (self.config.allow_private_network_access || !self.config.allowed_targets.is_empty())
+        {
             return Err(HostProcessError::InteractiveUnavailable(
                 InteractiveUnavailable::PrivateNetworkAllowed,
             ));

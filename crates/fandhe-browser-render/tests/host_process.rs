@@ -986,6 +986,23 @@ fn t_interactive_requires_isolation() {
             InteractiveUnavailable::PrivateNetworkAllowed
         ))
     ));
+    // 起動時の一覧が空でなければ同じく起動しない（RENDER-3・SEC-2・TASK-134）。
+    let list =
+        fandhe_browser_core::AllowedTargets::new([fandhe_browser_core::AllowedTarget::parse(
+            "http://localhost:3000",
+        )
+        .expect("target")]);
+    let mut h = HostProcess::new(
+        root.config(base_timeouts())
+            .with_interactive(true)
+            .with_allowed_targets(list),
+    );
+    assert!(matches!(
+        h.load(&page(), 1),
+        Err(HostProcessError::InteractiveUnavailable(
+            InteractiveUnavailable::PrivateNetworkAllowed
+        ))
+    ));
     assert_eq!(count(&root.0, "spawns"), 0, "must not spawn");
     // 操作モードでない設定に操作モードの要求は送らない。
     let mut plain = root.host(base_timeouts());

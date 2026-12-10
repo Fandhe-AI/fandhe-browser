@@ -1404,7 +1404,7 @@ pub fn check_network_target_url_with_targets(
 /// - 戻り値: [`check_network_target_url_with_targets`] と同じ正規化済みの URL（userinfo は残す。除くのは呼び出し側）
 /// - エラー: 一覧が空でなく (scheme, host, port) が一覧に無ければ、公開先も含めて [`Error::DisallowedAddress`]。
 ///   `allow_private_network_access` が真でも一覧の制限は外さない
-/// - 未接続。描画ホストへの入口（render の `HostRenderer`。#1958）が呼ぶ予定
+/// - 呼び出し元: render の `HostRenderer`（最初の URL・写しの URL・`final_url`）
 pub fn check_main_frame_url(
     url: &str,
     allow_private_network_access: bool,
