@@ -151,7 +151,7 @@ fn plug4_tools_list_exposes_snapshot() {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     let snap = tools
         .iter()
         .find(|t| t["name"] == "snapshot")
