@@ -2200,6 +2200,7 @@ fn main() {
     }
     #[cfg(unix)]
     tests.push(("dump_env_args_cwd", t_dump_env_args_cwd));
+    #[cfg(unix)]
     tests.push(("dump_args_allowed_targets", t_dump_args_allowed_targets));
     tests.push((
         "interactive_requires_isolation",

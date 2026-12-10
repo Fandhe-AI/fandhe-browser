@@ -74,13 +74,18 @@ impl AllowedTargets {
 
     /// 読み込みを一覧で許すか（`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。scheme の許可リストは別（`guard::url_allowed`）。
     ///
-    /// - 主フレーム（`is_for_main_frame`。リダイレクトの各段も通る）: http(s) は一覧の 1 件と (scheme, host, port) で一致するときだけ
+    /// - 主フレーム（`Destination::Document`。iframe 内のスクリプトによる遷移も含む）: http(s) は一覧の 1 件と
+    ///   (scheme, host, port) で一致するときだけ。リダイレクト（`redirect`）は断る。Servo 0.8.0 の検査点に届く URL は
+    ///   最初の URL のままで転送先が見えないため（fail-closed）
     /// - それ以外: (host, port) が一覧のどれかと一致するなら scheme まで一致を求める（egress プロキシの CONNECT は scheme を見ないため）。
     ///   一致しない宛先（公開の外部・DNS 名）は従来どおりで、内側かどうかは egress プロキシが判定する
     /// - 一覧が空・http(s) 以外: 常に許す（従来どおり）
-    pub(crate) fn permits_load(&self, url: &Url, main_frame: bool) -> bool {
+    pub(crate) fn permits_load(&self, url: &Url, main_frame: bool, redirect: bool) -> bool {
         if self.0.is_empty() {
             return true;
+        }
+        if main_frame && redirect {
+            return false;
         }
         let https = match url.scheme() {
             "http" => false,
@@ -123,7 +128,32 @@ mod tests {
     }
 
     fn permits(targets: &AllowedTargets, url: &str, main_frame: bool) -> bool {
-        targets.permits_load(&Url::parse(url).unwrap(), main_frame)
+        targets.permits_load(&Url::parse(url).unwrap(), main_frame, false)
+    }
+
+    fn permits_redirect(targets: &AllowedTargets, url: &str, main_frame: bool) -> bool {
+        targets.permits_load(&Url::parse(url).unwrap(), main_frame, true)
+    }
+
+    /// RENDER-3・SEC-2・TASK-134: 一覧つきでは主フレームのリダイレクトを断る（検査点に届くのは最初の URL で、
+    /// 一覧の中のページから公開の URL へ 302 しても転送先が見えないため）。サブリソースのリダイレクトは従来どおり通す。
+    #[test]
+    fn render_3_main_frame_redirect_is_refused_with_list() {
+        let targets = list(&["http://localhost:3000"]);
+        assert!(!permits_redirect(&targets, "http://localhost:3000/", true));
+        assert!(permits_redirect(
+            &targets,
+            "http://localhost:3000/x.js",
+            false
+        ));
+        assert!(permits_redirect(
+            &targets,
+            "https://cdn.example.com/lib.js",
+            false
+        ));
+        let empty = AllowedTargets::default();
+        assert!(permits_redirect(&empty, "http://localhost:3000/", true));
+        assert!(permits_redirect(&empty, "https://example.com/", true));
     }
 
     /// RENDER-3・SEC-2・TASK-134: 本体の正規形（core の `AllowedTarget` の `Display`）だけを受ける。
@@ -165,7 +195,7 @@ mod tests {
         }
     }
 
-    /// RENDER-3・SEC-2・TASK-134: 一覧つきでは、主フレーム（リダイレクトの各段・ページのスクリプトによる遷移を含む）を
+    /// RENDER-3・SEC-2・TASK-134: 一覧つきでは、主フレーム（ページのスクリプトによる遷移を含む）を
     /// 一覧の中に限る。一覧の中のページから一覧外の公開の URL へ移る読み込みは断る。
     #[test]
     fn render_3_main_frame_is_limited_to_list() {
