@@ -1233,7 +1233,8 @@ impl RenderGate {
                     let context = nav.context.clone().ok_or(RenderError::NotCapturable)?;
                     // 確定結果は丸ごと置き換わるだけで、この `Arc` の HTML は変わらない。検査と描画は同じ写しを使う（T-1）。
                     // 伏せる欄の値は予約の中で空にし、検査・ホストとの照合・描画は空にした後の写しで行う（`RENDER-9`・#1963）。
-                    let html = crate::frozen::blank_copy(latest.html())?;
+                    // 伏せる欄が残る写しは、空にした後も `inspect_copy` が断る。拒否を外すのは #1964。
+                    let html = crate::frozen::blank_copy(latest.html())?.html;
                     let tree_a = crate::frozen::inspect_copy(&html)?;
                     self.take_release_locked();
                     // 操作モードのページがホストに残っていれば、閉じさせずに断る（`nav` が共有の状態でないとき。`AISNAP-16`）。

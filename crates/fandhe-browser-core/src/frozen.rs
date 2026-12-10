@@ -27,7 +27,7 @@ use crate::render::{FrozenDom, FrozenElement, RenderError};
 /// - 戻り値: 空にする値が無ければ `html` のまま、あれば木を直してシリアライズし直した HTML
 /// - エラー: 上限超えは [`RenderError::TooLarge`]、直すと quirks mode が変われば [`RenderError::NotCapturable`]
 /// - 前提: 写しではスクリプトが走らない。往復で現れる欄は空にしないため、撮影の経路は戻り値の方を検査して描く
-pub fn blank_copy(html: &str) -> Result<Cow<'_, str>, RenderError> {
+pub fn blank_copy(html: &str) -> Result<BlankedCopy<'_>, RenderError> {
     if html.len() > MAX_INTERACTIVE_HTML_BYTES {
         return Err(RenderError::TooLarge);
     }
@@ -46,7 +46,9 @@ pub fn blank_copy(html: &str) -> Result<Cow<'_, str>, RenderError> {
         })
         .collect();
     if targets.is_empty() {
-        return Ok(Cow::Borrowed(html));
+        return Ok(BlankedCopy {
+            html: Cow::Borrowed(html),
+        });
     }
     for id in targets {
         document
@@ -61,7 +63,29 @@ pub fn blank_copy(html: &str) -> Result<Cow<'_, str>, RenderError> {
     if parse(&blanked, true)?.quirks_mode() != document.quirks_mode() {
         return Err(RenderError::NotCapturable);
     }
-    Ok(Cow::Owned(blanked))
+    Ok(BlankedCopy {
+        html: Cow::Owned(blanked),
+    })
+}
+
+/// [`blank_copy`] の結果（`RENDER-9`・`AISNAP-19`・`CDP-8`・TASK-134・MS-12・#1963。REPAIR-4 で拡張できる形）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BlankedCopy<'a> {
+    /// 伏せる欄の値を空にした後の HTML。空にする値が無ければ入力を借りたまま。
+    pub html: Cow<'a, str>,
+}
+
+impl BlankedCopy<'_> {
+    /// HTML を借用で返す。
+    pub fn as_str(&self) -> &str {
+        &self.html
+    }
+
+    /// HTML を取り出す。
+    pub fn into_html(self) -> String {
+        self.html.into_owned()
+    }
 }
 
 /// 写しを検査し、木 A の要素の並びを返す（流れ 4）。断る文書なら描画層へ何も送らせない。
@@ -306,7 +330,7 @@ mod tests {
             r#"<!DOCTYPE html><input type=password value=S1><input autocomplete="one-time-code" value="S2"><textarea autocomplete="cc-number">S3</textarea><input autocomplete="{long}" value=S4><textarea autocomplete="new-password">
 S5</textarea><input name=q value=keep><textarea>keep2</textarea><script>document.querySelector('input').value='S6'</script>"#
         );
-        let blanked = blank_copy(&html).unwrap();
+        let blanked = blank_copy(&html).unwrap().into_html();
         for secret in ["S1", "S2", "S3", "S4", "S5"] {
             assert!(!blanked.contains(secret), "{secret}: {blanked}");
         }
@@ -320,7 +344,10 @@ S5</textarea><input name=q value=keep><textarea>keep2</textarea><script>document
         }
         assert!(blanked.contains("<input type=\"password\">"), "{blanked}");
         // 空にした写しをもう一度通しても変わらない（値の残りが無い）。
-        assert!(matches!(blank_copy(&blanked).unwrap(), Cow::Borrowed(_)));
+        assert!(matches!(
+            blank_copy(&blanked).unwrap().html,
+            Cow::Borrowed(_)
+        ));
 
         for plain in [
             "<p>a</p><input name=q value=v><textarea>t</textarea>",
@@ -329,7 +356,7 @@ S5</textarea><input name=q value=keep><textarea>keep2</textarea><script>document
             "<template><input type=password value=s></template>",
         ] {
             assert!(
-                matches!(blank_copy(plain).unwrap(), Cow::Borrowed(s) if s == plain),
+                matches!(blank_copy(plain).unwrap().html, Cow::Borrowed(s) if s == plain),
                 "{plain}"
             );
         }
@@ -346,7 +373,7 @@ S5</textarea><input name=q value=keep><textarea>keep2</textarea><script>document
         ));
         let quirks = blank_copy("<input type=password value=s>").unwrap();
         assert_eq!(
-            quirks,
+            quirks.as_str(),
             "<html><head></head><body><input type=\"password\"></body></html>"
         );
         let big = "a".repeat(MAX_INTERACTIVE_HTML_BYTES + 1);

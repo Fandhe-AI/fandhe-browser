@@ -733,7 +733,9 @@ fn render9_real_host_frozen_copy_blanks_sensitive_values() {
     let srv = Server::start(false);
     let concrete = renderer(HostTimeouts::default(), true, Some(20_000));
     let r: &dyn Renderer = &concrete;
-    let html = fandhe_browser_core::frozen::blank_copy(BLANK_BODY).expect("blank");
+    let html = fandhe_browser_core::frozen::blank_copy(BLANK_BODY)
+        .expect("blank")
+        .into_html();
     let capture = FrozenCapture::new(srv.url("/blank"), html, FrozenArea::Viewport);
     let mut fields = Vec::new();
     let shot = r
