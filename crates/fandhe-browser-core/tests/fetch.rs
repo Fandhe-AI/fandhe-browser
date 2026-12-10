@@ -1467,6 +1467,14 @@ async fn assert_disallowed(fetcher: &Fetcher, url: &str, expected: &str) {
     }
 }
 
+/// サブリソースの取得（主フレームの一覧の検査を通らない）で、名前解決の検査が断ることを確かめる。
+async fn assert_subresource_disallowed(fetcher: &Fetcher, url: &str, expected: &str) {
+    match fetcher.get_with_max_body(url, 1024).await {
+        Err(Error::DisallowedAddress { address }) => assert_eq!(address, expected, "{url}"),
+        other => panic!("{url} は {expected} として断られるはず: {other:?}"),
+    }
+}
+
 /// `RENDER-3`・`SEC-2`（#1957）: 一覧の (IP, port) だけを開き、ポート違い・一覧に無い名前・リダイレクトで外へ出る先は断る。
 /// 取得の経路（Cookie なし・あり）のどちらでも同じ判定になる。
 #[tokio::test]
@@ -1487,13 +1495,11 @@ async fn render_3_fetch_opens_only_listed_ip_and_port() {
             "127.0.0.1",
         )
         .await;
-        // 一覧に無い名前は、解決先が一覧の (IP, port) でも断る。
-        assert_disallowed(
-            &fetcher,
-            &format!("http://localhost:{listed}/"),
-            "127.0.0.1",
-        )
-        .await;
+        // 一覧に無い名前は、解決先が一覧の (IP, port) でも断る。主フレームは一覧の検査、
+        // サブリソースは名前解決の検査で断る。
+        let name = format!("http://localhost:{listed}/");
+        assert_disallowed(&fetcher, &name, "localhost").await;
+        assert_subresource_disallowed(&fetcher, &name, "127.0.0.1").await;
         let go = |to: String| format!("http://127.0.0.1:{listed}/go?{to}");
         assert_disallowed(
             &fetcher,
@@ -1504,7 +1510,7 @@ async fn render_3_fetch_opens_only_listed_ip_and_port() {
         assert_disallowed(
             &fetcher,
             &go(format!("http://localhost:{listed}/")),
-            "127.0.0.1",
+            "localhost",
         )
         .await;
         let redirected = fetcher
@@ -1529,18 +1535,11 @@ async fn render_3_fetch_opens_listed_localhost_only_by_exact_name_and_port() {
             .expect("一覧の localhost は開けるはず");
         assert_eq!(ok.status(), 200);
         assert_disallowed(&fetcher, &format!("http://localhost:{other}/"), "localhost").await;
-        assert_disallowed(
-            &fetcher,
-            &format!("http://a.localhost:{listed}/"),
-            "127.0.0.1",
-        )
-        .await;
-        assert_disallowed(
-            &fetcher,
-            &format!("http://localhost.:{listed}/"),
-            "127.0.0.1",
-        )
-        .await;
+        for (host, reported) in [("a.localhost", "a.localhost"), ("localhost.", "localhost.")] {
+            let url = format!("http://{host}:{listed}/");
+            assert_disallowed(&fetcher, &url, reported).await;
+            assert_subresource_disallowed(&fetcher, &url, "127.0.0.1").await;
+        }
         // 一覧に無い IP のリテラルは、同じループバックでも断る。
         assert_disallowed(
             &fetcher,
@@ -1550,5 +1549,57 @@ async fn render_3_fetch_opens_listed_localhost_only_by_exact_name_and_port() {
         .await;
         let go = format!("http://localhost:{listed}/go?http://localhost:{other}/");
         assert_disallowed(&fetcher, &go, "localhost").await;
+    }
+}
+
+/// `RENDER-3`・`SEC-2`（#1957）: 一覧を指定すると、主フレーム（`Fetcher::get`）は一覧の外を公開先も含めて断る。
+/// 公開先の代わりに、内側を許す設定で一覧に無いループバックのサーバーを使う。最初の URL とリダイレクト先の両方を
+/// Cookie なし・ありの経路で確かめ、サブリソースの取得は一覧の外の公開先を今の検査のまま通すこと、
+/// 一覧が空なら主フレームも今と同じに通すことを固定する。
+#[tokio::test]
+async fn render_3_main_frame_is_limited_to_listed_targets() {
+    let listed = spawn_redirecting_server();
+    let public = spawn_redirecting_server();
+    let public_url = format!("http://127.0.0.1:{public}/");
+    for session_cookies in [false, true] {
+        let fetcher = |targets: AllowedTargets| {
+            let options = FetchOptions::new()
+                .with_allow_private_network_access(true)
+                .with_allowed_targets(targets)
+                .with_session_cookies(session_cookies);
+            Fetcher::new(options).expect("Fetcher::new")
+        };
+        let listed_target =
+            AllowedTarget::parse(&format!("http://127.0.0.1:{listed}")).expect("valid target");
+        let limited = fetcher(AllowedTargets::new([listed_target]));
+        assert_disallowed(&limited, &public_url, "127.0.0.1").await;
+        assert!(
+            matches!(
+                limited.validate_main_frame_url(&public_url),
+                Err(Error::DisallowedAddress { ref address }) if address == "127.0.0.1"
+            ),
+            "validate_main_frame_url も一覧の外を断るはず"
+        );
+        assert_disallowed(
+            &limited,
+            &format!("http://127.0.0.1:{listed}/go?{public_url}"),
+            "127.0.0.1",
+        )
+        .await;
+        let subresource = limited
+            .get_with_max_body(&public_url, 1024)
+            .await
+            .expect("サブリソースは一覧の外の公開先も今の検査のまま通すはず");
+        assert_eq!(
+            (subresource.status(), subresource.body()),
+            (200, &b"ok"[..])
+        );
+
+        let unlimited = fetcher(AllowedTargets::default());
+        let page = unlimited
+            .get(&format!("http://127.0.0.1:{listed}/go?{public_url}"))
+            .await
+            .expect("一覧が空なら主フレームは今と同じに通すはず");
+        assert_eq!((page.status(), page.body()), (200, &b"ok"[..]));
     }
 }

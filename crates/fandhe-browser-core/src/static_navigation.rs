@@ -231,7 +231,7 @@ fn settle(
 
 /// 最終 URL に対してページスクリプトを実行してよいか（アクターへ渡す前の再検証。`SEC-2`）。
 fn can_run_scripts(fetcher: &Fetcher, final_url: &str) -> bool {
-    fetcher.validate_url(final_url).is_ok()
+    fetcher.validate_main_frame_url(final_url).is_ok()
 }
 
 /// commit に成功した遷移の確定 URL と、commit 直後の世代。
@@ -281,7 +281,7 @@ pub async fn navigate_static(
     // 共有状態を変更する前に URL の形式・scheme を検証する。不正 URL や `file:` で
     // 保存済みの URL / HTML を失わせない（`about:blank` は下で個別に扱う）。
     if url != "about:blank"
-        && let Err(e) = fetcher.validate_url(url)
+        && let Err(e) = fetcher.validate_main_frame_url(url)
     {
         return Ok(StaticNavigation {
             id_generation: nav.current_generation().get(),

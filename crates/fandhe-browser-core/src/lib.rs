@@ -80,8 +80,9 @@ pub use event_loop::{
     EventLoopLimits, MAX_TIMER_DELAY_MS,
 };
 pub use fetch::{
-    FetchOptions, FetchResponse, Fetcher, USER_AGENT, UrlOrigin, check_network_target_url,
-    check_network_target_url_with_targets, is_disallowed_address, url_origin,
+    FetchOptions, FetchResponse, Fetcher, USER_AGENT, UrlOrigin, check_main_frame_url,
+    check_network_target_url, check_network_target_url_with_targets, is_disallowed_address,
+    url_origin,
 };
 // js crate のワーカー入口をそのまま再エクスポートする（ラッパーを挟まない）。ラッパーで
 // マーカー設定時にも `None` を返すと fail-closed が崩れるため（security.md・`JS-2`・#513）。

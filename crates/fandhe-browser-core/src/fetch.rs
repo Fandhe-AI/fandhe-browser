@@ -9,6 +9,7 @@
 //!   [`FetchOptions::allow_private_network_access`] が `false`（既定）のとき拒否する（DNS 名は [`SafeResolver`]、IP リテラルは [`reject_disallowed_address`]。
 //!   IP リテラルは hyper-util が DNS 解決を経由せず直接使うため `SafeResolver` だけでは検出できない）。`localhost` への到達に正当な用途があるため、呼び出し側が明示的に opt-in できる。
 //!   起動時に許す宛先の一覧（[`AllowedTargets`]）に (scheme, host, port) が一致する URL だけは、同じ検査点で通す。
+//!   一覧が空でなければ、主フレーム（[`Fetcher::get`]・[`check_main_frame_url`]）は公開先を含め一覧の外を断る。
 //! - 外部入力の経路（レスポンスヘッダ・本文）で `unwrap`/`expect`/添字アクセスを使わない。
 //! - DNS 解決（[`SafeResolver`]）は名前解決のたびに専用の OS スレッドを生成するため、同時実行数に [`MAX_CONCURRENT_DNS_RESOLUTIONS`] の上限を設け、
 //!   上限到達時は新規スレッドを生成せず [`crate::Error::TooManyConcurrentDnsResolutions`] を返す（無制限なスレッド生成による DoS を防ぐ）。
@@ -669,7 +670,8 @@ fn resolve_blocking(host: String) -> BlockingDnsFuture {
 /// リダイレクトの検査を作る。`same_origin_only` が真なら、リダイレクト先が最初の要求と
 /// 別オリジンの時点で [`Error::CrossOriginRedirect`] として打ち切る（ページ内取得用。
 /// 送信前に検査するため、別オリジンへ要求が出ない。`JS-8`・`SEC-2`）。
-fn redirect_policy(options: &FetchOptions, same_origin_only: bool) -> Policy {
+/// `main_frame` が真なら、各リダイレクト先にも [`reject_main_frame_outside_targets`] を通す。
+fn redirect_policy(options: &FetchOptions, same_origin_only: bool, main_frame: bool) -> Policy {
     let max_redirects = options.max_redirects;
     let allow_private_network_access = options.allow_private_network_access;
     let allowed_targets = options.allowed_targets.clone();
@@ -700,11 +702,19 @@ fn redirect_policy(options: &FetchOptions, same_origin_only: bool) -> Policy {
             return attempt.error(RedirectMarker::CrossOriginRedirect);
         }
         // IP リテラルと一覧のポートは `SafeResolver` では見えないため、要求の前と同じ URL の検査を通す。
-        if let Err(err) = reject_disallowed_address(
+        let checked = reject_disallowed_address(
             attempt.url(),
             allow_private_network_access,
             &allowed_targets,
-        ) {
+        )
+        .and_then(|()| {
+            if main_frame {
+                reject_main_frame_outside_targets(attempt.url(), &allowed_targets)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = checked {
             let address = match err {
                 Error::DisallowedAddress { address } => address,
                 other => other.to_string(),
@@ -769,8 +779,9 @@ impl Fetcher {
         ensure_crypto_provider_installed();
         options.validate()?;
 
-        let client = build_client(&options, redirect_policy(&options, false))?;
-        let page_client = build_client(&options, redirect_policy(&options, true))?;
+        // `client` は主フレームの取得（`Fetcher::get`）だけが使う。
+        let client = build_client(&options, redirect_policy(&options, false, true))?;
+        let page_client = build_client(&options, redirect_policy(&options, true, false))?;
         let cookies = if options.session_cookies {
             Some(CookieSession {
                 client: build_client(&options, Policy::none())?,
@@ -835,12 +846,15 @@ impl Fetcher {
     /// - `Content-Length` が `max_body_bytes` を超えるなら本文を読まずに [`Error::ResponseTooLarge`]（(a) 事前検査）。ヘッダが無い・嘘の値でも、
     ///   `chunk()` による逐次読み込み中に蓄積サイズを `checked_add` で検査し、上限超過時点で同じエラーを返す（(b) ストリーミング検査）
     /// - 4xx/5xx は `Err` にせず `Ok` で返す（404 ページ等もパース対象になり得るため、判断は呼び出し側に委ねる）
+    /// - 主フレームの取得として扱う。一覧（[`AllowedTargets`]）が空でなければ、最初の URL と各リダイレクト先を一覧の中に限る
+    ///   （[`Fetcher::validate_main_frame_url`]）。サブリソースは [`Fetcher::get_with_max_body`] などを使う
     pub async fn get(&self, url: &str) -> Result<FetchResponse> {
         // 無効時は Instant::now() も呼ばない。
         let start = self.options.recorder.is_enabled().then(Instant::now);
-        let result = match &self.cookies {
-            Some(session) => self.get_with_cookies(session, url).await,
-            None => self.get_inner(url, u64::MAX, false, None, false).await,
+        let result = match (self.validate_main_frame_url(url), &self.cookies) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(session)) => self.get_with_cookies(session, url).await,
+            (Ok(()), None) => self.get_inner(url, u64::MAX, false, None, false).await,
         };
         if let Some(start) = start {
             self.options
@@ -947,6 +961,18 @@ impl Fetcher {
         )
     }
 
+    /// [`Fetcher::validate_url`] に主フレームの検査を加えたもの（`RENDER-3`・`SEC-2`）。
+    ///
+    /// 一覧（[`AllowedTargets`]）が空でなければ、(scheme, host, port) が一覧に無い URL を公開先も含めて
+    /// [`Error::DisallowedAddress`] で断る。一覧が空なら [`Fetcher::validate_url`] と同じ。
+    pub fn validate_main_frame_url(&self, url: &str) -> Result<()> {
+        self.validate_url(url)?;
+        let parsed = Url::parse(url).map_err(|source| Error::InvalidInput {
+            message: format!("invalid URL: {source}"),
+        })?;
+        reject_main_frame_outside_targets(&parsed, &self.options.allowed_targets)
+    }
+
     /// URL を解析し、userinfo（`user:pass@host`）を除去した文字列を返す。
     ///
     /// 取得に失敗した URL を呼び出し側が記録・公開する際に、認証情報を残さないために使う
@@ -1042,6 +1068,8 @@ impl Fetcher {
                 self.options.allow_private_network_access,
                 &self.options.allowed_targets,
             )?;
+            // `get` からだけ呼ばれる主フレームの取得のため、各リダイレクト先も一覧の中に限る。
+            reject_main_frame_outside_targets(&url, &self.options.allowed_targets)?;
             // 全体タイムアウトはリダイレクトをまたいで 1 つ。
             let remaining = self.options.timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -1302,9 +1330,10 @@ pub fn check_network_target_url(url: &str, allow_private_network_access: bool) -
     )
 }
 
-/// [`check_network_target_url`] に、起動時に許す宛先の一覧（[`AllowedTargets`]）を加えた検査。
+/// [`check_network_target_url`] に、起動時に許す宛先の一覧（[`AllowedTargets`]）を加えたサブリソース用の検査。
 ///
-/// 一覧に (scheme, host, port) が一致する URL だけを通し、`localhost.`・`*.localhost` は一覧があっても断る。
+/// 内側のアドレスは一覧に (scheme, host, port) が一致するときだけ通し、`localhost.`・`*.localhost` は一覧があっても断る。
+/// 公開先は一覧の外でも通すため、主フレームには [`check_main_frame_url`] を使う。
 /// AI API の経路は一覧を扱わないため、[`check_network_target_url`]（空の一覧）を使う。
 pub fn check_network_target_url_with_targets(
     url: &str,
@@ -1328,6 +1357,39 @@ pub fn check_network_target_url_with_targets(
         }
     }
     Ok(parsed.to_string())
+}
+
+/// 主フレームとして開く URL の検査（`RENDER-3`・`SEC-2`）。最初の URL・最終 URL・写しの URL・遷移先に使う。
+///
+/// - 戻り値: [`check_network_target_url_with_targets`] と同じ（userinfo を除いた正規化済みの URL）
+/// - エラー: 一覧が空でなく、(scheme, host, port) が一覧に無ければ公開先も含めて [`Error::DisallowedAddress`]。
+///   `allow_private_network_access` が真でも一覧の制限は外さない
+pub fn check_main_frame_url(
+    url: &str,
+    allow_private_network_access: bool,
+    allowed_targets: &AllowedTargets,
+) -> Result<String> {
+    let checked =
+        check_network_target_url_with_targets(url, allow_private_network_access, allowed_targets)?;
+    let parsed = Url::parse(&checked).map_err(|source| Error::InvalidInput {
+        message: format!("invalid URL: {source}"),
+    })?;
+    reject_main_frame_outside_targets(&parsed, allowed_targets)?;
+    Ok(checked)
+}
+
+/// 一覧を指定した起動で、主フレームの URL を一覧の中に限る（決定記録 `docs/decisions/2026-12-10-local-app-and-mcp-capture.md`）。
+///
+/// 一覧が空なら何もしない。公開先も断るのは、一覧を指定した起動で一覧の外のページを主フレームとして開かないため。
+fn reject_main_frame_outside_targets(url: &Url, allowed_targets: &AllowedTargets) -> Result<()> {
+    if allowed_targets.is_empty() || allowed_targets.permits(url) {
+        return Ok(());
+    }
+    let address = match url_ip_literal(url) {
+        Some(ip) => ip.to_string(),
+        None => url.host_str().unwrap_or_default().to_string(),
+    };
+    Err(Error::DisallowedAddress { address })
 }
 
 /// `Fetcher::new` のリダイレクトポリシー（`Policy::custom`）が発火しない
@@ -2275,6 +2337,53 @@ mod tests {
             check_network_target_url("http://2130706433/", true).expect("ok"),
             "http://127.0.0.1/"
         );
+    }
+
+    /// `RENDER-3`・`SEC-2`: 一覧を指定すると、主フレームの検査は一覧の外の公開先も断る（内側を許す設定でも同じ）。
+    /// サブリソースの検査は公開先を通し、一覧が空なら主フレームの検査も今と同じ。
+    #[test]
+    fn render_3_check_main_frame_url_limits_to_list_only_when_listed() {
+        use crate::allowed_targets::AllowedTarget;
+        let targets = AllowedTargets::new([
+            AllowedTarget::parse("http://localhost:3000").expect("valid target")
+        ]);
+        let empty = AllowedTargets::default();
+        assert_eq!(
+            check_main_frame_url("http://localhost:3000/a", false, &targets).expect("ok"),
+            "http://localhost:3000/a"
+        );
+        for allow_private_network_access in [false, true] {
+            for (url, address) in [
+                ("https://example.com/", "example.com"),
+                ("http://93.184.215.14/", "93.184.215.14"),
+                (
+                    "http://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/",
+                    "2606:2800:21f:cb07:6820:80da:af6b:8b2c",
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        check_main_frame_url(url, allow_private_network_access, &targets),
+                        Err(Error::DisallowedAddress { address: ref a }) if a == address
+                    ),
+                    "{url}"
+                );
+                assert_eq!(
+                    check_network_target_url_with_targets(
+                        url,
+                        allow_private_network_access,
+                        &targets
+                    )
+                    .expect("サブリソースの検査は公開先を通す"),
+                    url
+                );
+                assert_eq!(
+                    check_main_frame_url(url, allow_private_network_access, &empty)
+                        .expect("一覧が空なら今と同じ"),
+                    url
+                );
+            }
+        }
     }
 
     /// `RENDER-3`・`SEC-2`: 一覧に一致する URL だけを通し、ポート違い・`localhost` の表記ゆれ・一覧に無い内側は断る。
