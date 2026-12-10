@@ -1218,7 +1218,9 @@ pub(crate) mod tests {
         fn cdp8_ai_state_is_shared_only_without_list() {
             let dir = TempDir::new();
             let app = open_app_state(&FixedStore(dir.path.clone())).unwrap();
-            let config = Config::from_toml_str("").unwrap();
+            // 操作モードを許す設定でも、一覧つきの AI 側では無効になることを確かめる。
+            let config = Config::from_toml_str("[rendering]\ninteractive = true\n").unwrap();
+            assert!(config.rendering().interactive());
             assert!(Arc::ptr_eq(&ai_app_state(&app, &config, None), &app));
             let listed = ListedLaunch {
                 targets: AllowedTargets::default(),
