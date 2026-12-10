@@ -77,8 +77,11 @@ impl AllowedTargets {
     /// - 主フレーム（`Destination::Document`。iframe 内のスクリプトによる遷移も含む）: http(s) は一覧の 1 件と
     ///   (scheme, host, port) で一致するときだけ。リダイレクト（`redirect`）は断る。Servo 0.8.0 の検査点に届く URL は
     ///   最初の URL のままで転送先が見えないため（fail-closed）
+    ///   一覧のアプリの中の転送（`/` → `/login` など）は転送先の URL を直接開いて使う
     /// - それ以外: (host, port) が一覧のどれかと一致するなら scheme まで一致を求める（egress プロキシの CONNECT は scheme を見ないため）。
-    ///   一致しない宛先（公開の外部・DNS 名）は従来どおりで、内側かどうかは egress プロキシが判定する
+    ///   一致しない宛先（公開の外部・DNS 名）は従来どおりで、内側かどうかは egress プロキシが判定する。
+    ///   限界: 転送されたサブリソースは転送先が見えず、一覧の (host, port) へ scheme が違ったまま届きうる
+    ///   （同じソケットへのプロトコル違いに限る。2 つの限界は #1993）
     /// - 一覧が空・http(s) 以外: 常に許す（従来どおり）
     pub(crate) fn permits_load(&self, url: &Url, main_frame: bool, redirect: bool) -> bool {
         if self.0.is_empty() {
