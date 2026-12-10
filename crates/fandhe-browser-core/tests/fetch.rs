@@ -10,8 +10,6 @@
 //!
 //! ## 既知の未検証経路（TASK-24.3 の範囲外。将来仕様）
 //!
-//! - `Policy::custom` の `RedirectMarker::DisallowedAddress` 分岐: 既定ではループバックサーバーへの初回接続の時点で拒否され、`true` にするとリダイレクト先も一律に許可されるため、
-//!   「初回は許可・リダイレクト先だけ内部アドレス」の組み合わせをループバックサーバーだけでは再現できない
 //! - `connect_timeout` 単体: 到達不能な非ルーティングアドレスは内部アドレス扱いで送信前に拒否され、opt-in しても実際の到達性は環境（CI ランナーのネットワーク構成）に依存してフレーキーになるため見送る
 //! - 実 TLS ハンドシェイクの結合テスト: 証明書生成の dev 依存が必要（dependency-policy.md によりユーザー承認なしに追加できない）
 //! - `map_reqwest_error` の `TooManyConcurrentDnsResolutions` 経由の結合経路: 単体テスト（`fetch.rs` の `mod tests`）で確認済み
@@ -23,6 +21,7 @@ use std::time::Duration;
 
 use fandhe_browser_core::error::Error;
 use fandhe_browser_core::fetch::{FetchOptions, Fetcher};
+use fandhe_browser_core::{AllowedTarget, AllowedTargets};
 
 /// 接続からリクエストヘッダ（`\r\n\r\n` まで）を読み捨てる。
 ///
@@ -1427,4 +1426,129 @@ async fn prof_5_prof_7_cookies_stay_in_profile_and_are_deleted_with_it() {
     assert_eq!(kept, (200, "sid=kept".to_string()));
     assert_eq!(other, (401, "-".to_string()));
     assert_eq!(deleted, (401, "-".to_string()));
+}
+
+/// 200 を返すサーバーを起動する。`GET /go?<Location>` には 302 で `<Location>` へ送る。
+fn spawn_redirecting_server() -> u16 {
+    spawn_loopback_server(|mut stream| {
+        let mut buf = [0u8; 1024];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+        let path = head.split(' ').nth(1).unwrap_or("/");
+        let response = match path.strip_prefix("/go?") {
+            Some(location) => format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            None => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            }
+        };
+        let _ = stream.write_all(response.as_bytes());
+    })
+}
+
+/// 内側を許す設定を切ったまま、`targets` だけを許す取得器（`session_cookies` で取得の経路を切り替える）。
+fn listed_fetcher(targets: &[String], session_cookies: bool) -> Fetcher {
+    let targets = AllowedTargets::new(
+        targets
+            .iter()
+            .map(|t| AllowedTarget::parse(t).expect("valid target")),
+    );
+    let options = FetchOptions::new()
+        .with_allowed_targets(targets)
+        .with_session_cookies(session_cookies);
+    Fetcher::new(options).expect("Fetcher::new")
+}
+
+async fn assert_disallowed(fetcher: &Fetcher, url: &str, expected: &str) {
+    match fetcher.get(url).await {
+        Err(Error::DisallowedAddress { address }) => assert_eq!(address, expected, "{url}"),
+        other => panic!("{url} は {expected} として断られるはず: {other:?}"),
+    }
+}
+
+/// `RENDER-3`・`SEC-2`（#1957）: 一覧の (IP, port) だけを開き、ポート違い・一覧に無い名前・リダイレクトで外へ出る先は断る。
+/// 取得の経路（Cookie なし・あり）のどちらでも同じ判定になる。
+#[tokio::test]
+async fn render_3_fetch_opens_only_listed_ip_and_port() {
+    let listed = spawn_redirecting_server();
+    let other = spawn_redirecting_server();
+    for session_cookies in [false, true] {
+        let fetcher = listed_fetcher(&[format!("http://127.0.0.1:{listed}")], session_cookies);
+        let ok = fetcher
+            .get(&format!("http://127.0.0.1:{listed}/"))
+            .await
+            .expect("一覧の宛先は開けるはず");
+        assert_eq!((ok.status(), ok.body()), (200, &b"ok"[..]));
+        assert_disallowed(&fetcher, &format!("http://127.0.0.1:{other}/"), "127.0.0.1").await;
+        assert_disallowed(
+            &fetcher,
+            &format!("https://127.0.0.1:{listed}/"),
+            "127.0.0.1",
+        )
+        .await;
+        // 一覧に無い名前は、解決先が一覧の (IP, port) でも断る。
+        assert_disallowed(
+            &fetcher,
+            &format!("http://localhost:{listed}/"),
+            "127.0.0.1",
+        )
+        .await;
+        let go = |to: String| format!("http://127.0.0.1:{listed}/go?{to}");
+        assert_disallowed(
+            &fetcher,
+            &go(format!("http://127.0.0.1:{other}/")),
+            "127.0.0.1",
+        )
+        .await;
+        assert_disallowed(
+            &fetcher,
+            &go(format!("http://localhost:{listed}/")),
+            "127.0.0.1",
+        )
+        .await;
+        let redirected = fetcher
+            .get(&go(format!("http://127.0.0.1:{listed}/")))
+            .await
+            .expect("一覧の中のリダイレクトはたどるはず");
+        assert_eq!(redirected.status(), 200);
+    }
+}
+
+/// `RENDER-3`・`SEC-2`（#1957）: 一覧の `localhost` はループバックに固定して開く。ポート違いと
+/// `a.localhost`・`localhost.` は断る。
+#[tokio::test]
+async fn render_3_fetch_opens_listed_localhost_only_by_exact_name_and_port() {
+    let listed = spawn_redirecting_server();
+    let other = spawn_redirecting_server();
+    for session_cookies in [false, true] {
+        let fetcher = listed_fetcher(&[format!("http://localhost:{listed}")], session_cookies);
+        let ok = fetcher
+            .get(&format!("http://localhost:{listed}/"))
+            .await
+            .expect("一覧の localhost は開けるはず");
+        assert_eq!(ok.status(), 200);
+        assert_disallowed(&fetcher, &format!("http://localhost:{other}/"), "localhost").await;
+        assert_disallowed(
+            &fetcher,
+            &format!("http://a.localhost:{listed}/"),
+            "127.0.0.1",
+        )
+        .await;
+        assert_disallowed(
+            &fetcher,
+            &format!("http://localhost.:{listed}/"),
+            "127.0.0.1",
+        )
+        .await;
+        // 一覧に無い IP のリテラルは、同じループバックでも断る。
+        assert_disallowed(
+            &fetcher,
+            &format!("http://127.0.0.1:{listed}/"),
+            "127.0.0.1",
+        )
+        .await;
+        let go = format!("http://localhost:{listed}/go?http://localhost:{other}/");
+        assert_disallowed(&fetcher, &go, "localhost").await;
+    }
 }
