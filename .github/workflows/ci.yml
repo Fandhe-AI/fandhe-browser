@@ -96,7 +96,9 @@ jobs:
   # workflow_dispatch・merge_group・git diff 失敗・出力不正は常に全実行（fail-closed）。
   # 下流が skipped になっても、changes 自体が required かつ失敗し得るため見逃さない。
   changes:
-    runs-on: ubuntu-latest
+    # 軽量の job（git と bash だけ）のため light-public のランナーで動かす（GitHub ホステッドの同時実行の枠を空ける。
+    # Fandhe-AI/actions の docs/runner-policy.md §3・.claude/rules/github-actions.md「runner 方針」）。単独のラベルで書く
+    runs-on: gha-light-public
     timeout-minutes: 10
     permissions:
       contents: read

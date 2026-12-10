@@ -18,7 +18,7 @@ cargo test --workspace
 
 | ジョブ | OS | 実行条件 | 内容 |
 | ------ | -- | -------- | ---- |
-| `changes` | ubuntu | 常時 | 変更ファイルから `rust`・`harness`・`servo` を判定（`scripts/ci-changes.sh`。`servo` は `servo-host-{ubuntu,macos,windows}` と `rust-lint` のホスト deny ステップが消費する） |
+| `changes` | `gha-light-public`（軽量 job の別枠。[github-actions](./github-actions.md)「runner 方針」） | 常時 | 変更ファイルから `rust`・`harness`・`servo` を判定（`scripts/ci-changes.sh`。`servo` は `servo-host-{ubuntu,macos,windows}` と `rust-lint` のホスト deny ステップが消費する） |
 | `lint-docs` | ubuntu | 常時 | markdownlint・yamllint・editorconfig-checker・commitlint（PR のみ。PR のコミット範囲と PR 題名。題名は API で取り直し `scripts/lint-docs.sh pr-title`〔`defaultIgnores` を無効にした `commitlint.pr-title.config.mjs`〕で検査する。#1655。題名だけの編集では走らないため、題名を直したら `lint-docs` を再実行する。マージ時の題名はマージする人が見る） |
 | `rust-lint` | ubuntu | rust または servo | `cargo fmt --all --check`・`cargo deny check`・`make check-deny-license-reject`。servo 時はさらにホストの `cargo deny`（`scripts/deny.sh servo-host`。ホスト用 `servo-host/deny.toml`） |
 | `rust-test-{ubuntu,macos,windows}` | 3 OS（macOS・Windows は PR では skipped） | rust | clippy（`--all-features -D warnings`）・`cargo test --workspace --all-features`。ubuntu はさらに `real_host`・`cdp_real_host`（`test = false` で `--all-targets` から外れる）の明示 clippy（コンパイル確認のみ・ホスト不要。#998）。ubuntu の `cargo test` は次の `rust-test-ubuntu-engines` と分担する（`rust-test-ubuntu` は lib・bin・`test = true` の example・doc test と、JS エンジン別でない結合テスト） |
