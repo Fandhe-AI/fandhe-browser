@@ -9,6 +9,9 @@ name: release
 #   release-host  別 workspace の Servo ホスト（workspace-dir `servo-host`。MPL-2.0 の隔離は変えない）を、本体の後に扱う
 #   smoke-macos / smoke-ubuntu  公開後（crate が all・cli・ホストのとき）に crates.io から CLI とホストを `cargo install` し、
 #                 スモークと render の実ホスト結合テスト（real_host）を実行する
+# mode=dry-run-only では、共通ワークフローの precheck ジョブ（contents: read だけ・トークンと environment なし）が
+# publish の認証より前の検査（.crate のダイジェストの再照合・crates.io の owner の照合・公開状況の確認）を実 cargo で流す
+# （publish ジョブは skipped のため。Fandhe-AI/actions#541・#543）。
 # 共通ワークフローの build は ubuntu と macOS の両方で、パッケージ化した crate を検証ビルドする。検証ビルドの前提
 # （Servo の apt・libclang・LLVM_OBJDUMP）は scripts/release-build-prepare.sh、ビルドしたバイナリのスモーク
 # （CLI の release-smoke.sh・ホストの --selftest）は scripts/release-build-check.sh が担う。
@@ -109,8 +112,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions の main（2026-12-11。#537 の publish の precheck の修正を含む）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@96fc58461e02ab1fc2071713fb4026db97317296
+    # Fandhe-AI/actions の main（2026-12-11。#543 の dry-run でも publish の precheck を流す precheck ジョブを含む）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@863de1daaef8fe3664ed1709a00faa039306fe62
     with:
       crates: ${{ inputs.crate != 'all' && inputs.crate || '' }}
       workspace: ${{ inputs.crate == 'all' }}
@@ -152,8 +155,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions の main（2026-12-11。#537 の publish の precheck の修正を含む）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@96fc58461e02ab1fc2071713fb4026db97317296
+    # Fandhe-AI/actions の main（2026-12-11。#543 の dry-run でも publish の precheck を流す precheck ジョブを含む）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@863de1daaef8fe3664ed1709a00faa039306fe62
     with:
       crates: fandhe-browser-servo-host
       version: ${{ inputs.version }}
