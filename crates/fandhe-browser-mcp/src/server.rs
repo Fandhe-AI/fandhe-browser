@@ -200,7 +200,7 @@ impl FandheBrowserMcp {
 
     /// 今の静的モードの文書を撮る（`AISNAP-19`・`RENDER-9`・TASK-134・MS-12）。撮れるかはホストが決め、ここで緩めない。
     #[tool(
-        description = "Capture a PNG screenshot of the current page loaded in static mode (navigate without interactive). Set full_page to capture the whole page instead of the viewport. Pages that may show redacted content (password fields, embedded documents) and pages opened with interactive: true are refused."
+        description = "Capture a PNG screenshot of the current page loaded in static mode (navigate without interactive). Set full_page to capture the whole page instead of the viewport. Password and other sensitive input fields are drawn empty. Pages that may still show redacted content (sensitive textarea or select fields, embedded documents) and pages opened with interactive: true are refused."
     )]
     async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> CallToolResult {
         let addr = match host::resolve_from_env() {
