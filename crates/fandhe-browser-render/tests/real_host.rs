@@ -714,6 +714,7 @@ fn cdp8_real_host_frozen_capture_matches_tree_a() {
 }
 
 /// 値の入った伏せる欄（赤い文字）と、ふつうの `input`（緑）・`textarea`（青）のページ。スクリプトが走れば伏せる欄の値が戻る。
+/// 最後の選択済みの checkbox（伏せる・ふつう）は画面の外（画素は見ず、ホストの DOM の `checked` だけを見る）。
 const BLANK_BODY: &str = "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>blank</title>\
 <style>body{margin:0}input,textarea{display:block;width:1200px;height:160px;font:120px monospace;border:0;padding:0;\
 background:#fff;resize:none;overflow:hidden}.s{color:#f00}.p{color:#0f0}.t{color:#00f}</style></head><body>\
@@ -722,12 +723,14 @@ background:#fff;resize:none;overflow:hidden}.s{color:#f00}.p{color:#0f0}.t{color
 <input class=\"s\" type=\"password\" value=\"WWWW\">\
 <input class=\"p\" name=\"q\" value=\"WWWW\">\
 <textarea class=\"t\">WWWW</textarea>\
+<input type=\"checkbox\" autocomplete=\"cc-type\" checked><input type=\"checkbox\" name=\"c\" checked>\
 <script>for(const e of document.querySelectorAll('.s'))e.value='WWWW'</script>\
 </body></html>";
 
 /// `RENDER-9`・`AISNAP-19`・`CDP-8`・TASK-134・MS-12・#1963: core が伏せる欄の値を空にした写し（`frozen::blank_copy`）を
 /// 実 Servo で描くと、その欄の値の画素（赤）が出ない。ふつうの欄の値（緑・青）は描かれるため、文字が描ける環境で見ている。
-/// 写しではスクリプトが走らないため、値を戻すスクリプトがあっても空のまま。ホストの DOM も空にした後の木（`value` が無い）。
+/// 写しではスクリプトが走らないため、値を戻すスクリプトがあっても空のまま。ホストの DOM も空にした後の木（伏せる欄に
+/// `value`・`checked` が無い）。
 #[test]
 fn render9_real_host_frozen_copy_blanks_sensitive_values() {
     let srv = Server::start(false);
@@ -744,12 +747,16 @@ fn render9_real_host_frozen_copy_blanks_sensitive_values() {
                 .elements
                 .iter()
                 .filter(|e| matches!(e.local_name.as_str(), "input" | "textarea"))
-                .map(|e| e.attrs.iter().any(|(n, _)| n == "value"))
+                .map(|e| ["value", "checked"].map(|a| e.attrs.iter().any(|(n, _)| n == a)))
                 .collect();
             Ok(())
         })
         .expect("frozen capture");
-    assert_eq!(fields, [false, false, false, true, false]);
+    let none = [false, false];
+    assert_eq!(
+        fields,
+        [none, none, none, [true, false], none, none, [false, true]]
+    );
     assert_eq!((shot.width, shot.height), (1280, 800));
     let (_, img) = png_rgba(&shot.data);
     let count =
