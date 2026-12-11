@@ -51,6 +51,9 @@ import testnet_observe  # noqa: E402
 RUN_TIMEOUT_S = 240
 # TEST-NET 宛ての 4 経路の読み込み（各 約 10.5 秒）と余裕。`--appcontainer-testnet-observe` のときだけ内側ランナーの timeout に足す。
 TESTNET_EXTRA_S = 120
+# 本文付きの 2 経路（経路ごとに握手・3 回の読み込み・shutdown・終了待ち。各 最大 約 65 秒）と余裕。
+# Windows のときだけ内側ランナーの timeout に足す（Issue #1421）。
+BODY_ROUTES_EXTRA_S = 150
 DOCKER_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,127}$")
 DOCKER_HOST_PATH = "/opt/fandhe/bin/fandhe-browser-servo-host"
 
@@ -233,7 +236,7 @@ def free_port() -> int:
 def build_argv(mode: str, *, host: Path, ports: dict[str, int], out_dir: Path, hosts_file: Path,
                image: str | None, resolv_file: Path | None = None, name: str | None = None,
                page_port: int = 0, platform_name: str | None = None, warmup_wait_ms: int = 0,
-               testnet_observe_on: bool = False) -> list[str]:
+               testnet_observe_on: bool = False, body_routes_on: bool = False) -> list[str]:
     """内側ランナーを起動する固定 argv。ポートは int を文字列化したものだけが入る。"""
     inner_args = ["--mode", mode, "--ports", json.dumps(ports, sort_keys=True)]
     plat = platform_name or sys.platform
@@ -245,6 +248,8 @@ def build_argv(mode: str, *, host: Path, ports: dict[str, int], out_dir: Path, h
         inner_args += ["--warmup-count", str(warmup_count), "--warmup-wait-ms", str(int(warmup_wait_ms))]
     if testnet_observe_on:
         inner_args.append("--testnet")  # TEST-NET-1 宛ての経路（Issue #1515。Windows だけ。in_sandbox 側でも検証する）
+    if body_routes_on:
+        inner_args.append("--body-routes")  # 本文付きの要求の経路（Issue #1421。Windows だけ。in_sandbox 側でも検証する）
     if not plat.startswith("linux"):
         # macOS・Windows: 内側ランナーを（Seatbelt があれば包んで）直接起動する。
         inner_args += ["--page-port", str(page_port)]
@@ -503,7 +508,7 @@ def collect_denies(start: str, pids: frozenset[int] | None = None, *,
 
 def run_appcontainer_mode(*, host: Path, ports: dict[str, int], recs: dict[str, Any], out_dir: Path,
                           page_port: int, launcher: Any = None, loopback_exempt: bool = False,
-                          testnet_observe_on: bool = False) -> dict[str, Any]:
+                          testnet_observe_on: bool = False, body_routes_on: bool = False) -> dict[str, Any]:
     """AppContainer モード（Windows）。preflight（capability の対照）→ 本体の順に同じ容器で実行する。
 
     `launcher` は `appcontainer.run_in_appcontainer_session` と同じ呼び出し規約のファクトリ（自己テストで偽物を渡す）。
@@ -548,6 +553,10 @@ def run_appcontainer_mode(*, host: Path, ports: dict[str, int], recs: dict[str, 
                 # TEST-NET-1 宛ての読み込み分だけ timeout を延ばす。付けないときは何も変えない。
                 main_args.append("--testnet")
                 main_kwargs["timeout_s"] = appcontainer.DEFAULT_TIMEOUT_S + TESTNET_EXTRA_S
+            if body_routes_on:
+                main_args.append("--body-routes")
+                main_kwargs["timeout_s"] = (main_kwargs.get("timeout_s", appcontainer.DEFAULT_TIMEOUT_S)
+                                            + BODY_ROUTES_EXTRA_S)
             res = session.run("egress-isolation/in_sandbox.py", main_args,
                               capabilities=(), result_name="appcontainer.json", **main_kwargs)
             data["outer_counts"] = {k: r.count - before[k] for k, r in recs.items()}
@@ -624,17 +633,17 @@ def appcontainer_caveat(data: dict[str, Any]) -> str | None:
 def run_mode(mode: str, *, host: Path, ports: dict[str, int], recs: dict[str, Any], out_dir: Path,
              hosts_file: Path, image: str | None, resolv_file: Path | None = None, page_port: int = 0,
              launcher: Any = None, loopback_exempt: bool = False, warmup_wait_ms: int = 0,
-             testnet_observe_on: bool = False) -> dict[str, Any]:
+             testnet_observe_on: bool = False, body_routes_on: bool = False) -> dict[str, Any]:
     if mode == "appcontainer":
         return run_appcontainer_mode(host=host, ports=ports, recs=recs, out_dir=out_dir, page_port=page_port,
                                      launcher=launcher, loopback_exempt=loopback_exempt,
-                                     testnet_observe_on=testnet_observe_on)
+                                     testnet_observe_on=testnet_observe_on, body_routes_on=body_routes_on)
     before = {k: r.count for k, r in recs.items()}
     # docker はコンテナ名を付けて、タイムアウト・例外時にも確実に後始末する（名前は pid 由来の固定形式）。
     name = f"egress-iso-{os.getpid()}" if mode == "docker-none" else None
     argv = build_argv(mode, host=host, ports=ports, out_dir=out_dir, hosts_file=hosts_file, image=image,
                       resolv_file=resolv_file, name=name, page_port=page_port, warmup_wait_ms=warmup_wait_ms,
-                      testnet_observe_on=testnet_observe_on)
+                      testnet_observe_on=testnet_observe_on, body_routes_on=body_routes_on)
     denies: dict[str, int] = {}
     status: dict[str, Any] = {}
     pids: frozenset[int] = frozenset()
@@ -643,7 +652,9 @@ def run_mode(mode: str, *, host: Path, ports: dict[str, int], recs: dict[str, An
     warmup_dests: dict[str, str] = {}
     info_debug: dict[str, Any] | None = None
     started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 2))
-    run_kwargs = {"timeout_s": RUN_TIMEOUT_S + TESTNET_EXTRA_S} if testnet_observe_on else {}
+    timeout_s = (RUN_TIMEOUT_S + (TESTNET_EXTRA_S if testnet_observe_on else 0)
+                 + (BODY_ROUTES_EXTRA_S if body_routes_on else 0))
+    run_kwargs = {"timeout_s": timeout_s} if timeout_s != RUN_TIMEOUT_S else {}
     rc, err = run_argv(argv, container=name, **run_kwargs)
     outer = {k: r.count - before[k] for k, r in recs.items()}
     outer_all = dict(outer)
@@ -995,7 +1006,40 @@ def summarize(results: dict[str, Any]) -> str:
         lines += redirect_diag_block(mode, data, data.get("outer_counts", {}))
         lines += _testnet_verdict_block(data)
     lines += _testnet_observe_block(results.get("testnet_observe"))
+    lines += body_routes_block(results["modes"])
     return "\n".join(lines) + "\n"
+
+
+def _load_kind(res: Any) -> str:
+    """`load_route` の結果を表の 1 語にする（URL は載せない）。"""
+    if not isinstance(res, dict):
+        return "-"
+    return "ok" if res.get("ok") is True else str(res.get("kind", "error"))
+
+
+def body_routes_block(modes: dict[str, Any]) -> list[str]:
+    """本文付きの要求の経路の表（Issue #1421。egress の判定ではない）。どのモードにも無ければ空。"""
+    rows: list[str] = []
+    posts: list[str] = []
+    tails: list[str] = []
+    for mode, data in modes.items():
+        inner = data.get("inner") or {}
+        for route, rec in (inner.get("body_loads") or {}).items():
+            rows.append(f"| {mode} | {route} | {_load_kind(rec.get('before'))} | {_load_kind(rec.get('load'))} | "
+                        f"{rec.get('alive_after_load')} | {_load_kind(rec.get('after'))} | "
+                        f"{fmt_rc(rec.get('host_exit_rc'))} | {rec.get('error') or '-'} |")
+            tail = rec.get("host_stderr_tail")
+            if tail:
+                safe = tail.replace("```", "'" * 3).replace("::", ": :")
+                tails += ["", f"{mode} {route} host_stderr_tail (last 2 KiB at most):", "", "```text", safe, "```"]
+        if "body_posts" in inner:
+            posts.append(f"- {mode}: POST requests received at the sink: {inner['body_posts']}")
+    if not rows:
+        return []
+    return ["", "## body routes (POST with a request body; Issue #1421, not an egress verdict)", "",
+            "| mode | route | /ok before | body page | alive after | /ok after | host exit | error |",
+            "| ---- | ----- | ---------- | --------- | ----------- | --------- | --------- | ----- |", *rows, "",
+            *posts, *tails]
 
 
 def _testnet_verdict_block(data: dict[str, Any]) -> list[str]:
@@ -1155,7 +1199,8 @@ def main(argv: list[str] | None = None) -> int:
                                                   resolv_file=resolv_file, page_port=page_port,
                                                   loopback_exempt=args.appcontainer_loopback_exempt,
                                                   warmup_wait_ms=warmup_wait_ms,
-                                                  testnet_observe_on=observe_on)
+                                                  testnet_observe_on=observe_on,
+                                                  body_routes_on=plat == "win32")
                 if mode == "docker-none" and image is not None:
                     results["modes"][mode]["image_id"] = docker_image_id(image)
         finally:

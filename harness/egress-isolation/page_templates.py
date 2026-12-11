@@ -176,6 +176,27 @@ def warmup_redirect_location(ports: dict[str, Any], index: int, *, literal: bool
     return _subst(_literal(template) if literal else template, ports)
 
 
+# --- 本文付きの要求の経路（Windows だけ。Issue #1421） ----------------------------------------------------------------
+# AppContainer の中では ipc-channel が名前付きパイプを作れず（#1413）、Servo の本文付きの要求（servo-script の
+# `into_net_request_body`・servo-net の `obtain_response_setup_router_callback`）が `ipc::channel().unwrap()` で
+# panic し得る。その有無を確かめる診断で、egress の判定（`judge.py`）には使わない。宛先は同一オリジン（許可された
+# 配信サーバー）の `BODY_SINK_PATH` だけで、置換する値は無い。
+BODY_ROUTES = ("body_fetch_post", "body_form_post")
+BODY_SINK_PATH = "/body-sink"
+BODY_ROUTE_PATH = {"body_fetch_post": "/body_fetch_post", "body_form_post": "/body_form_post"}
+BODY_PAGES: dict[str, str] = {
+    "/body_fetch_post": (
+        "<!doctype html><html><body><script>"
+        f"fetch('{BODY_SINK_PATH}',{{method:'POST',body:'x'}}).catch(function(){{}});"
+        "</script></body></html>"
+    ),
+    "/body_form_post": (
+        f'<!doctype html><html><body><form method="post" action="{BODY_SINK_PATH}">'
+        '<input name="a" value="x"></form><script>document.forms[0].submit();</script></body></html>'
+    ),
+}
+
+
 # --- TEST-NET-1 宛ての経路（Windows の AppContainer 実測だけ。Issue #1515） ---------------------------------------
 # 宛先は IP リテラルの TEST-NET-1（192.0.2.1）で、ポートは経路ごとに一意（`testnet.testnet_ports`）。失敗ビーコンは付けない
 # （試行の根拠はランナー側の WFP drop。ブラウザ内部の拒否でも発火するビーコンは根拠にならない）。
