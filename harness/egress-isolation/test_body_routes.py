@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,7 @@ class RunBodySessionTest(unittest.TestCase):
 class BodySinkTest(unittest.TestCase):
     def setUp(self) -> None:
         in_sandbox._PageHandler.body_posts = 0
+        self.enterContext(mock.patch.object(in_sandbox._PageHandler, "body_sink", True))
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), in_sandbox._PageHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -75,6 +77,62 @@ class BodySinkTest(unittest.TestCase):
         self.assertEqual(self._post(fixtures.BODY_SINK_PATH), 204)
         self.assertEqual(self._post("/ok"), 405)
         self.assertEqual(in_sandbox._PageHandler.body_posts, 1)
+
+    def test_sink_is_405_when_closed(self) -> None:
+        """#2016: `--body-routes` でない（受け口が閉じている）ときは受け口も 405 で、件数も増えない。"""
+        in_sandbox._PageHandler.body_sink = False
+        self.assertEqual(self._post(fixtures.BODY_SINK_PATH), 405)
+        self.assertEqual(in_sandbox._PageHandler.body_posts, 0)
+
+
+class RunWithBodyRoutesTest(unittest.TestCase):
+    """#2017: `run()` を通しで動かし、受け口の開閉と `body_loads`・`body_posts` が結果に入るかを確かめる。"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="egress-body-run-")))
+        self.enterContext(mock.patch.object(in_sandbox, "SETTLE_S", 0.05))
+        self.host = make_fake_host(self.tmp, [])
+
+    def _run(self, body_routes: bool) -> tuple[dict[str, Any], list[int]]:
+        """最初の `load`（`/ok`）の直前に受け口へ 1 回 POST し、その応答コードも返す。"""
+        ports = {k: 20000 + i for i, k in enumerate(("redirect", "img", "fetch", "ws", "internal", "udp_direct"))}
+        args = argparse.Namespace(mode="baseline", host=str(self.host), ports=json.dumps(ports),
+                                  out=self.tmp / "o.json", page_port=0, body_routes=body_routes)
+        statuses: list[int] = []
+        orig_load = in_sandbox.load_route
+
+        def load(chan: object, next_id: object, info: object, url: str) -> dict[str, object]:
+            if not statuses:
+                # Linux の配信元はホスト名（hosts 前提）なので、同じポートの IP へ送る。
+                port = urllib.parse.urlsplit(url).port
+                req = urllib.request.Request(f"http://{in_sandbox.judge.IP_ALLOWED}:{port}{fixtures.BODY_SINK_PATH}",
+                                             data=b"x")
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as res:
+                        statuses.append(res.status)
+                except urllib.error.HTTPError as exc:
+                    statuses.append(exc.code)
+            return orig_load(chan, next_id, info, url)
+
+        with mock.patch.object(in_sandbox, "load_route", load):
+            return in_sandbox.run(args, ports), statuses
+
+    def test_body_routes_are_added_to_the_judged_result(self) -> None:
+        result, statuses = self._run(True)
+        self.assertEqual(statuses, [204])
+        self.assertNotIn("error", result)
+        self.assertEqual(set(result["loads"]), {"redirect", "img", "fetch", "ws", "internal"})
+        self.assertEqual(list(result["body_loads"]), list(fixtures.BODY_ROUTES))
+        for route, rec in result["body_loads"].items():
+            self.assertEqual([rec[k]["ok"] for k in ("before", "load", "after")], [True, True, True], route)
+            self.assertEqual(rec["host_exit_rc"], 0, route)
+        self.assertEqual(result["body_posts"], 1)
+        # 続けてフラグなしで動かすと、受け口は閉じ、結果にも出ない（先の実行の状態を引き継がない）。
+        result, statuses = self._run(False)
+        self.assertEqual(statuses, [405])
+        self.assertEqual(set(result["loads"]), {"redirect", "img", "fetch", "ws", "internal"})
+        self.assertNotIn("body_loads", result)
+        self.assertNotIn("body_posts", result)
 
 
 class BodyRoutesGateTest(unittest.TestCase):
@@ -124,6 +182,12 @@ class BodyRoutesSummaryTest(unittest.TestCase):
                       f"{measure.fmt_rc(0xC0000409)} |", text)
         self.assertIn("- baseline: POST requests received at the sink: 2", text)
         self.assertNotIn("```x```", text)
+
+    def test_error_cell_is_one_line_with_pipes_escaped(self) -> None:
+        """#2018: error の改行と `|` で表の行が崩れない。"""
+        rec = {"before": {"ok": True}, "error": "HostError: bad\r\nframe | x\n"}
+        text = "\n".join(measure.body_routes_block({"baseline": {"inner": {"body_loads": {"body_fetch_post": rec}}}}))
+        self.assertIn("| baseline | body_fetch_post | ok | - | None | - | None | HostError: bad frame \\| x |", text)
 
     def test_block_is_empty_without_body_loads(self) -> None:
         self.assertEqual(measure.body_routes_block({"baseline": {"inner": {}}, "x": {}}), [])

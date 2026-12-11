@@ -1017,6 +1017,11 @@ def _load_kind(res: Any) -> str:
     return "ok" if res.get("ok") is True else str(res.get("kind", "error"))
 
 
+def _md_cell(value: Any) -> str:
+    """表のセル用に 1 行へ詰め、`|` をエスケープする。空なら `-`。"""
+    return " ".join(str(value or "-").split()).replace("|", "\\|") or "-"
+
+
 def body_routes_block(modes: dict[str, Any]) -> list[str]:
     """本文付きの要求の経路の表（Issue #1421。egress の判定ではない）。どのモードにも無ければ空。"""
     rows: list[str] = []
@@ -1027,7 +1032,7 @@ def body_routes_block(modes: dict[str, Any]) -> list[str]:
         for route, rec in (inner.get("body_loads") or {}).items():
             rows.append(f"| {mode} | {route} | {_load_kind(rec.get('before'))} | {_load_kind(rec.get('load'))} | "
                         f"{rec.get('alive_after_load')} | {_load_kind(rec.get('after'))} | "
-                        f"{fmt_rc(rec.get('host_exit_rc'))} | {rec.get('error') or '-'} |")
+                        f"{fmt_rc(rec.get('host_exit_rc'))} | {_md_cell(rec.get('error'))} |")
             tail = rec.get("host_stderr_tail")
             if tail:
                 safe = tail.replace("```", "'" * 3).replace("::", ": :")
