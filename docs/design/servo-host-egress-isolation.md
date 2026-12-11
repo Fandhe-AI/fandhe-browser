@@ -221,7 +221,7 @@ Windows の補足（#1401）: `xos-measure.yml` の Windows ジョブに限り�
 | 4. 本番への組み込み | （新規の論点） | #1436（PR #1446）で実装済み。HostProcess の起動を Linux は bwrap、macOS は sandbox-exec で包み、通信を本体の許可リスト付きプロキシに限る（`[rendering] egress_isolation`。既定 `best-effort`、`required` は隔離できなければ起動しない）。依存・`unsafe` を足さず外部コマンドで包む方式にしたため、§7 の承認事項のうち依存・`unsafe` を要する案は採っていない。隔離中は WebSocket が使えず（Servo の `websocket_loader` はプロキシを使わない）、ファイルシステム全体は隔離しない（`--dev-bind / /`。#1485 で `/run`・`/tmp`・`$HOME` を、#1492 で `/var/tmp`・`/dev/shm`・WorkDir の親も tmpfs で隠し、WorkDir と隠れる場所にあるホストの実行ファイルだけ戻す）。実ホストでの検証は #1437 で `real_host` の `render3_egress_*`（`FANDHE_BROWSER_RENDER_EGRESS_ISOLATION=required`）に足し、xos-measure の suite `egress-host` で実測した（run 41592034373（main 169126a4）・41650422295（main 325ab8e8）で ubuntu・macOS とも `render3_egress_*` が 3 passed。記録は #1457。§9.5） | #1436・#1437 |
 
 - 「8 経路すべて pass」（§6.4）のうち `internal_real`・`dns` は構造検査で、Servo 自身の DNS・UDP 送信の外部観測は #1461 の host-capture で追加し、run 41650422295（main）・41703923217（#1474 のブランチ。main の実測ではない）で観測した（§9.5）
-- AppContainer 内の ipc-channel の制約（ボディ付きリクエストで panic し得る）は推定で、未実測（#1421）
+- AppContainer 内の ipc-channel の制約（本文付きの要求で panic する）は run 48702342616 で実測し、Windows のホストだけ ipc-channel の `force-inprocess` を有効にして解消した（run 48709211070。#1421）
 
 ### 8.2 暫定判断（2026-10-31・履歴。§8.1 で見直し済み）
 
@@ -271,6 +271,7 @@ options §7 を引き継ぐ。本書で新たに加わった未確認事項と�
 - Servo 自身の DNS・UDP 送信の外部観測（2026-11-04）: xos-measure `egress-host` の host-capture で観測した。run 41650422295 と #1474 のブランチの run 41703923217 で verdict pass。帰属できないもの（run 41650422295 では DNS 12・tcp_syn 54）は記録だけで合否に使わない（案 A）。関連は #1437・#1461・#1467・#1470・#1474・#1479・#1482・#1484（§9.5）
 - 実ホストの子プロセス数（2026-11-04）: run 41650422295 の `EGRESS-PROCTREE` は 3 行で、`wrapper_children=1 init_children=1 init_children_main_thread=1`（#1460・#1466）
 - 実ホストでの隔離下の動作（2026-11-04）: run 41592034373（main 169126a4）と 41650422295（main 325ab8e8）で、ubuntu・macOS とも `render3_egress_*` が 3 passed。記録は #1457（#1003 は CLOSED）
+- AppContainer 内の本文付きの要求（2026-12-11）: run 48702342616（servo 0.8.0）で fetch・フォームの POST がどちらも ipc-channel の名前付きパイプの作成拒否で panic し（0xC0000409）、送信先に POST が届かなかった。servo-host の Windows ターゲットだけ ipc-channel の `force-inprocess` を有効にした後の run 48709211070 では、ホストは落ちずに送信先が POST を 2 件受け、TEST-NET-1 の結果は変わらなかった（#1421）
 
 ### 9.2 残る未確認事項と追跡先
 
@@ -278,7 +279,6 @@ options §7 を引き継ぐ。本書で新たに加わった未確認事項と�
 | ---------- | ------ |
 | Windows の成立性（§3.3・§6.2）。§8.1 で D（既知の制約）とした。測り直しは次行の #1427 で追跡する | #1387 |
 | Windows の測り直し（loopback 免除の下では外側 listener に届くため、loopback 宛てでは egress を測れない）。#1427 の予備実験で、TEST-NET-1 宛てとランナー側の観測（pktmon・WFP net events）で判定できる見込みを得て、#1515 でハーネスに実装した（`--appcontainer-testnet-observe`）。実測（xos-measure の suite `egress-isolation`）は run 42000257965（#1516 のブランチ head 9cb4f790 の実測。main の実測ではない。2026-11-05）で、`testnet_redirect`・`testnet_udp` が pass（容器の NIC 0 件・対照の NIC に出た・SID 一致の WFP drop あり）、`testnet_img`・`testnet_fetch`・`testnet_ws` は対照でも NIC に出ず unobservable だった（127.0.0.1 オリジンからの mixed content の見立て）ため、#1519 でこの 3 経路を `pages.test` オリジンから配るようにした（Servo の `HOST_FILE`。ハーネスのみ）。#1519 の実測は run 42022870222（head 90ea5591、Windows Server 2025）で、TEST-NET の 5 経路（`testnet_redirect`・`testnet_img`・`testnet_fetch`・`testnet_ws`・`testnet_udp`）すべてが pass した（陰性〔容器〕の NIC パケットは全経路 0 件、対照は順に 8・8・6・4・2 件、WFP drop は各経路 1 件で package SID 一致 1 件・filter は `UWP Default Outbound Block Rule`。`pages.test` のページは baseline・容器の両方で読めた。片付けは 4 項目とも成功）。オリジンを変えただけで対照にパケットが出たため、127.0.0.1 オリジンでの遮断は mixed content の見立てと整合するが、Servo の実行時ログで直接は確認していない。その後の run 42031488652（head 623055cc）・42045819676（head 41adf0ca。どちらもブランチの実測で main の実測ではない）でも同じ結果だった。オーナー判断（2026-11-05・#1524）で D を維持した（§8.1 論点 3） | #1427・#1515・#1519・#1524 |
-| AppContainer 内の ipc-channel の制約（ボディ付きリクエストで panic し得る。推定・未実測） | #1421 |
 | Landlock ルール適用下の動作・seccomp との併用（保留。§9.5。許可リスト付きプロキシは #1434・#1440・#1436 で本番に実装済み。netns 内の中継 → UDS → プロキシの成立性は §6.5 で確認済み） | #1457 |
 | bwrap のファイルシステム隔離の残り（`--ro-bind / /` 化・`/dev/log`・`/var/lib/*`・`/var/snap/*` 配下の UDS など、隠している場所以外の既知のソケット。`/run`・`/tmp`・`$HOME` の tmpfs 化は #1485、`/var/tmp`・`/dev/shm`・WorkDir の親〔`temp_root` が `/tmp` と `$HOME` の外にあるときの兄弟 WorkDir〕の tmpfs 化は #1492 で対応済み） | #1457 |
 | 隔離中の WebSocket（現状は遮断のまま。WebSocket を必要とするサイトが実際に出たら見直す。§9.5） | #1457 |
