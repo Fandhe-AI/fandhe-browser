@@ -148,12 +148,12 @@ check_mozangle_edges_windows_only() {
 # 検査 E 用: 解決後の ipc-channel の feature に `force-inprocess` が、Windows のターゲットでは有り、
 # それ以外では無いことを確かめる（#1421。AppContainer の中で名前付きパイプを使わせない）。
 # $1=ターゲット, $2=Windows なら 1, $3=`cargo tree -i ipc-channel --depth 0 -f '{p} [{f}]'` の出力。
-# 出力に ipc-channel の行が無ければ NG（fail-closed）。
+# ipc-channel の行がちょうど 1 行でなければ NG（fail-closed。版が割れたら servo 側の版を見落とさない）。
 check_force_inprocess() {
   local t="$1" win="$2" line
   line="$(grep -E '^ipc-channel v' <<<"$3" || true)"
-  if [ -z "$line" ]; then
-    echo "NG: ipc-channel not found in servo-host ($t)" >&2
+  if [ -z "$line" ] || [ "$(wc -l <<<"$line")" -ne 1 ]; then
+    echo "NG: expected exactly one ipc-channel in servo-host ($t), got: ${line:-none}" >&2
     return 1
   fi
   local has=0
@@ -330,6 +330,7 @@ self_test() {
   expect "E: force-inprocess leaking to non-Windows is NG" ng check_force_inprocess l 0 'ipc-channel v0.23.1 [force-inprocess]'
   expect "E: no force-inprocess on non-Windows is allowed" ok check_force_inprocess l 0 'ipc-channel v0.23.1 []'
   expect "E: missing ipc-channel is NG" ng check_force_inprocess l 0 'servo v0.8.0 [default]'
+  expect "E: two ipc-channel versions are NG" ng check_force_inprocess w 1 $'ipc-channel v0.23.1 [force-inprocess]\nipc-channel v0.24.0 [default]'
   expect "E: servo without no-wgl is allowed" ok check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["baked-in-resources"],"target":null}]}]}' no-wgl
   expect "E: targets match deny.toml" ok check_targets_match "$(printf 'b\na\nw\n')" "a b" "w"
   expect "E: target missing from the check list is NG" ng check_targets_match "$(printf 'a\nb\nc\n')" "a b" "w"
