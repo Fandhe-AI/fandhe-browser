@@ -570,7 +570,7 @@ pub(crate) mod tests {
         use serde_json::Value;
 
         use super::super::*;
-        use crate::server::tests::support::{FixedStore, TempDir};
+        use crate::server::tests::support::{FixedStore, OsDefaultStore, TempDir};
 
         const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
         const WS_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
@@ -1115,10 +1115,11 @@ pub(crate) mod tests {
             assert_eq!(after["tree"]["name"], "Example Domain");
         }
 
-        /// `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧つきの起動では CDP だけが一覧の宛先を開け、ポート違いは断る。
-        /// AI API は同じ宛先を断り、CDP が開いた文書も読めず撮れない（AI API の経路は空の一覧で判定する）。
-        #[tokio::test]
-        async fn cdp8_listed_launch_opens_target_only_for_cdp() {
+        /// 1 回だけ応答するページの宛先を一覧に入れ、`store` のプロファイルで `launch` と同じ組み立て（[`bind_from_config`]）で起動する。
+        /// 戻り値は `(ページのポート, サーバーのアドレス, browser id, CDP の状態)`。
+        async fn spawn_listed_launch(
+            store: &dyn ProfileStore,
+        ) -> (u16, SocketAddr, String, Arc<CdpState>) {
             use crate::commands::test_support::serve_once;
             use fandhe_browser_core::AllowedTarget;
 
@@ -1129,7 +1130,6 @@ pub(crate) mod tests {
             let target = format!("http://127.0.0.1:{port}");
             let targets = AllowedTargets::new([AllowedTarget::parse(&target).unwrap()]);
             let config = Config::from_toml_str("").unwrap();
-            let dir = TempDir::new();
             let disabled = || -> Arc<dyn Renderer> {
                 Arc::new(fandhe_browser_core::render::DisabledRenderer::new())
             };
@@ -1138,7 +1138,7 @@ pub(crate) mod tests {
                 ai_renderer: disabled(),
             };
             let (bound, cdp) = bind_from_config(
-                &FixedStore(dir.path.clone()),
+                store,
                 "127.0.0.1:0".parse().unwrap(),
                 default_router_factories(),
                 &config,
@@ -1150,27 +1150,60 @@ pub(crate) mod tests {
             let addr = bound.local_addr().unwrap();
             tokio::spawn(bound.run());
             let id = cdp.browser_id().as_str().to_string();
+            (port, addr, id, cdp)
+        }
 
+        /// `method` を送り、同じ `id` の応答まで（間のイベントは捨てて）読む。
+        fn cdp_call(
+            s: &mut TcpStream,
+            n: u32,
+            method: &str,
+            params: Value,
+            session: Option<&str>,
+        ) -> Value {
+            let mut req = serde_json::json!({"id": n, "method": method, "params": params});
+            if let Some(sid) = session {
+                req["sessionId"] = sid.into();
+            }
+            ws_send_text(s, &req.to_string());
+            loop {
+                let v = ws_read_json(s);
+                if v["id"] == n {
+                    return v;
+                }
+            }
+        }
+
+        /// `(一覧の宛先, ポート違い)` へ順に `Page.navigate` し、2 つの応答を返す。
+        fn navigate_listed_and_other(
+            s: &mut TcpStream,
+            port: u16,
+            session: Option<&str>,
+        ) -> (Value, Value) {
             let other = port.checked_add(1).unwrap_or(1);
+            let nav = |s: &mut TcpStream, n, url: String| {
+                cdp_call(
+                    s,
+                    n,
+                    "Page.navigate",
+                    serde_json::json!({"url": url}),
+                    session,
+                )
+            };
+            let ok = nav(s, 101, format!("http://127.0.0.1:{port}/"));
+            let denied = nav(s, 102, format!("http://127.0.0.1:{other}/"));
+            (ok, denied)
+        }
+
+        /// `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧つきの起動では CDP だけが一覧の宛先を開け、ポート違いは断る。
+        /// AI API は同じ宛先を断り、CDP が開いた文書も読めず撮れない（AI API の経路は空の一覧で判定する）。
+        #[tokio::test]
+        async fn cdp8_listed_launch_opens_target_only_for_cdp() {
+            let dir = TempDir::new();
+            let (port, addr, id, cdp) = spawn_listed_launch(&FixedStore(dir.path.clone())).await;
             let (ok, denied) = blocking(move || {
                 let mut s = ws_connect(addr, &id);
-                let nav = |s: &mut TcpStream, n: u32, url: &str| {
-                    ws_send_text(
-                        s,
-                        &format!(
-                            r#"{{"id":{n},"method":"Page.navigate","params":{{"url":"{url}"}}}}"#
-                        ),
-                    );
-                    loop {
-                        let v = ws_read_json(s);
-                        if v["id"] == n {
-                            return v;
-                        }
-                    }
-                };
-                let ok = nav(&mut s, 1, &format!("{target}/"));
-                let denied = nav(&mut s, 2, &format!("http://127.0.0.1:{other}/"));
-                (ok, denied)
+                navigate_listed_and_other(&mut s, port, None)
             })
             .await;
             assert!(ok["result"].get("errorText").is_none(), "{ok}");
@@ -1230,6 +1263,87 @@ pub(crate) mod tests {
                 (409, Some("no_navigation")),
                 "{shot}"
             );
+        }
+
+        /// `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: `--profile-dir` なし（プロファイルの取得器なし）の起動でも、
+        /// `Dispatcher` 自身の取得器に一覧が届き、一覧の宛先を開けてポート違いは断る。
+        #[tokio::test]
+        async fn cdp8_listed_launch_without_profile_fetcher_uses_list() {
+            let dir = TempDir::new();
+            let store = OsDefaultStore(dir.path.clone());
+            let (port, addr, id, cdp) = spawn_listed_launch(&store).await;
+            assert!(cdp.app_state().profile_fetcher().is_none());
+            let (ok, denied) = blocking(move || {
+                let mut s = ws_connect(addr, &id);
+                navigate_listed_and_other(&mut s, port, None)
+            })
+            .await;
+            assert!(ok["result"].get("errorText").is_none(), "{ok}");
+            assert_eq!(denied["result"]["errorText"], "net::ERR_ACCESS_DENIED");
+            let url = cdp
+                .app_state()
+                .navigation()
+                .latest()
+                .expect("latest")
+                .url()
+                .to_string();
+            assert_eq!(url, format!("http://127.0.0.1:{port}/"));
+        }
+
+        /// `CDP-8`・`RENDER-3`・`SEC-2`・TASK-134・MS-12: `Target.createBrowserContext` で作った context の取得器にも
+        /// 一覧が届き、その context のページは一覧の宛先を開けてポート違いは断る。
+        #[tokio::test]
+        async fn cdp8_listed_launch_created_context_uses_list() {
+            let dir = TempDir::new();
+            let (port, addr, id, cdp) = spawn_listed_launch(&FixedStore(dir.path.clone())).await;
+            let reg = Arc::clone(&cdp);
+            let (ctx, ok, denied, info) = blocking(move || {
+                let mut s = ws_connect(addr, &id);
+                let params = serde_json::json!({"disposeOnDetach": true});
+                let ctx = cdp_call(&mut s, 1, "Target.createBrowserContext", params, None);
+                let ctx = ctx["result"]["browserContextId"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{ctx}"))
+                    .to_string();
+                let params = serde_json::json!({"autoAttach": true, "flatten": true});
+                cdp_call(&mut s, 2, "Target.setAutoAttach", params, None);
+                let params = serde_json::json!({"url": "about:blank", "browserContextId": ctx});
+                let req =
+                    serde_json::json!({"id": 3, "method": "Target.createTarget", "params": params});
+                ws_send_text(&mut s, &req.to_string());
+                // 自動 attach の `Target.attachedToTarget` は応答より先に届くため、溜めて応答の targetId で選ぶ。
+                let mut attached = Vec::new();
+                let tid = loop {
+                    let v = ws_read_json(&mut s);
+                    if v["method"] == "Target.attachedToTarget" {
+                        attached.push(v["params"].clone());
+                    } else if v["id"] == 3 {
+                        let t = v["result"]["targetId"].as_str();
+                        break t.unwrap_or_else(|| panic!("{v}")).to_string();
+                    }
+                };
+                let sid = attached
+                    .iter()
+                    .find(|p| p["targetInfo"]["targetId"] == tid.as_str())
+                    .and_then(|p| p["sessionId"].as_str())
+                    .expect("sessionId")
+                    .to_string();
+                let (ok, denied) = navigate_listed_and_other(&mut s, port, Some(&sid));
+                // context は切断で破棄されるため、接続中に読む。
+                let info = reg
+                    .registry()
+                    .targets()
+                    .into_iter()
+                    .find(|t| t.target_id().as_str() == tid);
+                (ctx, ok, denied, info.expect("target"))
+            })
+            .await;
+            assert!(ok["result"].get("errorText").is_none(), "{ok}");
+            assert_eq!(denied["result"]["errorText"], "net::ERR_ACCESS_DENIED");
+            assert_eq!(info.browser_context_id().as_str(), ctx);
+            assert_eq!(info.url(), format!("http://127.0.0.1:{port}/"));
+            // 既定の context の遷移状態は使われない。
+            assert!(cdp.app_state().navigation().latest().is_none());
         }
 
         /// `CDP-8`・`AISNAP-6`・TASK-134: 一覧なしの起動は AI API と CDP が同じ状態を共有し、一覧つきは分ける。
@@ -1428,13 +1542,7 @@ pub(crate) mod tests {
     /// `PROF-7`・TASK-116・MS-3: プロファイルを明示したときだけ、Cookie を保存・送出する取得器を持つ。
     #[test]
     fn prof_7_profile_cookies_need_explicit_profile() {
-        use fandhe_browser_profile::ResolvedRoot;
-        struct OsDefaultStore(std::path::PathBuf);
-        impl ProfileStore for OsDefaultStore {
-            fn resolve_root(&self) -> Result<ResolvedRoot, ProfileError> {
-                Ok(ResolvedRoot::new(self.0.clone(), RootSource::OsDefault))
-            }
-        }
+        use support::OsDefaultStore;
         let (a, b) = (support::TempDir::new(), support::TempDir::new());
         let explicit = open_app_state(&support::FixedStore(a.path.clone())).unwrap();
         let os_default = open_app_state(&OsDefaultStore(b.path.clone())).unwrap();
@@ -1540,6 +1648,15 @@ pub(crate) mod tests {
         impl ProfileStore for FixedStore {
             fn resolve_root(&self) -> Result<ResolvedRoot, ProfileError> {
                 Ok(ResolvedRoot::new(self.0.clone(), RootSource::Explicit))
+            }
+        }
+
+        /// OS 既定の保存先として返すストア（`--profile-dir` なしの起動。プロファイルの取得器を持たない。テスト専用）。
+        pub(crate) struct OsDefaultStore(pub(crate) PathBuf);
+
+        impl ProfileStore for OsDefaultStore {
+            fn resolve_root(&self) -> Result<ResolvedRoot, ProfileError> {
+                Ok(ResolvedRoot::new(self.0.clone(), RootSource::OsDefault))
             }
         }
     }
