@@ -10,7 +10,7 @@
 #      ホスト lock の keyboard-types が部分文字列 boa に一致し、前方一致 fandhe-browser-* はホスト自身を誤検出するため）
 #   E. servo-host の依存ツリー（--target all の出力全体）に webgl|webgpu|gstreamer|lgpl 系が無いこと。mozangle だけは Windows ターゲット
 #      （`no-wgl`・ANGLE）に限り許すため非 Windows ターゲットごとの cargo tree で禁止し、その対象一覧が servo-host/deny.toml の
-#      [graph] targets と一致することも検査する
+#      [graph] targets と一致することも検査する。ipc-channel の force-inprocess が Windows ターゲットだけに効くことも検査する
 #   F. egress プロキシ（本体）と servo-host の中継で複製している上限値の一致（RENDER-3。正本は scripts/check-egress-constants.sh。
 #      servo=true・rust=true のどちらでも走る既存の CI 経路で回すためここに置く）
 # servo-host の manifest / Cargo.lock が無い場合は D・E を NG とする（fail-closed）。
@@ -86,27 +86,28 @@ detect() {
 # 検査 E 用: ターゲット三つ組が Windows か。
 is_windows_target() { case "$1" in *-windows-*) return 0 ;; *) return 1 ;; esac; }
 
-# 検査 E 用: mozangle を引き込む唯一の経路である servo の `no-wgl` feature が、host manifest で
-# Windows 限定の target 依存にだけ付いていることを検査する（$1=servo-host の cargo metadata --no-deps の JSON）。
+# 検査 E 用: feature $2 が、host manifest で Windows 限定の target 依存にだけ付いていることを検査する
+# （$1=servo-host の cargo metadata --no-deps の JSON）。対象は mozangle を引き込む唯一の経路である servo の
+# `no-wgl` と、ipc-channel の `force-inprocess`（#1421）。
 # 固定ターゲット一覧（musl 等の一覧外）に頼らず target 指定そのものを見るため、一覧外の非 Windows
 # ターゲットへ mozangle が入る変更も拒否する。部分一致では `cfg(any(windows, target_env = "musl"))`
 # のような Windows を必須にしない式を通してしまうため、許可する target 指定は
-# NO_WGL_ALLOWED_TARGETS の明示集合との完全一致に限る（fail-closed）。`no-wgl` 付きの dependency が
-# target 無し・集合外の target のいずれかなら NG。`no-wgl` 付きが 1 件も無ければ OK。
+# NO_WGL_ALLOWED_TARGETS の明示集合との完全一致に限る（fail-closed）。feature 付きの dependency が
+# target 無し・集合外の target のいずれかなら NG。feature 付きが 1 件も無ければ OK。
 NO_WGL_ALLOWED_TARGETS='["cfg(windows)","cfg(target_os = \"windows\")","x86_64-pc-windows-msvc","aarch64-pc-windows-msvc"]'
-check_no_wgl_windows_only() {
-  local bad
-  if ! bad="$(jq -r --argjson allowed "$NO_WGL_ALLOWED_TARGETS" '[.packages[].dependencies[] | select((.features // []) | index("no-wgl")) | select((.target // "") as $t | ($allowed | index($t)) | not) | "\(.name) target=\(.target // "none")"] | .[]' <<<"$1")"; then
+check_feature_windows_only() {
+  local bad feat="$2"
+  if ! bad="$(jq -r --argjson allowed "$NO_WGL_ALLOWED_TARGETS" --arg f "$feat" '[.packages[].dependencies[] | select((.features // []) | index($f)) | select((.target // "") as $t | ($allowed | index($t)) | not) | "\(.name) target=\(.target // "none")"] | .[]' <<<"$1")"; then
     echo "NG: failed to inspect servo-host manifest (jq)" >&2
     return 1
   fi
   bad="${bad//$'\r'/}"
   if [ -n "$bad" ]; then
-    echo "NG: no-wgl (mozangle) is enabled outside a Windows-only target dependency:" >&2
+    echo "NG: ${feat} is enabled outside a Windows-only target dependency:" >&2
     printf '  %s\n' "$bad" >&2
     return 1
   fi
-  echo "OK: no-wgl (mozangle) is enabled only under a Windows-only target dependency"
+  echo "OK: ${feat} is enabled only under a Windows-only target dependency"
   return 0
 }
 
@@ -115,7 +116,7 @@ check_no_wgl_windows_only() {
 # 固定ターゲット一覧の検査では一覧外（musl 等）の非 Windows ターゲットに限定した直接依存を見落とすため、
 # 辺ごとに判定する。許可するのは (a) dep_kinds の target が NO_WGL_ALLOWED_TARGETS に完全一致する辺と、
 # (b) servo からの target なしの辺（servo の optional 依存で、有効化は no-wgl feature だけ。no-wgl が
-# Windows 限定であることは check_no_wgl_windows_only が別に検査する）。それ以外の辺が 1 本でもあれば NG。
+# Windows 限定であることは check_feature_windows_only が別に検査する）。それ以外の辺が 1 本でもあれば NG。
 check_mozangle_edges_windows_only() {
   local bad
   if ! bad="$(jq -r --argjson allowed "$NO_WGL_ALLOWED_TARGETS" '
@@ -142,6 +143,31 @@ check_mozangle_edges_windows_only() {
   fi
   echo "OK: every dependency edge into mozangle is Windows-only (or servo's no-wgl gated edge)"
   return 0
+}
+
+# 検査 E 用: 解決後の ipc-channel の feature に `force-inprocess` が、Windows のターゲットでは有り、
+# それ以外では無いことを確かめる（#1421。AppContainer の中で名前付きパイプを使わせない）。
+# $1=ターゲット, $2=Windows なら 1, $3=`cargo tree -i ipc-channel --depth 0 -f '{p} [{f}]'` の出力。
+# ipc-channel の行がちょうど 1 行でなければ NG（fail-closed。版が割れたら servo 側の版を見落とさない）。
+check_force_inprocess() {
+  local t="$1" win="$2" line
+  line="$(grep -E '^ipc-channel v' <<<"$3" || true)"
+  if [ -z "$line" ] || [ "$(wc -l <<<"$line")" -ne 1 ]; then
+    echo "NG: expected exactly one ipc-channel in servo-host ($t), got: ${line:-none}" >&2
+    return 1
+  fi
+  local has=0
+  if grep -Eq '[[,]force-inprocess[],]' <<<"$line"; then has=1; fi
+  if [ "$has" = "$win" ]; then
+    echo "OK: ipc-channel force-inprocess=${has} for $t"
+    return 0
+  fi
+  if [ "$has" = 1 ]; then
+    echo "NG: ipc-channel force-inprocess leaks to non-Windows target $t: $line" >&2
+    return 1
+  fi
+  echo "NG: ipc-channel force-inprocess is not enabled for Windows target $t: $line" >&2
+  return 1
 }
 
 # 検査 E 用: deny.toml の [graph] targets（$1。改行区切り）と、本スクリプトの検査対象
@@ -282,22 +308,30 @@ self_test() {
   expect "E: mozangle on a non-Windows target is detected" ng detect t "$HOST_MOZANGLE_PATTERN" "$(printf 'servo v0.6.0\nmozangle v0.7.1\n')"
   expect "E: mozangle on a Windows target is allowed (no check)" ok is_windows_target x86_64-pc-windows-msvc
   expect "E: linux target is not Windows" ng is_windows_target x86_64-unknown-linux-gnu
-  expect "E: no-wgl on cfg(windows) is allowed" ok check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(windows)"}]}]}'
-  expect "E: no-wgl without target is NG" ng check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":null}]}]}'
-  expect "E: no-wgl on cfg(unix) is NG" ng check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(unix)"}]}]}'
-  expect "E: no-wgl on musl target_env is NG" ng check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(target_env = \"musl\")"}]}]}'
-  expect "E: no-wgl on cfg(not(windows)) is NG" ng check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(not(windows))"}]}]}'
-  expect "E: no-wgl on cfg(target_os = windows) is allowed" ok check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(target_os = \"windows\")"}]}]}'
-  expect "E: no-wgl on cfg(any(windows, musl)) is NG" ng check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(any(windows, target_env = \"musl\"))"}]}]}'
-  expect "E: no-wgl on cfg(all(windows, unix)) is NG" ng check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(all(windows, unix))"}]}]}'
-  expect "E: no-wgl on x86_64-pc-windows-gnu is NG" ng check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"x86_64-pc-windows-gnu"}]}]}'
+  expect "E: no-wgl on cfg(windows) is allowed" ok check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(windows)"}]}]}' no-wgl
+  expect "E: no-wgl without target is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":null}]}]}' no-wgl
+  expect "E: no-wgl on cfg(unix) is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(unix)"}]}]}' no-wgl
+  expect "E: no-wgl on musl target_env is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(target_env = \"musl\")"}]}]}' no-wgl
+  expect "E: no-wgl on cfg(not(windows)) is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(not(windows))"}]}]}' no-wgl
+  expect "E: no-wgl on cfg(target_os = windows) is allowed" ok check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(target_os = \"windows\")"}]}]}' no-wgl
+  expect "E: no-wgl on cfg(any(windows, musl)) is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(any(windows, target_env = \"musl\"))"}]}]}' no-wgl
+  expect "E: no-wgl on cfg(all(windows, unix)) is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"cfg(all(windows, unix))"}]}]}' no-wgl
+  expect "E: no-wgl on x86_64-pc-windows-gnu is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["no-wgl"],"target":"x86_64-pc-windows-gnu"}]}]}' no-wgl
   expect "E: mozangle via servo (untargeted, no-wgl gated) is allowed" ok check_mozangle_edges_windows_only '{"packages":[{"id":"S","name":"servo"},{"id":"H","name":"servo-host"},{"id":"M","name":"mozangle"}],"resolve":{"nodes":[{"id":"S","deps":[{"pkg":"M","dep_kinds":[{"kind":null,"target":null}]}]}]}}'
   expect "E: mozangle direct on cfg(windows) is allowed" ok check_mozangle_edges_windows_only '{"packages":[{"id":"S","name":"servo"},{"id":"H","name":"servo-host"},{"id":"M","name":"mozangle"}],"resolve":{"nodes":[{"id":"H","deps":[{"pkg":"M","dep_kinds":[{"kind":null,"target":"cfg(windows)"}]}]}]}}'
   expect "E: mozangle direct on musl is NG" ng check_mozangle_edges_windows_only '{"packages":[{"id":"S","name":"servo"},{"id":"H","name":"servo-host"},{"id":"M","name":"mozangle"}],"resolve":{"nodes":[{"id":"H","deps":[{"pkg":"M","dep_kinds":[{"kind":null,"target":"cfg(target_env = \"musl\")"}]}]}]}}'
   expect "E: mozangle direct untargeted from non-servo is NG" ng check_mozangle_edges_windows_only '{"packages":[{"id":"S","name":"servo"},{"id":"H","name":"servo-host"},{"id":"M","name":"mozangle"}],"resolve":{"nodes":[{"id":"H","deps":[{"pkg":"M","dep_kinds":[{"kind":null,"target":null}]}]}]}}'
   expect "E: mozangle build-dep on any(windows, musl) is NG" ng check_mozangle_edges_windows_only '{"packages":[{"id":"S","name":"servo"},{"id":"H","name":"servo-host"},{"id":"M","name":"mozangle"}],"resolve":{"nodes":[{"id":"H","deps":[{"pkg":"M","dep_kinds":[{"kind":"build","target":"cfg(any(windows, target_env = \"musl\"))"}]}]}]}}'
   expect "E: no mozangle in graph is OK" ok check_mozangle_edges_windows_only '{"packages":[{"id":"S","name":"servo"}],"resolve":{"nodes":[{"id":"S","deps":[]}]}}'
-  expect "E: servo without no-wgl is allowed" ok check_no_wgl_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["baked-in-resources"],"target":null}]}]}'
+  expect "E: force-inprocess on cfg(windows) is allowed" ok check_feature_windows_only '{"packages":[{"dependencies":[{"name":"ipc-channel","features":["force-inprocess"],"target":"cfg(windows)"}]}]}' force-inprocess
+  expect "E: force-inprocess without target is NG" ng check_feature_windows_only '{"packages":[{"dependencies":[{"name":"ipc-channel","features":["force-inprocess"],"target":null}]}]}' force-inprocess
+  expect "E: force-inprocess on Windows is required" ok check_force_inprocess w 1 'ipc-channel v0.23.1 [default,force-inprocess]'
+  expect "E: force-inprocess missing on Windows is NG" ng check_force_inprocess w 1 'ipc-channel v0.23.1 [default]'
+  expect "E: force-inprocess leaking to non-Windows is NG" ng check_force_inprocess l 0 'ipc-channel v0.23.1 [force-inprocess]'
+  expect "E: no force-inprocess on non-Windows is allowed" ok check_force_inprocess l 0 'ipc-channel v0.23.1 []'
+  expect "E: missing ipc-channel is NG" ng check_force_inprocess l 0 'servo v0.8.0 [default]'
+  expect "E: two ipc-channel versions are NG" ng check_force_inprocess w 1 $'ipc-channel v0.23.1 [force-inprocess]\nipc-channel v0.24.0 [default]'
+  expect "E: servo without no-wgl is allowed" ok check_feature_windows_only '{"packages":[{"dependencies":[{"name":"servo","features":["baked-in-resources"],"target":null}]}]}' no-wgl
   expect "E: targets match deny.toml" ok check_targets_match "$(printf 'b\na\nw\n')" "a b" "w"
   expect "E: target missing from the check list is NG" ng check_targets_match "$(printf 'a\nb\nc\n')" "a b" "w"
   expect "E: extra target in the check list is NG" ng check_targets_match "$(printf 'a\n')" "a b" "w"
@@ -436,7 +470,8 @@ else
     # mozangle を引き込む no-wgl が Windows 限定の target 依存だけにあることを manifest で検査する
     # （固定ターゲット一覧に載らない musl 等への混入も拒否する）。
     if HOST_META="$(cargo metadata --manifest-path "$HOST_MANIFEST" --locked --format-version 1)"; then
-      check_no_wgl_windows_only "$HOST_META" || STATUS=1
+      check_feature_windows_only "$HOST_META" no-wgl || STATUS=1
+      check_feature_windows_only "$HOST_META" force-inprocess || STATUS=1
       check_mozangle_edges_windows_only "$HOST_META" || STATUS=1
     else
       echo "NG: cargo metadata (servo-host) failed" >&2
@@ -449,6 +484,17 @@ else
         continue
       fi
       detect "servo-host ($t)" "$HOST_MOZANGLE_PATTERN" "$OUT_T" || STATUS=1
+    done
+    # ipc-channel の force-inprocess は Windows のターゲットでだけ有効（解決後の feature で確かめる）。
+    for t in "${HOST_TARGETS_NON_WINDOWS[@]}" "${HOST_TARGETS_WINDOWS[@]}"; do
+      win=0
+      if is_windows_target "$t"; then win=1; fi
+      if ! OUT_T=$(cargo tree --manifest-path "$HOST_MANIFEST" --locked -e normal --target "$t" -i ipc-channel --depth 0 -f '{p} [{f}]' --prefix none); then
+        echo "NG: cargo tree (servo-host ipc-channel, target $t) failed" >&2
+        STATUS=1
+        continue
+      fi
+      check_force_inprocess "$t" "$win" "$OUT_T" || STATUS=1
     done
   fi
 fi
