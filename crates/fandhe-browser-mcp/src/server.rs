@@ -8,8 +8,8 @@
 //! text コンテンツ 1 件で返す（`structuredContent` との二重出力でトークンを増やさない）。
 //! `click`・`fill` ツール（TASK-132・PLUG-11）はホストの `POST /ai/act` を呼び、`navigate` の `interactive` 引数で
 //! 入った操作モードのページを操作する。`wait_for` ツール（同）はホストの `POST /ai/wait` で、セレクタに一致する要素か
-//! テキストが現れるまで待つ（読み込みの完了は待たない。#1653）。撮影のツールは持たない（AI 向けの撮影は 2026-11-28 のオーナー判断で
-//! 止めた。#1624）。
+//! テキストが現れるまで待つ（読み込みの完了は待たない。#1653）。`screenshot` ツール（AISNAP-19・RENDER-9・TASK-134）はホストの
+//! `POST /ai/screenshot` で今の静的モードの文書を撮り、PNG を image コンテンツで返す（撮れるかはホストが決める）。
 //! 起動時のホストへの自己申告は `register.rs` が担う（TASK-94.5・PLUG-3）。
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -23,6 +23,7 @@ use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use crate::act::{self, ActOutcome, Action};
 use crate::host;
 use crate::navigate::{self, NavigateOutcome};
+use crate::screenshot::{self, ScreenshotOutcome};
 use crate::snapshot::{self, SnapshotOutcome};
 use crate::wait::{self, WaitOutcome};
 
@@ -92,6 +93,16 @@ pub(crate) struct WaitForParams {
     generation: u64,
     /// 待つ上限（ミリ秒。1〜60000）。
     timeout_ms: u64,
+}
+
+/// screenshot ツールの入力（`AISNAP-19`・`RENDER-9`・TASK-134・MS-12）。宛先・URL は受けない（撮るのはホストの今の文書だけ）。
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(crate = "rmcp::serde")]
+#[schemars(crate = "rmcp::schemars")]
+pub(crate) struct ScreenshotParams {
+    /// 真ならページ全体、偽（既定）なら表示範囲を撮る。
+    #[serde(default)]
+    full_page: bool,
 }
 
 fn error_result(message: &str, extra: rmcp::serde_json::Value) -> CallToolResult {
@@ -187,6 +198,42 @@ impl FandheBrowserMcp {
         }
     }
 
+    /// 今の静的モードの文書を撮る（`AISNAP-19`・`RENDER-9`・TASK-134・MS-12）。撮れるかはホストが決め、ここで緩めない。
+    #[tool(
+        description = "Capture a PNG screenshot of the current page loaded in static mode (navigate without interactive). Set full_page to capture the whole page instead of the viewport. Pages that may show redacted content (password fields, embedded documents) and pages opened with interactive: true are refused."
+    )]
+    async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> CallToolResult {
+        let addr = match host::resolve_from_env() {
+            Ok(a) => a,
+            Err(e) => return error_result(&e.to_string(), json!({})),
+        };
+        let Some(permit) = host::try_acquire() else {
+            return error_result("too many concurrent host requests", json!({}));
+        };
+        let body = screenshot::request_body(p.full_page);
+        // 枠は blocking クロージャが終わるまで保持する。最大 4 MiB の base64 の検査も同じクロージャで行う。
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match host::post_json_limited(
+                addr,
+                screenshot::SCREENSHOT_PATH,
+                &body,
+                screenshot::MAX_SCREENSHOT_RESPONSE_BYTES,
+            ) {
+                Ok(resp) => Ok(screenshot::interpret(resp.status, &resp.body)),
+                // 読み取り上限で打ち切った応答は、状態コードによらず画像の上限超えとして返す。
+                Err(host::HostError::ResponseTooLarge) => Ok(ScreenshotOutcome::TooLarge),
+                Err(e) => Err(e),
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(o)) => screenshot_result(o),
+            Ok(Err(e)) => error_result(&e.to_string(), json!({})),
+            Err(_) => error_result("screenshot task failed", json!({})),
+        }
+    }
+
     /// 操作モードのページの要素をクリックする。検証失敗・接続失敗・ホストの失敗応答は `isError`。
     #[tool(
         description = "Click an element on a page opened with navigate(interactive: true). Pass exactly one of ref (from snapshot) or selector, and the generation from the same snapshot or navigate."
@@ -251,6 +298,39 @@ impl FandheBrowserMcp {
                 "host rejected wait",
                 json!({ "status": status, "code": code }),
             ),
+        }
+    }
+}
+
+/// screenshot の解釈結果をツールの結果へ写す（`AISNAP-19`・`RENDER-9`・TASK-134・MS-12）。
+///
+/// - 成功: text（`{"ok","generation","width","height"}`）と image（`image/png`）の 2 件
+/// - 409 `redacted`: 伏せる内容を写しうるため撮れない、と分かる文言で `isError`
+/// - 上限超え: code `image_too_large` の `isError`。ほかの失敗は status と code を落とさず `isError`
+fn screenshot_result(outcome: ScreenshotOutcome) -> CallToolResult {
+    match outcome {
+        ScreenshotOutcome::Success {
+            generation,
+            data,
+            width,
+            height,
+        } => CallToolResult::success(vec![
+            ContentBlock::text(
+                json!({ "ok": true, "generation": generation, "width": width, "height": height })
+                    .to_string(),
+            ),
+            ContentBlock::image(data, "image/png"),
+        ]),
+        ScreenshotOutcome::TooLarge => error_result(
+            "screenshot exceeds the size limit (about 4 MiB of base64, 16384 px per side)",
+            json!({ "code": "image_too_large" }),
+        ),
+        ScreenshotOutcome::Failure { status, code } => {
+            let message = match code.as_deref() {
+                Some("redacted") => "page cannot be captured because it may show redacted content",
+                _ => "host rejected screenshot",
+            };
+            error_result(message, json!({ "status": status, "code": code }))
         }
     }
 }
@@ -337,7 +417,7 @@ impl ServerHandler for FandheBrowserMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::serde_json::{self, json};
+    use rmcp::serde_json::{self, Value, json};
 
     /// PLUG-3 / TASK-94.2: get_info は tools capabilities・自 crate の serverInfo・固定プロトコル版を返す。
     #[test]
@@ -361,7 +441,7 @@ mod tests {
                 .and_then(|a| a.iter().find(|t| t["name"] == name))
                 .cloned()
         };
-        assert_eq!(tools.as_array().map(Vec::len), Some(5));
+        assert_eq!(tools.as_array().map(Vec::len), Some(6));
         // 起動時の自己申告（TASK-94.5）で申告するツール名と公開ツールが一致すること。
         let mut names: Vec<&str> = tools
             .as_array()
@@ -390,6 +470,69 @@ mod tests {
         };
         assert_eq!(required("fill"), ["generation", "text"]);
         assert_eq!(required("wait_for"), ["generation", "timeout_ms"]);
+        // screenshot は full_page だけを受ける（宛先・URL の引数を持たない。AISNAP-19・TASK-134）。
+        let shot = find("screenshot").expect("screenshot");
+        assert!(shot["inputSchema"].get("required").is_none());
+        let props: Vec<&String> = shot["inputSchema"]["properties"]
+            .as_object()
+            .map(|o| o.keys().collect())
+            .unwrap_or_default();
+        assert_eq!(props, ["full_page"]);
+    }
+
+    /// AISNAP-19 / RENDER-9 / TASK-134: 撮れた結果は幅・高さの text と PNG の image。
+    #[test]
+    fn aisnap19_screenshot_result_success_has_size_and_image() {
+        let data = crate::screenshot::tests::png_b64(800, 600);
+        let r = serde_json::to_value(screenshot_result(screenshot::interpret(
+            200,
+            json!({ "ok": true, "generation": 3, "data": data })
+                .to_string()
+                .as_bytes(),
+        )))
+        .expect("serialize");
+        assert_ne!(r["isError"], true);
+        let text: Value =
+            serde_json::from_str(r["content"][0]["text"].as_str().expect("text")).expect("json");
+        assert_eq!(
+            text,
+            json!({ "ok": true, "generation": 3, "width": 800, "height": 600 })
+        );
+        assert_eq!(r["content"][1]["type"], "image");
+        assert_eq!(r["content"][1]["mimeType"], "image/png");
+        assert_eq!(r["content"][1]["data"], data.as_str());
+    }
+
+    /// AISNAP-19 / TASK-134: 409 redacted は理由の分かる isError。ホストの自由文は流さない。
+    #[test]
+    fn aisnap19_screenshot_result_redacted_explains_refusal() {
+        let body = br#"{"code":"redacted","message":"SECRET"}"#;
+        let r = serde_json::to_value(screenshot_result(screenshot::interpret(409, body)))
+            .expect("serialize");
+        assert_eq!(r["isError"], true);
+        assert_eq!(
+            r["structuredContent"],
+            json!({
+                "ok": false,
+                "error": "page cannot be captured because it may show redacted content",
+                "status": 409,
+                "code": "redacted",
+            })
+        );
+        assert!(!r.to_string().contains("SECRET"));
+        let other = serde_json::to_value(screenshot_result(screenshot::interpret(
+            409,
+            br#"{"code":"no_navigation"}"#,
+        )))
+        .expect("serialize");
+        assert_eq!(
+            other["structuredContent"],
+            json!({ "ok": false, "error": "host rejected screenshot", "status": 409, "code": "no_navigation" })
+        );
+        let large = serde_json::to_value(screenshot_result(ScreenshotOutcome::TooLarge))
+            .expect("serialize");
+        assert_eq!(large["isError"], true);
+        assert_eq!(large["structuredContent"]["code"], "image_too_large");
     }
 
     /// PLUG-3 / TASK-94.2: 採用するプロトコル版は 2025-11-25 に固定されている。

@@ -1,7 +1,8 @@
 //! ホスト（fandhe-browser 本体）への最小 HTTP/1.1 クライアント（TASK-94.3・PLUG-2・PLUG-3・MS-9）。
 //!
 //! `navigate` ツール（`POST /ai/navigate`）・`snapshot` ツール（`GET /ai/snapshot`・TASK-94.4・
-//! PLUG-4）・`click`/`fill` ツール（`POST /ai/act`）・`wait_for` ツール（`POST /ai/wait`。TASK-132・PLUG-11）が
+//! PLUG-4）・`click`/`fill` ツール（`POST /ai/act`）・`wait_for` ツール（`POST /ai/wait`。TASK-132・PLUG-11）・
+//! `screenshot` ツール（`POST /ai/screenshot`。AISNAP-19・TASK-134）が
 //! ホストを呼ぶために使う。PLUG-1 により
 //! workspace 内の他 crate へは依存できず、HTTP クライアント系の新規依存も承認されていないため、
 //! `std::net` のみで実装する。接続先は loopback の IP リテラルに限り（DNS 解決なし・SSRF 防止）、
@@ -210,6 +211,23 @@ pub(crate) fn post_json(
         Some(body),
         MAX_RESPONSE_BYTES,
         total_timeout,
+    )
+}
+
+/// JSON 本文を `path` へ POST し、応答上限を呼び出し側が指定する（ブロッキング。screenshot 用。`AISNAP-19`・TASK-134）。
+pub(crate) fn post_json_limited(
+    addr: SocketAddr,
+    path: &'static str,
+    body: &[u8],
+    max_response_bytes: usize,
+) -> Result<HostResponse, HostError> {
+    request(
+        addr,
+        "POST",
+        path,
+        Some(body),
+        max_response_bytes,
+        DEFAULT_TOTAL_TIMEOUT,
     )
 }
 

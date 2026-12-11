@@ -183,7 +183,14 @@ fn plug2_startup_registers_manifest_with_host() {
     assert_eq!(body["id"], "fandhe-browser-mcp");
     assert_eq!(
         body["tools"],
-        serde_json::json!(["click", "fill", "navigate", "snapshot", "wait_for"])
+        serde_json::json!([
+            "click",
+            "fill",
+            "navigate",
+            "screenshot",
+            "snapshot",
+            "wait_for"
+        ])
     );
 }
 

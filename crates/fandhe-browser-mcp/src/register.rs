@@ -24,9 +24,16 @@ pub(crate) const DEFAULT_HOST_ADDR: &str = "127.0.0.1:9333";
 /// 登録エンドポイントのパス。
 const REGISTER_PATH: &str = "/ai/plugins/register";
 /// マニフェストで申告するツール名。`server.rs` が公開するツール（navigate: TASK-94.3・
-/// snapshot: TASK-94.4・click / fill / wait_for: TASK-132）と一致させる（辞書順）。実装との整合は `tests/plugin_flow.rs` の
+/// snapshot: TASK-94.4・click / fill / wait_for: TASK-132・screenshot: TASK-134）と一致させる（辞書順）。実装との整合は `tests/plugin_flow.rs` の
 /// `plug3_plug4_full_flow_register_navigate_snapshot_in_one_session` で検証済み（TASK-94.6）。
-pub(crate) const DECLARED_TOOLS: [&str; 5] = ["click", "fill", "navigate", "snapshot", "wait_for"];
+pub(crate) const DECLARED_TOOLS: [&str; 6] = [
+    "click",
+    "fill",
+    "navigate",
+    "screenshot",
+    "snapshot",
+    "wait_for",
+];
 /// 応答の読み取り上限（バイト）。
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 /// 接続タイムアウト。
@@ -356,7 +363,14 @@ mod tests {
         assert_eq!(m["transport"], "stdio");
         assert_eq!(
             m["tools"],
-            json!(["click", "fill", "navigate", "snapshot", "wait_for"])
+            json!([
+                "click",
+                "fill",
+                "navigate",
+                "screenshot",
+                "snapshot",
+                "wait_for"
+            ])
         );
         assert_eq!(
             m["permissions"],
