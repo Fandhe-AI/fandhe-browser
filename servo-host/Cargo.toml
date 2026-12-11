@@ -72,7 +72,8 @@ rustix = { version = "=1.1.6", default-features = false, features = ["std", "std
 #
 # `ipc-channel` の `force-inprocess` は、Servo の IPC を名前付きパイプでなく同じプロセス内のチャネルにする。
 # AppContainer の中では名前付きパイプの作成が拒否され、本文付きの要求（fetch・フォームの POST）で Servo が
-# `ipc::channel().unwrap()` の panic（0xC0000409）で落ちるため（#1421）。Servo は単一プロセス
+# `ipc::channel().unwrap()` の panic（0xC0000409）で落ちるため（#1421）。終了処理（`Engine` の drop）で
+# `ROUTER` を初めて作る経路も同じで、これがあるので Windows でも後始末を通して終われる（#2021）。Servo は単一プロセス
 # （engine.rs の `multiprocess: false`）で、プロセスの外と IPC をしない。依存の解決（resolver 3）では
 # 対象外のターゲットの target 依存の feature は無視され、Linux・macOS は変わらない（scripts/check-render-isolation.sh の
 # 検査 E が確かめる）。servo 経由で Cargo.lock に同版が既にあり、新しい crate は増えない（MIT OR Apache-2.0）。
