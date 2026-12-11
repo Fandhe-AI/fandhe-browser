@@ -348,12 +348,6 @@ fn load_succeeds_fails_and_recovers_in_one_process() {
     let (code, rest, stderr) = h.finish();
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(rest, 0, "stdout must contain frames only");
-    // Windows では Engine 生成後も後始末を通さず終了する。
-    assert_eq!(
-        stderr.contains("host exiting before servo teardown"),
-        cfg!(windows),
-        "{stderr}"
-    );
     assert!(
         !stderr.contains("abc123") && !stderr.contains("127.0.0.1"),
         "{stderr}"

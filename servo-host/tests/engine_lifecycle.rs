@@ -62,30 +62,23 @@ fn run_with_env(args: &[&str], envs: &[(&str, &std::path::Path)]) -> (Option<i32
     (status.code(), out, err)
 }
 
-/// Windows ではホストが結果の出力後に Servo の後始末を通さず終了する（AppContainer 内の
-/// ROUTER の panic 回避）ため、`engine dropped` の段階は出ず終了マーカーが出る。他 OS は通常どおり。
+/// 全 OS で Engine の drop（Servo の後始末）まで通し、二重生成の拒否も確かめる。
 #[test]
 fn selftest_creates_and_drops_engine_within_limit() {
     let (code, out, err) = run(&["--selftest"]);
     assert_eq!(code, Some(0), "stderr: {err}");
     assert!(out.starts_with("selftest ok:"), "stdout: {out}");
-    let has = |s: &str| err.contains(s);
     for stage in [
         "engine created",
         "page loaded",
         "webview dropped",
+        "engine dropped",
         "second engine rejected",
     ] {
-        assert!(has(&format!("selftest: {stage}")), "missing {stage}: {err}");
-    }
-    let marker = "host exiting before servo teardown";
-    if cfg!(windows) {
-        assert!(has("selftest: exiting before engine drop"), "{err}");
-        assert!(has(marker), "{err}");
-        assert!(!has("selftest: engine dropped"), "{err}");
-    } else {
-        assert!(has("selftest: engine dropped"), "{err}");
-        assert!(!has(marker), "{err}");
+        assert!(
+            err.contains(&format!("selftest: {stage}")),
+            "missing {stage}: {err}"
+        );
     }
 }
 

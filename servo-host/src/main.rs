@@ -6,8 +6,7 @@
 //! 実装範囲:
 //! - `--version`: 版を表示して成功終了する。
 //! - `--selftest`: Servo の初期化・小さな `data:` ページの読み込み完了・終了までを行い、成功時のみ終了コード 0 を返す
-//!   （RENDER-3。設計 §1.4・§2.6・§2.7）。ネットワークへは出ない。呼び出し元は開発者と CI のみ。Windows では結果の出力後に
-//!   Servo の後始末を通さず `process::exit` で終わる（AppContainer 内の ROUTER の panic 回避。`EXIT_BEFORE_SERVO_TEARDOWN`）。
+//!   （RENDER-3。設計 §1.4・§2.6・§2.7）。ネットワークへは出ない。呼び出し元は開発者と CI のみ。
 //! - `--stdio`: 本体 render crate から起動される stdio サーバー（`server`）。`load`・`screenshot`・`visibility`・`bounding_box` を
 //!   `page::ServoHandler` で実装する。`--egress-proxy-port <port>`（macOS の隔離中と、隔離なしの unix 向け）・`--egress-relay-uds <path>`
 //!   （Linux 向け。netns 内の `relay` が `127.0.0.1` で待ち受けて UDS へ転送）のどちらか 1 つを足すと、Servo の proxy pref を
@@ -51,32 +50,6 @@ const SELFTEST_URL: &str = "data:text/html,<h1>selftest</h1>";
 /// `--stdio` の終了コード: プロトコル違反（応答なしで終了した）。
 const EXIT_PROTOCOL_VIOLATION: u8 = 2;
 
-/// Servo の後始末（`Engine` の drop）を通さずに `process::exit` で終わるか。
-///
-/// Windows の AppContainer 内では、Servo の `Constellation` スレッドが終了処理（`handle_shutdown`）で
-/// `ipc-channel` の `ROUTER`（遅延初期化）を初めて参照し、`RouterProxy::new` の `ipc::channel().unwrap()`
-/// が名前付きパイプの作成拒否（`E_ACCESSDENIED`）で panic して 0xC0000409 になる。Servo・`ipc-channel`
-/// は改変できない（licensing）ため、結果を出力して flush した直後に終了して後始末を飛ばす。
-/// WebView の drop は `ROUTER` を参照しないので通す。AppContainer かどうかの判定には `unsafe` か依存が
-/// 要るため判定せず、Windows 全体に適用する（Linux・macOS は名前付きパイプを使わず通常どおり後始末する）。
-/// 実行時の引数や環境変数では切り替えない（固定の許可リスト。SEC-2）。
-const EXIT_BEFORE_SERVO_TEARDOWN: bool = cfg!(windows);
-
-/// 終了コード `code` で終わる。`EXIT_BEFORE_SERVO_TEARDOWN` が真なら stdout・stderr を flush して
-/// その場で `process::exit` する（呼び出し元の `Engine` は drop されない）。偽なら `ExitCode` を返す。
-fn finish(code: u8) -> ExitCode {
-    if EXIT_BEFORE_SERVO_TEARDOWN {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        // stderr が閉じていても panic しない（release は `panic = "abort"` で、`eprintln!` の panic は
-        // `process::exit` に届く前に abort になるため）。書き込み・flush の失敗は無視する。
-        let _ = writeln!(std::io::stderr(), "host exiting before servo teardown");
-        let _ = std::io::stderr().flush();
-        std::process::exit(i32::from(code));
-    }
-    ExitCode::from(code)
-}
-
 /// 引数に応じて `--version`・`--selftest`・`--stdio` を処理し、他は失敗終了する。
 fn main() -> ExitCode {
     // 非 UTF-8 の引数で panic しないよう `args_os` で受け、変換できなければ Usage と同じ失敗にする。
@@ -112,7 +85,7 @@ fn main() -> ExitCode {
 /// hello を出すため）。Servo 自身が stdout へ書き出すリスクは設計 §2.1 を参照。
 /// `interactive` は `--interactive`（操作モードのメソッドを受け付ける。設計 §14.1）。
 fn run_stdio(egress: Egress, interactive: bool) -> ExitCode {
-    // 中継は hello の前に起動する（Servo 未生成のため失敗時は `finish` 不要）。プロセス終了まで保持する。
+    // 中継は hello の前に起動する。プロセス終了まで保持する。
     #[cfg(unix)]
     let mut _relay = None;
     let proxy = match egress {
@@ -139,7 +112,7 @@ fn run_stdio(egress: Egress, interactive: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // `handler` が `Engine` を持つ。Windows では drop の前に `finish` で終了する。
+    // `handler` が `Engine` を持ち、関数の終わりで drop して Servo の後始末を通す。
     let mut handler = page::ServoHandler::new(proxy, interactive);
     // Unix: stderr はロックを持ち続けない。Servo の `alert()` は stderr をロックしてから stdout に書くため、
     // 持ち続けるとページのスクリプトが止まる。
@@ -150,12 +123,11 @@ fn run_stdio(egress: Egress, interactive: bool) -> ExitCode {
     #[cfg(not(unix))]
     let mut log = std::io::stderr().lock();
     let outcome = server::serve(std::io::stdin(), frames, &mut handler, &mut log);
-    let code = match outcome {
-        ServeOutcome::Shutdown | ServeOutcome::InputClosed => 0,
-        ServeOutcome::ProtocolViolation(_) => EXIT_PROTOCOL_VIOLATION,
-        ServeOutcome::Io(_) => 1,
-    };
-    finish(code)
+    match outcome {
+        ServeOutcome::Shutdown | ServeOutcome::InputClosed => ExitCode::SUCCESS,
+        ServeOutcome::ProtocolViolation(_) => ExitCode::from(EXIT_PROTOCOL_VIOLATION),
+        ServeOutcome::Io(_) => ExitCode::FAILURE,
+    }
 }
 
 /// フレームを書く先を用意する（設計 §2.1）。
@@ -188,46 +160,27 @@ fn selftest_stage(stage: &str) {
     eprintln!("selftest: {stage}");
 }
 
-/// `--selftest` を実行して終了コードへ写す。`Engine` はこの関数が所有し、Windows では drop の前に
-/// `finish` で終了する（成功・失敗とも。失敗が 0xC0000409 に化けないようにする）。
+/// `--selftest` を実行して終了コードへ写す。
 fn run_selftest() -> ExitCode {
     let engine = match Engine::new(None) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("error: selftest failed: {e}");
-            return finish(1);
+            return ExitCode::FAILURE;
         }
     };
     selftest_stage("engine created");
-    let result = selftest_run(&engine);
-    match result {
-        Ok(elapsed) if EXIT_BEFORE_SERVO_TEARDOWN => {
-            // Engine は生かしたまま 2 回目の生成が拒否されることだけ確かめる（drop 後の確認は Windows では省く）。
-            match selftest_second_engine() {
-                Ok(()) => {
-                    selftest_stage("exiting before engine drop");
-                    println!("selftest ok: page load completed in {elapsed:?}");
-                    finish(0)
-                }
-                Err(message) => {
-                    eprintln!("error: selftest failed: {message}");
-                    finish(1)
-                }
-            }
+    match selftest_run(&engine).and_then(|elapsed| {
+        selftest_teardown_checks(engine)?;
+        Ok(elapsed)
+    }) {
+        Ok(elapsed) => {
+            println!("selftest ok: page load completed in {elapsed:?}");
+            ExitCode::SUCCESS
         }
-        Ok(elapsed) => match selftest_teardown_checks(engine) {
-            Ok(()) => {
-                println!("selftest ok: page load completed in {elapsed:?}");
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("error: selftest failed: {message}");
-                ExitCode::FAILURE
-            }
-        },
         Err(message) => {
             eprintln!("error: selftest failed: {message}");
-            finish(1)
+            ExitCode::FAILURE
         }
     }
 }
@@ -235,7 +188,6 @@ fn run_selftest() -> ExitCode {
 /// `data:` ページの読み込み完了を待ち、WebView を破棄して所要時間を返す。
 ///
 /// 失敗（URL 解析・タイムアウト）は `Err`。WebView の生成と読み込み待ちは `page::navigate` を使う。
-/// WebView の drop は Servo の `ROUTER` を参照しないので Windows でも通す。
 fn selftest_run(engine: &Engine) -> Result<Duration, String> {
     let url = ServoUrl::parse(SELFTEST_URL).map_err(|e| format!("invalid selftest url: {e}"))?;
     let start = Instant::now();
@@ -266,7 +218,7 @@ fn selftest_second_engine() -> Result<(), String> {
     Ok(())
 }
 
-/// Linux・macOS: Engine を破棄して描画コンテキストの解放漏れと二重生成の拒否を確かめる。
+/// Engine を破棄して描画コンテキストの解放漏れと二重生成の拒否を確かめる。
 fn selftest_teardown_checks(engine: Engine) -> Result<(), String> {
     let weak_context = engine.context_weak();
     // Servo の Drop が終了を待つ。
