@@ -143,6 +143,8 @@ fn fixed_preferences(proxy: Option<LoopbackProxy>) -> Preferences {
         network_http_disk_cache: DISABLED_HTTP_DISK_CACHE.to_owned(),
         // `file:` の許可外化（`guard`）に加え、ディレクトリ一覧の生成も止める（RENDER-3・SEC-2）。
         network_local_directory_listing_enabled: false,
+        // Service Worker は公開しない。登録・取得が egress プロキシと一覧の検査を通るかは確かめていない（RENDER-3・SEC-2）。
+        dom_serviceworker_enabled: false,
         ..Preferences::default()
     }
 }
@@ -248,6 +250,8 @@ mod tests {
         assert_eq!(prefs.network_http_no_proxy, "");
         // IntersectionObserver を公開する（0.7.0 で上流のハング修正を取り込み済み）。
         assert!(prefs.dom_intersection_observer_enabled);
+        // Service Worker は公開しない（render の `render3_service_worker_is_not_exposed`。RENDER-3）。
+        assert!(!prefs.dom_serviceworker_enabled);
     }
 
     /// RUSTSEC-2026-0459・`RENDER-1`: `temporary_storage` と空でない disk cache 値の組が不変条件

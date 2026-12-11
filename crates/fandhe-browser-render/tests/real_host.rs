@@ -1154,6 +1154,80 @@ fn render3_unisolated_launch_routes_through_proxy() {
     assert!(sub.accepted() >= 1, "control: subresource not requested");
 }
 
+/// 一覧に `http://localhost:<port>` だけを渡し、内部アドレスは許さない `HostRenderer`（unix の隔離なし起動）。
+fn localhost_listed_renderer(port: u16) -> HostRenderer {
+    let target = fandhe_browser_core::AllowedTarget::parse(&format!("http://localhost:{port}"))
+        .expect("allowed target");
+    HostRenderer::new(
+        HostRendererConfig::new(host_config(HostTimeouts::default()))
+            .with_allow_private_network_access(false)
+            .with_allowed_targets(fandhe_browser_core::AllowedTargets::new([target]))
+            .with_load_timeout_ms(Some(20_000)),
+    )
+}
+
+/// 一覧の `localhost` へは、Servo が名前のまま `CONNECT localhost:<port>` を送り、egress プロキシ経由で届く
+/// （`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+///
+/// - 前提: プロキシは CONNECT の host が `localhost` の字面のときだけ一覧の `localhost` と一致させ、`127.0.0.1:<port>` は断る
+/// - 主フレームと一覧のポートの iframe が写る: Servo は自分で解決した IP ではなく名前を送っている
+/// - 一覧外のポートの iframe（ホストの検査はサブフレームを通す）は届かない: 直接でなくプロキシを通っている
+#[cfg(unix)]
+#[test]
+fn render3_listed_localhost_connects_by_name_via_proxy() {
+    let unlisted = Server::start(false);
+    let page = format!(
+        "<html><body style=\"margin:0\">\
+<iframe src=\"/shot\" style=\"border:0;width:600px;height:300px\"></iframe>\
+<iframe src=\"http://localhost:{}/shot\" style=\"border:0;width:600px;height:300px\"></iframe>\
+</body></html>",
+        unlisted.port
+    );
+    let listed = Server::start_inner(false, Some(page));
+    let url = format!("http://localhost:{}/ws", listed.port);
+    let concrete = localhost_listed_renderer(listed.port);
+    let r: &dyn Renderer = &concrete;
+    r.load(&PageRef::new(url.as_str()))
+        .expect("load listed localhost");
+    let shot = r
+        .capture_screenshot(&ScreenshotOptions::new())
+        .expect("screenshot");
+    let px = png_pixel(&shot.data, 100, 100);
+    assert!(
+        px[0] > 200 && px[1] < 60 && px[2] < 60,
+        "listed iframe pixel {px:?}"
+    );
+    // load は子フレームの読み込みの終わりを待って返るため、ここで数えてよい。
+    assert_eq!(
+        unlisted.accepted(),
+        0,
+        "unlisted localhost port was reached"
+    );
+}
+
+/// Service Worker の API は公開されない（`RENDER-3`・`SEC-2`・`RENDER-1`・TASK-38・TASK-134・MS-12）。
+///
+/// - 前提: ホストは `dom_serviceworker_enabled` を false に固定する（`servo-host/src/engine.rs`）
+/// - 確かめること: 一覧の `localhost` のページで `navigator.serviceWorker` が無い。登録の経路が無いため、
+///   egress プロキシや一覧の外へ抜ける取得も無い。公開されたら本試験が落ち、経路を確かめ直す
+#[cfg(unix)]
+#[test]
+fn render3_service_worker_is_not_exposed() {
+    let page = "<html><body><script>\
+function mark(id){var d=document.createElement('div');d.id=id;d.style.width='10px';d.style.height='10px';document.body.appendChild(d);}\
+mark(('serviceWorker' in navigator)?'sw-api':'sw-none');\
+</script></body></html>";
+    let srv = Server::start_inner(false, Some(page.to_owned()));
+    let url = format!("http://localhost:{}/ws", srv.port);
+    let concrete = localhost_listed_renderer(srv.port);
+    let r: &dyn Renderer = &concrete;
+    r.load(&PageRef::new(url.as_str())).expect("load");
+    let v = r.element_visibility(&sel("#sw-none")).expect("sw-none");
+    assert!(v.visible);
+    let e = r.element_visibility(&sel("#sw-api")).expect_err("sw-api");
+    assert_eq!(variant(&e), "ElementNotFound");
+}
+
 /// 隔離検証を明示する環境変数（値は `required` のみ。RENDER-3）。
 const EGRESS_ENV: &str = "FANDHE_BROWSER_RENDER_EGRESS_ISOLATION";
 
