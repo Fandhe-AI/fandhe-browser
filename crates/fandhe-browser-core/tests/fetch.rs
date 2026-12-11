@@ -1604,6 +1604,118 @@ async fn render_3_main_frame_only_is_limited_to_listed_targets() {
     }
 }
 
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧を渡した取得器の事前検査（`validate_url`・`validate_main_frame_url`）は、
+/// 一覧の宛先を通し、ポート違い・一覧に無い `localhost`・IPv4 の埋め込み表記を断る。10 進で書いた一覧の宛先は
+/// URL の正規化で同じ宛先になり通る。
+#[test]
+fn render_3_listed_fetcher_prechecks_only_listed_targets() {
+    let (listed, other) = (3000, 3001);
+    let ip_list = listed_fetcher(&[format!("http://127.0.0.1:{listed}")], false, false);
+    for url in [
+        format!("http://127.0.0.1:{listed}/"),
+        format!("http://2130706433:{listed}/"),
+    ] {
+        ip_list.validate_url(&url).expect(&url);
+        ip_list.validate_main_frame_url(&url).expect(&url);
+    }
+    for (url, address) in [
+        (format!("http://127.0.0.1:{other}/"), "127.0.0.1"),
+        (format!("http://0x7f000001:{other}/"), "127.0.0.1"),
+        (
+            format!("http://[::ffff:127.0.0.1]:{listed}/"),
+            "::ffff:127.0.0.1",
+        ),
+    ] {
+        assert_disallowed(ip_list.validate_url(&url), address);
+        assert_disallowed(ip_list.validate_main_frame_url(&url), address);
+    }
+    // 名前は事前検査では解決しないため、主フレームの一覧の制限だけが断る。
+    let name = format!("http://localhost:{listed}/");
+    ip_list
+        .validate_url(&name)
+        .expect("名前の解決は取得時の検査に任せるはず");
+    assert_disallowed(ip_list.validate_main_frame_url(&name), "localhost");
+
+    let name_list = listed_fetcher(&[format!("http://localhost:{listed}")], false, false);
+    name_list
+        .validate_main_frame_url(&format!("http://LOCALHOST:{listed}/"))
+        .expect("一覧の localhost は大文字でも同じ宛先のはず");
+    let other_port = format!("http://localhost:{other}/");
+    assert_disallowed(name_list.validate_url(&other_port), "localhost");
+    assert_disallowed(name_list.validate_main_frame_url(&other_port), "localhost");
+}
+
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧を渡した取得器のページ内の取得（`get_for_page_net`）は、一覧の宛先を開き、
+/// ポート違いの内側と一覧に無い `localhost` を断る。
+#[tokio::test]
+async fn render_3_page_net_opens_only_listed_targets() {
+    let listed = spawn_redirecting_server();
+    let other = spawn_redirecting_server();
+    let fetcher = listed_fetcher(&[format!("http://127.0.0.1:{listed}")], false, false);
+    let deadline = Duration::from_secs(10);
+    let ok = fetcher
+        .get_for_page_net(&format!("http://127.0.0.1:{listed}/"), 1024, deadline)
+        .await
+        .expect("一覧の宛先はページ内の取得でも開けるはず");
+    assert_eq!((ok.status(), ok.body()), (200, &b"ok"[..]));
+    assert_disallowed(
+        fetcher
+            .get_for_page_net(&format!("http://127.0.0.1:{other}/"), 1024, deadline)
+            .await,
+        "127.0.0.1",
+    );
+    assert_resolved_loopback_disallowed(
+        fetcher
+            .get_for_page_net(&format!("http://localhost:{listed}/"), 1024, deadline)
+            .await,
+    );
+}
+
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧の宛先から、10 進・16 進・8 進・省略形・IPv4 を埋め込んだ IPv6 で書いた
+/// 内側の宛先へのリダイレクトは、主フレーム（Cookie なし・あり）とサブリソースで断る。正規化すると一覧の宛先に
+/// なる 10 進表記へのリダイレクトは通す。
+#[tokio::test]
+async fn render_3_redirect_to_embedded_notation_is_rejected() {
+    let listed = spawn_redirecting_server();
+    let other = spawn_redirecting_server();
+    let go = |to: String| format!("http://127.0.0.1:{listed}/go?{to}");
+    for session_cookies in [false, true] {
+        let fetcher = listed_fetcher(
+            &[format!("http://127.0.0.1:{listed}")],
+            false,
+            session_cookies,
+        );
+        let same = go(format!("http://2130706433:{listed}/"));
+        let ok = fetcher
+            .get(&same)
+            .await
+            .expect("一覧の宛先の 10 進表記は通すはず");
+        assert_eq!((ok.status(), ok.body()), (200, &b"ok"[..]));
+        for (to, address) in [
+            (format!("http://2130706433:{other}/"), "127.0.0.1"),
+            (format!("http://0x7f000001:{other}/"), "127.0.0.1"),
+            (format!("http://017700000001:{other}/"), "127.0.0.1"),
+            (format!("http://127.1:{other}/"), "127.0.0.1"),
+            (
+                format!("http://[::ffff:127.0.0.1]:{listed}/"),
+                "::ffff:127.0.0.1",
+            ),
+            (
+                format!("http://[::ffff:7f00:1]:{listed}/"),
+                "::ffff:127.0.0.1",
+            ),
+            (
+                format!("http://[64:ff9b::7f00:1]:{listed}/"),
+                "64:ff9b::7f00:1",
+            ),
+        ] {
+            let url = go(to);
+            assert_disallowed(fetcher.get(&url).await, address);
+            assert_disallowed(fetcher.get_with_max_body(&url, 1024).await, address);
+        }
+    }
+}
+
 /// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧に書けないクラウドの管理用のアドレスは、一覧の有無によらず取得・事前検査・
 /// render へ渡す URL の検査・リダイレクト先で断る（公開の範囲にある `168.63.129.16` を代表に使う）。
 #[tokio::test]
