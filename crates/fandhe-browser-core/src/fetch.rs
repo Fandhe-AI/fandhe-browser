@@ -985,8 +985,8 @@ impl Fetcher {
 
     /// `url` の形式・scheme・IP リテラル host を、ネットワークへ出ずに事前検査する。
     ///
-    /// [`Fetcher::get`] が送信前に行う検査（解析・scheme・アドレス）と同一で、cdp の
-    /// `Page.navigate` が共有状態を変更する前に不正 URL を弾くために呼ぶ（`CDP-1`・`SEC-2`）。
+    /// [`Fetcher::get`] が送信前に行う検査（解析・scheme・アドレス）と同一（`CDP-1`・`SEC-2`）。
+    /// 呼び出し元: CLI の `navigate`・`page_runner` のページ内の取得と module の解決・[`Fetcher::validate_main_frame_url`]。
     /// DNS 解決後のアドレス検査はここでは行わない（取得時の resolver が担う）。
     /// サブリソースの事前検査で、一覧（[`AllowedTargets`]）の宛先は通し、公開先は一覧の外でも通す。
     pub fn validate_url(&self, url: &str) -> Result<()> {
@@ -1005,7 +1005,7 @@ impl Fetcher {
     ///
     /// [`Fetcher::validate_url`] に加え、一覧（[`AllowedTargets`]）が空でなければ一覧の外の URL を公開先も含めて
     /// [`Error::DisallowedAddress`] で断る。一覧が空なら [`Fetcher::validate_url`] と同じ。
-    /// 未接続。CDP の `Page.navigate`（#1960）・CLI の `navigate`（#1959）が、共有状態を変える前に呼ぶ予定。
+    /// 呼び出し元: [`Fetcher::get`] と静的モードの遷移（`static_navigation`）。共有状態を変える前に呼ぶ。
     pub fn validate_main_frame_url(&self, url: &str) -> Result<()> {
         self.validate_url(url)?;
         let parsed = Url::parse(url).map_err(|source| Error::InvalidInput {
