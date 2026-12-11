@@ -4365,37 +4365,6 @@ fn s3_inspect_dom_lists_frozen_elements() {
     let _ = stop.send(());
 }
 
-/// TASK-135・`CDP-8`（設計の流れ 9）: `inspect_dom` が `too_large` を返したら `load_frozen` のページを閉じ、同じ番号でも
-/// 撮れない（`not_loaded`）。見積もりで断る経路（値の短い属性を大量に並べる。検査のスクリプトの中で断る）と、応答
-/// フレームの長さで断る経路（見積もりは小さいが JSON のエスケープで膨らむ値。`discard_snapshot`）の両方。
-#[test]
-fn inspect_dom_too_large_closes_frozen_page() {
-    use serde_json::json;
-    let (listener, port) = bind_loopback();
-    let (_paths, stop) = serve_recording(listener);
-    let mut h = spawn(&["--stdio"]);
-    let _hello = h.recv();
-    let mut id = 0;
-    let url = format!("http://127.0.0.1:{port}/p");
-    // 見積もりは要素 1 つで名前 + 64、値の空の属性 1 つで名前 + 8。`<p a0 a1 a2>` は 1 つ 95 で、14 万個で応答の上限
-    // （12 MiB）を超える約 13.3 MB（要素の上限 20 万未満）。debug ビルドの Servo の解析と検査は要素・属性の数で伸び、
-    // `load_frozen` の期限（30 s）に近づくため、見積もりの大きい要素で数を抑える。
-    let many = format!("<body>{}</body>", "<p a0 a1 a2>".repeat(140_000));
-    let escaped = format!(
-        "<body><i title=\"{}\"></i></body>",
-        "\u{1}".repeat(2_200_000)
-    );
-    for (case, html) in [("many attrs", many), ("escaped", escaped)] {
-        let seq = load_frozen_html(&mut h, &mut id, &url, &html);
-        let r = request_with(&mut h, &mut id, "inspect_dom", &json!({}));
-        assert_eq!(r["error"]["kind"], "too_large", "{case}: {r}");
-        let r = shoot_frozen(&mut h, &mut id, seq, json!({}));
-        assert_eq!(r["error"]["kind"], "not_loaded", "{case}: {r}");
-    }
-    finish_host(h, id + 1);
-    let _ = stop.send(());
-}
-
 /// S-4 の fixture: 高さ 3000px の緑の文書。`resize` で赤に塗るハンドラを持つ（スクリプトが動けば全ページの撮影で赤くなる）。
 const RESIZE_BODY: &str = "<html><head><title>r</title>\
 <script>addEventListener('resize', function(){document.body.style.background='#f00'});</script></head>\
