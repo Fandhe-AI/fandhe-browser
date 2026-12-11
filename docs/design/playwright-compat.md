@@ -930,7 +930,7 @@ Playwright の `fullPage` が送る大きさが `null` になる理由と、測�
 | Servo ホストが無い | `-32601` |
 | 上の表に無い引数・値（JPEG・WebP、表示範囲からはみ出す `clip` など） | `-32602`（`unsupported params`） |
 | ページを開いていない（`Page.captureScreenshot`） | `-32000`（`no document loaded`） |
-| 撮影を断った・失敗した（伏せる対象の入力欄がある文書、操作モードの文書、`about:blank` など） | `-32000`（`server error`。理由は分けない） |
+| 撮影を断った・失敗した（伏せる `textarea`・`select`・判定できない欄がある文書、操作モードの文書、`about:blank` など） | `-32000`（`server error`。理由は分けない） |
 
 接続試験の `screenshot` 段階は [harness/playwright-connect/README.md](../../harness/playwright-connect/README.md)。
 

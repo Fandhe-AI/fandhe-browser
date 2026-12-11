@@ -122,13 +122,15 @@ async fn shot(app: &Arc<AppState>, body: &str) -> (u16, Value) {
     (res.status, serde_json::from_slice(&res.body).expect("json"))
 }
 
-/// `AISNAP-19`・`RENDER-9`: 伏せる欄の無い静的な文書は撮れ、PNG を base64 で返す。`full_page` はページ全体で撮る。
+/// `AISNAP-19`・`RENDER-9`・#1964: 静的な文書は撮れ、PNG を base64 で返す。`full_page` はページ全体で撮る。
+/// 伏せる `input` は core が写しの中で値を空にして描く（描画層へ渡る写しは core の試験が見る）。
 #[tokio::test]
-async fn aisnap19_captures_static_document_without_redacted_fields() {
+async fn aisnap19_captures_static_document_with_blanked_inputs() {
     let dir = TempDir::new();
     let host = Arc::new(ShotHost::default());
     let app = app(&dir, Arc::clone(&host));
-    let g = commit_static(&app, r#"<p>hello</p><input type="text" name="q">"#);
+    let body = r#"<p>hello</p><input type="text" name="q"><input type="password" value="s">"#;
+    let g = commit_static(&app, body);
     for body in ["{}", r#"{"full_page":false}"#, r#"{"full_page":true}"#] {
         let (status, v) = shot(&app, body).await;
         assert_eq!(status, 200, "{body}: {v}");
@@ -146,9 +148,8 @@ async fn aisnap19_captures_static_document_without_redacted_fields() {
 #[tokio::test]
 async fn aisnap19_refuses_documents_with_redacted_fields_or_hidden_content() {
     for body in [
-        r#"<input type="password">"#,
-        r#"<input autocomplete="cc-number">"#,
         r#"<textarea autocomplete="one-time-code"></textarea>"#,
+        r#"<select autocomplete="cc-exp"></select>"#,
         r#"<iframe src="https://b.example/"></iframe>"#,
         r#"<object data="x"></object>"#,
         r#"<embed src="x">"#,

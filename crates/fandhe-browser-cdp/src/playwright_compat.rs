@@ -5548,7 +5548,7 @@ mod tests {
             assert!(r.shots.lock().unwrap().is_empty());
         }
 
-        /// `CDP-8`・`SEC-2`（AGENTS.md「撮影の守りの範囲」）: core が断る文書（伏せる対象の欄・iframe）は描画層へ届かず、
+        /// `CDP-8`・`SEC-2`（AGENTS.md「撮影の守りの範囲」）: core が断る文書（伏せる `textarea`・`select`・iframe）は描画層へ届かず、
         /// 描画層の DOM が木 A と食い違う・別の文書を数えた・`Stale`・旧ホストの `Unsupported`・`Internal` のときも、
         /// 理由を分けない固定文の `-32000` で画像を返さない。どの場合もスクリプトが動く撮影へ落ちない。
         #[tokio::test]
@@ -5560,8 +5560,8 @@ mod tests {
 
             // 描画層へ送る前に core が断る（流れ 4）。
             for (id, html) in [
-                (10, r#"<input type="password">"#),
-                (11, r#"<input autocomplete="cc-number" value="4111">"#),
+                (10, r#"<textarea autocomplete="cc-number">4111</textarea>"#),
+                (11, r#"<select autocomplete="cc-exp"></select>"#),
                 (12, r#"<iframe src="https://b.example/"></iframe>"#),
             ] {
                 commit_static(&st, html);

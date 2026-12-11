@@ -8,7 +8,8 @@
 
 Playwright・Puppeteer の `page.screenshot()` が送る `Page.captureScreenshot` を受けられるようにする。
 撮影の守りは AGENTS.md「撮影の守りの範囲」のまま変えず、狭めない。
-つまり、ページが検査を妨害しても、伏せる対象の入力欄がある文書・中身を確かめられない文書・伏せた世代を撮らない。
+つまり、ページが検査を妨害しても、伏せる対象の値・中身を確かめられない文書・伏せた世代を撮らない。
+伏せる対象の `input` は、写しの中で値を空にしてから描く（下の「伏せる欄を空にする」。`RENDER-9`・#1964）。
 
 ## 前の案を閉じた理由と、本書の出発点
 
@@ -69,7 +70,7 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
    ブロッキングの処理は `spawn_blocking` で呼ぶ
 2. core: 予約を取り、今の世代とモードを確かめる。伏せた世代（#1742）は断る。操作モードは断る
 3. core: 今の確定文書の HTML を写しとして取り出す（上限 8 MiB。`RENDER-11` の `dom_snapshot` と同じ）。以後はこの写しだけを使う
-4. core: 写しをパースして木 A を作り、検査する（下の「検査」）。断るなら、ホストへ何も送らない
+4. core: 写しの伏せる欄を空にし（下の「伏せる欄を空にする」）、パースして木 A を作り、検査する（下の「検査」）。断るなら、ホストへ何も送らない
 5. render → ホスト: `load_frozen { url, html }` を送る。ホストは今のページを閉じ、新しい WebView で `url` を読み込む。
    HTML は base64 で送る。主フレームの文書の要求はすべて差し替える（`url` と一致する最初の要求は写しの HTML と上の 2 つのヘッダ、
    それ以外は空の応答）。
@@ -95,8 +96,9 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 次のどれかがあれば、撮らずに断る。伏せる対象の判定は、スナップショットの第 2 層と同じ関数（`crates/fandhe-browser-core/src/interactive.rs` の
 `sensitivity`）を使い、別の判定を作らない。
 
-- 伏せる対象の入力欄（`input` の `type=password`、`autocomplete` が `current-password`・`new-password`・`one-time-code`・`cc-*` の
-  `input`・`textarea`・`select`）。値の有無・見えるかどうか（`display: none` など）は問わない
+- 値・選択の属性（`value`・`checked`）が残る、伏せる対象の `input`（`type=password`、`autocomplete` が `current-password`・`new-password`・
+  `one-time-code`・`cc-*`）。見えるかどうか（`display: none` など）は問わない。下の「伏せる欄を空にする」を通った写しには残らない
+- 伏せる対象の `textarea`・`select`。値の有無は問わない（空にしたことを 7 で確かめられないため。下の節）
 - 伏せる対象を判定できない欄（`autocomplete` が上限を超える）
 - 別の文書を描く要素（`iframe`・`frame`・`object`・`embed`、名前空間は問わない）
 - shadow root を作る宣言（`template` の `shadowrootmode`。値は問わない）と、ホストが数えた shadow root
@@ -106,6 +108,22 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 ホストから見えない木があるため（closed の shadow root は `el.shadowRoot` が null を返す）。宣言的な shadow root は作られた時点で
 `template` が木から消えるので、木 A との食い違いとして捕まる。直列化と再パースが往復しない場合（`dom/serialize.rs` の既知の非往復ケース）も、
 食い違えば断る（余分に断るだけで、見落とさない）。
+
+### 伏せる欄を空にする（3 と 4 の間）
+
+core は、検査の前に、写しの中の伏せる対象の `input` から `value`・`checked` を外し、`textarea` の中身を消す
+（`crates/fandhe-browser-core/src/frozen.rs` の `blank_copy`。判定は上と同じ `sensitivity`）。4 の検査・5 で送る HTML・7 で比べる木 A は、
+どれも空にした後の写しから作る。描画ゲートの同じ予約の中で行う。
+
+- 通すのは `input` だけ。値・選択は属性にあり、ホストが作った DOM の属性を 7 で木 A と比べるので、空で描かれることを照合で確かめられる
+- `checked` も外すのは、スナップショットの第 2 層（`interactive::redact_values`）と同じく、checkbox・radio の選択も伏せる値として扱うため
+- `textarea` は空にしても断る。7 の並びは要素の名前と属性だけで、中身のテキストを比べないため
+- `select` は断る。選んだ項目は `selected` の無い先頭の `option` でも描かれ、属性を外しても値が出ないことを確かめられないため
+- 測る口（`Runtime.evaluate` の矩形。`DomBridge::match_elements`）は、値を空にする前の木の要素を木 A と比べるので、
+  伏せる `input` の `value`・`checked` は比べない（`frozen.rs` の `blanked_element`）。比べるのは属性だけで、値はどこにも返さない
+
+AGENTS.md「撮影の守りの範囲」の例外（写しの撮影で伏せる欄の値を空にして描く場合）の条件に合わせた形で、守りを狭めない。
+撮った後に画素を塗る形・スタイルで文字を隠す形は採らない。
 
 - 木 A は、ホストと同じく `noscript` の中身をテキストとして読む（`ParseOptions` の `scripting_enabled = true`。実機の結果と同じ）
 - 4 は、それとは別に `scripting_enabled = false` でもパースし、`noscript` の中身を要素として検査する。ホストの扱いが変わって
@@ -124,7 +142,7 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 | T-5 | 別の文書の中に欄を置く（`iframe`・`object`・`embed`） | 別の文書を描く要素がある文書は断る（4 と 7）。数はホストが数え、ページの申告に頼らない |
 | T-6 | 直列化に出ない木に欄を置く（宣言的な shadow DOM。closed を含む） | `shadowrootmode` の宣言がある文書は 4 で断る。ホストのパースでだけ root ができても、`template` が木から消えるため 7 の比較で断る |
 | T-7 | 読み込みの後に別の文書へ移る（`meta refresh`・リンク） | `load_frozen` の WebView からの遷移はすべて断る。撮る前と後の `doc_seq` が違えば画像を返さない |
-| T-8 | 欄を CSS で隠して検査を逃れ、撮るときだけ見せる（アニメーション・メディアクエリ） | 検査は見えるかどうかを問わず、欄があれば断る。CSS は欄を作れない |
+| T-8 | 欄を CSS で隠して検査を逃れ、撮るときだけ見せる（アニメーション・メディアクエリ） | 伏せる `input` は見えるかどうかを問わず値を空にして描き、`textarea`・`select` は欄があれば断る。CSS は欄も値も作れない |
 | T-9 | 主フレームの差し替えを外させ、スクリプトが動く本物の文書を読ませる（URL の正規化・リダイレクト） | `load_frozen` の間は、主フレームの文書の要求をすべて差し替える（一致しない要求は空の応答）。差し替えた写しを返したことをホストが確かめてから `doc_seq` を返す |
 | T-10 | サブリソース（CSS・画像・フォント）から何かを走らせる | CSS・画像はスクリプトを走らせない。SVG の画像も画像の文脈ではスクリプトが走らない。読み込み先の制限は従来どおり（`RENDER-3`・`RENDER-10`） |
 | T-11 | Servo の版上げで CSP の `sandbox` が効かなくなる | 下の試験 S-1 が落ちる。`servo` は `=x.y.z` で固定し、版上げの PR では servo-host の試験が CI で走る（`servo=true`） |
@@ -164,10 +182,11 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 | S-2 | servo-host（実 Servo と単体） | `load_frozen` の後に読み込みが終わった時点で、ループバックのサーバーに主フレームの文書の要求が 1 件も届いていない（差し替えが外れたら落ちる）。`meta refresh` などの遷移は、`load_frozen` の WebView の遷移を常に断る判定の単体試験と、撮る前後の `doc_seq` の比較で確かめる（移らないことを待って確かめる試験は書かない） |
 | S-3 | servo-host（実 Servo） | iframe・shadow root の数が出る。closed の宣言的 shadow root の中の要素が並びに出ない（core の比較で断る材料）。名前付きの要素があっても並びが変わらない。`<meta charset>` 付きの写しが UTF-8 で読まれる。`load` で作ったページへの `inspect_dom` は `invalid_state` |
 | S-4 | servo-host（実 Servo） | 全ページの撮影で、`resize` のハンドラを持つ fixture の DOM が変わらず、撮影の後に元の大きさへ戻る |
-| S-5 | core（単体） | 検査の真理値表（伏せる対象の各型・判定できない長さ・別の文書の要素・`shadowrootmode`・`noscript` の中の欄・上限超え）と、木 A との比較（一致・要素の欠け・属性の違い・名前空間の違い） |
+| S-5 | core（単体） | 検査の真理値表（伏せる対象の各型と値の有無・判定できない長さ・別の文書の要素・`shadowrootmode`・`noscript` の中の欄・上限超え）と、木 A との比較（一致・要素の欠け・属性の違い・名前空間の違い）。空にした写し（`value`・`checked`・`textarea` の中身）と、測る口が空にする前の木を木 A と突き合わせられること |
 | S-6 | core（偽の描画層） | 伏せた世代・操作モード・検査で断る文書・木 A との食い違い・`stale` で、ホストの撮影が呼ばれない（`stale` は画像を返さない）。失敗のとき、スクリプトが動く撮影へ落ちず、読み込み済みの世代が無効になる |
 | S-7 | render（偽のホスト） | `load_frozen` → `inspect_dom` → `screenshot` の順と `doc_seq` の受け渡し。旧ホストには何も送らず `Unsupported` |
 | S-8 | cdp・接続試験 | #1756 の引数の表と、Playwright・Puppeteer の接続試験の `screenshot` 段階（偽の描画層）。断ったときは `-32000` で画像が無い |
+| S-9 | cli（実 Servo。`cdp_real_host`） | Playwright の大きさで、値を入れたパスワード欄のあるログイン画面が、欄を空にした画面と同じ画像になる。伏せる `textarea`・`select`・判定できない欄の文書は `-32000` |
 
 ## 実装の PR の切り方
 
@@ -191,4 +210,4 @@ PR 1・2 はホストの中で閉じ、本体からはまだ呼ばれない。PR
 - CLI の `screenshot`・`POST /ai/screenshot` を本書の流れへ移すかの決定（`docs/decisions/2026-12-10-local-app-and-mcp-capture.md` で決めた）
 - 要素の撮影（`DOM.getBoxModel`。Playwright はその前に本体の JS に無い `getComputedStyle` などを呼ぶ）、JPEG・WebP、
   `Page.getLayoutMetrics` の大きさ（#1756 の「やらないこと」のまま）
-- 伏せる対象の値だけを消して撮る形（AGENTS.md は欄がある文書を断ると決めている）
+- 伏せる `textarea`・`select` の撮影（空にしたことをホストとの照合で確かめられない）

@@ -28,7 +28,7 @@ use crate::dom::NodeData;
 use crate::dom::{Document, NodeId, SerializeScope};
 use crate::error::DomError;
 use crate::error::Error;
-use crate::frozen::frozen_element;
+use crate::frozen::blanked_element;
 use crate::query::{
     closest_str, element_matches_str, query_selector_all_str_bounded, query_selector_str,
 };
@@ -2063,6 +2063,7 @@ impl DomBridge {
     }
 
     /// 要素の並びが `expected` と同じなら、各要素の文書順番号を返す（昇順）。違えば `None`（`CDP-8`・#1790）。
+    /// 伏せる `input` の値・選択の属性は比べない（[`blanked_element`]。木 A は値を空にした後の写しから作る）。
     pub(crate) fn match_elements(
         &self,
         expected: &[crate::render::FrozenElement],
@@ -2076,7 +2077,7 @@ impl DomBridge {
             if doc.local_name(id).is_none() {
                 continue;
             }
-            if expected.next() != Some(&frozen_element(doc, id)) {
+            if expected.next() != Some(&blanked_element(doc, id)) {
                 return Ok(None);
             }
             orders.push(page.initial_order.order(id)?);

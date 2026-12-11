@@ -1,5 +1,5 @@
 //! CDP・AI API の要求から実 Servo ホストまでを通す結合テスト（`PROF-7`・TASK-116・MS-3・#1811 と、`CDP-8`・`SEC-2`・TASK-135・MS-12・#1874
-//! と、`PROF-7`・TASK-139・MS-11・#1622 と、`CLI-1`・`RENDER-3`・TASK-134・MS-12・#1959・#1960）。
+//! と、`PROF-7`・TASK-139・MS-11・#1622 と、`CLI-1`・`RENDER-3`・TASK-134・MS-12・#1959・#1960 と、`RENDER-9`・`AISNAP-19`・#1964）。
 //!
 //! cdp は render に依存できないため、両方に依存する cli に置く。ホストバイナリが要るため `test = false` で、`servo-host-ubuntu` が
 //! 明示実行する。`FANDHE_BROWSER_RENDER_HOST` が無ければ失敗する（飛ばさない）。JS ワーカーの役を兼ねるため独自の `main` を持つ。
@@ -50,6 +50,8 @@ fn main() -> ExitCode {
     ));
     println!("case: CDP-8 elements outside the viewport");
     rt.block_on(cdp8_elements_outside_the_viewport(Cdp::new(&dir)));
+    println!("case: RENDER-9 login page with a filled password");
+    rt.block_on(render9_login_page_is_captured_blank(Cdp::new(&dir)));
     println!("case: CDP-8 document size");
     rt.block_on(cdp8_document_size_matches_full_page(Cdp::new(&dir)));
     println!("case: PROF-7 saved login");
@@ -182,6 +184,83 @@ async fn prof7_cdp_screenshots_are_separate_per_browser_context(cdp: Cdp) {
         let png = json!({"format": "png"});
         cdp.ok(&session, "Page.captureScreenshot", png).await;
         srv.assert_requests(reused);
+    }
+}
+
+/// ログイン画面。`{}` に 2 つ目の欄の属性を入れる（伏せる欄は赤い文字）。
+const LOGIN: &str = "<!doctype html><html><head><title>login</title><style>body{margin:0}\
+input{display:block;box-sizing:border-box;width:600px;height:100px;margin:0;padding:0;border:0;font:60px monospace}\
+.s{color:#f00}</style></head><body><form><input name=user value=alice><input class=s {}></form></body></html>";
+
+/// `RENDER-9`・`AISNAP-19`・`CDP-8`・`RENDER-11`・TASK-134・MS-12・#1964: Playwright の大きさで、値を入れたパスワード欄のある
+/// ログイン画面を撮ると、その欄を空にした画面と同じ画素になる（同じ値をふつうの欄に入れた画面とは違う）。isolated world の
+/// 矩形も取れる。伏せる `textarea`・`select`・判定できない欄のある文書は `-32000` で画像を返さない。
+async fn render9_login_page_is_captured_blank(cdp: Cdp) {
+    let long = format!("autocomplete=\"{}\" value=WWWW", "x ".repeat(1024));
+    let pages = [
+        (
+            "/login",
+            "type=password autocomplete=current-password value=WWWW",
+        ),
+        ("/empty", "type=password autocomplete=current-password"),
+        ("/plain", "value=WWWW"),
+        ("/unknown", long.as_str()),
+    ];
+    let mut routes: Vec<_> = pages
+        .iter()
+        .map(|(path, attrs)| fixture::FixtureRoute::html(path, &LOGIN.replace("{}", attrs)))
+        .collect();
+    let textarea = LOGIN.replace(
+        "<input class=s {}>",
+        "<textarea autocomplete=cc-number></textarea>",
+    );
+    let select = LOGIN.replace(
+        "<input class=s {}>",
+        "<select autocomplete=cc-exp></select>",
+    );
+    routes.push(fixture::FixtureRoute::html("/textarea", &textarea));
+    routes.push(fixture::FixtureRoute::html("/select", &select));
+    let srv = fixture::start_fixture_server(routes);
+    let (target, session) = cdp.page(&cdp.state.registry().default_browser_context());
+    let angle = json!({"angle": 0, "type": "landscapePrimary"});
+    let playwright = json!({"mobile": false, "width": 1280, "height": 720, "screenWidth": 1280, "screenHeight": 720,
+        "deviceScaleFactor": 1, "screenOrientation": angle});
+    cdp.ok(&session, "Emulation.setDeviceMetricsOverride", playwright)
+        .await;
+    let png = json!({"format": "png"});
+    let mut shots = Vec::new();
+    for path in ["/login", "/empty", "/plain"] {
+        cdp.ok(&session, "Page.navigate", json!({"url": srv.url(path)}))
+            .await;
+        shots.push(
+            cdp.ok(&session, "Page.captureScreenshot", png.clone())
+                .await["data"]
+                .take(),
+        );
+    }
+    assert_eq!(shots[0], shots[1], "the filled password is drawn blank");
+    assert_ne!(
+        shots[0], shots[2],
+        "a plain field with the same value is drawn"
+    );
+
+    cdp.ok(&session, "Page.navigate", json!({"url": srv.url("/login")}))
+        .await;
+    let world = json!({"frameId": target.as_str(), "worldName": "u"});
+    let world = cdp.ok(&session, "Page.createIsolatedWorld", world).await;
+    let rect = "(r => [r.x, r.y, r.width, r.height])(document.querySelector('.s').getBoundingClientRect())";
+    let params = json!({"expression": rect, "returnByValue": true, "contextId": world["executionContextId"]});
+    let rect = cdp.ok(&session, "Runtime.evaluate", params).await;
+    assert_eq!(rect["result"]["value"], json!([0, 100, 600, 100]), "{rect}");
+
+    for path in ["/textarea", "/select", "/unknown"] {
+        cdp.ok(&session, "Page.navigate", json!({"url": srv.url(path)}))
+            .await;
+        let response = cdp
+            .call(&session, "Page.captureScreenshot", png.clone())
+            .await;
+        assert_eq!(response["error"]["code"], -32000, "{path} {response}");
+        assert!(response["result"].is_null(), "{path}");
     }
 }
 
