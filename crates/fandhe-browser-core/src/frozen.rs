@@ -25,8 +25,7 @@ use crate::render::{FrozenDom, FrozenElement, RenderError};
 
 /// 写しの中の伏せる欄の値を空にした HTML を返す（`RENDER-9`・`AISNAP-19`・`CDP-8`・TASK-134・MS-12・#1963）。
 ///
-/// - 対象: 伏せる判定（スナップショットと同じ `sensitivity`）が `Plain` でない `input` の `value`・`checked` と `textarea` の中身
-///   （`checked` は操作モードの第 2 層 `redact_values` と同じく外す。checkbox・radio の選択も描かない）
+/// - 対象: 伏せる判定（`sensitivity`）が `Plain` でない `input` の `value`・`checked`（`redact_values` と同じ）と `textarea` の中身
 /// - 戻り値: 空にする値が無ければ `html` のまま、あれば木を直してシリアライズし直した HTML
 /// - エラー: 上限超えは [`RenderError::TooLarge`]、直すと quirks mode が変われば [`RenderError::NotCapturable`]
 /// - 前提: 写しではスクリプトが走らない。往復で現れる欄は空にしないため、撮影の経路は戻り値の方を検査して描く

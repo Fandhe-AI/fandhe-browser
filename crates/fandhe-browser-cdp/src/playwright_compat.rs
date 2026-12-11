@@ -1304,7 +1304,8 @@ fn shot_navigation(
 /// 設計 `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」の 1・10）。
 ///
 /// 撮影は core の [`fandhe_browser_core::state::AppState::capture_frozen_screenshot_of`]（描画ゲートの 1 回の予約の中で、
-/// 伏せた世代・操作モード・伏せる対象の欄や別の文書を含む文書を断り、写しをページのスクリプトを走らせずに描いて撮る）を
+/// 伏せた世代・操作モード・伏せる `textarea`・`select` や別の文書を含む文書を断り、伏せる `input` の値を空にした写しを
+/// ページのスクリプトを走らせずに描いて撮る）を
 /// 別スレッドで待つ。スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。既定の browser context の
 /// セッションはプロファイルの今のページを撮り、ターゲットごとには撮り分けない（大きさの指定と同じくプロファイル全体。
 /// `RENDER-8`）。ほかの browser context のセッションは、自分のターゲットの文書だけを撮る（`PROF-7`・TASK-116・MS-3）。

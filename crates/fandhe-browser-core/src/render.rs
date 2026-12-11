@@ -1193,7 +1193,7 @@ pub enum RenderError {
     /// 描画ゲートの予約の中で判定して返し、ホストへ要求を送っていない。新しい navigate で外れる。
     Redacted,
     /// 写しの撮影（[`crate::state::AppState::capture_frozen_screenshot`]。TASK-135・`CDP-8`）で、文書を安全に撮れない
-    /// と判断して断った（伏せる対象の入力欄・別の文書・shadow root がある、描画層の DOM が本体の写しと食い違う、操作モード
+    /// と判断して断った（伏せる `textarea`・`select`・判定できない欄・別の文書・shadow root がある、描画層の DOM が本体の写しと食い違う、操作モード
     /// の文書。設計 `cdp-screenshot-frozen-render.md`「検査（4 と 7）」）。画像は返さない。
     NotCapturable,
     /// 上記に分類できない内部エラー。
