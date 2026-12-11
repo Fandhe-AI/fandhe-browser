@@ -69,8 +69,17 @@ rustix = { version = "=1.1.6", default-features = false, features = ["std", "std
 # 既定の WGL バックエンドは GPU の無い環境で WGL_NV_DX_interop が無く software rendering context を
 # 作れない。ANGLE なら D3D11 WARP で動く。feature は上の `servo` と統合され、Linux・macOS は変わらない。
 # 実行時に libEGL.dll・libGLESv2.dll（mozangle の OUT_DIR）が exe の隣か PATH に要る。
+#
+# `ipc-channel` の `force-inprocess` は、Servo の IPC を名前付きパイプでなく同じプロセス内のチャネルにする。
+# AppContainer の中では名前付きパイプの作成が拒否され、本文付きの要求（fetch・フォームの POST）で Servo が
+# `ipc::channel().unwrap()` の panic（0xC0000409）で落ちるため（#1421）。Servo は単一プロセス
+# （engine.rs の `multiprocess: false`）で、プロセスの外と IPC をしない。依存の解決（resolver 3）では
+# 対象外のターゲットの target 依存の feature は無視され、Linux・macOS は変わらない（scripts/check-render-isolation.sh の
+# 検査 E が確かめる）。servo 経由で Cargo.lock に同版が既にあり、新しい crate は増えない（MIT OR Apache-2.0）。
+# 利用者（yu-doly）承認 2026-12-11。servo の版を上げるときは、servo が使う ipc-channel の版に合わせて同時に上げる。
 [target.'cfg(windows)'.dependencies]
 servo = { version = "=0.8.0", default-features = false, features = ["baked-in-resources", "no-wgl"] }
+ipc-channel = { version = "=0.23.1", default-features = false, features = ["force-inprocess"] }
 
 # 本体とは独立した workspace ルートであることを宣言する（空テーブル）。
 [workspace]

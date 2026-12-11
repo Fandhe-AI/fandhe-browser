@@ -1450,6 +1450,7 @@ name = "fandhe-browser-servo-host"
 version = "0.2.1"
 dependencies = [
  "image",
+ "ipc-channel",
  "rustix",
  "serde_json",
  "servo",
