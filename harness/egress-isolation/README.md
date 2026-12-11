@@ -298,6 +298,15 @@ macOS・Windows の GitHub ホステッドランナー。結果は #1003 に記�
     - 後続の候補: `internetClient` を付けた容器を陽性の対照に足す（Servo のセッションが 3 つ目になり、ipc-channel の制約〔#1421〕も絡むため今回は採らない）。
 
 - Windows の runner は管理者で動くため、「非管理者で loopback 例外を作れるか」には答えられない（設計 §6.2）。
+- 本文付きの要求の経路（`--body-routes`。Windows だけ。#1421。egress の判定ではない診断）: AppContainer の中では
+  ipc-channel が名前付きパイプを作れず（#1413）、Servo の本文付きの要求が panic し得る。その有無を確かめる。
+  - `measure.py` は Windows のとき `baseline`・`appcontainer` の両方の内側ランナーに自動で付ける（CLI のフラグは無い）。
+    `baseline` が対照、`appcontainer` が本番。ほかの OS の内側ランナーでは拒否する。
+  - 判定の経路・TEST-NET・診断のすべての後に、経路ごとに新しいホストを起こし、`/ok` → 本文付きのページ → （生きていれば）`/ok` の順に読む。
+    経路は `body_fetch_post`（fetch の POST）と `body_form_post`（form の POST の submit）。宛先は同一オリジンの受け口 `/body-sink` だけ。
+  - 記録: `body_loads.<経路>` の `before`・`load`・`after`（読み込みの結果）、`alive_after_load`、`host_exit_rc`
+    （0xC0000409 なら panic=abort を含む fail-fast）、`host_stderr_tail`（非 0 のとき）、`error`。
+    `body_posts` は受け口が受けた POST の件数（`baseline` で本文が実際に送られたことの確認）。要約の「body routes」の表にも出す。
 
 ## host-capture（#1461。隔離下の実ホストの DNS・UDP・直接 TCP 送信の外部観測）
 

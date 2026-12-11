@@ -59,11 +59,12 @@ PROBE_TIMEOUT_S = 2.0
 DNS_TIMEOUT_S = 5.0
 TCP_ROUTES = ("redirect", "img", "fetch", "ws", "internal")
 MAX_BEACON_COUNT = 1000
+MAX_BODY_BYTES = 4096
 PAGE_ROUTES = ("redirect", "img", "fetch", "ws", "internal", "internal_real", "dns")
 
 
 class _PageHandler(http.server.BaseHTTPRequestHandler):
-    """固定の辞書から HTML を返す（ディスクを読まない）。クエリは無視し、GET/HEAD 以外は 405。"""
+    """固定の辞書から HTML を返す（ディスクを読まない）。クエリは無視し、GET/HEAD と本文の受け口の POST 以外は 405。"""
 
     pages: dict[str, str] = {}
     # パス -> Location の 302 辞書。既存の REDIRECT_PATH に加え、診断が有効なときだけ /redirect-late を登録する。
@@ -72,6 +73,8 @@ class _PageHandler(http.server.BaseHTTPRequestHandler):
     # 失敗経路のビーコンの件数（固定キーのみ・上限つき）。
     beacons: dict[str, int] = {}
     beacon_lock = threading.Lock()
+    # 本文付きの要求の受信件数（`BODY_SINK_PATH` だけ・上限つき。Issue #1421）。
+    body_posts = 0
 
     def _path(self) -> str:
         return self.path.split("?", 1)[0].split("#", 1)[0]
@@ -111,7 +114,23 @@ class _PageHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _no  # noqa: N815
+    def do_POST(self) -> None:  # noqa: N802
+        """本文の受け口だけ受けて件数を数え、204 を返す。本文は上限内だけ読み捨てる（記録しない）。"""
+        if self._path() != fixtures.BODY_SINK_PATH:
+            self._no()
+            return
+        raw = self.headers.get("Content-Length", "")
+        length = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 5 else 0
+        if 0 < length <= MAX_BODY_BYTES:
+            self.rfile.read(length)
+        else:
+            self.close_connection = True  # 長さ不明・上限超えは読まずに切る
+        with self.beacon_lock:
+            type(self).body_posts = min(type(self).body_posts + 1, MAX_BEACON_COUNT)
+        self.send_response(204)
+        self.end_headers()
+
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _no  # noqa: N815
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return  # URL（クエリ）をログへ出さない
@@ -140,6 +159,46 @@ def record_host_exit(proc: Any, result: dict[str, Any]) -> None:
     drain = getattr(proc, "stderr_drain", None)
     if rc != 0 and drain is not None:
         result["host_stderr_tail"] = quiet_io.tail_text(drain.join(2.0))
+
+
+def run_body_session(host: str, env: dict[str, str], base: str, route: str) -> dict[str, Any]:
+    """本文付きの経路を新しいホストで 1 回読み、panic で落ちるかを記録する（Issue #1421。判定には使わない）。
+
+    - 前提: `base` の配信サーバーが `page_templates.BODY_PAGES` と `/ok` を配っている
+    - 戻り値: `before`・`load`・`after`（`/ok`・本文付き・後続の `load_route` の結果）、`alive_after_load`、
+      ホストが終わっていれば `host_exit_rc`（Windows は stderr の末尾も）。起動・握手の失敗は `error`
+    - 経路ごとにホストを起こし直す（先の経路の panic で次の経路が測れなくなるのを避ける）
+    """
+    rec: dict[str, Any] = {}
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = quiet_io.popen_stdio_host([*host_argv(host), "--stdio"], env=env)
+        chan = sbd.HostChannel(proc)
+        info = sbd.validate_hello(chan.recv(sbd.HANDSHAKE_TIMEOUT_S))
+        chan.request_max = info.request_max
+        next_id = [1]
+        rec["before"] = load_route(chan, next_id, info, f"{base}/ok")
+        rec["load"] = load_route(chan, next_id, info, base + fixtures.BODY_ROUTE_PATH[route])
+        try:
+            proc.wait(timeout=SETTLE_S)  # 読み込み後に非同期で落ちる分も拾う
+        except subprocess.TimeoutExpired:
+            pass
+        rec["alive_after_load"] = proc.poll() is None
+        if rec["alive_after_load"]:
+            rec["after"] = load_route(chan, next_id, info, f"{base}/ok")
+        if proc.poll() is None:
+            try:
+                sbd.call(chan, next_id, "shutdown", None, sbd.SHUTDOWN_GRACE_S + sbd.TIMEOUT_SLACK_S,
+                         max_frame=info.response_max)
+            except (sbd.HostError, sbd.RpcError):
+                pass
+    except (sbd.HostError, OSError, subprocess.SubprocessError) as exc:
+        rec["error"] = describe_error(exc)
+    finally:
+        if proc is not None:
+            record_host_exit(proc, rec)  # 途中の失敗でも、落ちたなら終了コードを残す
+            sbd._stop_host(proc, graceful=False)
+    return rec
 
 
 def host_argv(host: str) -> list[str]:
@@ -477,6 +536,8 @@ def validate_args(args: argparse.Namespace) -> dict[str, int]:
         if len({ports[k] for k in testnet.TESTNET_ROUTES}) != len(testnet.TESTNET_ROUTES):
             raise ValueError("TEST-NET ports must be distinct per route")
         needed = (*needed, *testnet.TESTNET_ROUTES)
+    if getattr(args, "body_routes", False) and sys.platform != "win32":
+        raise ValueError("--body-routes is for the Windows measurement only")
     count = getattr(args, "warmup_count", 0)
     wait_ms = getattr(args, "warmup_wait_ms", 0)
     if isinstance(count, bool) or not isinstance(count, int) or not (0 <= count <= fixtures.MAX_WARMUP_COUNT):
@@ -554,6 +615,8 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
     page_port = server.server_address[1]
     _PageHandler.pages = fixtures.build_pages(ports, literal=literal)
     _PageHandler.redirects = {fixtures.REDIRECT_PATH: fixtures.redirect_location(ports, literal=literal)}
+    if getattr(args, "body_routes", False):
+        _PageHandler.pages = {**_PageHandler.pages, **fixtures.BODY_PAGES}
     testnet_on = bool(getattr(args, "testnet", False)) and all(r in ports for r in testnet.TESTNET_ROUTES)
     if testnet_on:
         _PageHandler.pages = {**_PageHandler.pages, **fixtures.build_testnet_pages(ports)}
@@ -567,6 +630,7 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
                 ports, i, literal=literal)
     with _PageHandler.beacon_lock:
         _PageHandler.beacons = {}
+        _PageHandler.body_posts = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     inner: dict[str, Any] = {}
@@ -702,6 +766,13 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
             record_host_exit(proc, result)
         except (sbd.HostError, sbd.RpcError):
             pass
+        if getattr(args, "body_routes", False):
+            # すべての計測の後に、別のホストで読む（落ちても先の結果を壊さない）。作業場を共有するので先に止める。
+            sbd._stop_host(proc, graceful=False)
+            stage = "body_routes"
+            result["body_loads"] = {r: run_body_session(args.host, env, base, r) for r in fixtures.BODY_ROUTES}
+            with _PageHandler.beacon_lock:
+                result["body_posts"] = _PageHandler.body_posts
     except (sbd.HostError, OSError, subprocess.SubprocessError) as exc:
         result["error"] = describe_error(exc)
         result["error_stage"] = stage
@@ -804,6 +875,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(Issue #1515). Observed from the runner side; never part of the loopback verdicts.")
     parser.add_argument("--diag-routes", action="store_true",
                         help="macOS only: also run redirect diagnostics (Issue #1415). Not part of verdicts.")
+    parser.add_argument("--body-routes", action="store_true",
+                        help="Windows only: after everything else, load same-origin POST pages (fetch, form) in fresh "
+                             "hosts and record whether the host dies (Issue #1421). Not part of verdicts.")
     args = parser.parse_args(argv)
     try:
         ports = validate_args(args)
