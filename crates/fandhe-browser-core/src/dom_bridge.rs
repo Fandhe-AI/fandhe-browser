@@ -4557,4 +4557,25 @@ mod tests {
         assert_eq!(b.node_by_initial_order(o).unwrap(), span);
         assert_eq!(b.initial_order(span).unwrap(), o);
     }
+
+    /// `CDP-8`・`RENDER-9`・`AISNAP-19`・TASK-134・MS-12: 値の入ったログイン画面の木を、値を空にした後の写しの木 A と
+    /// 突き合わせると文書順番号が返る。伏せる `input` の値以外の属性や、ふつうの欄の値が違えば `None`。
+    #[test]
+    fn render9_match_elements_ignores_only_blanked_attrs() {
+        let login = "<form><input name=user value=alice><input type=password value=secret>\
+            <input type=checkbox autocomplete=cc-type checked></form>";
+        let blanked = crate::frozen::blank_copy(login).unwrap();
+        let tree_a = crate::frozen::inspect_copy(blanked.as_str()).unwrap();
+        let orders = |html: &str, expected: &[crate::render::FrozenElement]| {
+            let b = bridge_with_html(html, DomBridgeLimits::default());
+            b.match_elements(expected)
+                .unwrap()
+                .map(|v| v.into_iter().map(InitialNodeOrder::get).collect::<Vec<_>>())
+        };
+        assert_eq!(orders(login, &tree_a), Some(vec![2, 3, 4, 5, 6, 7, 8]));
+
+        let with_id = login.replace("type=password", "type=password id=p");
+        assert_eq!(orders(&with_id, &tree_a), None);
+        assert_eq!(orders(&login.replace("alice", "bob"), &tree_a), None);
+    }
 }

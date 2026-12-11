@@ -2921,7 +2921,8 @@ mod tests {
         assert_eq!(r.frozen_shots(), 1);
     }
 
-    /// `CDP-8`・S-6・M-3: ページが無い・伏せた世代（静的な世代の印も）・操作モード・検査で断る文書は、描画層へ何も送らない。
+    /// `CDP-8`・`RENDER-9`・S-6・M-3: ページが無い・伏せた世代（静的な世代の印も）・操作モード・値を空にした後の検査で
+    /// 断る文書は、描画層へ何も送らない。
     /// 送っていないため、読み込み済みの世代は保つ。
     #[test]
     fn cdp8_frozen_capture_refusals_send_nothing() {
@@ -2950,6 +2951,16 @@ mod tests {
         assert_eq!(r.loads(), loads, "the loaded generation is kept");
         commit_static_page(&app, "<iframe></iframe>");
         assert_eq!(err(&app), "NotCapturable");
+        // `RENDER-9`・TASK-134・MS-12: 値を空にした後の写しを検査して断る文書（`noscript` の中の値・判定できない欄）。
+        let long = format!(r#"<input autocomplete="{}" value=s>"#, "x ".repeat(1024));
+        for html in [
+            "<input type=password value=x><noscript><input type=password value=s></noscript>",
+            &long,
+        ] {
+            crate::frozen::blank_copy(html).unwrap();
+            commit_static_page(&app, html);
+            assert_eq!(err(&app), "NotCapturable", "{html:.40}");
+        }
         let big = "a".repeat(crate::interactive::MAX_INTERACTIVE_HTML_BYTES + 1);
         commit_static_page(&app, &big);
         assert_eq!(err(&app), "TooLarge");
