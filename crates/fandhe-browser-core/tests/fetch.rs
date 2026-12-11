@@ -20,7 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use fandhe_browser_core::error::Error;
-use fandhe_browser_core::fetch::{FetchOptions, Fetcher};
+use fandhe_browser_core::fetch::{FetchOptions, Fetcher, check_network_target_url};
 use fandhe_browser_core::{AllowedTarget, AllowedTargets};
 
 /// 接続からリクエストヘッダ（`\r\n\r\n` まで）を読み捨てる。
@@ -1602,4 +1602,19 @@ async fn render_3_main_frame_only_is_limited_to_listed_targets() {
             .expect("一覧が空なら主フレームは今と同じに通すはず");
         assert_eq!((page.status(), page.body()), (200, &b"ok"[..]));
     }
+}
+
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧に書けないクラウドの管理用のアドレスは、一覧の有無によらず取得・事前検査・
+/// render へ渡す URL の検査・リダイレクト先で断る（公開の範囲にある `168.63.129.16` を代表に使う）。
+#[tokio::test]
+async fn render_3_cloud_metadata_is_rejected_without_list() {
+    let target = "http://168.63.129.16/";
+    let fetcher = Fetcher::new(FetchOptions::new()).expect("Fetcher::new");
+    assert_disallowed(fetcher.validate_url(target), "168.63.129.16");
+    assert_disallowed(fetcher.get(target).await, "168.63.129.16");
+    assert_disallowed(check_network_target_url(target, false), "168.63.129.16");
+    let listed = spawn_redirecting_server();
+    let fetcher = listed_fetcher(&[format!("http://127.0.0.1:{listed}")], false, false);
+    let go = format!("http://127.0.0.1:{listed}/go?{target}");
+    assert_disallowed(fetcher.get_with_max_body(&go, 1024).await, "168.63.129.16");
 }

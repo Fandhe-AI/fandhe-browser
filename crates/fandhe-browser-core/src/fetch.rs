@@ -31,7 +31,7 @@ use reqwest::header::{COOKIE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Url};
 
-use crate::allowed_targets::AllowedTargets;
+use crate::allowed_targets::{AllowedTargets, CLOUD_METADATA_V4};
 use crate::blocking::run_blocking;
 use crate::cookie_jar::{CookieJar, SaveFailureHook, Saving};
 use crate::error::{Error, Result};
@@ -427,6 +427,7 @@ fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
         || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99) // 192.88.99.0/24 6to4 Relay Anycast
         || (octets[0] == 198 && (18..=19).contains(&octets[1])) // 198.18.0.0/15 ベンチマーク用
         || octets[0] >= 224 // 224.0.0.0/4 マルチキャスト + 240.0.0.0/4 予約済み
+        || CLOUD_METADATA_V4.contains(&v4) // 公開の範囲にあるクラウドの管理用（RENDER-3・SEC-2）
 }
 
 /// IPv6 アドレスが非推奨のサイトローカルブロック `fec0::/10`
@@ -493,7 +494,7 @@ pub(crate) fn embedded_ipv4_matches(v6: Ipv6Addr, pred: impl Fn(Ipv4Addr) -> boo
 /// （v4-mapped・IPv4 互換・IPv4-translated・NAT64・6to4・Teredo。
 /// [`is_disallowed_embedded_ipv4`]。運用者独自の NAT64 プレフィクスは判定外で残余リスク）は
 /// 埋め込まれた IPv4 として判定し、v4 側の分類をすり抜けられないようにする
-/// （#1443）。埋め込みが公開 IPv4 なら許可する（NAT64 プレフィクスを丸ごと拒否すると
+/// （#1443）。埋め込みが公開 IPv4 なら許可する（表のクラウドの管理用を除く。NAT64 プレフィクスを丸ごと拒否すると
 /// IPv6 only 環境で公開 IPv4 に届かなくなるため）。マルチキャスト（`ff00::/8`）は
 /// IPv4 側の `224.0.0.0/4`（[`is_disallowed_ipv4`]）に対応する拒否対象で、
 /// `std::net::Ipv6Addr::is_multicast` の安定 API で判定する（CORE-1・
@@ -1800,6 +1801,31 @@ mod tests {
         for addr in disallowed {
             let ip: IpAddr = addr.parse().expect("valid IPv4 literal");
             assert!(is_disallowed_address(ip), "{addr} should be disallowed");
+        }
+    }
+
+    /// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧に書けないクラウドの管理用のアドレスは、公開の範囲にあっても
+    /// 内側として断る（埋め込み表記を含む）。隣のアドレスは公開のまま。
+    #[test]
+    fn render_3_is_disallowed_address_rejects_cloud_metadata() {
+        let disallowed = [
+            "168.63.129.16",
+            "::ffff:168.63.129.16",
+            "64:ff9b::a83f:8110",
+            "100.100.100.200",
+            "192.0.0.192",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:42::42",
+        ];
+        for addr in disallowed {
+            let ip: IpAddr = addr.parse().expect("valid IP literal");
+            assert!(is_disallowed_address(ip), "{addr} should be disallowed");
+        }
+        for addr in ["168.63.129.15", "168.63.129.17", "::ffff:168.63.129.15"] {
+            let ip: IpAddr = addr.parse().expect("valid IP literal");
+            assert!(!is_disallowed_address(ip), "{addr} should be allowed");
         }
     }
 
