@@ -5,7 +5,7 @@
 //! （AGENTS.md「撮影の守りの範囲」・設計 `docs/design/cdp-screenshot-frozen-render.md`「撮る流れ」）。
 //!
 //! - 要求: `{}` か `{"full_page": <bool>}` → 応答: `{"ok": true, "generation", "data": <PNG の base64>}`
-//! - 断る文書（伏せた世代・伏せる対象の欄・別の文書を描く要素・shadow root・上限超え・操作モード）は 409 `redacted`
+//! - 断る文書（伏せた世代・伏せる `textarea`・`select`・判定できない欄・別の文書を描く要素・shadow root・上限超え・操作モード）は 409 `redacted`
 //! - スクリプトが動く撮影（`AppState::capture_screenshot`）へは落とさない。ブロッキングするため、呼び出し元はスレッドへ移す
 
 use fandhe_browser_core::base64;

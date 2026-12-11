@@ -4,7 +4,7 @@
 //! ホスト（ai crate）の `POST /ai/screenshot` へ `{"full_page": bool}` を送り、成功応答
 //! `{"ok": true, "generation", "data": <PNG の base64>}` を MCP の画像へ写す。
 //!
-//! 撮れるかどうかはホストが決める（伏せる欄のある文書・操作モードは 409 `redacted`）。ここは判定を緩めず、
+//! 撮れるかどうかはホストが決める（伏せる `input` は空で描き、伏せる `textarea`・`select` のある文書・操作モードは 409 `redacted`）。ここは判定を緩めず、
 //! 宛先・URL を受ける引数も持たない。画像はデコードせず base64 のまま渡し、確かめるのは大きさと PNG の頭だけ。
 
 use rmcp::serde_json::{self, Value, json};

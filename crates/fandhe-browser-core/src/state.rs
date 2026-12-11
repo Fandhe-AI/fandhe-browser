@@ -1232,7 +1232,9 @@ impl RenderGate {
                     let latest = latest?;
                     let context = nav.context.clone().ok_or(RenderError::NotCapturable)?;
                     // 確定結果は丸ごと置き換わるだけで、この `Arc` の HTML は変わらない。検査と描画は同じ写しを使う（T-1）。
-                    let tree_a = crate::frozen::inspect_copy(latest.html())?;
+                    // 伏せる欄の値は予約の中で空にし、検査・ホストとの照合・描画は空にした後の写しで行う（`RENDER-9`・#1963）。
+                    let html = crate::frozen::blank_copy(latest.html())?.html;
+                    let tree_a = crate::frozen::inspect_copy(&html)?;
                     self.take_release_locked();
                     // 操作モードのページがホストに残っていれば、閉じさせずに断る（`nav` が共有の状態でないとき。`AISNAP-16`）。
                     if self.interactive_generation.load(Ordering::SeqCst) != 0 {
@@ -1254,7 +1256,7 @@ impl RenderGate {
                         None => Some(area),
                     }
                     .ok_or(RenderError::InvalidParams)?;
-                    let capture = FrozenCapture::new(latest.url(), latest.html(), area)
+                    let capture = FrozenCapture::new(latest.url(), html, area)
                         .with_viewport(viewport)
                         .with_context(context)
                         .with_scroll(scroll);
@@ -2353,6 +2355,8 @@ mod tests {
         contexts: Mutex<Vec<Option<String>>>,
         /// 写しの撮影で画像を返した回数（検査を通った後だけ数える）。
         frozen_shots: std::sync::atomic::AtomicUsize,
+        /// 写しの撮影と測定で受けた写しの HTML。
+        frozen_htmls: Mutex<Vec<String>>,
         /// 次の写しの撮影で描画層が作った DOM（`None` は写しをそのまま木にしたもの）。
         frozen_dom: Mutex<Option<crate::render::FrozenDom>>,
         /// 次の写しの撮影で、検査を通った後に返すエラー（`Stale` の再現用）。
@@ -2389,6 +2393,7 @@ mod tests {
                 contexts: Mutex::new(Vec::new()),
                 frozen_shots: Default::default(),
                 frozen_dom: Mutex::new(None),
+                frozen_htmls: Mutex::new(Vec::new()),
                 frozen_error: Mutex::new(None),
                 measures: Default::default(),
                 during_measure: Mutex::new(None),
@@ -2414,6 +2419,7 @@ mod tests {
                 .push((capture.url.clone(), capture.area));
             self.contexts.lock().unwrap().push(capture.context.clone());
             self.scrolls.lock().unwrap().push(capture.scroll);
+            self.frozen_htmls.lock().unwrap().push(capture.html.clone());
             let dom = self.frozen_dom.lock().unwrap().take().unwrap_or_else(|| {
                 FrozenDom::new(crate::frozen::inspect_copy(&capture.html).unwrap(), 0, 0)
             });
@@ -2892,6 +2898,29 @@ mod tests {
         );
     }
 
+    /// `RENDER-9`・`AISNAP-19`・`CDP-8`・TASK-134・#1964: 値の入った伏せる `input` がある文書は、値を空にした写しを描画層へ渡して
+    /// 撮る。描画層が値の残る DOM を作れば、木 A との照合で断って画像を返さない。
+    #[test]
+    fn render9_frozen_capture_sends_blanked_copy() {
+        let r = CountingRenderer::new();
+        let (_dir, app) = interactive_app(Arc::clone(&r), "frozen-blank");
+        let login = "<form><input name=user value=alice><input type=password value=secret></form>";
+        commit_static_page(&app, login);
+        app.capture_frozen_screenshot(FrozenArea::Viewport, None)
+            .unwrap();
+        let blanked = "<html><head></head><body><form><input name=\"user\" value=\"alice\">\
+            <input type=\"password\"></form></body></html>";
+        assert_eq!(*r.frozen_htmls.lock().unwrap(), [blanked]);
+        assert_eq!(r.frozen_shots(), 1);
+
+        let mut leaked = crate::frozen::inspect_copy(blanked).unwrap();
+        leaked[5].attrs.push(("value".into(), "secret".into()));
+        *r.frozen_dom.lock().unwrap() = Some(FrozenDom::new(leaked, 0, 0));
+        let shot = app.capture_frozen_screenshot(FrozenArea::Viewport, None);
+        assert!(matches!(shot, Err(RenderError::NotCapturable)), "{shot:?}");
+        assert_eq!(r.frozen_shots(), 1);
+    }
+
     /// `CDP-8`・S-6・M-3: ページが無い・伏せた世代（静的な世代の印も）・操作モード・検査で断る文書は、描画層へ何も送らない。
     /// 送っていないため、読み込み済みの世代は保つ。
     #[test]
@@ -2907,7 +2936,10 @@ mod tests {
         };
         assert_eq!(err(&app), "PageNotLoaded");
 
-        commit_static_page(&app, "<form><input type=password></form>");
+        commit_static_page(
+            &app,
+            "<form><textarea autocomplete=cc-number></textarea></form>",
+        );
         app.element_visibility(&ElementRef::Selector("form".into()))
             .unwrap();
         let (loads, renders) = (r.loads(), r.renders());
