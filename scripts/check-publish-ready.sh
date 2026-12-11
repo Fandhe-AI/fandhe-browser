@@ -13,7 +13,7 @@
 # ルートの profile を読まないため複製している。panic = "abort" 前提の維持）を検査する。
 #
 # `.github/workflows/release.yml` については、crate の choice 選択肢が公開対象 9 件と一致することと、共通ワークフローの
-# 呼び出しの形（`Fandhe-AI/actions` の参照が 40 桁 SHA 固定・`auth: oidc`・呼び出しジョブの permissions が
+# 呼び出しの形（`Fandhe-AI/actions` の参照が `@latest`・`auth: oidc`・呼び出しジョブの permissions が
 # `contents: read` と `id-token: write` の 2 つだけ・ほかのジョブに id-token と書き込み権限が無い・secret を渡さない）を
 # 検査する。呼び出しジョブの permissions はそのまま共通ワークフローの publish ジョブの権限になるため。
 #
@@ -214,7 +214,7 @@ job_problems() {
 
 # workflow_problems <release.yml>: inputs.crate の choice 選択肢が公開対象（RELEASE_CRATES の 9 件）と一致するか。
 # 一覧の転記漏れ（公開できない crate・存在しない crate が選べる状態）を防ぐ。
-# あわせて共通ワークフローの呼び出しの形を確かめる: `Fandhe-AI/actions/` の参照はすべて 40 桁 SHA 固定で、
+# あわせて共通ワークフローの呼び出しの形を確かめる: `Fandhe-AI/actions/` の参照はすべて `@latest` で、
 # `crates-release.yml` の呼び出しが 1 件以上あること、ジョブごとの権限・auth・environment（job_problems）、secret を
 # 渡さない・参照しないこと（auth: oidc では crates.io のトークンを使わない。コメント行も対象）。
 workflow_problems() {
@@ -227,10 +227,10 @@ workflow_problems() {
   if [ "${listed}" != "${#RELEASE_CRATES[@]}" ]; then
     echo "$1: expected ${#RELEASE_CRATES[@]} crate choices, found ${listed}"
   fi
-  grep -Eq '^ +uses: Fandhe-AI/actions/\.github/workflows/crates-release\.yml@[0-9a-f]{40}$' "$1" \
-    || echo "$1: no crates-release.yml call pinned to a 40-character commit SHA"
-  if grep -E 'Fandhe-AI/actions/' "$1" | grep -Evq '@[0-9a-f]{40}$'; then
-    echo "$1: every Fandhe-AI/actions reference must be pinned to a 40-character commit SHA"
+  grep -Eq '^ +uses: Fandhe-AI/actions/\.github/workflows/crates-release\.yml@latest$' "$1" \
+    || echo "$1: no crates-release.yml call using @latest"
+  if grep -E 'Fandhe-AI/actions/' "$1" | grep -Evq '@latest$'; then
+    echo "$1: every Fandhe-AI/actions reference must use @latest"
   fi
   job_problems "$1" | sort -u
   grep -Eq 'secrets:[[:space:]]*inherit' "$1" && echo "$1: secrets: inherit must not be used"
@@ -358,7 +358,7 @@ self_test() {
       echo "    permissions:"
       echo "      contents: read"
       echo "      id-token: write"
-      echo "    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@${pin}"
+      echo "    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest"
       echo "    with:"
       echo "      auth: oidc"
       echo "      environment: crates-io-release"
@@ -389,8 +389,9 @@ self_test() {
     awk "$3" "${tmp}/rel-ok.yml" >"${tmp}/rel-mut.yml"
     wcheck "$1" "$2"
   }
-  wexpect "workflow uses @latest" "no crates-release.yml call pinned" "s/@${pin}/@latest/"
-  wexpect "workflow uses a short SHA" "no crates-release.yml call pinned" "s/@${pin}/@0123456/"
+  wexpect "workflow pins a full SHA" "no crates-release.yml call using @latest" "s/@latest/@${pin}/"
+  wexpect "workflow uses a short SHA" "no crates-release.yml call using @latest" "s/@latest/@0123456/"
+  wexpect "workflow uses @main" "no crates-release.yml call using @latest" "s/@latest/@main/"
   wexpect "workflow with id-token on a non-caller job" "allowed only in a job that calls crates-release.yml (found in job guard)" \
     "s/^      actions: read$/      id-token: write/"
   wawk "workflow with id-token at the top level" "id-token may appear only as the id-token: write permission" \
@@ -443,8 +444,8 @@ self_test() {
   wexpect "workflow with secrets: inherit" "secrets: inherit must not be used" "\$a\\
     secrets: inherit"
   wexpect "workflow with another environment" "environment must be crates-io-release" "s/environment: crates-io-release/environment: release-x/"
-  wexpect "workflow with an unpinned second call" "every Fandhe-AI/actions reference must be pinned" "\$a\\
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest"
+  wexpect "workflow with a second call not using @latest" "every Fandhe-AI/actions reference must use @latest" "\$a\\
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@${pin}"
 
   [ "${fail}" -eq 0 ] || { echo "NG: check-publish-ready self-test failed" >&2; exit 1; }
   echo "OK: check-publish-ready self-test passed"
