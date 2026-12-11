@@ -109,8 +109,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions の main（2026-12-06）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
+    # Fandhe-AI/actions の main（2026-12-11。#537 の publish の precheck の修正を含む）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@96fc58461e02ab1fc2071713fb4026db97317296
     with:
       crates: ${{ inputs.crate != 'all' && inputs.crate || '' }}
       workspace: ${{ inputs.crate == 'all' }}
@@ -118,6 +118,9 @@ jobs:
       mode: ${{ inputs.mode }}
       expected_sha: ${{ inputs.expected_sha }}
       auth: oidc
+      # crates.io の owner（docs/crates-release.md §7.7。全 owner がこの集合に含まれないと publish が認証の前に止まる）。
+      # 9 件とも user の aLiz-Nancy だけ（2026-12-11 に crates.io の owners API で確認）。owner を変えたら同じ PR で更新する
+      crates-io-owners: aLiz-Nancy
       environment: crates-io-release
       workspace-dir: .
       # ルートの設定 2 ファイルの sha256（生バイト。`.gitattributes` で LF 固定）。変更したら同じ PR で更新する
@@ -128,10 +131,10 @@ jobs:
       build-runners: '["ubuntu-latest","macos-latest"]'
       build-timeout-minutes: 90
       verify-timeout-minutes: 90
-      # 8 件の公開と事後照合（docs/crates-release.md §6.5: 1320 + 8 × (310 + 1360) + 240 秒 ≒ 249 分）に、
-      # 429 の待ち（300 秒 × 12 回 = 60 分）を足す。OIDC の短期トークンは 30 分で切れ、共通ワークフローは残りが足りなければ
-      # 次の 1 件を始めずに止まるので、8 件が 1 回で終わらないことがある（Re-run failed jobs で続きから再開する）
-      publish-timeout-minutes: 310
+      # 8 件の公開と事後照合の最悪値（docs/crates-release.md §6.5: 1320 + 8 × (310 + 1360 + 取り直し 90) + 240 秒 ≒ 261 分）に、
+      # 429 の待ち（300 秒 × 12 回 = 60 分）を足す。OIDC の短期トークン（30 分）は残りが足りなければ共通ワークフローが取り直す。
+      # 取り直せないときとジョブの上限に足りないときは、次の 1 件を始めずに止まる（Re-run failed jobs で続きから再開する）
+      publish-timeout-minutes: 321
 
   release-host:
     # 本体の後に動かす。単体指定で release が skipped のときも動くよう状態関数を使い、上流の結果は許可する値で明示する
@@ -149,18 +152,23 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions の main（2026-12-06）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@69747d9afa096e65ef66671f8a962e554e3c26f6
+    # Fandhe-AI/actions の main（2026-12-11。#537 の publish の precheck の修正を含む）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@96fc58461e02ab1fc2071713fb4026db97317296
     with:
       crates: fandhe-browser-servo-host
       version: ${{ inputs.version }}
       mode: ${{ inputs.mode }}
       expected_sha: ${{ inputs.expected_sha }}
       auth: oidc
+      # release と同じ（docs/crates-release.md §7.7）
+      crates-io-owners: aLiz-Nancy
       environment: crates-io-release
       workspace-dir: servo-host
-      # .cargo/config.toml は servo-host/ とルートの 2 つが効く（Windows の CRT の打ち消し）。共通ワークフローの pin は
-      # 1 つだけを照合するため指定しない（ルート側は release ジョブが pin する）
+      # .cargo/config.toml は servo-host/ とルートの 2 つが効く（Windows の CRT の打ち消し）。両方を `<dir>=<sha256>` の列で
+      # 固定する（ルートは `.`。docs/crates-release.md §4.2）。rust-toolchain.toml はルートの 1 つだけ。変更したら同じ PR で更新する
+      cargo-config-sha256: |
+        .=545463cdd4d49d2d5907d923923d4fde57cbb99d99dfba9a315eb54901e22f8f
+        servo-host=b4596ccc636d1968890950044aadbb10a8ddc7f977e11f16e40f75022514edea
       rust-toolchain-sha256: 184d7bea402a3df0e0115bfb03d85fcb431fbfeec5198ec2ac0f45c0be52d380
       build-setup-script: scripts/release-build-prepare.sh
       build-check-script: scripts/release-build-check.sh
