@@ -299,6 +299,7 @@ options §7 を引き継ぐ。本書で新たに加わった未確認事項と�
   - 一覧を指定した起動では、主フレームの転送を断る（fail-closed）。一覧のアプリの中の転送（`/` → `/login` など）は、転送先の URL を直接開いて使う
   - サブリソースが転送されると、一覧の (host, port) へ scheme が違ったまま届きうる。egress プロキシは CONNECT で受けるため scheme が届かない。受け入れるのは http と https の取り違えに限り、`ws:`・`wss:`・`file:` など http(S) 以外の scheme は含まない（WebSocket の拒否〔§8.3〕と scheme の検証は変えない）
   - Servo が転送の各段の URL を検査点に渡すようになったら見直す
+- 一覧の `localhost` と Service Worker の実測（macOS 26・arm64。#1989）: Servo 0.8.0 は一覧の `localhost` へ自分で解決した IP ではなく `CONNECT localhost:<port>` を送り、egress プロキシ経由で届く。Service Worker は `dom_serviceworker_enabled` を false に固定して公開せず、登録・取得の経路が無い。試験は `crates/fandhe-browser-render/tests/real_host.rs` の `render3_listed_localhost_connects_by_name_via_proxy`・`render3_service_worker_is_not_exposed`（Linux は CI の `servo-host-ubuntu`）
 - 測定（#1433）は `--ro-bind / /` で行ったが、本番は `--dev-bind / /` である。そのため、測定は本番の FS 上の UDS の迂回を覆っていない。#1485 の隠蔽の実地確認は、`isolation.rs` と `tests/host_process.rs` の本物の bwrap を使うテストが担う。実 Servo ホストでの確認はマージ後の xos-measure `egress-host`（人間が実行）。
 - macOS のプローブは試走の終了コードだけで判定し、ns の比較のような偽物を排する手段が無い（Linux は #1459・#1466 で解決）。残余リスクとして受け入れる（2026-11-04・#1457）。
 - 信頼判定の TOCTOU（#1466）: 実起動は、プローブ時にキャッシュした bwrap の実体パスを `select_trusted` で通し直さずに使う。実体は root 所有で祖先まで書き込み不可のまま、プロセスの生存中は変わらない前提に立つ。差し替えには root が要るため脅威モデルの外とする。
