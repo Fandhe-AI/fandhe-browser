@@ -76,13 +76,13 @@ cargo install fandhe-browser-cli --locked
 ```
 
 - Rust（stable）と C ツールチェーンが要ります（macOS は Xcode Command Line Tools、Linux は `build-essential` 相当）。既定ビルドは V8 の prebuilt 静的ライブラリをダウンロードするため、crates.io と GitHub Releases への接続が要ります
-- 公開対象は 8 crate（`fandhe-browser-profile`・`-js`・`-core`・`-ai`・`-cdp`・`-render`・`-cli`・`-mcp`）で、版は共通です。別 workspace の `fandhe-browser-servo-host`（描画ホスト。macOS・Linux 向け）も同じ版で公開しています（初回は 0.1.1。公開パイプライン `release.yml` は 9 件を扱う。#1543）
+- 公開対象は 8 crate（`fandhe-browser-profile`・`-js`・`-core`・`-ai`・`-cdp`・`-render`・`-cli`・`-mcp`）で、版は共通です。別 workspace の `fandhe-browser-servo-host`（描画ホスト。macOS・Linux 向け）も同じ版で公開しています（初回は 0.1.1。0.2.0 は本体 8 crate だけが公開され、ホストはありません。公開パイプライン `release.yml` は 9 件を扱う。#1543）
 
 ### 描画ホスト（screenshot）
 
 `query`・`navigate`・`launch` は描画ホストなしで動きます。`screenshot` には描画ホスト `fandhe-browser-servo-host` の導入が必要で、無いと `rendering is not available` で失敗します。
 
-- 公開状況: ホストは 0.1.1 から crates.io で公開しています。0.1.1 以前には脆弱性があります（GHSA-pxmc-hqwc-jh66: `fandhe-browser-servo-host`・`fandhe-browser-cli`、GHSA-fr63-ff25-v69j: `fandhe-browser-render`・`fandhe-browser-cli`。修正は 0.1.2）。最新版を使い、CLI とホストは同じ版にしてください
+- 公開状況: ホストは 0.1.1 から crates.io で公開しています。0.1.1 以前には脆弱性があります（GHSA-pxmc-hqwc-jh66: `fandhe-browser-servo-host`・`fandhe-browser-cli`、GHSA-fr63-ff25-v69j: `fandhe-browser-render`・`fandhe-browser-cli`。修正は 0.1.2）。最新版を使い、CLI とホストは同じ版にしてください（0.2.0 は同じ版のホストが無いので、0.2.1 以降を使ってください）
 - 対象 OS: macOS・Linux。Windows は対象外です（`cargo install` は ANGLE の `libEGL.dll`・`libGLESv2.dll` を置かず、egress 隔離も未実装で GA の対象外のため。#1524）
 - ライセンス: ホストの crate は Servo（MPL-2.0）のソースを含まず `MIT OR Apache-2.0` ですが、ビルドしたバイナリには MPL-2.0 が適用されます（`NOTICE` 参照）
 
@@ -111,7 +111,7 @@ fandhe-browser screenshot https://example.com example.png
 
 ### 操作モードのログインを残す
 
-操作モード（クリックと入力ができるモード）でしたログインを、許したサイトだけプロファイルに残せます（`PROF-7`・TASK-139・MS-11。0.2.0 から。0.1.2 以前には入っていません）。**既定では何も残りません。**
+操作モード（クリックと入力ができるモード）でしたログインを、許したサイトだけプロファイルに残せます（`PROF-7`・TASK-139・MS-11。0.2.1 から。0.2.0 は同じ版の描画ホストが公開されていないため使えません。0.1.2 以前には入っていません）。**既定では何も残りません。**
 
 設定ファイルで操作モードとサイトを許し、`--profile-dir` を付けて起動します。描画ホストの導入も必要です。
 
