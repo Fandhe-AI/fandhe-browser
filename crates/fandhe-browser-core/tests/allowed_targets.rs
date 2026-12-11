@@ -39,6 +39,8 @@ fn render_3_allowed_target_rejects_unlistable_targets_from_outside_the_crate() {
         "http://169.254.169.254:80",    // リンクローカル（メタデータ）
         "http://100.100.100.200:80",    // クラウドの管理用
         "http://[fd00:ec2::254]:80",    // クラウドの管理用（IPv6）
+        "http://192.0.0.192:80",        // クラウドの管理用（Oracle）
+        "http://[fd00:42::42]:80",      // クラウドの管理用（Scaleway）
         "http://[::ffff:127.0.0.1]:80", // IPv4 の埋め込み
     ] {
         let err = AllowedTarget::parse(target).expect_err(target);

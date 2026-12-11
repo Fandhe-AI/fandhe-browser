@@ -780,6 +780,24 @@ mod unix_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
+    /// `RENDER-3`・`SEC-2`・TASK-134・MS-12: 一覧が無く内側を断る既定でも `localhost` は解決器を呼ばず固定し、
+    /// 解決器が公開側を返す設定でも 403（決定記録 `docs/decisions/2026-12-11-localhost-fixed-loopback.md`）。
+    /// 公開側は注入ポリシーでループバック以外を許可して模す。
+    #[test]
+    fn render_3_localhost_is_fixed_and_denied_without_list() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg = EgressProxyConfig::default()
+            .with_address_policy(Arc::new(FnPolicy(|ip| !ip.is_loopback())))
+            .with_resolver(Arc::new(FixedResolver {
+                addrs: vec![SocketAddr::new("192.0.2.1".parse().unwrap(), 9)],
+                calls: Arc::clone(&calls),
+            }));
+        let p = EgressProxy::start(EgressEndpoint::LoopbackTcp, cfg).unwrap();
+        let (head, _) = status(&p, "localhost", 9);
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
     /// RENDER-3・TASK-134: 一覧があっても、一覧外の名前で公開側へ解決される宛先（サブリソース）は今のまま通る。
     /// 公開側は注入ポリシーで loopback を許可して模す。
     #[test]

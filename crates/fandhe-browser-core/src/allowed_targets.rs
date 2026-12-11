@@ -88,20 +88,26 @@ impl fmt::Display for AllowedTarget {
     }
 }
 
-/// リンクローカルの外にあるクラウドの管理用のアドレス（各社の公式資料に載るもの）。
+/// リンクローカルの外にあるクラウドの管理用のアドレス（spec の `security-policy.md`「内側の宛先の一覧に書けない管理用のアドレス」。
+/// `RENDER-3`・`SEC-2`・TASK-134・MS-12）。
 ///
-/// Alibaba Cloud ECS のメタデータ（`100.100.100.200`）と Azure の WireServer（`168.63.129.16`）。
-const CLOUD_METADATA_V4: [Ipv4Addr; 2] = [
+/// Alibaba Cloud ECS のメタデータ（`100.100.100.200`）・Azure の WireServer（`168.63.129.16`）・
+/// Oracle Compute Classic と Cloud@Customer のメタデータ（`192.0.0.192`）。
+/// 取得の内側の判定（`fetch::is_disallowed_address`）も、内側を許す設定でなければ一覧の有無によらずこの表を断る。
+pub(crate) const CLOUD_METADATA_V4: [Ipv4Addr; 3] = [
     Ipv4Addr::new(100, 100, 100, 200),
     Ipv4Addr::new(168, 63, 129, 16),
+    Ipv4Addr::new(192, 0, 0, 192),
 ];
 
-/// IPv6 のクラウドの管理用のアドレス。AWS IMDS（`fd00:ec2::254`）・Google Compute Engine（`fd20:ce::254`）・
-/// OCI（`fd00:c1::a9fe:a9fe`）のメタデータ。
-const CLOUD_METADATA_V6: [Ipv6Addr; 3] = [
+/// IPv6 のクラウドの管理用のアドレス（spec は [`CLOUD_METADATA_V4`] と同じ）。AWS IMDS（`fd00:ec2::254`）・
+/// Google Compute Engine（`fd20:ce::254`）・OCI（`fd00:c1::a9fe:a9fe`）・Scaleway（`fd00:42::42`）のメタデータ。
+/// どれも `fc00::/7` の中で、取得の内側の判定でも断られる。
+const CLOUD_METADATA_V6: [Ipv6Addr; 4] = [
     Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
     Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
     Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+    Ipv6Addr::new(0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042),
 ];
 
 /// 一覧に書けないアドレス（未指定・リンクローカル・クラウドの管理用・マルチキャスト・IPv4 の埋め込み）。
@@ -238,6 +244,15 @@ mod tests {
                 "http://[fd00:ec2::253]:80",
                 target(false, ip("fd00:ec2::253"), 80),
             ),
+            // 管理用のアドレスの隣は書ける（表のアドレスちょうどだけを断る）。
+            (
+                "http://192.0.0.193:80",
+                target(false, ip("192.0.0.193"), 80),
+            ),
+            (
+                "http://[fd00:42::43]:80",
+                target(false, ip("fd00:42::43"), 80),
+            ),
             // NAT64 のうち /96 と 1::/48 以外は、fetch が公開扱いにするのと同じく埋め込みと見なさない。
             (
                 "http://[64:ff9b:2::1]:80",
@@ -300,6 +315,9 @@ mod tests {
             "http://[FD00:EC2:0::254]:80",
             "http://[fd20:ce::254]:80",
             "http://[fd00:c1::a9fe:a9fe]:80",
+            "http://192.0.0.192:80",
+            "http://[fd00:42::42]:80",
+            "http://[FD00:0042:0:0:0:0:0:0042]:80",
         ] {
             assert!(
                 matches!(
