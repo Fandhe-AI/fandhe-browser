@@ -1155,6 +1155,7 @@ fn render3_unisolated_launch_routes_through_proxy() {
 }
 
 /// 一覧に `http://localhost:<port>` だけを渡し、内部アドレスは許さない `HostRenderer`（unix の隔離なし起動）。
+#[cfg(unix)]
 fn localhost_listed_renderer(port: u16) -> HostRenderer {
     let target = fandhe_browser_core::AllowedTarget::parse(&format!("http://localhost:{port}"))
         .expect("allowed target");
