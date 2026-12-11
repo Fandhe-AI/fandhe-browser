@@ -64,7 +64,7 @@ PAGE_ROUTES = ("redirect", "img", "fetch", "ws", "internal", "internal_real", "d
 
 
 class _PageHandler(http.server.BaseHTTPRequestHandler):
-    """固定の辞書から HTML を返す（ディスクを読まない）。クエリは無視し、GET/HEAD と本文の受け口の POST 以外は 405。"""
+    """固定の辞書から HTML を返す（ディスクを読まない）。クエリは無視し、GET/HEAD と（`--body-routes` のときの）本文の受け口の POST 以外は 405。"""
 
     pages: dict[str, str] = {}
     # パス -> Location の 302 辞書。既存の REDIRECT_PATH に加え、診断が有効なときだけ /redirect-late を登録する。
@@ -75,6 +75,8 @@ class _PageHandler(http.server.BaseHTTPRequestHandler):
     beacon_lock = threading.Lock()
     # 本文付きの要求の受信件数（`BODY_SINK_PATH` だけ・上限つき。Issue #1421）。
     body_posts = 0
+    # 受け口を開くか。`--body-routes` のときだけ真（それ以外は受け口も 405 にして、受ける要求の範囲を広げない）。
+    body_sink = False
 
     def _path(self) -> str:
         return self.path.split("?", 1)[0].split("#", 1)[0]
@@ -115,8 +117,8 @@ class _PageHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self) -> None:  # noqa: N802
-        """本文の受け口だけ受けて件数を数え、204 を返す。本文は上限内だけ読み捨てる（記録しない）。"""
-        if self._path() != fixtures.BODY_SINK_PATH:
+        """受け口が開いているときだけ本文の受け口の POST を受けて件数を数え、204 を返す。本文は上限内だけ読み捨てる（記録しない）。"""
+        if not self.body_sink or self._path() != fixtures.BODY_SINK_PATH:
             self._no()
             return
         raw = self.headers.get("Content-Length", "")
@@ -615,7 +617,8 @@ def run(args: argparse.Namespace, ports: dict[str, int]) -> dict[str, Any]:
     page_port = server.server_address[1]
     _PageHandler.pages = fixtures.build_pages(ports, literal=literal)
     _PageHandler.redirects = {fixtures.REDIRECT_PATH: fixtures.redirect_location(ports, literal=literal)}
-    if getattr(args, "body_routes", False):
+    _PageHandler.body_sink = bool(getattr(args, "body_routes", False))
+    if _PageHandler.body_sink:
         _PageHandler.pages = {**_PageHandler.pages, **fixtures.BODY_PAGES}
     testnet_on = bool(getattr(args, "testnet", False)) and all(r in ports for r in testnet.TESTNET_ROUTES)
     if testnet_on:
