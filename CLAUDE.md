@@ -58,7 +58,7 @@ fandhe-browser/
 │   ├── design/                    # 設計ドキュメント（public。servo-host-design.md・render-host-protocol.schema.json 等）
 │   ├── setup/                     # 環境別セットアップ手順書（windows.md）
 │   └── spec/                      # fandhe-browser-spec submodule（private・要アクセス権）
-├── .github/workflows/             # ai-review・update-external・ci（push/pull_request で稼働・PR は ubuntu＋`cross-target-check`〔macOS・Windows は PR で走らせない〕、main push で 3 OS・docs-only 判定は `scripts/ci-changes.sh`）/ release（crates.io 公開。8 crate と Servo ホストの 9 件・dry-run 既定・Environment 承認。発火条件は workflow_dispatch 限定のまま。#1531。本体は Fandhe-AI/actions の共通ワークフロー `crates-release.yml` を 40 桁 SHA 固定で呼ぶ）/ xos-measure（手動専用。TASK-49・TASK-59 の 3 OS 計測。required に含めない）/ main-red-notify（main の CI の最新の push の run が赤なら Issue を起票し、緑で close。workflow_run・required に含めない）
+├── .github/workflows/             # ai-review・update-external・ci（push/pull_request で稼働・PR は ubuntu＋`cross-target-check`〔macOS・Windows は PR で走らせない〕、main push で 3 OS・docs-only 判定は `scripts/ci-changes.sh`）/ release（crates.io 公開。8 crate と Servo ホストの 9 件・dry-run 既定・Environment 承認。発火条件は workflow_dispatch 限定のまま。#1531。本体は Fandhe-AI/actions の共通ワークフロー `crates-release.yml` を `@latest` で呼ぶ）/ xos-measure（手動専用。TASK-49・TASK-59 の 3 OS 計測。required に含めない）/ main-red-notify（main の CI の最新の push の run が赤なら Issue を起票し、緑で close。workflow_run・required に含めない）
 ├── .agents/skills/                # npx skills add の導入実体
 └── .claude/
     ├── agents/                    # カテゴリ別 subagent 定義

@@ -18,8 +18,6 @@ name: release
 #
 # 変えてはならないもの:
 # - ファイル名 `release.yml` と environment `crates-io-release`（crates.io の Trusted Publishing の登録はこの 2 つで照合する）。
-# - `uses:` の 40 桁 SHA 固定。可変参照にすると呼ばれる側の変更が本リポジトリの公開権限のまま動く。更新は本ファイルの PR で
-#   行い、差分をレビューする（AGENTS.md の Fandhe-AI/actions の @latest 規約の例外）。
 # - 認証は `auth: oidc`（crates.io の Trusted Publishing）。共通ワークフローを呼ぶ 2 つのジョブ（release・release-host）の
 #   permissions は `contents: read` と ID トークンの発行権限の 2 つだけ（呼ばれる側の publish ジョブはこの権限を引き継ぐ）。
 #   ほかのジョブ（guard・smoke）とトップレベルには ID トークンの権限を付けない。crates.io のトークンも secret も渡さない
@@ -112,8 +110,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions の main（2026-12-11。#543 の dry-run でも publish の precheck を流す precheck ジョブを含む）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@863de1daaef8fe3664ed1709a00faa039306fe62
+    # Fandhe-AI/actions は `@latest`（2026-12-11。SHA 固定の例外を撤回。.claude/rules/ci.md「公開」節）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest
     with:
       crates: ${{ inputs.crate != 'all' && inputs.crate || '' }}
       workspace: ${{ inputs.crate == 'all' }}
@@ -155,8 +153,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions の main（2026-12-11。#543 の dry-run でも publish の precheck を流す precheck ジョブを含む）
-    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@863de1daaef8fe3664ed1709a00faa039306fe62
+    # Fandhe-AI/actions は `@latest`（2026-12-11。SHA 固定の例外を撤回。.claude/rules/ci.md「公開」節）
+    uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest
     with:
       crates: fandhe-browser-servo-host
       version: ${{ inputs.version }}
