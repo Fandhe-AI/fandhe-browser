@@ -1,3 +1,18 @@
+---
+paths:
+  - "**/Cargo.toml"
+  - "**/Cargo.lock"
+  - "**/deny.toml"
+  - "**/about.toml"
+  - "NOTICE"
+  - "LICENSE-*"
+  - "servo-host/**"
+  - "crates/fandhe-browser-render/**"
+  - "crates/fandhe-browser-core/profiles/**"
+  - "docker/**"
+  - "Dockerfile"
+---
+
 # ライセンス規約（リポ固有。OSS 系ビヘイビア）
 
 ## 本体ライセンス
