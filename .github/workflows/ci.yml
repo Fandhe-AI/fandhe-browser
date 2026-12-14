@@ -1334,10 +1334,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEEP: ${{ steps.cache.outputs.cache-primary-key }}
           PREFIX: rust-${{ runner.os }}-servohost-
+        # actions: write はリポジトリの全 cache を消せるため、消す前に一覧の key がすべて接頭辞で始まることを
+        # 確かめ、外れた key が 1 件でもあれば何も消さずに失敗する
         run: |
           set -euo pipefail
-          gh cache list -R "$GITHUB_REPOSITORY" --key "$PREFIX" --ref refs/heads/main --limit 100 \
-            --json key --jq '.[].key' | while read -r k; do
+          keys=$(gh cache list -R "$GITHUB_REPOSITORY" --key "$PREFIX" --ref refs/heads/main --limit 100 \
+            --json key --jq '.[].key')
+          for k in $keys; do
+            case "$k" in
+              "$PREFIX"*) ;;
+              *) echo "::error::unexpected cache key (not $PREFIX*): $k"; exit 1 ;;
+            esac
+          done
+          for k in $keys; do
             if [ "$k" != "$KEEP" ]; then
               echo "delete: $k"
               gh cache delete "$k" -R "$GITHUB_REPOSITORY"
