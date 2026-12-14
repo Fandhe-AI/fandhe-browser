@@ -77,6 +77,7 @@ main セッションはオーケストレーションに徹し、調査・実装
 - **Conventional Commits**: `--no-verify` 禁止
 - **セキュリティレビュー**: PR 作成前に OWASP Top 10＋偽装機能・プロファイル境界を確認
 - **ユーザー承認フロー**: 実装の着手 / 依存の追加・更新 / `unsafe` の新規追加 / ライセンス判断 / Issue 起票 / 既存ファイル上書き / implement-issue の実装開始（計画承認後）は必ずユーザー承認を経る
+- **非 Cargo 資産**: ビルド時に埋め込むデータ（`include_str!` 等の事前生成 JSON）・外部テストスイート・ベンダーした資産は `cargo deny` の対象外。導入時にライセンスを手動確認し、`NOTICE` に帰属表示を記載する（ライセンス判断はユーザーへ報告。[licensing](.claude/rules/licensing.md)「非 Cargo 資産」）
 - **spec 参照**: `docs/spec` の内容を引用・要約する際は TASK-n・ビヘイビア ID（`<PREFIX>-<N>`）・MS-n を併記する。`docs/spec` は本リポから編集しない
 - **implement-issue-tree**: `.claude/workflows/implement-issue-tree.js`（相対 symlink）を named workflow として利用できる
 
