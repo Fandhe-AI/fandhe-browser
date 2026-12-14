@@ -1,0 +1,78 @@
+name: servohost-cache-prune
+
+# main の CI（ci.yml の `CI`）が終わった後に、main の古い servohost の cache を消す（#2031）。
+# servo-host-ubuntu は main で新しい servohost（約 3GB）を保存するが、古い世代は 7 日使われないまで残り、
+# 上限 10GB の余裕を食う。ここで main（refs/heads/main）の接頭辞 rust-Linux-servohost- の cache のうち
+# 作成が最も新しい 1 件を残し、残りを id で消す。消すのが保存の後になるので、servo-host の lock が
+# 変わった main の CI の run の間だけ新旧の servohost が並ぶ（見積もりは
+# .claude/rules/github-actions.md「cache は ubuntu だけ」）。
+#
+# ci.yml のジョブにせず workflow_run の別 workflow にしている理由:
+# - actions: write はリポジトリの全 cache を消せる。ci.yml のジョブに付けると同じリポジトリの PR の
+#   コードもその権限で動く。workflow_run は既定ブランチの定義で動き、ここは checkout もしないので、
+#   PR のコードはこの権限で動かない
+# - ci.yml に非 required の補助ジョブを足さない方針（.claude/rules/github-actions.md「必須チェックとジョブ名」）。
+#   check-run は既定ブランチの commit に付き、PR の HEAD には出ないので required checks（ruleset）の更新も要らない
+#
+# 監視する workflow は ID（366508015 = ci.yml の `CI`）で固定する（main-red-notify.yml と同じ）。
+# ci.yml の `name:` を変えたら `workflows:` を、ID が変わったら `if` を直す。
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+# concurrency は付けない。2 本が同時に走っても、どちらも「作成が最も新しい 1 件を残す」ので結果は同じで、
+# 先に消された id の 404 は消済みとして扱う
+
+jobs:
+  prune:
+    # main への push で起動した CI に限る（PR・workflow_dispatch・同名 head ブランチの fork PR では動かさない）
+    if: >-
+      github.event.workflow_run.workflow_id == 366508015 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    # actions: write の token を持つため、GitHub ホステッド（gh 入り）で動かす
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # actions: write は cache の一覧と削除だけに使う
+    permissions:
+      actions: write
+    steps:
+      - name: "main の古い servohost の cache の削除"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: rust-Linux-servohost-
+        # 消す前に、一覧の全件の key が接頭辞で始まり ref が main であることを確かめ、外れたものが
+        # 1 件でもあれば何も消さずに失敗する（actions: write はほかの種別の cache も消せるため）
+        run: |
+          set -euo pipefail
+          query="key=$PREFIX&ref=refs/heads/main&sort=created_at&direction=desc&per_page=100"
+          list=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?$query" \
+            --jq '.actions_caches[] | [.id, .key, .ref] | @tsv')
+          while IFS=$'\t' read -r id key ref; do
+            [ -n "$id" ] || continue
+            case "$id" in *[!0-9]*) echo "::error::unexpected cache id: $id"; exit 1 ;; esac
+            case "$key" in "$PREFIX"*) ;; *) echo "::error::unexpected cache key (not $PREFIX*): $key"; exit 1 ;; esac
+            [ "$ref" = refs/heads/main ] || { echo "::error::unexpected cache ref: $ref ($key)"; exit 1; }
+          done <<< "$list"
+          n=0
+          while IFS=$'\t' read -r id key ref; do
+            [ -n "$id" ] || continue
+            n=$((n + 1))
+            if [ "$n" -eq 1 ]; then
+              echo "keep: $key"
+              continue
+            fi
+            echo "delete: $id $key"
+            if ! out=$(gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" 2>&1); then
+              case "$out" in
+                *"HTTP 404"*) echo "already deleted: $id" ;;
+                *) echo "$out" >&2; exit 1 ;;
+              esac
+            fi
+          done <<< "$list"
