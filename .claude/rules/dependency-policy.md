@@ -1,3 +1,11 @@
+---
+paths:
+  - "**/Cargo.toml"
+  - "**/Cargo.lock"
+  - "**/package.json"
+  - "**/package-lock.json"
+---
+
 # 依存管理規約（リポ固有）
 
 ## 原則

@@ -1,3 +1,23 @@
+---
+paths:
+  - ".github/**"
+  - "scripts/**"
+  - "Makefile"
+  - "harness/**"
+  - "**/Cargo.toml"
+  - "**/Cargo.lock"
+  - "**/deny.toml"
+  - "**/about.toml"
+  - "rust-toolchain.toml"
+  - ".cargo/**"
+  - "servo-host/.cargo/**"
+  - "lefthook.yml"
+  - "commitlint*.mjs"
+  - "Dockerfile"
+  - "compose.yaml"
+  - "docker/**"
+---
+
 # CI・ローカル検証規約（リポ固有。XOS・REPAIR 系ビヘイビア）
 
 ## ローカルゲート（コミット・PR 前）
