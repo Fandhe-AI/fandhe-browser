@@ -60,7 +60,7 @@ name: CI
 #   毎回どれかが追い出されていたため。macOS・Windows は PR で走らず、main の所要時間は
 #   servo-host-windows が決めるので、cache を外しても PR・main とも延びない）
 # - servohost は main では restore-keys を使わない（部分復元から保存すると古い版の成果物が溜まり
-#   5GB を超えるため）。保存の直前に古い servohost を消し、新旧 2 世代が並ぶ山を作らない
+#   5GB を超えるため）。古い servohost は main の CI の後に servohost-cache-prune.yml が消す
 
 on:
   workflow_dispatch:
@@ -1199,10 +1199,9 @@ jobs:
     # 参考: cache なし・PR 29 分 53 秒（38748905100）、cache あり・PR 約 2.5 分（38803361812 など）、
     #   cache あり・main 22 分 18 秒（38805174165。[render-real-host] を含む。release ビルドは毎回コールドで約 15 分）
     timeout-minutes: 75
-    # actions: write は main の保存の直前に古い servohost の cache を消すためだけに使う（#2031）。
-    # 消す対象は接頭辞 rust-<OS>-servohost- の main の cache に限り、ほかの種別には触れない
+    # 古い servohost の cache は main の CI の後に servohost-cache-prune.yml が消す（#2031）。
+    # PR のコードも動くこのジョブには actions: write を付けない
     permissions:
-      actions: write
       contents: read
     env:
       CARGO_INCREMENTAL: "0"
@@ -1325,33 +1324,6 @@ jobs:
       - name: "cache 保存前に servo-host の成果物を prune"
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         run: bash scripts/ci-prune-target.sh --workspace-root servo-host
-      # 新しい世代を保存する前に、main の古い servohost を消す（#2031）。保存の後に消すと新旧 2 世代
-      # （約 3GB ずつ）が並ぶ山ができ、上限 10GB の余裕を食うため。消してから保存までの間に走った PR は
-      # servohost を復元できずコールドビルドになるが、保存が終われば次の run から当たる
-      - name: "古い servohost の cache の削除（main のみ・保存の直前）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEEP: ${{ steps.cache.outputs.cache-primary-key }}
-          PREFIX: rust-${{ runner.os }}-servohost-
-        # actions: write はリポジトリの全 cache を消せるため、消す前に一覧の key がすべて接頭辞で始まることを
-        # 確かめ、外れた key が 1 件でもあれば何も消さずに失敗する
-        run: |
-          set -euo pipefail
-          keys=$(gh cache list -R "$GITHUB_REPOSITORY" --key "$PREFIX" --ref refs/heads/main --limit 100 \
-            --json key --jq '.[].key')
-          for k in $keys; do
-            case "$k" in
-              "$PREFIX"*) ;;
-              *) echo "::error::unexpected cache key (not $PREFIX*): $k"; exit 1 ;;
-            esac
-          done
-          for k in $keys; do
-            if [ "$k" != "$KEEP" ]; then
-              echo "delete: $k"
-              gh cache delete "$k" -R "$GITHUB_REPOSITORY"
-            fi
-          done
       - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
