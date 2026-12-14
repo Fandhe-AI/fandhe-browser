@@ -53,13 +53,14 @@ name: CI
 #   ことによる bump（依存のビルドスクリプト・proc-macro が debuginfo なし → 行番号付きに変わり、
 #   それらに依存する crate の `-C metadata` も連鎖して変わるため、旧版の blob では依存を毎回
 #   再ビルドする）。registry のみの cross は target を含まないため上げない。ubuntu の features だけは
-#   2026-11-28 の 3 ジョブ分割で保存する target が既定の組の分だけになったため v4（macOS は v3 のまま）
+#   2026-11-28 の 3 ジョブ分割で保存する target が既定の組の分だけになったため v4
 # - ubuntu の features の cache（features-v4）は rust-features-ubuntu{,-engines,-boa} の 3 ジョブで共有し、
 #   保存は rust-features-ubuntu だけ（容量の上限 10GB に近いため 1 個に保つ）
-# - servo-host-macos・servo-host-windows は cache なし（servohost の cache は ubuntu のみ。設計 §6.3）
-# - Windows も同じ形で cache する。以前は prune が「想定外の crate / target 名」で fail したため
-#   除外していた（Windows の jq の CRLF 出力が原因と推定。対処は scripts/ci-prune-target.sh の
-#   ヘッダー参照）。Windows の key は runner.os が `Windows` になるため Linux・macOS と衝突しない
+# - cache は ubuntu のジョブだけ。macOS・Windows のジョブは cache なし（#2031。1 世代が 10GB を超え、
+#   毎回どれかが追い出されていたため。macOS・Windows は PR で走らず、main の所要時間は
+#   servo-host-windows が決めるので、cache を外しても PR・main とも延びない）
+# - servohost は main では restore-keys を使わない（部分復元から保存すると古い版の成果物が溜まり
+#   5GB を超えるため）。保存の直前に古い servohost を消し、新旧 2 世代が並ぶ山を作らない
 
 on:
   workflow_dispatch:
@@ -336,8 +337,8 @@ jobs:
   # 明示ジョブへインライン化した（XOS-1・TASK-55.1）。matrix にしないのは、job-level if で
   # スキップされた matrix ジョブが展開されず check 名が変わり required を満たさなくなるため。
   # clippy -D warnings は REPAIR-6（TASK-5.2・#32 / TASK-7・#335）の fail-closed ゲート。
-  # cache は 3 OS 共通（Windows の prune 失敗の原因と対処は scripts/ci-prune-target.sh の
-  # ヘッダー参照）。CARGO_INCREMENTAL=0・CARGO_PROFILE_DEV_DEBUG も 3 OS 共通。
+  # cache は ubuntu だけ（macOS・Windows は cache なし。#2031）。CARGO_INCREMENTAL=0・
+  # CARGO_PROFILE_DEV_DEBUG は 3 OS 共通。
   rust-test-ubuntu:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
@@ -470,7 +471,7 @@ jobs:
       contents: read
     env:
       CARGO_INCREMENTAL: "0"
-      # cache サイズ削減: workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
+      # ビルドの軽量化（cache なし。#2031）: workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
       # しない（package 指定が優先されるが値が同じ）。メンバーまで行番号のみにするのは本 env だけ
@@ -487,35 +488,11 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: rust-${{ runner.os }}-test-v6-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-test-v6-${{ steps.toolchain.outputs.cachekey }}-
       - name: "cargo clippy（workspace・--all-features・-D warnings）"
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: "cargo test（workspace・--all-features）"
         if: ${{ !cancelled() }}
         run: cargo test --workspace --all-features
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   rust-test-windows:
     needs: changes
@@ -527,7 +504,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # cache サイズ削減に加え、Windows では PDB 生成・リンク時間の短縮にもなる:
+      # Windows では PDB 生成・リンク時間も縮む（cache なし。#2031）:
       # workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
@@ -546,35 +523,11 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: rust-${{ runner.os }}-test-v6-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-test-v6-${{ steps.toolchain.outputs.cachekey }}-
       - name: "cargo clippy（workspace・--all-features・-D warnings）"
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: "cargo test（workspace・--all-features）"
         if: ${{ !cancelled() }}
         run: cargo test --workspace --all-features
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # --------------------------------------------------
   # rust-features-ubuntu{,-engines,-boa}・rust-features-macos・rust-features-windows-{default,engines,boa}
@@ -591,13 +544,12 @@ jobs:
   #   [plugin-registry] = ai の `plugin-registry` feature off の clippy・test（2 ルートが 404 に
   #               なることの確認を含む。PERF-7・TASK-104・#822。ubuntu・macOS と Windows の -default のみ）
   # 各ステップは !cancelled() で独立に走らせ、失敗構成を 1 回の実行で特定できるようにする。
-  # cache・CARGO_INCREMENTAL=0・CARGO_PROFILE_DEV_DEBUG は 3 OS 共通（上記 rust-test と同じ）。
+  # cache は ubuntu だけ、CARGO_INCREMENTAL=0・CARGO_PROFILE_DEV_DEBUG は 3 OS 共通（上記 rust-test と同じ）。
   #
   # Windows だけ 3 ジョブ（rust-features-windows-{default,engines,boa}）に分ける。1 ジョブだと
   # cache なしで約 32 分、cache ありでも 15〜17 分かかるため、feature 構成の組ごとに並列化して
   # 15 分以内に収める（オーナー判断 2026-10-12）。ステップ名・コマンドは分割前と同一で、
-  # 配分だけが異なる。cache の key は target の中身が違うためジョブごとに別
-  # （features-{default,engines,boa}-v1）:
+  # 配分だけが異なる（cache なし。#2031）:
   #   -default : [default] clippy・test（既定 feature）、[js-boa] check（cli エンジンなし）、
   #              [js-v8] clippy・test（js js-v8 単独）
   #   -engines : [default] clippy・test（core 単独・エンジンなし）、
@@ -800,7 +752,7 @@ jobs:
       contents: read
     env:
       CARGO_INCREMENTAL: "0"
-      # cache サイズ削減: workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
+      # ビルドの軽量化（cache なし。#2031）: workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
       # しない（package 指定が優先されるが値が同じ）。メンバーまで行番号のみにするのは本 env だけ
@@ -817,17 +769,6 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: rust-${{ runner.os }}-features-v3-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-features-v3-${{ steps.toolchain.outputs.cachekey }}-
       - name: "[default] cargo clippy（既定 feature）"
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: "[default] cargo test（既定 feature）"
@@ -880,19 +821,6 @@ jobs:
       - name: "[js-v8] cargo test（js js-v8 単独）"
         if: ${{ !cancelled() }}
         run: cargo test -p fandhe-browser-js --features js-v8
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   rust-features-windows-default:
     needs: changes
@@ -902,7 +830,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # cache サイズ削減に加え、Windows では PDB 生成・リンク時間の短縮にもなる:
+      # Windows では PDB 生成・リンク時間も縮む（cache なし。#2031）:
       # workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
@@ -921,18 +849,6 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          # yamllint disable-line rule:line-length
-          key: rust-${{ runner.os }}-features-default-v1-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-features-default-v1-${{ steps.toolchain.outputs.cachekey }}-
       - name: "[default] cargo clippy（既定 feature）"
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: "[default] cargo test（既定 feature）"
@@ -953,19 +869,6 @@ jobs:
       - name: "[js-v8] cargo test（js js-v8 単独）"
         if: ${{ !cancelled() }}
         run: cargo test -p fandhe-browser-js --features js-v8
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
 
   rust-features-windows-engines:
@@ -976,7 +879,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # cache サイズ削減に加え、Windows では PDB 生成・リンク時間の短縮にもなる:
+      # Windows では PDB 生成・リンク時間も縮む（cache なし。#2031）:
       # workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
@@ -995,18 +898,6 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          # yamllint disable-line rule:line-length
-          key: rust-${{ runner.os }}-features-engines-v1-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-features-engines-v1-${{ steps.toolchain.outputs.cachekey }}-
       - name: "[default] cargo clippy（core 単独・エンジンなし）"
         if: ${{ !cancelled() }}
         run: cargo clippy -p fandhe-browser-core --all-targets -- -D warnings
@@ -1019,19 +910,6 @@ jobs:
       - name: "[default] cargo test（core 両エンジン同梱）"
         if: ${{ !cancelled() }}
         run: cargo test -p fandhe-browser-core --features js-v8 --features js-boa
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
 
   rust-features-windows-boa:
@@ -1042,7 +920,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # cache サイズ削減に加え、Windows では PDB 生成・リンク時間の短縮にもなる:
+      # Windows では PDB 生成・リンク時間も縮む（cache なし。#2031）:
       # workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
@@ -1061,18 +939,6 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          # yamllint disable-line rule:line-length
-          key: rust-${{ runner.os }}-features-boa-v1-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-features-boa-v1-${{ steps.toolchain.outputs.cachekey }}-
       - name: "[js-boa] cargo build（cli 軽量ビルド）"
         if: ${{ !cancelled() }}
         run: cargo build -p fandhe-browser-cli --no-default-features --features js-boa,plugin-registry
@@ -1093,19 +959,6 @@ jobs:
       - name: "[js-boa] cargo test（core js-boa）"
         if: ${{ !cancelled() }}
         run: cargo test -p fandhe-browser-core --features js-boa
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # --------------------------------------------------
   # harness-{ubuntu,macos,windows}（分離検証・ハーネス自己テスト・サイズ検査。
@@ -1143,7 +996,7 @@ jobs:
   #                            #929・CTR-3・CTR-7）。偽 docker シムと偽の cgroup で動かし、実 docker・実測は
   #                            行わない。測定対象がホストの cgroup v2 で Linux 固有のため ubuntu のみ
   #                            （[static-link] と同じ扱いで、3 OS 共通の検査を特定 OS だけ飛ばすものではない）
-  # cache・CARGO_INCREMENTAL=0・CARGO_PROFILE_DEV_DEBUG は 3 OS 共通（上記 rust-test と同じ）。
+  # cache は ubuntu だけ、CARGO_INCREMENTAL=0・CARGO_PROFILE_DEV_DEBUG は 3 OS 共通（上記 rust-test と同じ）。
   harness-ubuntu:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.harness == 'true' }}
@@ -1346,7 +1199,10 @@ jobs:
     # 参考: cache なし・PR 29 分 53 秒（38748905100）、cache あり・PR 約 2.5 分（38803361812 など）、
     #   cache あり・main 22 分 18 秒（38805174165。[render-real-host] を含む。release ビルドは毎回コールドで約 15 分）
     timeout-minutes: 75
+    # actions: write は main の保存の直前に古い servohost の cache を消すためだけに使う（#2031）。
+    # 消す対象は接頭辞 rust-<OS>-servohost- の main の cache に限り、ほかの種別には触れない
     permissions:
+      actions: write
       contents: read
     env:
       CARGO_INCREMENTAL: "0"
@@ -1407,7 +1263,11 @@ jobs:
             servo-host/target
           key: "rust-${{ runner.os }}-servohost-v2-${{ steps.toolchain.outputs.cachekey }}-\
             ${{ hashFiles('servo-host/Cargo.lock') }}"
-          restore-keys: rust-${{ runner.os }}-servohost-v2-${{ steps.toolchain.outputs.cachekey }}-
+          # main では restore-keys を使わない（#2031）。部分復元した target を新しい key で保存し直すと、
+          # cargo は古い版の成果物を消さないため溜まり続ける（5.14GB まで育った。run 48717794890）。
+          # main で key が変わった回はコールドビルドになるが、律速は servo-host-windows のため main は延びない
+          # yamllint disable-line rule:line-length
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('rust-{0}-servohost-v2-{1}-', runner.os, steps.toolchain.outputs.cachekey) || '' }}
       - name: "[servo-host] cargo fmt --check"
         if: ${{ !cancelled() }}
         run: cargo fmt --manifest-path servo-host/Cargo.toml --all --check
@@ -1465,6 +1325,24 @@ jobs:
       - name: "cache 保存前に servo-host の成果物を prune"
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         run: bash scripts/ci-prune-target.sh --workspace-root servo-host
+      # 新しい世代を保存する前に、main の古い servohost を消す（#2031）。保存の後に消すと新旧 2 世代
+      # （約 3GB ずつ）が並ぶ山ができ、上限 10GB の余裕を食うため。消してから保存までの間に走った PR は
+      # servohost を復元できずコールドビルドになるが、保存が終われば次の run から当たる
+      - name: "古い servohost の cache の削除（main のみ・保存の直前）"
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ steps.cache.outputs.cache-primary-key }}
+          PREFIX: rust-${{ runner.os }}-servohost-
+        run: |
+          set -euo pipefail
+          gh cache list -R "$GITHUB_REPOSITORY" --key "$PREFIX" --ref refs/heads/main --limit 100 \
+            --json key --jq '.[].key' | while read -r k; do
+            if [ "$k" != "$KEEP" ]; then
+              echo "delete: $k"
+              gh cache delete "$k" -R "$GITHUB_REPOSITORY"
+            fi
+          done
       - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1964,7 +1842,7 @@ jobs:
       contents: read
     env:
       CARGO_INCREMENTAL: "0"
-      # cache サイズ削減: workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
+      # ビルドの軽量化（cache なし。#2031）: workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
       # しない（package 指定が優先されるが値が同じ）。メンバーまで行番号のみにするのは本 env だけ
@@ -1980,17 +1858,6 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: rust-${{ runner.os }}-harness-v3-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-harness-v3-${{ steps.toolchain.outputs.cachekey }}-
       - name: "前提ツール（jq・node 22 以降）の確認"
         run: |
           if ! command -v jq >/dev/null 2>&1; then
@@ -2134,19 +2001,6 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   harness-windows:
     needs: changes
@@ -2158,7 +2012,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # cache サイズ削減に加え、Windows では PDB 生成・リンク時間の短縮にもなる:
+      # Windows では PDB 生成・リンク時間も縮む（cache なし。#2031）:
       # workspace メンバーを含む全体の debuginfo を行番号のみにする（CI 限定。
       # backtrace のファイル名・行番号は残る。release / bench プロファイルには影響しない）。
       # 依存 crate は Cargo.toml の `[profile.dev.package."*"]` でも同じ値に固定済みで衝突
@@ -2176,17 +2030,6 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
-      - name: "cargo cache の復元"
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: rust-${{ runner.os }}-harness-v3-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-harness-v3-${{ steps.toolchain.outputs.cachekey }}-
       - name: "前提ツール（jq・node 22 以降）の確認"
         run: |
           if ! command -v jq >/dev/null 2>&1; then
@@ -2327,19 +2170,6 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-      - name: "cache 保存前に workspace 成果物を prune"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        run: bash scripts/ci-prune-target.sh
-      - name: "cargo cache の保存（main のみ・exact hit 時は不要）"
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # --------------------------------------------------
   # cross-target-check（Linux 上のクロス型検査: macOS・Windows。rust 変更時。PR でも実行）
