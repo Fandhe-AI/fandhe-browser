@@ -18,48 +18,9 @@ Rust 製の軽量・ミニマムなブラウザの実装リポジトリ。AI エ
 
 main セッションはオーケストレーションに徹し、調査・実装・レビューは subagent へ委譲してコンテキスト消費を抑える。詳細は [delegation](.claude/rules/delegation.md)（調査）・[delegation-impl](.claude/rules/delegation-impl.md)（実装）を参照。
 
-## Sub-agents
+## Sub-agents / Rules
 
-| カテゴリ | subagent_type | model | 役割 |
-| -------- | ------------- | ----- | ---- |
-| research | explorer | sonnet | コードベース・spec 横断調査 |
-| research | reference-researcher | sonnet | 外部仕様・依存候補クレートの調査 |
-| implement | core-builder | sonnet | core crate（fetch・パース・DOM・CSSOM・config・可観測性） |
-| implement | js-engine-builder | sonnet | js crate（エンジン抽象・V8 FFI・boa） |
-| implement | ai-api-builder | sonnet | ai crate（AI 最適化 API・プラグイン API）・mcp crate |
-| implement | cdp-builder | sonnet | cdp crate（CDP 互換サーバー・Playwright/Puppeteer 互換） |
-| implement | render-builder | sonnet | render crate（Servo ホストへの IPC クライアント）・`servo-host/`（Servo 組込・MPL 隔離） |
-| implement | profile-platform-builder | sonnet | profile crate・OS 差異吸収 |
-| implement | infra-builder | sonnet | cli crate・workspace・3 OS CI・deny/NOTICE・Dockerfile・benches・harness |
-| testing | test-runner | sonnet | cargo test / clippy 実行と失敗解析 |
-| quality | reviewer | sonnet | 設計原則・AI 自己補修性・規約準拠のレビュー |
-| quality | security-auditor | sonnet | 偽装機能・プロファイル境界・外部入力・unsafe・OWASP 監査 |
-| quality | linter | haiku | rustfmt / clippy / cargo deny 等の機械的確認 |
-| docs | docs-writer | haiku | README・CLAUDE.md・AGENTS.md・docs/design・.claude/ 更新 |
-
-## Rules
-
-「（paths 付き）」の rules は frontmatter の `paths:` に当たるファイルを読んだときだけ読み込まれる。それ以外は常時読み込まれる。
-
-| ファイル | 内容 |
-| -------- | ---- |
-| [delegation.md](.claude/rules/delegation.md) | 調査フェーズの委譲原則・パスベース切り替え |
-| [delegation-impl.md](.claude/rules/delegation-impl.md) | 実装フェーズの委譲マッピング・標準フロー・着手条件（明示指示・人間担当タスク） |
-| [coding-rust.md](.claude/rules/coding-rust.md) | （paths 付き）Rust 規約（crate 境界・外部入力・unsafe/FFI・クロスプラットフォーム・テスト） |
-| [security.md](.claude/rules/security.md) | 秘密情報・偽装機能禁止・プロファイル / プラグイン境界・OWASP Top 10 |
-| [japanese-style.md](.claude/rules/japanese-style.md) | 日本語出力スタイル |
-| [conventional-commits.md](.claude/rules/conventional-commits.md) | Conventional Commits 詳細規約（type/scope 一覧） |
-| [code-comment-style.md](.claude/rules/code-comment-style.md) | （paths 付き）コメント規約（役割・契約・理由を短く。経緯は書かない） |
-| [out-of-scope-tracking.md](.claude/rules/out-of-scope-tracking.md) | スコープ外事項の Issue 追跡フロー |
-| [pr-scope.md](.claude/rules/pr-scope.md) | PR の大きさのやんわりした指針（目安 +300 行・1 時間。使える経路に欠かせない守りは同じ PR に入れる） |
-| [spec-reference.md](.claude/rules/spec-reference.md) | **リポ固有**: spec（SSOT）の参照・ID 併記・編集禁止 |
-| [dependency-policy.md](.claude/rules/dependency-policy.md) | （paths 付き）**リポ固有**: 依存最小・`=x.y.z` 固定・ユーザー承認制 |
-| [licensing.md](.claude/rules/licensing.md) | （paths 付き）**リポ固有**: デュアルライセンス・Servo MPL 隔離・GPL 系禁止・NOTICE |
-| [ci.md](.claude/rules/ci.md) | （paths 付き）**リポ固有**: ローカルゲート・3 OS CI・feature 分離検証 |
-| [makefile.md](.claude/rules/makefile.md) | （paths 付き）**リポ固有**: Makefile は薄い入口・処理は scripts/ に置く・ターゲット追加手順・スクリプト規約 |
-| [github-actions.md](.claude/rules/github-actions.md) | （paths 付き）**リポ固有**: runner 方針（public → GitHub-hosted。ai-review の review ジョブの専用 runner の例外と、gate / preflight / post_feedback の light-public〔`gha-light-public`〕の別枠の許可と、軽量 job の `runs-on: gha-light-public` の別枠の許可を含む）・必須チェック・発火条件・ジョブ追加チェックリスト・キャッシュ方針（上限 10GB・key 設計・保存条件）・所要時間 |
-| [repo-structure.md](.claude/rules/repo-structure.md) | （paths 付き）ディレクトリの木と各所の役割 |
-| [git-hooks.md](.claude/rules/git-hooks.md) | （paths 付き）**リポ固有**: lefthook のフック編集方針（時間予算・CI と重複する検査を置かない・明示的な例外） |
+subagent の一覧・model・役割は `.claude/agents/<category>/<name>.md` の frontmatter、運用ルールの一覧は `.claude/rules/`（`paths:` 付きは該当ファイルを読んだときだけ読み込まれる）を参照。リポ固有ルールの入口: [spec-reference](.claude/rules/spec-reference.md)・[dependency-policy](.claude/rules/dependency-policy.md)・[licensing](.claude/rules/licensing.md)・[ci](.claude/rules/ci.md)・[github-actions](.claude/rules/github-actions.md)・[makefile](.claude/rules/makefile.md)・[git-hooks](.claude/rules/git-hooks.md)。
 
 ## Current Skills
 
@@ -81,7 +42,6 @@ main セッションはオーケストレーションに徹し、調査・実装
 - **spec 参照**: `docs/spec` の内容を引用・要約する際は TASK-n・ビヘイビア ID（`<PREFIX>-<N>`）・MS-n を併記する。`docs/spec` は本リポから編集しない
 - **implement-issue-tree**: `.claude/workflows/implement-issue-tree.js`（相対 symlink）を named workflow として利用できる
 
-## hooks（settings.json）
+## hooks
 
-- **SessionStart**: 日本語・委譲・Conventional Commits・`--no-verify` 禁止・spec 参照（ID 併記）・依存承認制・実装着手条件のリマインダーを表示
-- **PostToolUse**（Edit|Write）: `*.rs` 編集後に rustfmt で自動整形。edition はルート `Cargo.toml` から取得し（未作成時は 2024）、jq / rustfmt 未導入時は何もしない。整形失敗で作業を止めない
+SessionStart のリマインダーと PostToolUse の rustfmt 整形は `.claude/settings.json` を参照。
