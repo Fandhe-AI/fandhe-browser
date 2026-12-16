@@ -20,6 +20,7 @@ paths:
   - "servo-host/Cargo.toml"
   - "servo-host/Cargo.lock"
   - "servo-host/deny.toml"
+  - "deny.toml"
   - "harness/compat-regression/**"
   - "harness/compat-practical/**"
   - "harness/container-memory/**"
