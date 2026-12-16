@@ -6,8 +6,8 @@
 # `exclude = ["servo-host"]` で本ディレクトリを物理的に除外している。
 # Servo は #988（TASK-38）で `=0.6.0` 完全固定・default-features 無効で追加した
 # （`baked-in-resources` は起動に必須。オーナー承認 2026-10-15）。#1297 で `=0.7.0` に上げた
-# （オーナー承認 2026-10-28）。2026-11-25 に `=0.8.0` に上げた（オーナー承認 2026-11-25）。0.7.0・0.8.0 は
-# LTS ではない月次版で、spec の採用版（0.6 LTS 系列。TASK-38〔38.hdep〕・MS-4・#229。隔離は `RENDER-1`、
+# （オーナー承認 2026-10-28）。2026-11-25 に `=0.8.0` に上げた（オーナー承認 2026-11-25）。2026-12-17 に `=0.9.0` に
+# 上げた（#1300）。0.7.0〜0.9.0 は LTS ではない月次版で、spec の採用版（0.6 LTS 系列。TASK-38〔38.hdep〕・MS-4・#229。隔離は `RENDER-1`、
 # MPL の扱いは `OSS-2`・`OSS-3` で、これらは変えない）を一時的に緩めている。MDN のハング
 # （servo/servo#45915）の修正を取り込み IntersectionObserver を有効にするためで、修正を含む次の LTS が
 # 出たら LTS 系列へ戻す。それまでは上流の新しい版を追う。`dpi` は未承認のため
@@ -40,7 +40,13 @@ path = "src/main.rs"
 [dependencies]
 # 版を上げるときは servo-net の `disk_cache.rs` `storage_dir()` の分岐を再確認する
 # （engine.rs の `DISABLED_HTTP_DISK_CACHE` の前提。RUSTSEC-2026-0459）。
-servo = { version = "=0.8.0", default-features = false, features = ["baked-in-resources"] }
+# `aws-lc-rs` は 0.9.0 で TLS の暗号の実装が既定 feature に分かれたため明示する（servo/servo#49693）。無いと
+# servo-net の接続が、利用側が既定の `CryptoProvider` を入れていない限り panic する。0.8.0 までと同じ実装で、
+# Cargo.lock の crate も 0.8.0 のときと同じ版（aws-lc-rs 1.18.2・aws-lc-sys 0.46.0）。
+# `harfrust` も 0.9.0 で既定 feature に分かれた文字の整形の実装で、`harfbuzz` か `harfrust` のどちらかが無いと
+# servo-fonts がビルドできない（servo/servo#50059）。上流の既定の HarfRust（MIT・Rust のみ）を選び、0.8.0 まで
+# 静的リンクしていた harfbuzz-sys（C++）は入らない。
+servo = { version = "=0.9.0", default-features = false, features = ["baked-in-resources", "aws-lc-rs", "harfrust"] }
 # serde_json は 2026-12-07 のオーナー承認で 1.0.154 → 1.0.157 へ更新（RUSTSEC-2026-0649・0650 の修正版）。
 serde_json = "=1.0.157"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
@@ -54,9 +60,9 @@ url = "=2.5.9"
 # クリックを、ページが偽れない Rust 側の判定〔画面に入るか・他の要素に隠れていないか〕で確かめる。TASK-126・
 # 設計 §14.4・試作 (4)。オーナー承認 2026-11-19）。Cargo.lock に servo 経由で同版が既にあり、新しい crate は増えない
 # （MPL-2.0。servo-host の workspace だけ）。servo の版を上げるときは同じ版へ同時に上げる。
-servo-base = "=0.8.0"
+servo-base = "=0.9.0"
 
-# Unix のみ。Servo 0.7.0・0.8.0 は `alert()` の文字列をプロセスの stdout へ無条件に書く（`servo-script` の
+# Unix のみ。Servo 0.7.0〜0.9.0 は `alert()` の文字列をプロセスの stdout へ無条件に書く（`servo-script` の
 # `Window::Alert`）。stdout はフレーム専用のため、起動直後に fd 1 を捨てる先（/dev/null）へ付け替え、フレームは
 # 複製した fd へ書く（#1597・設計 §2.1）。`dup2_stdout` は safe な関数で、自前の `unsafe` は足さない。
 # servo 経由で既に入っている crate で、新しい crate は増えない（MIT / Apache 系。オーナー承認 2026-11-19）。
@@ -79,7 +85,7 @@ rustix = { version = "=1.1.6", default-features = false, features = ["std", "std
 # 検査 E が確かめる）。servo 経由で Cargo.lock に同版が既にあり、新しい crate は増えない（MIT OR Apache-2.0）。
 # 利用者（yu-doly）承認 2026-12-11。servo の版を上げるときは、servo が使う ipc-channel の版に合わせて同時に上げる。
 [target.'cfg(windows)'.dependencies]
-servo = { version = "=0.8.0", default-features = false, features = ["baked-in-resources", "no-wgl"] }
+servo = { version = "=0.9.0", default-features = false, features = ["baked-in-resources", "no-wgl"] }
 ipc-channel = { version = "=0.23.1", default-features = false, features = ["force-inprocess"] }
 
 # 本体とは独立した workspace ルートであることを宣言する（空テーブル）。

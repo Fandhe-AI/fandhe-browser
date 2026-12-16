@@ -75,7 +75,7 @@ impl AllowedTargets {
     /// 読み込みを一覧で許すか（`RENDER-3`・`SEC-2`・TASK-38・TASK-134・MS-12）。scheme の許可リストは別（`guard::url_allowed`）。
     ///
     /// - 主フレーム（`Destination::Document`。iframe 内のスクリプトによる遷移も含む）: http(s) は一覧の 1 件と
-    ///   (scheme, host, port) で一致するときだけ。リダイレクト（`redirect`）は断る。Servo 0.8.0 の検査点に届く URL は
+    ///   (scheme, host, port) で一致するときだけ。リダイレクト（`redirect`）は断る。Servo 0.8.0・0.9.0 の検査点に届く URL は
     ///   最初の URL のままで転送先が見えないため（fail-closed）
     ///   一覧のアプリの中の転送（`/` → `/login` など）は転送先の URL を直接開いて使う
     /// - それ以外: (host, port) が一覧のどれかと一致するなら scheme まで一致を求める（egress プロキシの CONNECT は scheme を見ないため）。

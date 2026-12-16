@@ -11,7 +11,7 @@
     （fixtures/fake_engine.py）の結合テストでしか検証していない（REPAIR-3）。Python 標準ライブラリのみで完結する（TASK-38 には依存しない）。
 
 保存済みページモード（`--saved-pages`。RENDER-5）:
-    cli `screenshot` 経由の `fandhe-browser-servo-host`（servo 0.8.0）は proxy 系の Preferences を本体の egress 隔離が渡す出口
+    cli `screenshot` 経由の `fandhe-browser-servo-host`（servo 0.9.0）は proxy 系の Preferences を本体の egress 隔離が渡す出口
     （`--egress-proxy-port` のループバックのプロキシ、または bwrap 隔離の `--egress-relay-uds` 中継）にしか向けず、任意の検証プロキシを
     指定できない。そのため検証プロキシ経由で実サイトを撮る経路は Servo では成り立たず、保存したページを `docker run --network none` の
     コンテナ内で撮る。コンテナ内の loopback HTTP サーバー（`serve_pages.py`）から配り、両エンジンに同じ `http://pages.test:<port>/...` を渡す。
