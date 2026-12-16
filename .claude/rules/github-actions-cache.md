@@ -21,7 +21,7 @@ GitHub Actions の cache はリポジトリ単位で上限があり、超える�
 - cargo cache を持つのは ubuntu のジョブだけ。macOS・Windows のジョブ（PR では skipped で main・`workflow_dispatch` だけで走る）は cache を持たない。1 世代が 10GB を超え（ルート系 6.63GB + 溜まった servohost 5.14GB）、main の run のたびに何かが追い出されて、PR が使う servohost も消えていたため
 - macOS・Windows の cache（計約 4.8GB）は PR に効かず、main でも効果は小さかった（Windows の 3 件は 0〜2 分）。main の所要時間は cache を持たない `servo-host-windows`（2447〜3371 秒）が決める。cache なしで最長の `rust-features-macos`（1757 秒）もこれを超えない
 - 見積もり（圧縮後）: 1 世代 4.93GB（ルート系 R 1.83GB・servohost S 3.10GB）。ルートの lock の交代で新旧が並ぶ山は S + 2R = 6.76GB。古い servohost は main の CI が終わった後に消すため（#2035 で入れる。下記「保存は main のみ」の servohost の例外）、servo-host の lock の交代では CI の run の間だけ 2S + R = 8.03GB、rustc の更新など全 key の交代では 2S + 2R = 9.86GB が並び、消した後は S + 2R 以下に戻る。上限を超えた分は LRU で古い世代から追い出され、新しい世代は残る
-- macOS・Windows に cache を戻す・ubuntu に cache 種別を足すときは、上の山（S + 2R）が 10GB に余裕をもって収まるかを見積もる
+- macOS・Windows に cache を戻す・ubuntu に cache 種別を足すときは、定常の山 S + 2R と、交代の間の山 2S + 2R の両方が 10GB に余裕をもって収まるかを見積もる
 
 以下の段落は ubuntu だけにする前の経緯を含む。
 
@@ -56,7 +56,7 @@ GitHub Actions の cache はリポジトリ単位で上限があり、超える�
 - `target` は保存前に `scripts/ci-prune-target.sh` で workspace メンバーの成果物を除く（依存 crate の成果物だけ残す）。同スクリプトは最後に cache 対象の展開後サイズ（`du -sh`）を出す
 - Rust ジョブ（Windows を含む 3 OS）は `CARGO_INCREMENTAL=0` と `CARGO_PROFILE_DEV_DEBUG=line-tables-only`（workspace メンバーを含む全体の debuginfo を行番号のみにする。release・bench には影響しない）。依存 crate は `Cargo.toml` の `[profile.dev.package."*"]` でも同じ値に固定済み（ローカル開発と共用）で衝突しないが、メンバーまで行番号のみにするのは env だけのため env は維持する。Windows ではこれに加えて PDB 生成・リンク時間の短縮にもなる（効果は `workflow_dispatch` で計測する）
 - target を cache しても効果が無いジョブは registry のみにする（`cross-target-check`：v8 の prebuilt がターゲットごとに約 150MB あり、check のみで再ビルドが速いため）
-- 新しい cache を足す前に、既存の cache 種別（test・features・harness・cross）と共有できないかを確認し、足す場合は 1 世代の合計が上記の目標に収まるかを見積もる（Windows の 3 種は追い出し許容のオーナー判断のうえ導入した。サイズは上記「cache 予算」の通り）
+- 新しい cache を足す前に、既存の ubuntu の cache 種別（test・features・harness・servohost・cross）と共有できないかを確認し、足す場合は上記「cache は ubuntu だけ」の山が 10GB に収まるかを見積もる（Windows の 3 種を追い出し許容のオーナー判断で入れ、#2031 で外した経緯は上記「cache は ubuntu だけ」の後の段落）
 
 ### 計測方法
 
