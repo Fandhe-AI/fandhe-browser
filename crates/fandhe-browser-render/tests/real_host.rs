@@ -25,7 +25,7 @@ mod context_server;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,7 @@ fn variant(e: &RenderError) -> &'static str {
 struct Server {
     port: u16,
     accepted: Arc<AtomicUsize>,
+    paths: Arc<Mutex<Vec<String>>>,
     stop: mpsc::Sender<()>,
     handle: Option<JoinHandle<()>>,
 }
@@ -144,6 +145,18 @@ impl Server {
         self.accepted.load(Ordering::SeqCst)
     }
 
+    /// 受けた要求のパス（読めなかった接続は空文字）。
+    fn paths(&self) -> Vec<String> {
+        self.paths.lock().expect("paths").clone()
+    }
+
+    /// 主フレームの文書の要求が届いていない（S-2）。届いてよいのは Servo 0.9.0 が `<link rel=icon>` の無い
+    /// http(s) の文書で自ら取りに行く `/favicon.ico` だけ（servo/servo#49513。サブリソースは従来どおりホストが取得する）。
+    fn assert_only_favicon(&self) {
+        let paths = self.paths();
+        assert!(paths.iter().all(|p| p == "/favicon.ico"), "{paths:?}");
+    }
+
     fn start_inner(hang: bool, ws_body: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -151,6 +164,8 @@ impl Server {
         let (stop, stop_rx) = mpsc::channel::<()>();
         let accepted = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&accepted);
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&paths);
         let handle = std::thread::spawn(move || {
             let mut held = Vec::new();
             while stop_rx.try_recv().is_err() {
@@ -168,6 +183,7 @@ impl Server {
                         let n = conn.read(&mut buf).unwrap_or(0);
                         let head = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
                         let path = head.split_whitespace().nth(1).unwrap_or("");
+                        seen.lock().expect("paths").push(path.to_owned());
                         let (status, body) = match (path, ws_body.as_deref()) {
                             ("/shot", _) => ("200 OK", SHOT_BODY),
                             ("/vis", _) => ("200 OK", VIS_BODY),
@@ -188,6 +204,7 @@ impl Server {
         Self {
             port,
             accepted,
+            paths,
             stop,
             handle: Some(handle),
         }
@@ -710,7 +727,7 @@ fn cdp8_real_host_frozen_capture_matches_tree_a() {
     assert_eq!((shot.width, shot.height), (80, 30));
     assert_eq!(png_pixel(&shot.data, 40, 5), top);
     assert_ne!(png_pixel(&shot.data, 40, 20), top);
-    assert_eq!(srv.accepted(), 0);
+    srv.assert_only_favicon();
 }
 
 /// 値の入った伏せる欄（赤い文字）と、ふつうの `input`（緑）・`textarea`（青）のページ。スクリプトが走れば伏せる欄の値が戻る。
@@ -766,7 +783,7 @@ fn render9_real_host_frozen_copy_blanks_sensitive_values() {
     let blue = count(|p| p[2] > 150 && p[0] < 100 && p[1] < 100);
     assert_eq!(red, 0);
     assert!(green > 1000 && blue > 1000, "green {green} blue {blue}");
-    assert_eq!(srv.accepted(), 0);
+    srv.assert_only_favicon();
 }
 
 /// 画面の大きさで位置と大きさが変わる赤い要素（最後の要素）だけのページ。

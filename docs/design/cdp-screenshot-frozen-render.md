@@ -90,6 +90,8 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 - `load_frozen`・`inspect_dom` を `hello` の `capabilities` に載せない旧ホストには何も送らず、未対応（core の `Unsupported`、cdp は `-32000`）にする
 - 本書の範囲では、ホストが本体の写しを描くのは `load_frozen` だけにする。設計 `servo-host-design.md` §3.4（ホストが自分で取得する）は、
   ほかの描画系の口では変えない。`load_frozen` でも、主フレームの文書のほかの読み込み（CSS・画像・フォント）は従来どおりホストが自分で取得する
+  - Servo 0.9.0 からは、`<link rel=icon>` の無い http(s) の文書で Servo が同じ origin の `/favicon.ico` を自ら取りに行く（servo/servo#49513。止める pref は無い）。
+    これもサブリソースの読み込みで、主フレームの文書の要求ではない（S-2 の対象外）
 
 ### 検査（4 と 7）
 
