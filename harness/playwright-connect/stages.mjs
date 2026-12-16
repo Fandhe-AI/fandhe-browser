@@ -48,6 +48,22 @@ export function checkPng(bytes, { width, height }) {
   }
 }
 
+// 接続先・fixture URL がループバック IP リテラルの http:// URL（パスは許可） であることを URL 解析で厳密に検証する
+// （前方一致ではユーザー情報でホストを偽装できる）。
+export function isLoopbackHttpUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  if (!["127.0.0.1", "[::1]"].includes(url.hostname)) return false;
+  const port = Number(url.port);
+  return url.port !== "" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 export function toError(err) {
   return {
     name: String(err?.name ?? "Error").slice(0, MAX_LEN),

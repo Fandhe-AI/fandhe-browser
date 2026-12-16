@@ -9,7 +9,7 @@ CDP メッセージ列を、再現可能な JSONL として保存するハーネ
 
 | ファイル | 役割 |
 | -------- | ---- |
-| `verify-install.mjs` | 一時導入した playwright-core が単独・指定版・指定 integrity であることの検証 |
+| `verify-install.mjs` | 一時導入したパッケージが指定したものだけで、指定版・指定 integrity であることの検証（既定は playwright-core 単独。`@playwright/test` は推移依存を含む 3 つ） |
 | `run.sh` | `trace_server` の起動・playwright-core の一時導入・`trace.mjs` 実行・後始末 |
 | `trace.mjs` | 実 Playwright を段階実行し、`DEBUG=pw:protocol` の出力を横取りして JSONL 化 |
 | `lib.mjs` | 引数検証・ログ解析・正規化・スキーマ検証（純粋関数） |

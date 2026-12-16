@@ -32,6 +32,11 @@
 # （`npm view playwright-core@<版> dist.integrity`）。run.sh が版・integrity の一致を検証する。
 : "${PLAYWRIGHT_VERSION:=1.63.0}"
 : "${PLAYWRIGHT_INTEGRITY:=sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==}"
+# test-playwright-visual（#2047。harness/playwright-connect/README.md 参照）が一時導入する @playwright/test と、
+# その推移依存 playwright の integrity。版は PLAYWRIGHT_VERSION と同じ（@playwright/test → playwright → playwright-core が
+# 同じ版を exact で要求する）。版を上げるときは 3 つの integrity をそろえて更新する。
+: "${PLAYWRIGHT_TEST_INTEGRITY:=sha512-oxMK4vllB9RK5NQ2l1pq1IfOf2AvnEuj/vYGDj0H2nMtmtZpKtCwt/l00GEO6xjGfpBNAvjovvYdCm50dRQkpQ==}"
+: "${PLAYWRIGHT_PKG_INTEGRITY:=sha512-+7ziBLidS4NaNCdt57SUDT+wYmmd5fmiQejUic/kb+YsYSCPyOOE9sebzMjNmQrsnNpDJqd4WHvV/8lfKfUDUg==}"
 
 # endpoint-swap（TASK-46・CDP-4。harness/endpoint-swap/README.md 参照）が測定のときだけ npm から一時導入する
 # puppeteer-core の版（exact 固定）。docs/design/puppeteer-compat.md の調査版に合わせる。最上位の版・integrity だけを

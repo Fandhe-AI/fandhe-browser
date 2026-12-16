@@ -25,6 +25,7 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
 | `self-test.mjs` / `self-test.sh` | オフライン自己テスト（`make check-playwright-connect`。要 node。Playwright・ネットワーク不要） |
 | `run.sh` | 実 Playwright 実行の入口（`make test-playwright-connect`。手動・要ネットワーク・CI 対象外） |
 | `real_host.rs` / `real_host.html` | 実 Servo ホストで撮る入口（cli の example。#1806。Puppeteer と共用。#1793）と、撮るページ（文書の高さ 2000px） |
+| `visual.sh` / `visual.mjs` / `visual.spec.mjs` / `visual.config.mjs` | 公式の `toHaveScreenshot()` で見た目を比べる試験（`make test-playwright-visual`。#2047）。入口・3 段の進行・試験本体・runner の設定 |
 | `tests/script_harness/fixture.rs` | ローカル fixture HTTP サーバー（`127.0.0.1:0` のみ。到達パスを記録） |
 | `tests/playwright_flow.rs` | 基盤の自己テスト（node 不要）と実 Playwright 実行テスト。独自 `main`（`harness = false`。V8 ワーカー役を兼ねる）で、ケース名 `cdp2_real_playwright_goto_and_selector` を引数に渡したときだけ実ケースを実行する（TASK-44.9・#1220） |
 | `tests/playwright_contract.rs` | `stages.mjs` と Rust パーサーの契約テスト（`#[ignore]`。`self-test.sh` が実行し、0 件実行は fail） |
@@ -59,6 +60,27 @@ Playwright 接続試験の実行基盤（TASK-44.1・Issue #476・ビヘイビ�
   FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> PLAYWRIGHT_SHOT_DIR=<PNG の保存先> make test-playwright-connect
   ```
 
+## 見た目の比較（`toHaveScreenshot()`。#2047）
+
+`@playwright/test` の公式の `expect(page).toHaveScreenshot()` を、実 Servo ホストにつないで 3 段回す（`CDP-8`・`RENDER-9`）。
+内部の API（`page._expectScreenshot` など。#1953 の測定で使った）は使わない。
+
+1. 基準を撮る（`real_host.html`。`--update-snapshots=changed`）
+2. 同じページで一致する（`--update-snapshots=none`）
+3. 見出しに 1 文字（`!`）足したページ（`/changed.html`）で差を検出し、差分の画像を書く
+
+比較は `toHaveScreenshot()` の既定のまま（閾値 0.2・許す差 0 画素・`animations: "disabled"`・`caret: "hide"`）。画面は既定の 1280x720（`RENDER-8`）。
+
+```bash
+FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> PLAYWRIGHT_SHOT_DIR=<画像の保存先> make test-playwright-visual
+```
+
+- ホストは `cargo build --manifest-path servo-host/Cargo.toml --locked` で作る（`servo-host/target/debug/fandhe-browser-servo-host`）
+- 保存先には `baseline.png`（基準）・`changed-actual.png`（変えたページ）・`changed-diff.png`（差分）が残る。基準は毎回作り直し、リポには置かない
+- 成功すると、段 3 の差の画素数（`stage 3: <N> pixels ... are different`）と `playwright visual: 3 stages passed` を出す。どの段で止まったかは runner の出力と `error:` の行に出る
+- `@playwright/test` も測定時の一時導入（下の「導入状況」）。`visual.sh` が `verify-install.mjs` で、推移依存の `playwright`・`playwright-core` を含む
+  3 つだけが `scripts/versions.sh` の版・integrity で入ったことを確かめる
+
 ## 未導入時の扱い（AC3）
 
 `preflight_playwright` は導入先未指定・`playwright-core` 不在・版不一致・`node` 不在のいずれでも
@@ -73,6 +95,8 @@ skip せず、理由と導入手順（`PLAYWRIGHT_INSTALL_HINT`）つきの `Har
   `node_modules` は置かない
 - 手動専用の `xos-measure.yml`（`suite=playwright-screenshot`・#1806）も、測定時の一時導入として `run.sh` を使う。
   runner にある node を使い、`actions/setup-node` は足さない
+- **承認済み（2026-12-17 利用者）**: `@playwright/test@1.63.0`（Apache-2.0。増えるのは推移依存の `playwright@1.63.0` だけ）を、
+  `playwright-core` と同じく測定時の一時導入で使う（`visual.sh`。#2047）
 - **未承認**: `ci.yml` への組み込み（`actions/setup-node` の SHA 固定・npm レジストリへのネットワークアクセス）と、
   `package.json` + lockfile のコミット（`npm ci --ignore-scripts`）。必要になった場合は別途承認を得る。
   `ci.yml` のジョブには組み込んでいない

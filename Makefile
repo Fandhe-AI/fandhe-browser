@@ -28,7 +28,7 @@
 	check-render-isolation check-egress-constants check-js-engine-isolation check-publish-ready deny deny-servo-host license-inventory license-inventory-servo-host check-deny-license-reject ci \
 	check-compat-practical check-cli-conformance measure-cli-conformance check-compat-regression bench-record check-ci-changes check-bench-record \
 	check-binary-size check-static-link check-dynamic-link-macos check-dynamic-link-windows measure-mcp-envelope check-mcp-envelope measure-plugin-overhead check-plugin-overhead measure-js-binary-size measure-container-size check-container-smoke check-container-js-smoke check-container-memory check-egress-isolation measure-container-memory compare-container-memory measure-cssom-profile-cost \
-	docker-build docker-shell docker-ci trace-playwright check-playwright-trace check-puppeteer-connect check-playwright-connect test-playwright-connect
+	docker-build docker-shell docker-ci trace-playwright check-playwright-trace check-puppeteer-connect check-playwright-connect test-playwright-connect test-playwright-visual
 
 help: ## ターゲット一覧を表示する（Make 非依存の一覧: scripts/help.sh）
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(firstword $(MAKEFILE_LIST)) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-28s\033[0m %s\n", $$1, $$2}'
@@ -217,6 +217,9 @@ check-playwright-connect: ## harness/playwright-connect のオフライン自己
 
 test-playwright-connect: ## 実 Playwright で connectOverCDP→newContext→newPage→goto→セレクタ取得を検証する（手動・要 node/npm/ネットワーク。CI 対象外。TASK-44.1〜44.3）
 	@scripts/harness.sh test-playwright-connect
+
+test-playwright-visual: ## 公式の toHaveScreenshot() で見た目の比較を実 Servo ホストで回す（手動・要 node/npm/ネットワーク・FANDHE_BROWSER_RENDER_HOST・PLAYWRIGHT_SHOT_DIR。CI 対象外。#2047）
+	@scripts/harness.sh test-playwright-visual
 
 # --------------------------------------------------
 # Docker（環境非依存の開発・検証。詳細は compose.yaml / Dockerfile 参照）
