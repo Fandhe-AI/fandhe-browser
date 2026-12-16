@@ -50,7 +50,7 @@ name: XOS Measure
 #   大きく違う（Windows は Servo の MSVC v143・ATL・MozTools・ANGLE、macOS は LLVM_OBJDUMP）ため、
 #   matrix にすると `if: runner.os` だらけになる。timeout も suite × OS で違う。
 # - concurrency は設けない。計測はジョブごとに別 VM で、固定ポート（9333）は VM 内で閉じる。途中キャンセルしない。
-# - cache は使わない。dispatch の単発計測で、cache を足すと 1 世代 10GB の予算（github-actions.md）を圧迫する。
+# - cache は使わない。dispatch の単発計測で、cache を足すと 1 世代 10GB の予算（github-actions-cache.md）を圧迫する。
 # - 外部アクセス: cli-conformance は example.com のみ（仕様書 2.3）。compat-practical は tasks.json の 28 サイト
 #   （実ネットワーク。runner の IP 帯により一部サイトの応答が変わりうる点が結果に混ざる）。
 # - サードパーティ action は ci.yml・bench-competitor.yml と同じ SHA 固定のもの（checkout・dtolnay/rust-toolchain・

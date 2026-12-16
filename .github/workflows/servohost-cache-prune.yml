@@ -5,7 +5,7 @@ name: servohost-cache-prune
 # 上限 10GB の余裕を食う。ここで main（refs/heads/main）の接頭辞 rust-Linux-servohost- の cache のうち
 # 作成が最も新しい 1 件を残し、残りを id で消す。消すのが保存の後になるので、servo-host の lock が
 # 変わった main の CI の run の間だけ新旧の servohost が並ぶ（見積もりは
-# .claude/rules/github-actions.md「cache は ubuntu だけ」）。
+# .claude/rules/github-actions-cache.md「cache は ubuntu だけ」）。
 #
 # ci.yml のジョブにせず workflow_run の別 workflow にしている理由:
 # - actions: write はリポジトリの全 cache を消せる。ci.yml のジョブに付けると同じリポジトリの PR の

@@ -23,12 +23,12 @@ name: release
 #   ほかのジョブ（guard・smoke）とトップレベルには ID トークンの権限を付けない。crates.io のトークンも secret も渡さない
 #   （OIDC では publish ジョブが認証のステップで短期トークンを得る）。形は `make check-publish-ready` が検査する。
 # - crates.io に無い crate は Trusted Publishing を登録できず、本ワークフローでは初回公開できない。初回だけ所有者が手元で
-#   公開してから登録する（.claude/rules/ci.md「公開」の「新しい crate の初回公開」）。
+#   公開してから登録する（.claude/rules/ci-release.md「公開」の「新しい crate の初回公開」）。
 # - `mode` の既定 `dry-run-only`。`publish` は `expected_sha`（承認したコミットの 40 桁 SHA）が実行コミットと一致するときだけ進む。
 #
 # crate 入力は choice 型に固定して任意文字列・存在しない crate の指定を構造的に排除する。選択肢は scripts/publish-crates.sh の
 # 一覧と一致させる（`make check-publish-ready` が検査する）。`harness/wpt_subset_runner`（publish = false）は対象外。
-# 公開の手順（dry-run → expected_sha を付けた publish）と途中再開は .claude/rules/ci.md「公開」を参照。
+# 公開の手順（dry-run → expected_sha を付けた publish）と途中再開は .claude/rules/ci-release.md「公開」を参照。
 # 各ジョブは crates.io（index.crates.io・static.crates.io）への到達性を前提とする。
 
 on:
@@ -110,7 +110,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions は `@latest`（2026-12-11。SHA 固定の例外を撤回。.claude/rules/ci.md「公開」節）
+    # Fandhe-AI/actions は `@latest`（2026-12-11。SHA 固定の例外を撤回。.claude/rules/ci-release.md「公開」節）
     uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest
     with:
       crates: ${{ inputs.crate != 'all' && inputs.crate || '' }}
@@ -153,7 +153,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Fandhe-AI/actions は `@latest`（2026-12-11。SHA 固定の例外を撤回。.claude/rules/ci.md「公開」節）
+    # Fandhe-AI/actions は `@latest`（2026-12-11。SHA 固定の例外を撤回。.claude/rules/ci-release.md「公開」節）
     uses: Fandhe-AI/actions/.github/workflows/crates-release.yml@latest
     with:
       crates: fandhe-browser-servo-host
