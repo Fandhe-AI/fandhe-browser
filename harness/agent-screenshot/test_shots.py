@@ -1,4 +1,4 @@
-"""shots.py の結合テスト。偽の HTTP の口（127.0.0.1:9399）と、途中で終わる MCP の代わりで main() を通す。"""
+"""shots.py の結合テスト（AISNAP-19・RENDER-9・TASK-134）。偽の HTTP の口（127.0.0.1:9399）と、途中で終わる MCP の代わりで main() を通す。"""
 
 import base64
 import contextlib
@@ -6,6 +6,7 @@ import io
 import json
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,6 +21,16 @@ import shots  # noqa: E402
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 8, 6)
 URL_PAGE = "http://example.test/page"
 URL_FULL = "http://example.test/full"
+# 偽の子プロセス（3 OS で動くよう sys.executable で起動する）。MCP の代わりは initialize を 1 行読んで応答せずに終わる
+FAKES = {
+    "launch": "import time; time.sleep(60)",
+    "mcp": "import sys; sys.stdin.readline()",
+}
+REAL_POPEN = subprocess.Popen
+
+
+def fake_popen(cmd, **kw):
+    return REAL_POPEN([sys.executable, "-c", FAKES[cmd[0]]], **kw)
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -46,6 +57,7 @@ class Fake(BaseHTTPRequestHandler):
 
 class MainTest(unittest.TestCase):
     def test_probes_navigate_first_and_mcp_exit_fails_fast(self):
+        """AISNAP-19・RENDER-9・TASK-134: AI の口の拒否の確認は表示範囲の URL で撮り、MCP の終了で rpc がすぐ失敗する。"""
         Fake.calls = []
         srv = ThreadingHTTPServer(("127.0.0.1", shots.PORT), Fake)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -53,16 +65,10 @@ class MainTest(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
-        launch = tmp / "launch.sh"
-        launch.write_text("#!/bin/sh\nexec sleep 60\n")
-        launch.chmod(0o755)
-        # MCP の代わり: initialize を 1 行読んで応答せずに終わる（途中で落ちた MCP）
-        mcp_exe = tmp / "mcp.sh"
-        mcp_exe.write_text("#!/bin/sh\nread line\n")
-        mcp_exe.chmod(0o755)
-        argv = ["shots.py", str(launch), str(mcp_exe), URL_PAGE, URL_FULL, str(tmp / "out")]
+        argv = ["shots.py", "launch", "mcp", URL_PAGE, URL_FULL, str(tmp / "out")]
         # 番兵が無いと rpc は期限切れまで待つ。期限を縮めて、その場合も早く落とす
-        with mock.patch.object(shots, "TIMEOUT", 5), mock.patch.object(sys, "argv", argv):
+        with mock.patch.object(shots, "TIMEOUT", 5), mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(shots.subprocess, "Popen", fake_popen):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = shots.main()
 
