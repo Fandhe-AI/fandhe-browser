@@ -81,7 +81,7 @@
 | `COMPAT-4`（TASK-74） | 確定 | 確定（spec 反映済み・spec#37）。22 件で 17/22 = 77.3%（基準 70% 以上） | #318（closed） |
 | `MEAS-4`（TASK-71・TASK-74） | 確定 | 確定（spec 反映済み・spec#37）。28 サイト（22 件＋TASK-70 で加えた 6 件）で再実行済み。d2・d3 は解消、b5 は未解消（`JS-2` は b5 が解消しない場合を許容） | #318・#309・#311（closed） |
 | `JS-2`（TASK-30・TASK-71）・`JS-4`〜`JS-6`（TASK-106〜113） | 検討中 | 確定（オーナー判断 2026-10-31・spec 反映待ち）。JS 必須 3 件のうち d2・d3 は解消、b5 は未解消で `JS-2` はそれを許容する | #309・#311・#770（親。子 #771〜#787 とともに closed） |
-| `COMPAT-1`（TASK-72） | 検討中 | 確定（オーナー判断 2026-10-31・spec 反映待ち）。実マトリクス（`harness/compat-practical/results/matrix.json`）に対し、CI が static・spa・form の動作率 70% 以上を判定している（`.claude/rules/ci.md`）。lazy・table は 70% 未満で、判定対象に含めていない | #314（closed）・#920 |
+| `COMPAT-1`（TASK-72） | 検討中 | 確定（オーナー判断 2026-10-31・spec 反映待ち）。実マトリクス（`harness/compat-practical/results/matrix.json`）に対し、CI が static・spa・form の動作率 70% 以上を判定している（`.claude/rules/ci-isolation.md`）。lazy・table は 70% 未満で、判定対象に含めていない | #314（closed）・#920 |
 | `COMPAT-3`・`MEAS-2`（TASK-70・TASK-89） | 検討中 | 確定（オーナー判断 2026-10-31・spec 反映待ち）。TASK-70 で残り 13 サイトのアクセス確認と除外判断は済み（`site-catalog-task70.md`）。TASK-89 は #68（2026-10-26 closed）で、元カタログ 36 件から 8 件を除いた確定リスト 28 タスクの共通実測環境を整えた（`harness/compat-practical/README.md`「共通実測環境（TASK-89）」） | #61（TASK-70）・#68（TASK-89）（closed） |
 
 **判定: 実測は達成済み。残りは確定の記録と spec 反映だけ（オーナー判断 2026-10-31・#351）。**

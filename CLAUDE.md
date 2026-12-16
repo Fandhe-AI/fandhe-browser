@@ -12,6 +12,7 @@ Rust 製の軽量・ミニマムなブラウザの実装リポジトリ。AI エ
 
 ## Repository Structure
 
+<!-- update-docs:tree-details .claude/rules/repo-structure.md -->
 ディレクトリの木と各所の役割は [repo-structure](.claude/rules/repo-structure.md)（paths 付き。リポ内のファイルを読むと読み込まれる）。
 
 ## 委譲方針（必読）

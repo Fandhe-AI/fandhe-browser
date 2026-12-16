@@ -39,7 +39,7 @@ name: CI
 #   TASK-77（#64）・TASK-9.1（#338・REPAIR-8）。Servo 前提は TASK-56.1（#195・XOS-6・MS-3）。
 #   TASK-9.3（#340・REPAIR-8・MS-7）: push / pull_request トリガーと本格 CI 統合の完了記録。
 #
-# cargo cache（詳細は .claude/rules/github-actions.md「キャッシュ方針」）:
+# cargo cache（詳細は .claude/rules/github-actions-cache.md「キャッシュ方針」）:
 # - restore（actions/cache/restore）は全イベント、save（actions/cache/save）は main（refs/heads/main）
 #   で exact hit しなかったときだけ。PR は main の cache を読むだけで書かない
 # - key は `rust-<OS>-<種別>-vN-<rustc cachekey>-<hashFiles('Cargo.lock')>`。
