@@ -445,10 +445,11 @@ case "${name}" in
       "${PLAYWRIGHT_SHOT_DIR:?set PLAYWRIGHT_SHOT_DIR to the directory for the images}"
     ;;
   test-harness)
-    # harness/render-screenshot は Rust workspace に属さない Python 標準ライブラリのみのスクリプト
-    # （TASK-37.1・RENDER-5）。Cargo.toml の有無に関係なく実行できる。
+    # harness/render-screenshot・agent-screenshot は Rust workspace に属さない Python 標準ライブラリのみのスクリプト
+    # （TASK-37.1・RENDER-5・TASK-134）。Cargo.toml の有無に関係なく実行できる。
     require_cmd python3 "see https://www.python.org/"
     python3 -B -m unittest discover -s harness/render-screenshot -p 'test_*.py' -v
+    python3 -B -m unittest discover -s harness/agent-screenshot -p 'test_*.py' -v
     ;;
   *)
     echo "error: unknown harness: ${name}" >&2
