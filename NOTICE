@@ -84,9 +84,9 @@ FreeType の帰属 (Servo ホストの配布物。TASK-38・Issue #996):
    `fandhe-browser-servo-host` バイナリと、それを含むコンテナイメージ) の配布物のみである。
 2. 本体バイナリ (`fandhe-browser-cli` 等) と既定・軽量コンテナには Servo は含まれない
    (RENDER-1。`scripts/check-render-isolation.sh`・`scripts/check-servo-host-isolation.sh` で検証)。
-3. Servo の版は 0.8.0 (`servo-host/Cargo.toml` で `=0.8.0` に固定)。ソースは
-   https://github.com/servo/servo のタグ `v0.8.0` (コミット
-   4e136d8ef31b7c4748fbfac606ca463f3efd7537) から入手できる。
+3. Servo の版は 0.9.0 (`servo-host/Cargo.toml` で `=0.9.0` に固定)。ソースは
+   https://github.com/servo/servo のタグ `v0.9.0` (コミット
+   d3c09dcb1e33f1106af961a2bb2e9db953b1edf8) から入手できる。
 4. Servo のソースは改変しない。
 5. Servo 以外にホストの依存として入る MPL-2.0 の crate (`stylo*`・`webrender*`・
    `mozjs_*` (SpiderMonkey)・`selectors` 等) にも MPL-2.0 が適用される。各版は
@@ -102,8 +102,8 @@ FreeType の帰属 (Servo ホストの配布物。TASK-38・Issue #996):
 9. 同パッケージに LICENSE-THIRD-PARTY は含まれない。全文はリポジトリの
    https://github.com/Fandhe-AI/fandhe-browser/blob/main/LICENSE-THIRD-PARTY にある。
 
-Servo ホストが静的リンクする harfbuzz-sys 同梱の HarfBuzz (`bundled` 有効) と、
-mozjs_sys 同梱の SpiderMonkey 由来の third-party 部品の帰属表示は未整備である
+Servo ホストが静的リンクする mozjs_sys 同梱の SpiderMonkey 由来の third-party 部品の
+帰属表示は未整備である (Servo 0.9.0 から文字の整形は HarfRust (MIT) で、harfbuzz-sys は入らない)
 (REPAIR-3。後続の Issue で扱う)。
 
 --------------------------------------------------------------------------------
@@ -125,10 +125,10 @@ docker/license-supplements/ に同梱した上流正本の全文 (タグ付き�
 
 Servo ホストの配布物には、本体とは別の LICENSE-CARGO-DEPENDENCIES
 (`webpki-roots` 1.0.10 の CDLA-Permissive-2.0 を含む) を同梱する方針である。ただし
-現状は未整備である (REPAIR-3)。`servo-host/Cargo.lock` の registry 由来のパッケージ 750 件
-(同名の別版を別々に数える。Servo 0.8.0 への更新時点) のうち 128 件は、パッケージに
+現状は未整備である (REPAIR-3)。`servo-host/Cargo.lock` の registry 由来のパッケージ 756 件
+(同名の別版を別々に数える。Servo 0.9.0 への更新時点) のうち 128 件は、パッケージに
 LICENSE・COPYING・NOTICE・UNLICENSE 系のファイルを含まず、補完文書の整備が要る
-(件数は Servo 0.8.0 への更新時に Servo 0.7.0 への更新時と同じ数え方で数え直した)。
+(件数は Servo 0.9.0 への更新時に Servo 0.7.0 への更新時と同じ数え方で数え直した)。
 scripts/gen-cargo-licenses.sh の Servo ホスト対応と補完文書は別 Issue で扱う。
 
 --------------------------------------------------------------------------------

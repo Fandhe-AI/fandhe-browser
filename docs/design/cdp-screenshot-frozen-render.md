@@ -90,6 +90,11 @@ AI レビューの重い指摘は 2 つで、どちらも「ページのスク�
 - `load_frozen`・`inspect_dom` を `hello` の `capabilities` に載せない旧ホストには何も送らず、未対応（core の `Unsupported`、cdp は `-32000`）にする
 - 本書の範囲では、ホストが本体の写しを描くのは `load_frozen` だけにする。設計 `servo-host-design.md` §3.4（ホストが自分で取得する）は、
   ほかの描画系の口では変えない。`load_frozen` でも、主フレームの文書のほかの読み込み（CSS・画像・フォント）は従来どおりホストが自分で取得する
+  - 例外: Servo 0.9.0 からは、`<link rel=icon>` の無い http(s) の文書で Servo が同じ origin の `/favicon.ico` を自ら取りに行く
+    （servo/servo#49513。止める pref は無い）。ページに参照が無くても対象へ Cookie と写しの URL の Referer 付きの通信が出るため、
+    `load_frozen` のページでは写しの URL と同じ origin の `/favicon.ico` の画像の要求をホストが空の応答で終え、通信を出さない（`servo-host/src/page.rs` の `frozen_blocks`）
+  - 副作用: 要求から自動取得と明示の参照は見分けられないため、写しのページが同じ URL を `<img>`・CSS で明示しても、写しの撮影では描かれない。
+    通常の撮影（`load`）は塞がない
 
 ### 検査（4 と 7）
 
