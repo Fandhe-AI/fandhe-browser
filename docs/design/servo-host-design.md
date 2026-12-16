@@ -14,7 +14,7 @@
 | ---- | ---- | ---- |
 | 決定済み | Servo は本体 workspace に入れず、別 workspace・別 `Cargo.lock` の子プロセス（Servo ホスト）とする | #915（2026-10-12） |
 | 決定済み | 採用版は `servo =0.6.0`（0.6 LTS 系列） | #915 |
-| 一時緩和（オーナー承認 2026-10-28） | 現行版は `servo =0.8.0`（LTS ではない月次版。#1297 で 0.7.0 に上げ、2026-11-25 のオーナー承認で 0.8.0 に上げた）。上流 MDN のハングの修正（servo/servo#45915・修正 #47693 は 0.7.0 に含まれ 0.6 LTS には戻らない。#1291）と IntersectionObserver の pref 有効化のため。緩和するのは LTS の条件だけで、隔離（`RENDER-1`）と MPL の扱い（`OSS-2`・`OSS-3`）は変えない。月次版にはセキュリティ修正が戻らないため、修正を含む次の LTS が出たら LTS 系列へ戻す | #1297・#1291・TASK-38 |
+| 一時緩和（オーナー承認 2026-10-28） | 現行版は `servo =0.9.0`（LTS ではない月次版。#1297 で 0.7.0 に上げ、2026-11-25 のオーナー承認で 0.8.0 に、2026-12-17 に 0.9.0 に上げた。#1300）。上流 MDN のハングの修正（servo/servo#45915・修正 #47693 は 0.7.0 に含まれ 0.6 LTS には戻らない。#1291）と IntersectionObserver の pref 有効化のため。緩和するのは LTS の条件だけで、隔離（`RENDER-1`）と MPL の扱い（`OSS-2`・`OSS-3`）は変えない。月次版にはセキュリティ修正が戻らないため、修正を含む次の LTS が出たら LTS 系列へ戻す | #1297・#1291・TASK-38 |
 | 決定済み | Servo ホスト側 `deny.toml` だけで `MPL-2.0`・`MPL-2.0 AND BSD-3-Clause` を許可し、`CDLA-Permissive-2.0` は `webpki-roots` 1 件に限る。本体の `deny.toml` は変えない | #915・[licensing](../../.claude/rules/licensing.md) |
 | 決定済み | FreeType は FTL を選び、`NOTICE` に帰属表示を載せる | #915 |
 | 決定済み | 配置は `servo-host/`、通信は stdio + 長さ接頭辞 JSON | 本書 §1・§2（実装済み: #1005・#1021） |
@@ -62,7 +62,7 @@ servo-host/
 
 ### 1.4 依存
 
-- `servo =0.8.0`、`default-features = false`、`features = ["baked-in-resources"]`（試作で起動に必須と確認済み）。版は #1297 で 0.6.0 から 0.7.0 に上げ、2026-11-25 に 0.8.0 に上げた一時的な緩和（§0 の一時緩和の行を参照）。
+- `servo =0.9.0`、`default-features = false`、`features = ["baked-in-resources", "aws-lc-rs", "harfrust"]`（`baked-in-resources` は試作で起動に必須と確認済み。`aws-lc-rs`・`harfrust` は 0.9.0 で既定 feature に分かれた TLS の暗号と文字の整形の実装で、前者が無いと接続が panic し、後者〔か `harfbuzz`〕が無いとビルドできない。servo/servo#49693・#50059）。版は #1297 で 0.6.0 から 0.7.0 に上げ、2026-11-25 に 0.8.0 に、2026-12-17 に 0.9.0 に上げた一時的な緩和（§0 の一時緩和の行を参照）。
 - 試作で直接必要になった `dpi` / `url` / PNG エンコード用の画像 crate 等は、Servo の `Cargo.lock` で解決される版に合わせて `=x.y.z` 固定する。
 - これらの追加は本書の範囲では行わず、実装 Issue で承認事項として提示する（[dependency-policy](../../.claude/rules/dependency-policy.md)）。承認提示項目の雛形は付録 A。
 
