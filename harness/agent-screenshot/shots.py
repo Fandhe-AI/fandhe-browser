@@ -25,6 +25,12 @@ from pathlib import Path
 # 撮る側（Servo ホスト）の待ちを含めた 1 回の呼び出しの期限（秒）
 TIMEOUT = 120
 PORT = 9399
+# 読み取りの上限。HTTP の本文はページ全体の PNG の base64 が収まる大きさ、MCP の 1 行は MCP 側の上限
+# （`crates/fandhe-browser-mcp/src/limit.rs` の 4 MiB）に包みの分を足した大きさ。超えたら解析せずに失敗として記録する
+MAX_HTTP_BYTES = 64 * 1024 * 1024
+MAX_MCP_LINE_CHARS = 8 * 1024 * 1024
+# MCP の応答のキューの件数の上限。満ちたら読み手が待つ（溜め込まない）
+MAX_MCP_QUEUE = 16
 ADDR = f"127.0.0.1:{PORT}"
 # 断られるかを確かめる指定（AI の口と MCP で同じものを渡す）
 REFUSE_CASES = (
@@ -52,6 +58,13 @@ def one_line(e: Exception) -> str:
     return s or type(e).__name__
 
 
+def read_capped(r) -> bytes:
+    data = r.read(MAX_HTTP_BYTES + 1)
+    if len(data) > MAX_HTTP_BYTES:
+        raise RuntimeError(f"response exceeds {MAX_HTTP_BYTES} bytes")
+    return data
+
+
 def post(path: str, body: dict):
     req = urllib.request.Request(
         f"http://{ADDR}{path}",
@@ -61,10 +74,10 @@ def post(path: str, body: dict):
     )
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return r.status, json.loads(r.read())
+            return r.status, json.loads(read_capped(r))
     except urllib.error.HTTPError as e:
         try:
-            return e.code, json.loads(e.read() or b"{}")
+            return e.code, json.loads(read_capped(e) or b"{}")
         except ValueError:
             return e.code, {}
 
@@ -77,12 +90,15 @@ class Mcp:
         self.p = subprocess.Popen(
             [exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True
         )
-        self.q: "queue.Queue[dict]" = queue.Queue()
+        self.q: "queue.Queue[dict]" = queue.Queue(maxsize=MAX_MCP_QUEUE)
         self.seq = 0
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
-        for line in self.p.stdout:
+        while line := self.p.stdout.readline(MAX_MCP_LINE_CHARS + 1):
+            if len(line) > MAX_MCP_LINE_CHARS:
+                # 行の残りは読まずに止める。待っている呼び出しは期限切れで失敗として記録される
+                return
             try:
                 self.q.put(json.loads(line))
             except ValueError:
@@ -162,14 +178,16 @@ def main() -> int:
 
         step("ai_view", lambda: ai_shot(url_page, {}, "ai-viewport.png"))
         full("ai_full", lambda u: ai_shot(u, {"full_page": True}, "ai-full-page.png"))
-        for col, body in REFUSE_CASES:
+        def ai_probe(body: dict, name: str) -> str:
             st, r = post("/ai/screenshot", body)
             # 200 は「指定が効いたか確かめていない撮影」。画像は残す
             if st == 200 and "data" in r:
-                size = save(out, f"ai-{col}.png", r["data"])
-                result[f"ai_{col}"] = {"ok": True, "probe": True, "detail": f"200 {size}"}
-            else:
-                result[f"ai_{col}"] = {"ok": False, "probe": True, "detail": f"{st} {r.get('code', '')}".strip()}
+                return f"200 {save(out, name, r['data'])}"
+            raise RuntimeError(f"{st} {r.get('code', '')}".strip())
+
+        for col, body in REFUSE_CASES:
+            step(f"ai_{col}", lambda b=body, c=col: ai_probe(b, f"ai-{c}.png"))
+            result[f"ai_{col}"]["probe"] = True
 
         # ---- MCP の撮影ツール（initialize → navigate → screenshot）
         mcp = Mcp(mcp_exe)
@@ -193,11 +211,9 @@ def main() -> int:
         step("mcp_view", lambda: mcp_shot(url_page, {"full_page": False}, "mcp-viewport.png"))
         full("mcp_full", lambda u: mcp_shot(u, {"full_page": True}, "mcp-full-page.png"))
         for col, args in REFUSE_CASES:
-            try:
-                size = mcp_shot(url_page, args, f"mcp-{col}.png")
-                result[f"mcp_{col}"] = {"ok": True, "probe": True, "detail": f"image {size}"}
-            except Exception as e:  # noqa: BLE001 断られた理由をそのまま記録する（指定のせいかは detail で見る）
-                result[f"mcp_{col}"] = {"ok": False, "probe": True, "detail": one_line(e)}
+            # 断られた理由はそのまま記録する（指定のせいかは detail で見る）
+            step(f"mcp_{col}", lambda a=args, c=col: f"image {mcp_shot(url_page, a, f'mcp-{c}.png')}")
+            result[f"mcp_{col}"]["probe"] = True
     except Exception as e:  # noqa: BLE001 MCP の初期化などの失敗
         result["error"] = {"ok": False, "detail": one_line(e)}
     finally:
