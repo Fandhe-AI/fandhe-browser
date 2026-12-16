@@ -212,6 +212,21 @@ fn navigation_permitted(frozen: bool, url: &str) -> bool {
     !frozen && crate::guard::navigation_allowed(url)
 }
 
+/// `load_frozen` のページで、要求を通信に出さず空の応答で終えるか（S-2・T-10・`CDP-8`）。
+/// Servo 0.9.0 は `<link rel=icon>` の無い http(s) の文書で同じ origin の `/favicon.ico` を自ら取りに行き
+/// （servo/servo#49513）、止める pref は無い。写しの撮影で対象へ Cookie と写しの URL の Referer 付きの
+/// 新しい通信を出さないため、写しの URL と同じ origin の `/favicon.ico` の画像の要求を塞ぐ。
+/// 要求から自動取得と明示の参照は見分けられないため、写しのページが同じ URL を `<img>`・CSS で明示しても描かれない。
+fn frozen_blocks(frozen_url: Option<&ServoUrl>, req: &servo::WebResourceRequest) -> bool {
+    frozen_url.is_some_and(|doc| {
+        !req.is_for_main_frame
+            && req.destination.as_str() == "image"
+            && req.url.path() == "/favicon.ico"
+            && req.url.query().is_none()
+            && req.url.origin() == doc.origin()
+    })
+}
+
 impl PageDelegate {
     fn bump_doc_seq(&self) {
         self.doc_seq.set(self.doc_seq.get().saturating_add(1));
@@ -229,6 +244,10 @@ impl WebViewDelegate for PageDelegate {
         // 読み込み先を許可リストで制限する（RENDER-3・SEC-2）。`load_frozen` のページの主フレームの文書だけは写しに差し替える。
         match &self.frozen {
             Some(frozen) if load.request().is_for_main_frame => frozen.serve(load),
+            Some(frozen) if frozen_blocks(Some(&frozen.url), load.request()) => {
+                let url = load.request().url.clone().into_url();
+                load.intercept(WebResourceResponse::new(url)).finish();
+            }
             _ => crate::guard::check(load),
         }
     }
@@ -1613,6 +1632,42 @@ impl ServoHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `CDP-8`・S-2: 写しの撮影でだけ、写しと同じ origin の `/favicon.ico` の画像の要求を塞ぐ。
+    /// 通常の撮影・主フレーム・画像でない要求・別 origin・別パス・クエリ付きは塞がない。
+    #[test]
+    fn cdp8_frozen_blocks_only_same_origin_favicon_image() {
+        let url = |s: &str| ServoUrl::parse(s).expect("url");
+        let req = |u: &str, main: bool, dest: &str| servo::WebResourceRequest {
+            // http の型を名指しする依存は持たないため既定値（GET・空のヘッダ）で作る。
+            method: Default::default(),
+            headers: Default::default(),
+            url: url(u),
+            destination: dest.parse().ok().expect("destination"),
+            referrer_url: None,
+            is_for_main_frame: main,
+            is_redirect: false,
+        };
+        let doc = url("https://a.example/p/frozen?x=1");
+        let favicon = "https://a.example/favicon.ico";
+        assert!(frozen_blocks(Some(&doc), &req(favicon, false, "image")));
+        assert!(!frozen_blocks(None, &req(favicon, false, "image")));
+        assert!(!frozen_blocks(Some(&doc), &req(favicon, true, "image")));
+        assert!(!frozen_blocks(Some(&doc), &req(favicon, false, "style")));
+        for other in [
+            "https://b.example/favicon.ico",
+            "http://a.example/favicon.ico",
+            "https://a.example:444/favicon.ico",
+            "https://a.example/img/favicon.ico",
+            "https://a.example/favicon.ico?v=2",
+            "https://a.example/logo.png",
+        ] {
+            assert!(
+                !frozen_blocks(Some(&doc), &req(other, false, "image")),
+                "{other}"
+            );
+        }
+    }
 
     /// SEC-5・TASK-126・MS-11: `act` は最新の取得の識別子と、取得した文書の番号の両方が合うときだけ要素を返す（識別子が合っても、
     /// 取得の後に番号が進んでいれば返さない）。
