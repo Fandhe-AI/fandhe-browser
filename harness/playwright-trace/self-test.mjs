@@ -124,6 +124,26 @@ t("verifyInstalledPackages accepts only the exact single package", () => {
   assert.throws(() => verifyInstalledPackages({}, want), /no packages/);
 });
 
+t("verifyInstalledPackages accepts exactly the listed packages", () => {
+  const wants = [
+    { name: "@playwright/test", version: "1.63.0", integrity: "sha512-AAAA" },
+    { name: "playwright", version: "1.63.0", integrity: "sha512-BBBB" },
+  ];
+  const ok = {
+    packages: {
+      "node_modules/@playwright/test": { version: "1.63.0", integrity: "sha512-AAAA" },
+      "node_modules/playwright": { version: "1.63.0", integrity: "sha512-BBBB" },
+    },
+  };
+  assert.doesNotThrow(() => verifyInstalledPackages(ok, wants));
+  const swapped = { packages: { ...ok.packages, "node_modules/playwright": { version: "1.63.0", integrity: "sha512-AAAA" } } };
+  assert.throws(() => verifyInstalledPackages(swapped, wants), /integrity mismatch: playwright$/);
+  const missing = { packages: { "node_modules/@playwright/test": ok.packages["node_modules/@playwright/test"] } };
+  assert.throws(() => verifyInstalledPackages(missing, wants), /playwright was not installed/);
+  const extra = { packages: { ...ok.packages, "node_modules/fsevents": { version: "2.3.2" } } };
+  assert.throws(() => verifyInstalledPackages(extra, wants), /unexpected packages installed: node_modules\/fsevents/);
+});
+
 t("normalizeValue keeps __proto__ keys as own properties", () => {
   const msg = JSON.parse('{"a":1,"__proto__":{"x":"y"}}');
   assert.equal(JSON.stringify(normalizeValue(msg, "1", "127.0.0.1")), '{"a":1,"__proto__":{"x":"y"}}');

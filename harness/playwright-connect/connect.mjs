@@ -17,7 +17,7 @@
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { FIXTURE_EXPECT, runStages, shootElements, toError } from "./stages.mjs";
+import { FIXTURE_EXPECT, isLoopbackHttpUrl, runStages, shootElements, toError } from "./stages.mjs";
 
 const PREFIX = "FANDHE_SCRIPT_RESULT ";
 
@@ -37,22 +37,6 @@ process.on("unhandledRejection", async (e) => {
   await report(false, currentStage, e);
   process.exit(1);
 });
-
-// 接続先・fixture URL がループバック IP リテラルの http:// URL（パスは許可） であることを URL 解析で厳密に検証する
-// （前方一致ではユーザー情報でホストを偽装できる）。
-function isLoopbackHttpUrl(value) {
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "http:") return false;
-  if (url.username !== "" || url.password !== "") return false;
-  if (!["127.0.0.1", "[::1]"].includes(url.hostname)) return false;
-  const port = Number(url.port);
-  return url.port !== "" && Number.isInteger(port) && port >= 1 && port <= 65535;
-}
 
 const endpoint = process.env.FANDHE_CDP_WS_ENDPOINT ?? "";
 if (!isLoopbackHttpUrl(endpoint)) {

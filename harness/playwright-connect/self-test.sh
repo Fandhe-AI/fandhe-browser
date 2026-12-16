@@ -15,6 +15,7 @@ fi
 node --check "$SCRIPT_DIR/connect.mjs"
 node --check "$SCRIPT_DIR/stages.mjs"
 node --check "$SCRIPT_DIR/contract-sample.mjs"
+for f in visual.mjs visual.spec.mjs visual.config.mjs; do node --check "$SCRIPT_DIR/$f"; done
 node "$SCRIPT_DIR/self-test.mjs"
 
 # 非 loopback・非 http のエンドポイントは playwright 読み込み前に結果行つきで exit 1 になること。
@@ -38,6 +39,19 @@ for fx in "http://example.com:80/x" "file:///tmp/x" "http://127.0.0.1:1@evil.exa
   fi
 done
 echo "ok: non-loopback / non-http fixture urls are rejected with a result line"
+
+# visual.mjs も、ループバックの http:// でない接続先・fixture URL は runner を起動する前に exit 1 で断ること。
+for pair in "http://example.com:9222 http://127.0.0.1:1/" "http://127.0.0.1:1 file:///tmp/x" "http://127.0.0.1:1 http://127.0.0.1:1@evil.example:80/"; do
+  read -r ep fx <<<"$pair"
+  status=0
+  err="$(FANDHE_CDP_WS_ENDPOINT="$ep" FANDHE_FIXTURE_URL="$fx" FANDHE_PLAYWRIGHT_MODULE_DIR=/nonexistent \
+    FANDHE_PLAYWRIGHT_SHOT_DIR=/nonexistent node "$SCRIPT_DIR/visual.mjs" 2>&1 >/dev/null)" || status=$?
+  if [ "$status" -ne 1 ] || ! grep -q 'must be a loopback http:// URL' <<<"$err"; then
+    echo "FAIL: visual.mjs must reject '$ep' '$fx' (got $status: $err)" >&2
+    exit 1
+  fi
+done
+echo "ok: visual.mjs rejects non-loopback urls before starting the runner"
 
 # stages.mjs の結果行が Rust 側パーサー（script_harness）の契約を満たすこと。
 cd "$SCRIPT_DIR/../.."

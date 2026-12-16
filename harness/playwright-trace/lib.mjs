@@ -227,18 +227,20 @@ export function validateDiscoveredWs(target, endpoint) {
 
 /**
  * npm install 後の hidden lockfile（node_modules/.package-lock.json）を検証する。
- * 導入されたパッケージが期待する 1 つ（name・version・integrity 一致）だけであることを確認し、
- * 違反は Error を投げる（fail-closed）。verify-install.mjs（run.sh から呼ぶ）が使う。
+ * 導入されたパッケージが期待するもの（name・version・integrity 一致。1 つか配列）だけであることを確認し、
+ * 違反は Error を投げる（fail-closed）。verify-install.mjs（run.sh・visual.sh から呼ぶ）が使う。
  */
-export function verifyInstalledPackages(lock, { name, version, integrity }) {
+export function verifyInstalledPackages(lock, expected) {
   const pkgs = lock && typeof lock === "object" ? lock.packages : null;
   if (!pkgs || typeof pkgs !== "object") throw new Error("lockfile has no packages");
+  const wants = [].concat(expected);
   const keys = Object.keys(pkgs).filter((k) => k !== "");
-  const want = `node_modules/${name}`;
-  const extra = keys.filter((k) => k !== want);
+  const extra = keys.filter((k) => !wants.some(({ name }) => k === `node_modules/${name}`));
   if (extra.length > 0) throw new Error(`unexpected packages installed: ${extra.join(", ")}`);
-  const entry = pkgs[want];
-  if (!entry) throw new Error(`${name} was not installed`);
-  if (entry.version !== version) throw new Error(`version mismatch: expected ${version}, got ${entry.version}`);
-  if (entry.integrity !== integrity) throw new Error("integrity mismatch");
+  for (const { name, version, integrity } of wants) {
+    const entry = pkgs[`node_modules/${name}`];
+    if (!entry) throw new Error(`${name} was not installed`);
+    if (entry.version !== version) throw new Error(`version mismatch: expected ${version}, got ${entry.version}`);
+    if (entry.integrity !== integrity) throw new Error(`integrity mismatch: ${name}`);
+  }
 }

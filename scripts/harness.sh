@@ -28,6 +28,8 @@
 #   trace-playwright | check-playwright-trace | check-puppeteer-connect | check-playwright-connect   CDP トレース収集・自己テスト（要 node）
 #   test-playwright-connect  実 Playwright での接続試験（goto・セレクタ取得まで。TASK-44.1〜44.3。要 node/npm/ネットワーク。手動・CI 対象外）
 #                           PLAYWRIGHT_SHOT_DIR を渡すと、実 Servo ホストで撮って PNG をそこへ残す（#1806）
+#   test-playwright-visual   公式の toHaveScreenshot() で見た目の比較を実 Servo ホストで回す（#2047。要 node/npm/ネットワーク・
+#                           FANDHE_BROWSER_RENDER_HOST。手動・CI 対象外）。基準・差分の画像を PLAYWRIGHT_SHOT_DIR（必須）へ残す
 #   test-harness             harness/render-screenshot のユニット・結合テスト（要 python3）
 #
 # 上書き可能な環境変数（`make <target> VAR=value` も可）: BINARY_SIZE_PACKAGE・BINARY_SIZE_LIMIT_BYTES・
@@ -37,7 +39,7 @@
 # CONTAINER_SIZE_LITE_IMAGE・CONTAINER_SIZE_PLATFORM・CONTAINER_SIZE_SKIP_BUILD・CONTAINER_SIZE_NO_PULL（非空で有効）・
 # CONTAINER_SMOKE_ROLE（lite|default）・CONTAINER_SMOKE_IMAGE・CONTAINER_SMOKE_PLATFORM・CONTAINER_SMOKE_SKIP_BUILD（非空で有効）・CONTAINER_SMOKE_TASK_TIMEOUT・
 # CONTAINER_JS_SMOKE_IMAGE・CONTAINER_JS_SMOKE_PLATFORM・CONTAINER_JS_SMOKE_SKIP_BUILD（非空で有効）・CONTAINER_JS_SMOKE_CASE_TIMEOUT・
-# MCP_ENVELOPE_TARGET_DIR・STATIC_LINK_TARGET_DIR・MACOS_DYLIB_TARGET_DIR・MACOS_DYLIB_MODE（record|enforce）・WINDOWS_DLL_TARGET_DIR・WINDOWS_DLL_MODE（record|enforce）・DUMPBIN・PLAYWRIGHT_VERSION・PLAYWRIGHT_INTEGRITY（既定値は scripts/versions.sh）。
+# MCP_ENVELOPE_TARGET_DIR・STATIC_LINK_TARGET_DIR・MACOS_DYLIB_TARGET_DIR・MACOS_DYLIB_MODE（record|enforce）・WINDOWS_DLL_TARGET_DIR・WINDOWS_DLL_MODE（record|enforce）・DUMPBIN・PLAYWRIGHT_VERSION・PLAYWRIGHT_INTEGRITY・PLAYWRIGHT_PKG_INTEGRITY・PLAYWRIGHT_TEST_INTEGRITY（既定値は scripts/versions.sh）。
 # 各ハーネスの詳細は harness/*/README.md・benches/*/README.md を参照。
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -436,6 +438,11 @@ case "${name}" in
   test-playwright-connect)
     bash harness/playwright-connect/run.sh "${PLAYWRIGHT_VERSION}" "${PLAYWRIGHT_INTEGRITY}" \
       ${PLAYWRIGHT_SHOT_DIR:+"${PLAYWRIGHT_SHOT_DIR}"}
+    ;;
+  test-playwright-visual)
+    bash harness/playwright-connect/visual.sh "${PLAYWRIGHT_VERSION}" "${PLAYWRIGHT_INTEGRITY}" \
+      "${PLAYWRIGHT_PKG_INTEGRITY}" "${PLAYWRIGHT_TEST_INTEGRITY}" \
+      "${PLAYWRIGHT_SHOT_DIR:?set PLAYWRIGHT_SHOT_DIR to the directory for the images}"
     ;;
   test-harness)
     # harness/render-screenshot は Rust workspace に属さない Python 標準ライブラリのみのスクリプト

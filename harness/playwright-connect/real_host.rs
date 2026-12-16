@@ -1,7 +1,8 @@
 //! 実 Playwright・実 Puppeteer の `page.screenshot()` を実 Servo ホストで通す入口
 //! （#1806・#1793・TASK-135・`CDP-8`・`RENDER-9`・MS-12）。
 //!
-//! 引数は `playwright` か `puppeteer`。それぞれの `run.sh` が cli の example として実行する（手動専用）。
+//! 引数は `playwright`・`puppeteer`・`playwright-visual`。`run.sh`・`visual.sh` が cli の example として実行する（手動専用）。
+//! `playwright-visual` は公式の `toHaveScreenshot()` で見た目を比べる（`visual.mjs`。#2047）。
 //! `playwright_flow.rs` の偽の描画層の代わりに [`HostRenderer`] を使う。cdp は render に依存できないため、両方に依存する cli に置く。
 //! ループバックの許可は feature `test-support` とこの入口の設定だけにあり、配布物には入らない（`SEC-2`・`RENDER-3`）。
 
@@ -25,6 +26,9 @@ use fandhe_browser_render::host_renderer::{HostRenderer, HostRendererConfig};
 use fixture::{FIXTURE_URL_ENV, FixtureRoute, start_fixture_server};
 
 const PAGE: &str = include_str!("real_host.html");
+/// 見た目の比較で差として出すため、[`PAGE`] の見出しに 1 文字足す。
+const HEADING: &str = "Headless screenshot</h1>";
+const CHANGED_HEADING: &str = "Headless screenshot!</h1>";
 /// [`PAGE`] の文書の高さ（400px の帯が 5 つ）。`fullPage` の PNG の高さと比べる。
 const PAGE_HEIGHT: &str = "2000";
 
@@ -54,7 +58,12 @@ fn run(profile_dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
     let script = match client.as_str() {
         "playwright" => "harness/playwright-connect/connect.mjs",
         "puppeteer" => "harness/puppeteer-connect/connect.mjs",
-        _ => return Err("usage: cdp_client_real_host <playwright|puppeteer>".into()),
+        "playwright-visual" => "harness/playwright-connect/visual.mjs",
+        _ => {
+            return Err(
+                "usage: cdp_client_real_host <playwright|puppeteer|playwright-visual>".into(),
+            );
+        }
     };
     let host = std::env::var_os(HOST_BINARY_ENV);
     let host = resolve_host_binary(None, host.as_deref(), None)?;
@@ -64,7 +73,13 @@ fn run(profile_dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
         HostRendererConfig::new(HostProcessConfig::new(host).with_timeouts(timeouts))
             .with_allow_private_network_access(true),
     );
-    let page = start_fixture_server(vec![FixtureRoute::html("/index.html", PAGE)]);
+    if !PAGE.contains(HEADING) {
+        return Err("real_host.html lost the heading that the visual comparison changes".into());
+    }
+    let page = start_fixture_server(vec![
+        FixtureRoute::html("/index.html", PAGE),
+        FixtureRoute::html("/changed.html", &PAGE.replace(HEADING, CHANGED_HEADING)),
+    ]);
     // CDP の応答は描画の失敗の理由を返さないため、ホストが動かないときの理由をここで出す。
     renderer.load(&PageRef::new(page.url("/index.html")))?;
     let app = AppState::new(Arc::new(Profile::open(profile_dir)?), Arc::new(renderer))
