@@ -96,13 +96,21 @@ pub(crate) struct WaitForParams {
 }
 
 /// screenshot ツールの入力（`AISNAP-19`・`RENDER-9`・TASK-134・MS-12）。宛先・URL は受けない（撮るのはホストの今の文書だけ）。
+///
+/// 知らない引数（範囲・要素・画面サイズなど）は無視せず `invalid_params` のツールのエラーで断る（`PLUG-11`。
+/// ホストの `POST /ai/screenshot` の 400 と同じ扱い）。`deny_unknown_fields` は rmcp が JSON-RPC のエラーにして
+/// AI が読める結果にならないため、残りを `unknown` に集めてハンドラで断る。
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
-#[schemars(crate = "rmcp::schemars")]
+#[schemars(crate = "rmcp::schemars", deny_unknown_fields)]
 pub(crate) struct ScreenshotParams {
     /// 真ならページ全体、偽（既定）なら表示範囲を撮る。
     #[serde(default)]
     full_page: bool,
+    /// 宣言していない引数。空でなければ撮らずに断る。
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: rmcp::serde_json::Map<String, rmcp::serde_json::Value>,
 }
 
 fn error_result(message: &str, extra: rmcp::serde_json::Value) -> CallToolResult {
@@ -203,6 +211,10 @@ impl FandheBrowserMcp {
         description = "Capture a PNG screenshot of the current page loaded in static mode (navigate without interactive). Set full_page to capture the whole page instead of the viewport. Password and other sensitive input fields are drawn empty. Pages that may still show redacted content (sensitive textarea or select fields, embedded documents) and pages opened with interactive: true are refused."
     )]
     async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> CallToolResult {
+        // 引数名・値は untrusted のため返さない。ホストへは接続しない。
+        if !p.unknown.is_empty() {
+            return error_result("unknown argument", json!({ "code": "invalid_params" }));
+        }
         let addr = match host::resolve_from_env() {
             Ok(a) => a,
             Err(e) => return error_result(&e.to_string(), json!({})),
@@ -533,6 +545,31 @@ mod tests {
             .expect("serialize");
         assert_eq!(large["isError"], true);
         assert_eq!(large["structuredContent"]["code"], "image_too_large");
+    }
+
+    /// PLUG-11 / AISNAP-19 / RENDER-9: 知らない引数は unknown に集まり、スキーマは full_page だけで追加の引数を許さない。
+    #[test]
+    fn plug11_screenshot_params_collect_unknown_and_schema_denies_them() {
+        let p: ScreenshotParams =
+            serde_json::from_value(json!({"full_page": true, "selector": "p"})).expect("parse");
+        assert!(p.full_page);
+        assert_eq!(p.unknown.keys().collect::<Vec<_>>(), ["selector"]);
+        let p: ScreenshotParams = serde_json::from_value(json!({})).expect("parse");
+        assert!(!p.full_page);
+        assert!(p.unknown.is_empty());
+
+        let tools = serde_json::to_value(FandheBrowserMcp::tool_router().list_all()).expect("ser");
+        let shot = tools
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["name"] == "screenshot"))
+            .expect("screenshot");
+        let props: Vec<&String> = shot["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .collect();
+        assert_eq!(props, ["full_page"]);
+        assert_eq!(shot["inputSchema"]["additionalProperties"], false);
     }
 
     /// PLUG-3 / TASK-94.2: 採用するプロトコル版は 2025-11-25 に固定されている。
