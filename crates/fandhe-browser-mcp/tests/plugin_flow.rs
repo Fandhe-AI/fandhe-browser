@@ -678,3 +678,49 @@ fn plug11_wait_for_sends_conditions_and_hides_text() {
             "condition":{"type":"text_present","text":"WAIT-TEXT"}})
     );
 }
+
+/// PLUG-11 / AISNAP-19 / RENDER-9: 知らない引数（範囲・要素・画面サイズ）の screenshot はホストへ送らず
+/// `invalid_params` のツールのエラーで断り、引数名・値を返さない。偽ホストの撮影の応答は 1 件だけで、
+/// 断った呼び出しが送っていれば最後の正しい呼び出しの要求が別物になる。
+#[test]
+fn plug11_screenshot_refuses_unknown_arguments_without_contacting_host() {
+    let (addr, rx, _extra) = scripted_host(vec![
+        common::REGISTER_OK.as_bytes().to_vec(),
+        http(
+            "200 OK",
+            &format!(r#"{{"ok":true,"generation":1,"data":"{PNG_2X3}"}}"#),
+        ),
+    ]);
+    let mut s = McpSession::spawn(&addr);
+    s.initialize();
+    let cases = [
+        json!({"clip":{"x":0,"y":0,"width":320,"height":200}}),
+        json!({"selector":"p"}),
+        json!({"full_page":true,"width":1024,"height":768}),
+    ];
+    for (i, args) in (2..).zip(cases) {
+        let r = s.request(
+            i,
+            "tools/call",
+            json!({"name":"screenshot","arguments":args}),
+        );
+        assert_eq!(r["isError"], true, "{args}");
+        assert_eq!(
+            r["structuredContent"],
+            json!({"ok":false,"error":"unknown argument","code":"invalid_params"}),
+            "{args}"
+        );
+    }
+    let ok = s.request(9, "tools/call", json!({"name":"screenshot","arguments":{}}));
+    assert_ne!(ok["isError"], true);
+    let (code, _) = s.finish();
+    assert_eq!(code, Some(0));
+
+    let _register = rx.recv_timeout(DEADLINE).expect("register req");
+    let shot_req = rx.recv_timeout(DEADLINE).expect("screenshot req");
+    assert!(
+        shot_req.starts_with("POST /ai/screenshot HTTP/1.1\r\n"),
+        "{shot_req}"
+    );
+    assert_eq!(request_json(&shot_req), json!({"full_page":false}));
+}
