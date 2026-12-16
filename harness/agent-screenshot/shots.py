@@ -95,14 +95,18 @@ class Mcp:
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
-        while line := self.p.stdout.readline(MAX_MCP_LINE_CHARS + 1):
-            if len(line) > MAX_MCP_LINE_CHARS:
-                # 行の残りは読まずに止める。待っている呼び出しは期限切れで失敗として記録される
-                return
-            try:
-                self.q.put(json.loads(line))
-            except ValueError:
-                pass
+        try:
+            while line := self.p.stdout.readline(MAX_MCP_LINE_CHARS + 1):
+                if len(line) > MAX_MCP_LINE_CHARS:
+                    # 行の残りは読まずに止める
+                    return
+                try:
+                    self.q.put(json.loads(line))
+                except ValueError:
+                    pass
+        finally:
+            # 番兵。子の終了・読み取りの打ち切りを待っている rpc へ知らせ、期限まで待たせない
+            self.q.put(None)
 
     def send(self, msg: dict):
         self.p.stdin.write(json.dumps(msg) + "\n")
@@ -113,6 +117,9 @@ class Mcp:
         self.send({"jsonrpc": "2.0", "id": self.seq, "method": method, "params": params})
         while True:
             m = self.q.get(timeout=TIMEOUT)
+            if m is None:
+                self.q.put(None)  # 後の rpc もすぐ失敗させる
+                raise RuntimeError("mcp stdout closed")
             if m.get("id") == self.seq:
                 if "error" in m:
                     raise RuntimeError(f"rpc error {m['error'].get('code')} {m['error'].get('message', '')}")
@@ -179,6 +186,10 @@ def main() -> int:
         step("ai_view", lambda: ai_shot(url_page, {}, "ai-viewport.png"))
         full("ai_full", lambda u: ai_shot(u, {"full_page": True}, "ai-full-page.png"))
         def ai_probe(body: dict, name: str) -> str:
+            # MCP 側（mcp_shot）と同じく表示範囲の URL を開いてから撮る
+            st, nav = post("/ai/navigate", {"url": url_page})
+            if st != 200:
+                raise RuntimeError(f"navigate {st} {nav.get('code', '')}")
             st, r = post("/ai/screenshot", body)
             # 200 は「指定が効いたか確かめていない撮影」。画像は残す
             if st == 200 and "data" in r:

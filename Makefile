@@ -86,7 +86,7 @@ lint: ## cargo clippy -D warnings（既定 feature。lint ゲート）
 test: ## cargo test（既定 feature。workspace 全体）
 	@scripts/cargo-gate.sh test
 
-test-harness: ## harness/render-screenshot のユニットテスト・結合テストを実行する（Python 標準ライブラリのみ）
+test-harness: ## harness/render-screenshot・agent-screenshot のユニットテスト・結合テストを実行する（Python 標準ライブラリのみ）
 	@scripts/harness.sh test-harness
 
 lint-rendering: ## cargo clippy -D warnings（--features rendering。Servo 込みの検証）
