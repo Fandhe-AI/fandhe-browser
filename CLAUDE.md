@@ -20,7 +20,7 @@ main セッションはオーケストレーションに徹し、調査・実装
 
 ## Sub-agents / Rules
 
-subagent の一覧・model・役割は `.claude/agents/<category>/<name>.md` の frontmatter、運用ルールの一覧は `.claude/rules/`（`paths:` 付きは該当ファイルを読んだときだけ読み込まれる）を参照。リポ固有ルールの入口: [spec-reference](.claude/rules/spec-reference.md)・[dependency-policy](.claude/rules/dependency-policy.md)・[licensing](.claude/rules/licensing.md)・[ci](.claude/rules/ci.md)・[github-actions](.claude/rules/github-actions.md)・[makefile](.claude/rules/makefile.md)・[git-hooks](.claude/rules/git-hooks.md)。
+subagent の一覧・model・役割は `.claude/agents/<category>/<name>.md` の frontmatter、運用ルールの一覧は `.claude/rules/`（`paths:` 付きは該当ファイルを読んだときだけ読み込まれる）を参照。リポ固有ルールの入口: [spec-reference](.claude/rules/spec-reference.md)・[dependency-policy](.claude/rules/dependency-policy.md)・[licensing](.claude/rules/licensing.md)・[ci](.claude/rules/ci.md)・[github-actions](.claude/rules/github-actions.md)・[makefile](.claude/rules/makefile.md)・[git-hooks](.claude/rules/git-hooks.md)。常時ロード（CLAUDE.md・`paths:` の無い rules）の予算と書き足すときの原則は [context-budget](.claude/rules/context-budget.md)。
 
 ## Current Skills
 
