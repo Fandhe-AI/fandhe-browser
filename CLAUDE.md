@@ -5,7 +5,7 @@
 Rust 製の軽量・ミニマムなブラウザの実装リポジトリ。AI エージェントによるブラウザ操作・クラウド上のスクレイピングを、Chromium のサイズ・バージョン組み合わせ問題・トークン過剰消費なしに実現することを目指す。
 
 - **本リポは public**。仕様・ビヘイビア定義の SSOT は private リポ [fandhe-browser-spec](https://github.com/Fandhe-AI/fandhe-browser-spec)（`docs/spec` submodule の `04-behavior/`）。spec の内容は本リポに載せてよい（機密なし）が、ビヘイビア ID を併記して SSOT へ辿れるようにする（[spec-reference](.claude/rules/spec-reference.md)）。spec 本文に残る旧称 `rust-browser` は `fandhe-browser` に読み替える
-- 実装方針の要点は README「実装方針（要点）」を参照（二層アーキテクチャ・V8 既定 / boa 切替・AI 最適化 API・CDP 互換・プラグイン境界・プロファイル分離・3 OS 一級対応・AI 自己補修）
+- 実装方針の要点: `docs/claude-md-details.md`
 - 依存は最小・`=x.y.z` 完全固定・ユーザー承認制（[dependency-policy](.claude/rules/dependency-policy.md)）。ライセンスは MIT OR Apache-2.0、Servo（MPL-2.0）は本体の workspace に入れず、別 workspace・別プロセスの Servo ホストに隔離する（[licensing](.claude/rules/licensing.md)）
 - **実装の着手はユーザーの明示指示を経てから**行う。タスク定義は spec の `05-tasks.md`（TASK-n）、マイルストーンは `06-roadmap.md`（MS-n）
 - 進捗・ステータスは本ファイルに逐次記録しない（Issue で管理する）
@@ -21,7 +21,7 @@ main セッションはオーケストレーションに徹し、調査・実装
 
 ## Sub-agents / Rules
 
-subagent の一覧・model・役割は `.claude/agents/<category>/<name>.md` の frontmatter、運用ルールの一覧は `.claude/rules/` を参照。リポ固有ルールの入口: [spec-reference](.claude/rules/spec-reference.md)・[dependency-policy](.claude/rules/dependency-policy.md)・[licensing](.claude/rules/licensing.md)・[ci](.claude/rules/ci.md)・[github-actions](.claude/rules/github-actions.md)・[makefile](.claude/rules/makefile.md)・[git-hooks](.claude/rules/git-hooks.md)。常時ロード（CLAUDE.md・`paths:` の無い rules）の予算と書き足すときの原則は [context-budget](.claude/rules/context-budget.md)。
+subagent の一覧・model・役割は `.claude/agents/<category>/<name>.md` の frontmatter、運用ルールの一覧は `.claude/rules/` を参照。ルール入口: `docs/claude-md-details.md`。常時ロード（CLAUDE.md・`paths:` の無い rules）の予算と書き足すときの原則は [context-budget](.claude/rules/context-budget.md)。
 
 ## Current Skills
 
@@ -30,6 +30,7 @@ subagent の一覧・model・役割は `.claude/agents/<category>/<name>.md` の
 - **ワークフロー系**: create-commit / create-pr / create-issue / create-issue-tree / create-plan / implement-issue / implement-issue-tree / implement-review / implement-review-pr / update-issue-tree / update-docs / comment-code
 - **メンテ系**: init-claude / update-claude / contribute-skill / setup-repo-guards
 - **リファレンス系**: make / rust / github-docs / commitlint / lefthook / editorconfig / anthropic-claude-code / anthropic-claude-code-extend / anthropic-api-tools-mcp / anthropic-agent-sdk / openai-agents / playwright / fandhe-backend / windows-interop-modernize
+- **運用・原則系**: manage-worktrees / dev-principles
 
 ## Conventions
 
@@ -42,6 +43,8 @@ subagent の一覧・model・役割は `.claude/agents/<category>/<name>.md` の
 - **非 Cargo 資産**: ビルド時に埋め込むデータ（`include_str!` 等の事前生成 JSON）・外部テストスイート・ベンダーした資産は `cargo deny` の対象外。導入時にライセンスを手動確認し、`NOTICE` に帰属表示を記載する（ライセンス判断はユーザーへ報告。[licensing](.claude/rules/licensing.md)「非 Cargo 資産」）
 - **spec 参照**: `docs/spec` の内容を引用・要約する際は TASK-n・ビヘイビア ID（`<PREFIX>-<N>`）・MS-n を併記する。`docs/spec` は本リポから編集しない
 - **implement-issue-tree**: `.claude/workflows/implement-issue-tree.js`（相対 symlink）を named workflow として利用できる
+- `.claude/rules/worktree.md`: worktree を作成・削除・棚卸しする前に必ず読む（`paths:` 付き。置き場は `_/worktrees/`、操作は `manage-worktrees`）
+- 開発原則: 設計・実装・レビュー・デバッグで判断に迷ったら、`dev-principles` の索引から場面に合う原則を選び、`references/<群>.md` の該当節だけを読む（本書と rules の規約が優先）
 
 ## hooks
 
