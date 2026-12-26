@@ -1404,7 +1404,7 @@ mod tests {
         let overflow = handle.run_page_scripts(req("overflow", &states[17], 1));
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        let mut overflow = Box::pin(overflow);
+        let mut overflow = std::pin::pin!(overflow);
         match overflow.as_mut().poll(&mut cx) {
             Poll::Ready(Err(PageScriptError::Busy { capacity })) => assert_eq!(capacity, 16),
             other => panic!("初回 poll で Busy を期待: {other:?}"),
