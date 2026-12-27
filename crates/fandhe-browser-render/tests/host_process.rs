@@ -1145,6 +1145,43 @@ fn t_viewport_not_sent_to_old_host() {
     h.shutdown();
 }
 
+/// RENDER-8・TASK-133・MS-12: `with_require_viewport` なら、旧ホストには `load` を送る前に `MethodUnsupported` で断り、
+/// ホストを残さない。既定の大きさなら旧ホストでも描く。
+#[cfg(unix)]
+fn t_viewport_required_refuses_old_host_before_load() {
+    let root = Root::new("vp-require", "no-viewport");
+    let mut h = HostProcess::new(root.config(base_timeouts()).with_require_viewport(true));
+    h.set_viewport(vp(390, 844));
+    let got = h.load(&page(), 1);
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), None, "host must not be kept");
+    let log = std::fs::read_to_string(root.0.join("requests")).unwrap_or_default();
+    assert!(!log.contains("load"), "{log}");
+    h.set_viewport(ViewportParams::DEFAULT);
+    h.load(&page(), 2).expect("load default");
+    assert_eq!(shot_size(h.call_on_page(&page(), 2, shot())), (1280, 800));
+    // 既定の大きさで動いている旧ホストを使い回さない（撮影だけの再読み込みでも断る）。
+    h.set_viewport(vp(390, 844));
+    let got = h.call_on_page(&page(), 2, shot());
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    h.set_viewport(ViewportParams::DEFAULT);
+    h.load(&page(), 3).expect("load default again");
+    h.set_viewport(vp(390, 844));
+    let got = h.load(&page(), 4);
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), None, "running host must not be reused");
+    h.shutdown();
+}
+
 /// RENDER-9・TASK-134・MS-12: `hello` に `screenshot.full_page` を載せない旧ホストへは全ページの撮影を送らず
 /// `MethodUnsupported`（ホストは保ち、ビューポートの撮影は続けて使える）。載せるホストへは `full_page: true` を送る。
 #[cfg(unix)]
@@ -2223,6 +2260,10 @@ fn main() {
         tests.push((
             "viewport_not_sent_to_old_host",
             t_viewport_not_sent_to_old_host,
+        ));
+        tests.push((
+            "viewport_required_refuses_old_host_before_load",
+            t_viewport_required_refuses_old_host_before_load,
         ));
         tests.push((
             "viewport_rejected_discards_host",
