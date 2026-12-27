@@ -101,9 +101,12 @@ class Mcp:
                     # 行の残りは読まずに止める
                     return
                 try:
-                    self.q.put(json.loads(line))
+                    m = json.loads(line)
                 except ValueError:
-                    pass
+                    continue
+                # dict 以外は JSON-RPC の応答ではない。`null` は番兵と区別できず、ほかは rpc の m.get で落ちるので捨てる
+                if isinstance(m, dict):
+                    self.q.put(m)
         finally:
             # 番兵。子の終了・読み取りの打ち切りを待っている rpc へ知らせ、期限まで待たせない
             self.q.put(None)
