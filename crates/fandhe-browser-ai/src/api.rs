@@ -40,6 +40,7 @@ use crate::plugin_api::AiState;
 #[cfg(feature = "plugin-registry")]
 use crate::plugin_api::{ManifestError, PluginManifest, PluginRegistry, RegistryError};
 use crate::screenshot;
+use crate::snapshot::build::build_interactive_snapshot;
 use crate::snapshot::{CheckedState, DataLeafKind, Node, Snapshot, TableSummary, build_snapshot};
 use crate::wait::{MAX_WAIT_BODY_BYTES, WaitError, wait};
 use fandhe_browser_core::blocking::run_blocking;
@@ -521,7 +522,7 @@ fn error_response(e: ApiError) -> Response {
 pub fn snapshot_body(nav: &NavigationState) -> Result<Vec<u8>, ApiError> {
     let (generation, latest) = nav.latest_with_generation().ok_or(ApiError::NoNavigation)?;
     let snapshot = match latest.interactive() {
-        Some(doc) => build_snapshot(doc.document()).map_err(|_| ApiError::Snapshot)?,
+        Some(doc) => build_interactive_snapshot(doc.document()).map_err(|_| ApiError::Snapshot)?,
         None => {
             let parsed = parse_document(latest.html(), &ParseOptions::default())
                 .map_err(|_| ApiError::Parse)?;
@@ -548,7 +549,7 @@ fn envelope(url: &str, generation: NavigationGeneration, mode: &str, snapshot: &
 /// [`Node`] を JSON にする。`#[non_exhaustive]` 型へフィールドが増えたら本関数の更新が必要。
 ///
 /// 再帰の深さは [`build_snapshot`] が `MAX_TREE_DEPTH` 以下に保証するため有界。
-/// 既定値のフィールド（`ref` なし（TASK-23.4）・`disabled: false`・`checked`/`data_leaf`/`table` なし・折り畳み行なし）は
+/// 既定値のフィールド（`ref` なし（TASK-23.4）・`disabled: false`・`checked`/`data_leaf`/`table`/`selected_options` なし・折り畳み行なし）は
 /// トークン量削減のため省略する。
 fn node_json(node: &Node) -> Value {
     let mut m = Map::new();
@@ -562,6 +563,9 @@ fn node_json(node: &Node) -> Value {
     }
     if let Some(c) = node.state.checked {
         m.insert("checked".into(), json!(c == CheckedState::Checked));
+    }
+    if !node.selected_options.is_empty() {
+        m.insert("selected_options".into(), json!(node.selected_options));
     }
     if let Some(h) = node.name_source.output_hint() {
         m.insert("name_source".into(), json!(h));

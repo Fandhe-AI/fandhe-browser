@@ -106,6 +106,12 @@ pub struct Node {
     /// 省略してここで数える。畳んだ行のセルは ref を持たない（TASK-23.4 の「展開した
     /// データ葉は ref を持つ」方針の例外で、圧縮表の「データ行は ref を持たない」と同じ契約）。
     pub folded_rows_omitted: usize,
+    /// `select` で選択中の `option` の表示文字（文書順。`AISNAP-1`・`AISNAP-20`・Issue #2074）。
+    ///
+    /// - 空: `select` でない、選択なし、または伏せる対象（区別は通知しない）
+    /// - 操作モードは同期時点の現在値、静的モードは HTML の初期状態
+    /// - ref のシグネチャには使わない（`AISNAP-10`）。上限は [`name::MAX_SELECTED_OPTIONS`]
+    pub selected_options: Vec<String>,
 }
 
 /// 展開した表・一覧で 1 行文字列へ畳んだ通常行（`AISNAP-12`・TASK-16.4）。
@@ -330,6 +336,7 @@ impl Node {
             table: None,
             folded_rows: Vec::new(),
             folded_rows_omitted: 0,
+            selected_options: Vec::new(),
         }
     }
 

@@ -35,9 +35,10 @@ use crate::retention::priority_candidates;
 use super::disambiguate::apply_disambiguation;
 use super::element_ref::{ElementRef, ElementSignature, RefAllocator, RefError};
 use super::name::{
-    MAX_TOTAL_CONTENT_STEPS, NameIndex, NameSource, SKIPPED_SUBTREES, compute_adjacent_text_name,
-    compute_data_leaf_value, compute_name_with_index, compute_residual_content_name,
-    is_hidden_element, normalized_input_type,
+    MAX_TOTAL_CONTENT_STEPS, NameIndex, NameSource, SKIPPED_SUBTREES, SelectedRule,
+    compute_adjacent_text_name, compute_data_leaf_value, compute_name_with_index,
+    compute_residual_content_name, compute_selected_options, is_hidden_element,
+    normalized_input_type,
 };
 use super::role::compute_role;
 use super::state::{compute_state, is_html_element_named};
@@ -715,7 +716,15 @@ fn is_collapsible(doc: &Document, id: NodeId, node: &Node) -> bool {
 ///
 /// ref の発行に失敗した場合 [`SnapshotError::Ref`]。
 pub fn build_snapshot(doc: &Document) -> Result<Snapshot, SnapshotError> {
-    build_snapshot_inner(doc, None)
+    build_snapshot_inner(doc, None, SelectedRule::HtmlInitial)
+}
+
+/// 操作モードの写しから [`build_snapshot`] と同じ構築を行う（`AISNAP-20`）。
+///
+/// 違いは [`Node::selected_options`] だけで、`selected` 属性のある `option` だけを選択中とみなす
+/// （伏せた `select` で既定の先頭を選択中と誤って出さないため）。
+pub(crate) fn build_interactive_snapshot(doc: &Document) -> Result<Snapshot, SnapshotError> {
+    build_snapshot_inner(doc, None, SelectedRule::ExplicitOnly)
 }
 
 /// `Snapshot` が実際に ref を発行した要素 1 件分の記録（`AISNAP-10`・TASK-17.1）。
@@ -744,14 +753,16 @@ pub(crate) fn build_snapshot_with_holders(
     doc: &Document,
 ) -> Result<(Snapshot, Vec<RefHolder>), SnapshotError> {
     let mut holders = Vec::new();
-    let snapshot = build_snapshot_inner(doc, Some(&mut holders))?;
+    let snapshot = build_snapshot_inner(doc, Some(&mut holders), SelectedRule::HtmlInitial)?;
     Ok((snapshot, holders))
 }
 
 /// [`build_snapshot`] の本体。`sink` が `Some` のときだけ ref 発行要素を記録する。
+/// `selected_rule` は選択中の `option` の決まり（操作モードの写しは [`build_interactive_snapshot`]）。
 fn build_snapshot_inner(
     doc: &Document,
     mut sink: Option<&mut Vec<RefHolder>>,
+    selected_rule: SelectedRule,
 ) -> Result<Snapshot, SnapshotError> {
     let index = NameIndex::build(doc).with_content_budget(MAX_TOTAL_CONTENT_STEPS);
     let mut refs = RefAllocator::new();
@@ -916,6 +927,9 @@ fn build_snapshot_inner(
             .with_name_source(out_source)
             .with_state(compute_state(doc, child));
         node.data_leaf = data_leaf;
+        let (selected, cut) = compute_selected_options(doc, &index, child, selected_rule);
+        node.selected_options = selected;
+        truncated |= cut;
         // 規則的な表・一覧は子孫を展開せず 1 ノードへ圧縮する（AISNAP-2・TASK-12.5）。
         let compressible_kind = ["table", "ul", "ol"]
             .iter()
@@ -1121,6 +1135,7 @@ mod tests {
     use super::{MAX_ROW_CONTROLS, MAX_TABLE_CONTROLS};
     use super::{MAX_TREE_DEPTH, build_snapshot};
     use crate::data_leaf::DataLeafKind;
+    use crate::snapshot::name::{MAX_NAME_CHARS, MAX_SELECTED_OPTIONS};
     use crate::snapshot::{CheckedState, Node, Snapshot};
     use fandhe_browser_core::parse::{ParseOptions, parse_document};
 
@@ -1561,6 +1576,86 @@ mod tests {
                 ("generic", "9.9", true), // p.price_color（データ葉。値が name。TASK-17）
             ]
         );
+    }
+
+    /// 文書順の全 `select` の [`Node::selected_options`]。
+    fn selected(s: &Snapshot) -> Vec<Vec<&str>> {
+        all_nodes(&s.tree)
+            .into_iter()
+            .filter(|n| n.role == "combobox" || n.role == "listbox")
+            .map(|n| n.selected_options.iter().map(String::as_str).collect())
+            .collect()
+    }
+
+    /// AISNAP-1・AISNAP-20（#2074）: 静的モードは HTML の初期状態で選択中の文字を出し、伏せる対象は出さない。
+    #[test]
+    fn aisnap_20_selected_options_follow_html_rules_and_redaction() {
+        let s = snap(concat!(
+            "<body><select><option>A<option selected>B, <b>b</b></select>",
+            "<select><option disabled>-<option>First</select>",
+            "<select multiple><option selected>M1<option>M2<option selected>M3</select>",
+            "<select multiple><option>none</select>",
+            "<select><option label='Label' selected>text</select>",
+            "<select><option hidden selected>Choose</select>",
+            "<select><option selected></option></select>",
+            "<select><option selected><b aria-label='No'>H</b>el<i>lo</i>\n <u> W</u><img alt='No'></select>",
+            "<select autocomplete='billing cc-exp-month'><option selected>12</select>",
+            "<table><tr><td>x</td><td><select><option>In table</select></td></tr></table></body>",
+        ));
+        let want: Vec<Vec<&str>> = vec![
+            vec!["B, b"],
+            vec!["First"],
+            vec!["M1", "M3"],
+            vec![],
+            vec!["Label"],
+            vec!["Choose"],
+            vec![""],
+            vec!["Hello W"],
+            vec![],
+            vec!["In table"],
+        ];
+        assert_eq!(selected(&s), want);
+        assert!(!s.truncated);
+    }
+
+    /// AISNAP-20・RENDER-11（#2074）: 操作モードは `selected` 属性だけを見る（伏せて属性を外した `select` で
+    /// 既定の先頭を選択中と出さない）。ref は静的モードと同じ。
+    #[test]
+    fn aisnap_20_interactive_selected_options_do_not_fall_back_to_first() {
+        let html = "<body><select><option>A<option>B</select>\
+            <select><option>C<option selected>D</select></body>";
+        let doc = parse_document(html, &ParseOptions::default())
+            .expect("parse")
+            .document;
+        let s = super::build_interactive_snapshot(&doc).expect("build");
+        assert_eq!(selected(&s), vec![vec![], vec!["D"]]);
+        let refs = |s: &Snapshot| -> Vec<Option<String>> {
+            all_nodes(&s.tree).iter().map(|n| n.r#ref.clone()).collect()
+        };
+        assert_eq!(refs(&s), refs(&snap(html)));
+    }
+
+    /// AISNAP-20（#2074）: 1 件の文字数と件数を上限で切り、`truncated` で知らせる。
+    #[test]
+    fn aisnap_20_selected_options_are_bounded() {
+        let long = "あ".repeat(MAX_NAME_CHARS + 1);
+        let s = snap(&format!("<body><select><option>{long}</select></body>"));
+        assert_eq!(selected(&s), vec![vec!["あ".repeat(MAX_NAME_CHARS)]]);
+        assert!(s.truncated);
+        // 子孫の走査も上限で打ち切る。
+        let nodes = "<b></b>".repeat(2000);
+        let s = snap(&format!("<body><select><option>a{nodes}b</select></body>"));
+        assert_eq!(selected(&s), vec![vec!["a"]]);
+        assert!(s.truncated);
+        for (n, cut) in [
+            (MAX_SELECTED_OPTIONS, false),
+            (MAX_SELECTED_OPTIONS + 1, true),
+        ] {
+            let options = "<option selected>x</option>".repeat(n);
+            let s = snap(&format!("<body><select multiple>{options}</select></body>"));
+            assert_eq!(selected(&s), vec![vec!["x"; MAX_SELECTED_OPTIONS]]);
+            assert_eq!(s.truncated, cut);
+        }
     }
 
     /// TASK-23.4: 圧縮表のヘッダ・行内操作要素は ref を持ち、`build_snapshot_with_holders` の
