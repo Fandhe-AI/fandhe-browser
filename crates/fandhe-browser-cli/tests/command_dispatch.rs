@@ -522,12 +522,30 @@ fn render9_screenshot_selector_with_full_page_is_rejected_before_host_resolution
 }
 
 #[test]
-fn render9_screenshot_clip_errors_are_rejected_before_host_resolution() {
+fn render8_render9_screenshot_size_errors_are_rejected_before_host_resolution() {
     // `--clip`（RENDER-9・#1950）の不正値と `--full-page` との同時指定は usage エラー（終了コード 2）で、
     // ホストを解決せずファイルを作らない。
     let dir = OutDir::new("clip-usage");
     let target = dir.file("out.png");
-    let cases: [(&str, &[&str], &str); 2] = [
+    // `--viewport`（RENDER-8・TASK-133）の範囲外・書式の誤りも同じ。
+    let bad_viewport =
+        "error: invalid value for option '--viewport'; run 'fandhe-browser --help' for usage";
+    let cases: [(&str, &[&str], &str); 5] = [
+        (
+            "shot-viewport-zero",
+            &["--viewport", "0x844", "https://a.example/"],
+            bad_viewport,
+        ),
+        (
+            "shot-viewport-pixels",
+            &["--viewport", "16384x2049", "https://a.example/"],
+            bad_viewport,
+        ),
+        (
+            "shot-viewport-format",
+            &["--viewport", "390,844", "https://a.example/"],
+            bad_viewport,
+        ),
         (
             "shot-clip-overflow",
             &["--clip", "0,16000,640,385", "https://a.example/"],
@@ -571,6 +589,56 @@ fn render9_screenshot_clip_reaches_host_resolution() {
         out.stderr.trim(),
         "error: rendering is not available (render host not found; set FANDHE_BROWSER_RENDER_HOST, or on macOS/Linux run 'cargo install fandhe-browser-servo-host --locked')"
     );
+    assert!(!std::path::Path::new(&target).exists());
+}
+
+/// `RENDER-8`・TASK-133・MS-12: 大きさの指定を `hello` に載せない同じ版のホストには、既定の大きさで代わりに撮らず断る。
+#[cfg(unix)]
+#[test]
+fn render8_screenshot_viewport_is_refused_by_old_host() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut hello: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fandhe-browser-render/tests/fixtures/protocol/hello-ok.json"
+    ))
+    .expect("fixture");
+    hello["message"]["data"]["capabilities"]
+        .as_array_mut()
+        .expect("capabilities")
+        .retain(|c| c != "set_viewport");
+    let hello = hello["message"].to_string();
+    // フレームは 4 バイトの長さ（リトルエンディアン）と本文。`printf` の 8 進表記で書く。
+    let len = u32::try_from(hello.len()).expect("len").to_le_bytes();
+    let len: String = len.iter().map(|b| format!("\\{b:03o}")).collect();
+    let dir = OutDir::new("viewport-old-host");
+    let host = PathBuf::from(dir.file("fake-host"));
+    std::fs::write(
+        &host,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fandhe-browser-servo-host {}'; exit 0; fi\nprintf '{len}%s' '{hello}'\nexec cat >/dev/null\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("fake host can be written");
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755))
+        .expect("fake host can be made executable");
+    let target = dir.file("out.png");
+    let out = run_with_host_retrying_busy(
+        "shot-viewport-old-host",
+        &[
+            "screenshot",
+            "--viewport",
+            "390x844",
+            "https://a.example/",
+            &target,
+        ],
+        &host,
+    );
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stderr.lines().last().unwrap_or_default(),
+        "error: render host does not support setting the viewport size; reinstall or rebuild the render host"
+    );
+    assert!(out.stdout.is_empty());
     assert!(!std::path::Path::new(&target).exists());
 }
 

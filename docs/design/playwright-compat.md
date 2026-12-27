@@ -955,6 +955,7 @@ Playwright の `fullPage` が送る大きさが `null` になる理由と、測�
 | コマンドの `screenshot --full-page` | 成功（1280×3509。2026-12-09・`209641e6`） | 成功（1280×3535。2026-12-09） |
 | コマンドの `screenshot --selector`（要素の撮影） | 成功（416×77） | 成功（416×103） |
 | コマンドの `screenshot --clip`（範囲の指定） | 成功（640×200。2026-12-10・`10c1a9b6`） | 成功（640×200。2026-12-10） |
+| コマンドの `screenshot --viewport`（画面の大きさの指定） | 成功（390×844・1280×800。2026-12-28） | CI の `cdp_real_host` で確認（390×844・1280×720） |
 
 `locator.screenshot()` は、今の画面の大きさで要素を測って撮る（`SEC-2`）。大きさは全ページで 1 つのため、既定の `newPage` の後は
 `viewport: null` のページも 1280×720 になる。画面の外の要素は写しを動かして撮り、画面より大きい要素は断る（#1874）。流れは [cdp-element-screenshot.md](./cdp-element-screenshot.md)。
@@ -974,6 +975,8 @@ FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot 
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot --full-page https://www.rust-lang.org/ <出力先>.png
 # Mac のコマンドの範囲の指定
 FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot --clip 0,0,640,200 https://example.com/ <出力先>.png
+# Mac のコマンドの画面の大きさの指定（1280x800 も同じ）
+FANDHE_BROWSER_RENDER_HOST=<ホストのバイナリ> fandhe-browser screenshot --viewport 390x844 https://www.rust-lang.org/ <出力先>.png
 # Ubuntu の Playwright（表示範囲と fullPage）
 gh workflow run xos-measure.yml --ref test/1806-playwright-headless-shots -f suite=playwright-screenshot
 # Ubuntu の Playwright の clip と、locator.screenshot()（画面の外の要素）

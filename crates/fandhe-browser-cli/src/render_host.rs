@@ -53,6 +53,7 @@ pub(crate) fn renderer_from_process(
         AllowedTargets::default(),
         egress,
         IsolationProbe::System,
+        false,
     )
 }
 
@@ -61,6 +62,7 @@ pub(crate) fn renderer_from_process(
 /// - `load_timeout_ms`: 1〜`MAX_LOAD_TIMEOUT_MS` で、範囲は呼び出し側の引数解析が検証済み（範囲外は `load` 時に render 側が拒否する）。
 ///   `None` はホスト既定
 /// - `allowed_targets`: 起動引数 `--allowed-target` だけから作った一覧（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）
+/// - 画面の大きさ（`--viewport`）に対応しない旧ホストは、既定の大きさで代わりに撮らず断る（`RENDER-8`・TASK-133・MS-12）
 pub(crate) fn renderer_for_screenshot(
     configured: Option<&Path>,
     load_timeout_ms: Option<u32>,
@@ -73,6 +75,7 @@ pub(crate) fn renderer_for_screenshot(
         allowed_targets,
         egress,
         IsolationProbe::System,
+        true,
     )
 }
 
@@ -109,7 +112,7 @@ fn renderers_for_listed_launch_inner(
         |b| version::check_host_version(b, &version_config),
         None,
         AllowedTargets::default(),
-        Arc::clone(&warning),
+        |binary| production_config(binary, egress, Arc::clone(&warning)),
     )?;
     // 判定と照合は上で済んでいる（失敗ならここへ来ない。`Disabled` なら両方とも無効レンダラー）。
     let listed = select_renderer_with(
@@ -126,12 +129,14 @@ fn renderers_for_listed_launch_inner(
 ///
 /// 警告の通知先は版の検査と `HostProcess` で共有し、`best-effort` で隔離できないときの
 /// 「隔離なしで動く」警告を 1 回に抑える（起動時と初回の描画時の二重表示を避ける。#1553）。
+/// `require_viewport` は `HostProcessConfig::with_require_viewport` へ渡す。
 fn renderer_from_process_inner(
     configured: Option<&Path>,
     load_timeout_ms: Option<u32>,
     allowed_targets: AllowedTargets,
     egress: EgressIsolationMode,
     version_probe: IsolationProbe,
+    require_viewport: bool,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
     let warning = isolation_warning_sink();
     let version_config = HostVersionRunConfig::new(egress)
@@ -144,7 +149,7 @@ fn renderer_from_process_inner(
         |b| version::check_host_version(b, &version_config),
         load_timeout_ms,
         allowed_targets,
-        warning,
+        |binary| production_config(binary, egress, warning).with_require_viewport(require_viewport),
     )
 }
 
@@ -208,11 +213,11 @@ pub(crate) fn select_renderer_checked(
         check_version,
         load_timeout_ms,
         AllowedTargets::default(),
-        isolation_warning_sink(),
+        |binary| production_config(binary, egress, isolation_warning_sink()),
     )
 }
 
-/// [`select_renderer_checked`] に警告の通知先を足した版（本番は版の検査と共有の通知先を渡す）。
+/// [`select_renderer_checked`] に許す宛先の一覧と子プロセス設定の作り方を足した版（本番の設定は版の検査と警告の通知先を共有する）。
 ///
 /// 版の検査が隔離できないと報告した場合（`required` の防御。先行の `probe` と同じ理由）は
 /// [`StartupError::RenderIsolation`] に写し、利用者へ既存の隔離エラーと同じ文言を出す。
@@ -223,7 +228,7 @@ fn select_renderer_checked_with(
     check_version: impl FnOnce(&HostBinary) -> Result<(), HostVersionError>,
     load_timeout_ms: Option<u32>,
     allowed_targets: AllowedTargets,
-    warning: WarningSink,
+    make_config: impl FnOnce(HostBinary) -> HostProcessConfig,
 ) -> Result<Arc<dyn Renderer>, StartupError> {
     if resolved.is_ok() && egress == EgressIsolationMode::Required {
         probe().map_err(StartupError::RenderIsolation)?;
@@ -234,12 +239,7 @@ fn select_renderer_checked_with(
             other => StartupError::RenderHostVersion(other),
         })?;
     }
-    select_renderer_with(
-        resolved,
-        |binary| production_config(binary, egress, warning),
-        load_timeout_ms,
-        allowed_targets,
-    )
+    select_renderer_with(resolved, make_config, load_timeout_ms, allowed_targets)
 }
 
 /// 解決結果から描画実装を選ぶ（環境に触れない純粋な部分。テストから直接呼ぶ）。
@@ -553,6 +553,7 @@ mod tests {
                         IsolationProbe::Unavailable(
                             EgressIsolationUnavailable::SandboxToolNotFound,
                         ),
+                        false,
                     );
                     if matches!(
                         r,
