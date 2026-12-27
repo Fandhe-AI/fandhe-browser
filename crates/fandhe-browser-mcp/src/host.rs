@@ -1,7 +1,7 @@
 //! ホスト（fandhe-browser 本体）への最小 HTTP/1.1 クライアント（TASK-94.3・PLUG-2・PLUG-3・MS-9）。
 //!
 //! `navigate` ツール（`POST /ai/navigate`）・`snapshot` ツール（`GET /ai/snapshot`・TASK-94.4・
-//! PLUG-4）・`click`/`fill` ツール（`POST /ai/act`）・`wait_for` ツール（`POST /ai/wait`。TASK-132・PLUG-11）・
+//! PLUG-4）・`click`/`fill`/`select`/`press` ツール（`POST /ai/act`）・`wait_for` ツール（`POST /ai/wait`。TASK-132・PLUG-11）・
 //! `screenshot` ツール（`POST /ai/screenshot`。AISNAP-19・TASK-134）が
 //! ホストを呼ぶために使う。PLUG-1 により
 //! workspace 内の他 crate へは依存できず、HTTP クライアント系の新規依存も承認されていないため、

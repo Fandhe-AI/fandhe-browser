@@ -24,13 +24,15 @@ pub(crate) const DEFAULT_HOST_ADDR: &str = "127.0.0.1:9333";
 /// 登録エンドポイントのパス。
 const REGISTER_PATH: &str = "/ai/plugins/register";
 /// マニフェストで申告するツール名。`server.rs` が公開するツール（navigate: TASK-94.3・
-/// snapshot: TASK-94.4・click / fill / wait_for: TASK-132・screenshot: TASK-134）と一致させる（辞書順）。実装との整合は `tests/plugin_flow.rs` の
+/// snapshot: TASK-94.4・click / fill / select / press / wait_for: TASK-132・screenshot: TASK-134）と一致させる（辞書順）。実装との整合は `tests/plugin_flow.rs` の
 /// `plug3_plug4_full_flow_register_navigate_snapshot_in_one_session` で検証済み（TASK-94.6）。
-pub(crate) const DECLARED_TOOLS: [&str; 6] = [
+pub(crate) const DECLARED_TOOLS: [&str; 8] = [
     "click",
     "fill",
     "navigate",
+    "press",
     "screenshot",
+    "select",
     "snapshot",
     "wait_for",
 ];
@@ -121,7 +123,7 @@ fn manifest_for(tools: &[&str]) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "transport": "stdio",
         "tools": tools,
-        // click・fill（TASK-132・PLUG-11）がページを書き換えるため dom.write も申告する。
+        // click・fill・select・press（TASK-132・PLUG-11）がページを書き換えるため dom.write も申告する。
         "permissions": ["network.fetch", "dom.read", "dom.write"],
         "protocolVersion": SERVER_PROTOCOL_VERSION.as_str(),
         "runtime": "native",
@@ -367,7 +369,9 @@ mod tests {
                 "click",
                 "fill",
                 "navigate",
+                "press",
                 "screenshot",
+                "select",
                 "snapshot",
                 "wait_for"
             ])
