@@ -36,7 +36,7 @@
         - link "Category 25" [e1295d630]
   - heading "All products" [ef417dd3f]
   - alert [e1caf7e82]
-  - combobox "Sort by" [e32a2c8ba]
+  - combobox "Sort by" [e32a2c8ba] (selected: "Relevance")
     - generic "Relevance" [ee3f0b280]
     - generic "Price" [ee3f0b280-2]
   - list

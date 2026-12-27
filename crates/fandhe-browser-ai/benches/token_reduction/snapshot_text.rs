@@ -101,6 +101,11 @@ fn render_head(node: &Node, depth: usize, lines: &mut Vec<String>) {
         line.push_str(&format!(" [{r}]"));
     }
     line.push_str(&state_suffix(&node.state));
+    // `select` の選択中の文字（Issue #2074）。1 件ずつ引用し、文字の中の `,` と区切りを区別する。
+    if !node.selected_options.is_empty() {
+        let v: Vec<String> = node.selected_options.iter().map(|s| quoted(s)).collect();
+        line.push_str(&format!(" (selected: {})", v.join(", ")));
+    }
     lines.push(line);
 
     let sub = "  ".repeat(depth + 1);

@@ -261,7 +261,38 @@ async fn aisnap20_unredacting_host_values_do_not_reach_summary_or_saved_html() {
     }
 }
 
-/// `AISNAP-20`: 静的モードのページは取り直さず、`mode` は `static`。
+/// `AISNAP-20`・`AISNAP-17`（#2074）: `select` のノードに同期時点の選択中の文字が出て、選び直すと変わる。
+/// `select` と `option` の ref は変わらない。伏せる対象は、伏せないホストが返しても出さない。
+#[tokio::test]
+async fn aisnap20_selected_options_follow_host_state_and_stay_redacted() {
+    let body = |a: &str, b: &str| {
+        format!(
+            r#"<select data-fandhe-n="4"><option{a} data-fandhe-n="5">Option 1</option><option{b} data-fandhe-n="6">Option 2</option></select><select autocomplete="cc-exp-month" data-fandhe-n="7"><option data-fandhe-n="8">01</option><option selected data-fandhe-n="9">12</option></select>"#
+        )
+    };
+    let mut seen = Vec::new();
+    for (a, b, want) in [(" selected", "", "Option 1"), ("", " selected", "Option 2")] {
+        let dir = TempDir::new();
+        let host = Arc::new(FakeHost::default());
+        host.push(Ok(host_snapshot("s1", 2, &body(a, b))));
+        let state = interactive_state(&dir, Arc::clone(&host));
+        let mut v = json(&get_snapshot(&state).await);
+        let selects = v["tree"]["children"].as_array_mut().unwrap();
+        assert_eq!(selects.len(), 2);
+        let picked = selects[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("selected_options");
+        assert_eq!(picked, Some(serde_json::json!([want])));
+        assert_eq!(selects[1].get("selected_options"), None);
+        seen.push(v["tree"].clone());
+    }
+    // 変わるのは選択中の文字だけ。
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// `AISNAP-20`: 静的モードのページは取り直さず、`mode` は `static`。`select` は HTML の初期状態で
+/// 選択中の文字を出し、伏せる対象は出さない（#2074）。
 #[tokio::test]
 async fn aisnap20_static_page_is_not_synced() {
     let dir = TempDir::new();
@@ -270,7 +301,13 @@ async fn aisnap20_static_page_is_not_synced() {
     let app = AppState::new(profile, host.clone()).allow_interactive_for_tests();
     let g = app.navigation().begin_navigation().unwrap();
     app.navigation()
-        .commit_navigation(g, NavigationResult::new("https://a.example/", "<p>x</p>"))
+        .commit_navigation(
+            g,
+            NavigationResult::new(
+                "https://a.example/",
+                "<select><option>A</option></select><select autocomplete=cc-exp><option>12</option></select>",
+            ),
+        )
         .unwrap();
     let state = Arc::new(AiState::new(Arc::new(app)));
     let v = json(&get_snapshot(&state).await);
@@ -278,6 +315,10 @@ async fn aisnap20_static_page_is_not_synced() {
         (v["generation"].clone(), v["mode"].clone()),
         (1.into(), "static".into())
     );
+    let selects = &v["tree"]["children"];
+    assert_eq!(selects[0]["selected_options"], serde_json::json!(["A"]));
+    assert_eq!(selects[1]["role"], "combobox");
+    assert_eq!(selects[1].get("selected_options"), None);
     assert_eq!(host.calls(), 0);
 }
 

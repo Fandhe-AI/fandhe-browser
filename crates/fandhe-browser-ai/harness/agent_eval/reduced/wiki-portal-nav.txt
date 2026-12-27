@@ -1,7 +1,7 @@
 - document "Encyclopedia Portal"
   - heading "Encyclopedia The Free Reference" [eb3f5b96d]
   - searchbox "Search" [edb858073]
-  - combobox [ee13b2810]
+  - combobox [ee13b2810] (selected: "English")
     - generic "English" [ef62c7a90] value="en"
     - generic "Other" [ef62c7a90-2] value="xx"
   - button "Search" [e5438a82e]
