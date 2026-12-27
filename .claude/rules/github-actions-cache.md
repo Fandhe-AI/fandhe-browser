@@ -19,7 +19,7 @@ GitHub Actions の cache はリポジトリ単位で上限があり、超える�
 ### cache は ubuntu だけ（2026-12-14。#2031）
 
 - cargo cache を持つのは ubuntu のジョブだけ。macOS・Windows のジョブ（PR では skipped で main・`workflow_dispatch` だけで走る）は cache を持たない。1 世代が 10GB を超え（ルート系 6.63GB + 溜まった servohost 5.14GB）、main の run のたびに何かが追い出されて、PR が使う servohost も消えていたため
-- macOS・Windows の cache（計約 4.8GB）は PR に効かず、main でも効果は小さかった（Windows の 3 件は 0〜2 分）。main の所要時間は cache を持たない `servo-host-windows`（2447〜3371 秒）が決める。cache なしで最長の `rust-features-macos`（1757 秒）もこれを超えない
+- macOS・Windows の cache（計約 4.8GB）は PR に効かず、main でも効果は小さかった（Windows の 3 件は 0〜2 分）。release を別ジョブへ分ける前（#2068 より前）の main の所要時間は、cache を持たない `servo-host-windows`（2447〜3371 秒）が決め、cache なしで最長の `rust-features-macos`（1757 秒）もこれを超えなかった。分けた後の main の push の run 1 件（52075007825。2026-12-27。1 回だけの計測）では、最長のジョブは cache を持たない `servo-host-release-windows`（2191 秒）で、`servo-host-windows` は 1751 秒、`rust-features-macos` は 1741 秒
 - 見積もり（圧縮後）: 1 世代 4.93GB（ルート系 R 1.83GB・servohost S 3.10GB）。ルートの lock の交代で新旧が並ぶ山は S + 2R = 6.76GB。古い servohost は main の CI が終わった後に消すため（#2035 で入れる。下記「保存は main のみ」の servohost の例外）、servo-host の lock の交代では CI の run の間だけ 2S + R = 8.03GB、rustc の更新など全 key の交代では 2S + 2R = 9.86GB が並び、消した後は S + 2R 以下に戻る。上限を超えた分は LRU で古い世代から追い出され、新しい世代は残る
 - macOS・Windows に cache を戻す・ubuntu に cache 種別を足すときは、定常の山 S + 2R と、交代の間の山 2S + 2R の両方が 10GB に余裕をもって収まるかを見積もる
 
