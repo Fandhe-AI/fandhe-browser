@@ -1445,7 +1445,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fandhe-browser-servo-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "image",
  "ipc-channel",
