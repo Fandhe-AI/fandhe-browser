@@ -7,14 +7,17 @@
 //! `snapshot` ツール（TASK-94.4・PLUG-4）はホストの `GET /ai/snapshot` の簡約スナップショットを
 //! text コンテンツ 1 件で返す（`structuredContent` との二重出力でトークンを増やさない）。
 //! `click`・`fill` ツール（TASK-132・PLUG-11）はホストの `POST /ai/act` を呼び、`navigate` の `interactive` 引数で
-//! 入った操作モードのページを操作する。`wait_for` ツール（同）はホストの `POST /ai/wait` で、セレクタに一致する要素か
-//! テキストが現れるまで待つ（読み込みの完了は待たない。#1653）。`screenshot` ツール（AISNAP-19・RENDER-9・TASK-134）はホストの
+//! 入った操作モードのページを操作する。`select`・`press` ツール（同・AISNAP-17）も同じ口で、選択肢の
+//! 選択とキー入力を送る。`wait_for` ツール（同）はホストの `POST /ai/wait` で、セレクタに一致する要素かテキストが
+//! 現れるまで待つ（読み込みの完了は待たない。#1653）。`screenshot` ツール（AISNAP-19・RENDER-9・TASK-134）はホストの
 //! `POST /ai/screenshot` で今の静的モードの文書を撮り、PNG を image コンテンツで返す（撮れるかはホストが決める）。
 //! 起動時のホストへの自己申告は `register.rs` が担う（TASK-94.5・PLUG-3）。
 
+use rmcp::handler::server::common::schema_for_input;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig,
+    CallToolResult, ContentBlock, Implementation, JsonObject, ProtocolVersion, ServerCapabilities,
+    ServerConfig,
 };
 use rmcp::serde::Deserialize;
 use rmcp::serde_json::json;
@@ -78,6 +81,38 @@ pub(crate) struct FillParams {
     /// 真なら、この世代の間すべての入力欄の値を snapshot に出さない（パスワード等）。
     #[serde(default)]
     sensitive: bool,
+}
+
+/// select ツールの入力（PLUG-11・AISNAP-17・TASK-132）。知らない引数は [`act::parse_arguments`] が断る。
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(crate = "rmcp::serde", deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+pub(crate) struct SelectParams {
+    /// snapshot の要素の ref（selector と排他）。
+    #[serde(rename = "ref")]
+    r#ref: Option<String>,
+    /// CSS セレクタ（ref と排他）。
+    selector: Option<String>,
+    /// ref・selector を得た snapshot（または navigate）の generation。
+    generation: u64,
+    /// 選ぶ option の value（1〜32 件・各 512 バイトまで。2 件以上は複数選択の欄だけ）。
+    values: Vec<String>,
+}
+
+/// press ツールの入力（PLUG-11・AISNAP-17・TASK-132）。知らない引数は [`act::parse_arguments`] が断る。
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(crate = "rmcp::serde", deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+pub(crate) struct PressParams {
+    /// snapshot の要素の ref（selector と排他）。
+    #[serde(rename = "ref")]
+    r#ref: Option<String>,
+    /// CSS セレクタ（ref と排他）。
+    selector: Option<String>,
+    /// ref・selector を得た snapshot（または navigate）の generation。
+    generation: u64,
+    /// キー名（Enter など）か 1 文字（32 バイトまで）。
+    key: String,
 }
 
 /// wait_for ツールの入力。
@@ -281,6 +316,52 @@ impl FandheBrowserMcp {
         .await
     }
 
+    /// 操作モードのページのプルダウンで選択肢を選ぶ（PLUG-11・AISNAP-17・TASK-132）。値は結果・エラーに出さない。
+    #[tool(
+        description = "Select options of a <select> element on a page opened with navigate(interactive: true). Pass exactly one of ref (from snapshot) or selector, the generation from the same snapshot or navigate, and values (the value attributes of the options to select).",
+        input_schema = input_schema::<SelectParams>()
+    )]
+    async fn select(&self, arguments: JsonObject) -> CallToolResult {
+        let p: SelectParams = match act::parse_arguments(arguments) {
+            Ok(p) => p,
+            Err(e) => return invalid_params(&e),
+        };
+        let values = match act::validate_values(&p.values) {
+            Ok(v) => v,
+            Err(e) => return invalid_params(&e),
+        };
+        act_on_host(
+            p.r#ref.as_deref(),
+            p.selector.as_deref(),
+            p.generation,
+            Action::Select { values },
+        )
+        .await
+    }
+
+    /// 操作モードのページの要素へキーを送る（PLUG-11・AISNAP-17・TASK-132）。キーは結果・エラーに出さない。
+    #[tool(
+        description = "Press a key on an element of a page opened with navigate(interactive: true), for example Enter to submit a search field. Pass exactly one of ref (from snapshot) or selector, the generation from the same snapshot or navigate, and key (a key name such as Enter, or a single character). If navigated is true, call snapshot to read the new page.",
+        input_schema = input_schema::<PressParams>()
+    )]
+    async fn press(&self, arguments: JsonObject) -> CallToolResult {
+        let p: PressParams = match act::parse_arguments(arguments) {
+            Ok(p) => p,
+            Err(e) => return invalid_params(&e),
+        };
+        let key = match act::validate_key(&p.key) {
+            Ok(k) => k,
+            Err(e) => return invalid_params(&e),
+        };
+        act_on_host(
+            p.r#ref.as_deref(),
+            p.selector.as_deref(),
+            p.generation,
+            Action::Press { key },
+        )
+        .await
+    }
+
     /// 操作モードのページで、要素かテキストが現れるまで待つ。条件の文字列は結果・エラーに出さない。
     #[tool(
         description = "Wait on a page opened with navigate(interactive: true) until an element matching selector, or the given text, appears. Pass exactly one of selector or text, the generation from snapshot or navigate, and timeout_ms (1-60000). Does not wait for page load completion."
@@ -347,7 +428,13 @@ fn screenshot_result(outcome: ScreenshotOutcome) -> CallToolResult {
     }
 }
 
-/// click・fill の引数の検証失敗。ホストの `/ai/act` が同じ入力に返す `invalid_params` を code に入れ、本体と同じ
+/// 引数を自前で読むツール（select・press）の入力スキーマ。型 `T` はコンパイル時に決まり外部入力は通らないため、
+/// 失敗は実装の誤りとして panic する（rmcp の `#[tool]` が `Parameters<T>` に対して生成するコードと同じ）。
+fn input_schema<T: schemars::JsonSchema + std::any::Any>() -> std::sync::Arc<JsonObject> {
+    schema_for_input::<T>().unwrap_or_else(|e| panic!("invalid input schema: {e}"))
+}
+
+/// click・fill・select・press の引数の検証失敗。ホストの `/ai/act` が同じ入力に返す `invalid_params` を code に入れ、本体と同じ
 /// 失敗の表にそろえる（TASK-130 のレビュー記録「TASK-131・TASK-132 へ進める条件」）。
 fn invalid_params(e: &act::ActParamError) -> CallToolResult {
     error_result(&e.to_string(), json!({ "code": "invalid_params" }))
@@ -377,7 +464,7 @@ async fn post_host(
     }
 }
 
-/// click・fill の共通処理。対象の検証 → `POST /ai/act` → 応答の解釈。入力の値は結果・エラーに出さない。
+/// click・fill・select・press の共通処理。対象の検証 → `POST /ai/act` → 応答の解釈。入力の値は結果・エラーに出さない。
 async fn act_on_host(
     r#ref: Option<&str>,
     selector: Option<&str>,
@@ -442,9 +529,10 @@ mod tests {
     }
 
     /// PLUG-3 / PLUG-11 / TASK-94.3 / TASK-94.4 / TASK-132: ツール一覧は navigate（url 必須）・snapshot（必須引数なし）・
-    /// click（generation 必須）・fill（generation・text 必須）・wait_for（generation・timeout_ms 必須）。
+    /// click（generation 必須）・fill（generation・text 必須）・select（generation・values 必須）・
+    /// press（generation・key 必須）・wait_for（generation・timeout_ms 必須）。
     #[test]
-    fn plug3_tool_list_has_navigate_snapshot_click_fill_wait_for() {
+    fn plug3_tool_list_has_every_tool_with_required_arguments() {
         let router = FandheBrowserMcp::tool_router();
         let tools = serde_json::to_value(router.list_all()).expect("serialize");
         let find = |name: &str| {
@@ -453,7 +541,7 @@ mod tests {
                 .and_then(|a| a.iter().find(|t| t["name"] == name))
                 .cloned()
         };
-        assert_eq!(tools.as_array().map(Vec::len), Some(6));
+        assert_eq!(tools.as_array().map(Vec::len), Some(8));
         // 起動時の自己申告（TASK-94.5）で申告するツール名と公開ツールが一致すること。
         let mut names: Vec<&str> = tools
             .as_array()
@@ -481,6 +569,12 @@ mod tests {
             r
         };
         assert_eq!(required("fill"), ["generation", "text"]);
+        assert_eq!(required("select"), ["generation", "values"]);
+        assert_eq!(required("press"), ["generation", "key"]);
+        for name in ["select", "press"] {
+            let schema = &find(name).expect(name)["inputSchema"];
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+        }
         assert_eq!(required("wait_for"), ["generation", "timeout_ms"]);
         // screenshot は full_page だけを受ける（宛先・URL の引数を持たない。AISNAP-19・TASK-134）。
         let shot = find("screenshot").expect("screenshot");

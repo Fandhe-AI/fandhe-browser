@@ -187,7 +187,9 @@ fn plug2_startup_registers_manifest_with_host() {
             "click",
             "fill",
             "navigate",
+            "press",
             "screenshot",
+            "select",
             "snapshot",
             "wait_for"
         ])

@@ -1,14 +1,16 @@
-//! click・fill ツールの入力検証と応答解釈（TASK-132・PLUG-11・MS-11）。
+//! click・fill・select・press ツールの入力検証と応答解釈（TASK-132・PLUG-11・MS-11）。
 //!
-//! `server.rs` の click・fill ハンドラから呼ばれる純関数群。ホストへの送信は `host.rs` が担う。
+//! `server.rs` の click・fill・select・press ハンドラから呼ばれる純関数群。ホストへの送信は `host.rs` が担う。
 //! ホスト（ai crate）の `POST /ai/act`（AISNAP-17）へ `{"ref" | "selector", "generation", "action"}` を送り、
 //! 成功応答 `{"ok": true, "generation", "navigated"}` を MCP の結果へ写す。
 //!
-//! 上限はホストの検査（ai の `MAX_TARGET_BYTES`・core の `MAX_FILL_TEXT_BYTES`）と同じ値で、ホストへ送る前に
-//! 断る（PLUG-11「引数は長さ・型を検証する」）。`fill` の文字列はエラー・結果に出さない（AISNAP-16〜21 の共通条件）。
-//! `select`・`press` のツールは後続（TASK-132 の 2 本目以降）。
+//! 上限はホストの検査（ai の `MAX_TARGET_BYTES`・core の `MAX_FILL_TEXT_BYTES`・`MAX_SELECT_VALUES`・
+//! `MAX_SELECT_VALUE_BYTES`・`MAX_PRESS_KEY_BYTES`）と同じ値で、ホストへ送る前に断る（PLUG-11「引数は長さ・型を
+//! 検証する」）。`fill` の文字列・`select` の値・`press` のキーはエラー・結果に出さない（AISNAP-16〜21 の共通条件）。
+//! キー名の一覧と、単一選択へ 2 件以上を渡したかはホストが検査する（ページを見ないと決まらない・二重に持たない）。
 
-use rmcp::serde_json::{self, Value, json};
+use rmcp::serde::de::DeserializeOwned;
+use rmcp::serde_json::{self, Map, Value, json};
 
 use crate::navigate::host_code;
 
@@ -16,6 +18,12 @@ use crate::navigate::host_code;
 pub(crate) const MAX_TARGET_BYTES: usize = 1024;
 /// `fill` の文字列の最大バイト数（core の `MAX_FILL_TEXT_BYTES` と同じ）。
 pub(crate) const MAX_FILL_TEXT_BYTES: usize = 8192;
+/// `select` の値の最大件数（core の `MAX_SELECT_VALUES` と同じ）。
+pub(crate) const MAX_SELECT_VALUES: usize = 32;
+/// `select` の値 1 件の最大バイト数（core の `MAX_SELECT_VALUE_BYTES` と同じ）。
+pub(crate) const MAX_SELECT_VALUE_BYTES: usize = 512;
+/// `press` のキーの最大バイト数（core の `MAX_PRESS_KEY_BYTES` と同じ）。
+pub(crate) const MAX_PRESS_KEY_BYTES: usize = 32;
 
 /// 入力の拒否理由。`Display` は固定の英語文言で、入力の値を含めない。
 #[derive(Debug, PartialEq, Eq)]
@@ -27,6 +35,12 @@ pub(crate) enum ActParamError {
     TargetLength,
     /// `fill` の文字列が長すぎる。
     TextTooLong,
+    /// `select`・`press` の引数が足りない・知らない・型が違う。
+    Arguments,
+    /// `select` の値の件数か長さが範囲の外。
+    Values,
+    /// `press` のキーが空か長すぎる。
+    KeyLength,
 }
 
 impl std::fmt::Display for ActParamError {
@@ -35,6 +49,9 @@ impl std::fmt::Display for ActParamError {
             Self::TargetChoice => "exactly one of ref or selector is required",
             Self::TargetLength => "ref or selector must be 1 to 1024 bytes",
             Self::TextTooLong => "text must be at most 8192 bytes",
+            Self::Arguments => "missing, unknown or wrongly typed argument",
+            Self::Values => "values must be 1 to 32 strings of at most 512 bytes each",
+            Self::KeyLength => "key must be 1 to 32 bytes",
         })
     }
 }
@@ -51,6 +68,8 @@ pub(crate) enum Target<'a> {
 pub(crate) enum Action<'a> {
     Click,
     Fill { text: &'a str, sensitive: bool },
+    Select { values: &'a [String] },
+    Press { key: &'a str },
 }
 
 /// ホスト応答の解釈結果。
@@ -87,6 +106,35 @@ pub(crate) fn validate_text(text: &str) -> Result<&str, ActParamError> {
     }
 }
 
+/// `select`・`press` の引数を型 `T` へ読む（PLUG-11・AISNAP-17・TASK-132）。`T` は `deny_unknown_fields` を付ける。
+/// serde のエラーは引数の値を含みうるため捨てる（rmcp の `Parameters` はそのまま JSON-RPC のエラーに載せる）。
+pub(crate) fn parse_arguments<T: DeserializeOwned>(
+    arguments: Map<String, Value>,
+) -> Result<T, ActParamError> {
+    serde_json::from_value(Value::Object(arguments)).map_err(|_| ActParamError::Arguments)
+}
+
+/// `select` の値を検証する。1〜[`MAX_SELECT_VALUES`] 件で、各 [`MAX_SELECT_VALUE_BYTES`] バイト以下
+/// （空の値は許す。`<option value="">` を選ぶ操作のため）。
+pub(crate) fn validate_values(values: &[String]) -> Result<&[String], ActParamError> {
+    if (1..=MAX_SELECT_VALUES).contains(&values.len())
+        && values.iter().all(|v| v.len() <= MAX_SELECT_VALUE_BYTES)
+    {
+        Ok(values)
+    } else {
+        Err(ActParamError::Values)
+    }
+}
+
+/// `press` のキーを検証する（1〜[`MAX_PRESS_KEY_BYTES`] バイト）。
+pub(crate) fn validate_key(key: &str) -> Result<&str, ActParamError> {
+    if (1..=MAX_PRESS_KEY_BYTES).contains(&key.len()) {
+        Ok(key)
+    } else {
+        Err(ActParamError::KeyLength)
+    }
+}
+
 /// ホストへ送る JSON 本文を生成する（文字列連結ではなく直列化で組み立てる）。
 pub(crate) fn request_body(target: &Target<'_>, generation: u64, action: &Action<'_>) -> Vec<u8> {
     let action = match action {
@@ -94,6 +142,8 @@ pub(crate) fn request_body(target: &Target<'_>, generation: u64, action: &Action
         Action::Fill { text, sensitive } => {
             json!({ "type": "fill", "text": text, "sensitive": sensitive })
         }
+        Action::Select { values } => json!({ "type": "select", "values": values }),
+        Action::Press { key } => json!({ "type": "press", "key": key }),
     };
     let mut body = json!({ "generation": generation, "action": action });
     let (key, value) = match target {
@@ -173,6 +223,32 @@ mod tests {
         assert_eq!(validate_text(&over), Err(ActParamError::TextTooLong));
     }
 
+    /// PLUG-11 / AISNAP-17 / TASK-132: select は 1〜32 件・各 512 バイトまで（空の値は許す）、press は 1〜32 バイト。
+    #[test]
+    fn plug11_validate_values_and_key() {
+        let values = |n: usize, len: usize| vec!["a".repeat(len); n];
+        for ok in [
+            values(1, 0),
+            values(MAX_SELECT_VALUES, MAX_SELECT_VALUE_BYTES),
+        ] {
+            assert_eq!(validate_values(&ok), Ok(ok.as_slice()));
+        }
+        for bad in [
+            values(0, 0),
+            values(MAX_SELECT_VALUES + 1, 1),
+            values(1, MAX_SELECT_VALUE_BYTES + 1),
+        ] {
+            assert_eq!(validate_values(&bad), Err(ActParamError::Values));
+        }
+        let max = "a".repeat(MAX_PRESS_KEY_BYTES);
+        assert_eq!(validate_key("Enter"), Ok("Enter"));
+        assert_eq!(validate_key(&max), Ok(max.as_str()));
+        let over = "a".repeat(MAX_PRESS_KEY_BYTES + 1);
+        for bad in ["", over.as_str()] {
+            assert_eq!(validate_key(bad), Err(ActParamError::KeyLength));
+        }
+    }
+
     /// PLUG-11 / TASK-132: 要求本文は ai の `POST /ai/act` の形で、引用符を含んでも壊れない。
     #[test]
     fn plug11_request_body_shape() {
@@ -192,6 +268,18 @@ mod tests {
             fill,
             json!({"selector":"#q","generation":1,
                 "action":{"type":"fill","text":"a\"b","sensitive":true}})
+        );
+        let values = ["a\"b".to_owned(), String::new()];
+        let body = |action| -> Value {
+            serde_json::from_slice(&request_body(&Target::Ref("e3"), 7, &action)).unwrap()
+        };
+        assert_eq!(
+            body(Action::Select { values: &values }),
+            json!({"ref":"e3","generation":7,"action":{"type":"select","values":["a\"b",""]}})
+        );
+        assert_eq!(
+            body(Action::Press { key: "Enter" }),
+            json!({"ref":"e3","generation":7,"action":{"type":"press","key":"Enter"}})
         );
     }
 

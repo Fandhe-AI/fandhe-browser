@@ -1,5 +1,5 @@
 //! 登録 → 一覧 → navigate → snapshot → screenshot を 1 セッションで通す結合テスト（TASK-94.6・PLUG-2・PLUG-3・PLUG-4・MS-9）。
-//! 操作モードの navigate → click → fill → wait_for の通しと、click・fill・wait_for の入力検証・失敗応答も扱う
+//! 操作モードの navigate → click → fill → wait_for の通しと、click・fill・select・press・wait_for の入力検証・失敗応答も扱う
 //! （TASK-132・PLUG-11・MS-11）。
 //!
 //! 実バイナリを起動し、loopback の偽ホスト（`TcpListener`）とスキーマ契約
@@ -259,7 +259,9 @@ fn plug3_plug4_full_flow_register_navigate_snapshot_in_one_session() {
             "click",
             "fill",
             "navigate",
+            "press",
             "screenshot",
+            "select",
             "snapshot",
             "wait_for"
         ]
@@ -601,6 +603,93 @@ fn plug11_click_fill_reject_bad_args_and_hide_host_text() {
     assert_eq!(
         request_json(&req),
         json!({"ref":"e1","generation":1,"action":{"type":"fill","text":"FILL-SECRET","sensitive":false}})
+    );
+}
+
+/// PLUG-11 / AISNAP-17 / TASK-132: select・press は `/ai/act` へ click・fill と同じ形で送り、結果も同じ形で返す。
+/// 上限超え・型の誤り・足りない引数・知らない引数はホストへ送らず `invalid_params`（2 件目の要求が次の正しい
+/// 呼び出しのものであることで確かめる）。古い世代（ホストの 409 `stale`）は status と code だけを返す。
+/// どの結果にも値・キーを出さない。
+#[test]
+fn plug11_select_press_send_actions_and_reject_bad_args() {
+    let stale = r#"{"code":"stale","message":"HOST-SECRET"}"#;
+    let (addr, rx, _extra) = scripted_host(vec![
+        common::REGISTER_OK.as_bytes().to_vec(),
+        http("200 OK", r#"{"ok":true,"generation":5,"navigated":false}"#),
+        http("200 OK", r#"{"ok":true,"generation":6,"navigated":true}"#),
+        http("409 Conflict", stale),
+        http("409 Conflict", stale),
+    ]);
+    let mut s = McpSession::spawn(&addr);
+    s.initialize();
+    let bad = [
+        ("select", json!({"values":[]})),
+        ("select", json!({"values":vec!["SECRET"; 33]})),
+        ("select", json!({"values":["SECRET".repeat(86)]})),
+        ("select", json!({"values":"SECRET"})),
+        ("select", json!({"values":["SECRET", 1]})),
+        ("select", json!({})),
+        ("select", json!({"values":["a"],"SECRET":"SECRET"})),
+        ("select", json!({"values":["a"],"selector":"#a"})),
+        ("press", json!({"key":""})),
+        ("press", json!({"key":"SECRET".repeat(6)})),
+        ("press", json!({"key":["SECRET"]})),
+        ("press", json!({})),
+        ("press", json!({"key":"a","SECRET":"SECRET"})),
+        ("press", json!({"key":"a","generation":"SECRET"})),
+        ("press", json!({"key":"a","ref":"e".repeat(1025)})),
+    ];
+    for (i, (name, extra)) in (10..).zip(bad) {
+        let mut args = json!({"ref":"e1","generation":5});
+        let extra = extra.as_object().expect("object").clone();
+        args.as_object_mut().expect("object").extend(extra);
+        let r = s.request(i, "tools/call", json!({"name":name,"arguments":args}));
+        assert_eq!(r["isError"], true, "{name} {args}");
+        assert_eq!(r["structuredContent"]["ok"], false, "{name} {args}");
+        assert_eq!(
+            r["structuredContent"]["code"], "invalid_params",
+            "{name} {args}"
+        );
+        assert!(!r.to_string().contains("SECRET"), "{r}");
+    }
+    let calls = [
+        json!({"name":"select","arguments":{"ref":"e1","generation":5,"values":["SECRET",""]}}),
+        json!({"name":"press","arguments":{"selector":"#q","generation":5,"key":"Enter"}}),
+        json!({"name":"select","arguments":{"ref":"e1","generation":5,"values":["SECRET"]}}),
+        json!({"name":"press","arguments":{"ref":"e1","generation":5,"key":"Enter"}}),
+    ];
+    let expected = [
+        json!({"ok":true,"generation":5,"navigated":false}),
+        json!({"ok":true,"generation":6,"navigated":true}),
+        json!({"ok":false,"error":"host rejected action","status":409,"code":"stale"}),
+        json!({"ok":false,"error":"host rejected action","status":409,"code":"stale"}),
+    ];
+    for (i, (call, expected)) in (40..).zip(calls.into_iter().zip(expected)) {
+        let r = s.request(i, "tools/call", call);
+        assert_eq!(r["isError"] == true, expected["ok"] == false, "{r}");
+        assert_eq!(r["structuredContent"], expected);
+        assert!(
+            !r.to_string().contains("SECRET") && !r.to_string().contains("Enter"),
+            "{r}"
+        );
+    }
+    let (code, _) = s.finish();
+    assert_eq!(code, Some(0));
+
+    let _register = rx.recv_timeout(DEADLINE).expect("register");
+    let select_req = rx.recv_timeout(DEADLINE).expect("select");
+    assert!(
+        select_req.starts_with("POST /ai/act HTTP/1.1\r\n"),
+        "{select_req}"
+    );
+    assert_eq!(
+        request_json(&select_req),
+        json!({"ref":"e1","generation":5,"action":{"type":"select","values":["SECRET",""]}})
+    );
+    let press_req = rx.recv_timeout(DEADLINE).expect("press");
+    assert_eq!(
+        request_json(&press_req),
+        json!({"selector":"#q","generation":5,"action":{"type":"press","key":"Enter"}})
     );
 }
 
