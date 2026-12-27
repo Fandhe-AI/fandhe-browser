@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 
 use fandhe_browser_core::dom::{Children, Document, NodeData, NodeId};
 use fandhe_browser_core::interactive::is_sensitive_field;
+use fandhe_browser_core::render::MAX_SELECT_VALUES;
 
 use super::state::is_html_element_named;
 
@@ -1288,26 +1289,35 @@ pub(super) fn compute_data_leaf_value(
     content_name_with_limit(doc, id, MAX_DATA_LEAF_VALUE_CHARS, &index.value_steps_left)
 }
 
-/// 1 つの `select` で出す選択中の `option` の上限（core の `MAX_SELECT_VALUES` と同じ件数）。
-pub const MAX_SELECTED_OPTIONS: usize = 32;
+/// 1 つの `select` で出す選択中の `option` の上限（`select` 操作の `values` の上限と同じ）。
+pub const MAX_SELECTED_OPTIONS: usize = MAX_SELECT_VALUES;
+
+/// どの `option` を選択中とみなすか（[`compute_selected_options`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectedRule {
+    /// 静的モード: HTML の初期状態の決まり（`selected` が無ければ既定の先頭）。
+    HtmlInitial,
+    /// 操作モードの写し: `selected` 属性のある `option` だけ。写しは現在値を必ず `selected` に持ち、
+    /// 伏せたときだけ外すため、既定の先頭を選択中と誤って出さない。
+    ExplicitOnly,
+}
 
 /// `select` で選択中の `option` の表示文字と、上限で切り詰めたかを返す（`AISNAP-20`・Issue #2074）。
 ///
-/// - 表示文字は `label` 属性、無ければ子孫テキスト。1 件 [`MAX_NAME_CHARS`] 文字まで。空なら `""`
+/// - 表示文字は `label` 属性、無ければ子孫テキスト（[`option_text`]）。1 件 [`MAX_NAME_CHARS`] 文字まで。
+///   空なら `""`
 /// - 伏せる対象の `select` は空を返す（値を出さない。`RENDER-11`）
-/// - `explicit_only`: `selected` 属性のある `option` だけを採る。操作モードの写しは現在値を必ず
-///   `selected` に持ち、伏せたときだけ外すため、既定の先頭を選択中と誤って出さないために使う
 pub(super) fn compute_selected_options(
     doc: &Document,
     index: &NameIndex,
     select: NodeId,
-    explicit_only: bool,
+    rule: SelectedRule,
 ) -> (Vec<String>, bool) {
     if !is_html_element_named(doc, select, "select") || is_sensitive_field(doc, select) {
         return (Vec::new(), false);
     }
     let mut options = doc.selected_option_nodes(select);
-    if explicit_only {
+    if rule == SelectedRule::ExplicitOnly {
         options.retain(|&o| doc.attribute(o, "selected").is_some());
     }
     let mut truncated = options.len() > MAX_SELECTED_OPTIONS;
@@ -1315,16 +1325,53 @@ pub(super) fn compute_selected_options(
     let texts = options
         .into_iter()
         .map(|o| {
-            let text = attr_name(doc, o, "label", NameSource::Content)
-                .or_else(|| {
-                    content_name_with_limit(doc, o, MAX_NAME_CHARS, &index.selected_steps_left)
-                })
-                .unwrap_or_default();
-            truncated |= text.truncated;
-            text.text
+            let (text, cut) = match attr_name(doc, o, "label", NameSource::Content) {
+                Some(label) => (label.text, label.truncated),
+                None => option_text(doc, o, &index.selected_steps_left),
+            };
+            truncated |= cut;
+            text
         })
         .collect();
     (texts, truncated)
+}
+
+/// `option` の子孫テキストをそのままつなぎ、空白を畳んだ文字と、上限で切り詰めたかを返す。
+///
+/// 画面に出る文字を返すため、accessible name の決まり（[`collect_content_text`]）は使わない。子孫の
+/// `aria-label`・`alt` は見ず、要素の境目に空白を足さない（`<b>H</b>ello` は `Hello`）。
+/// [`SKIPPED_SUBTREES`] と hidden の部分木は除く。歩数は 1 件 [`MAX_CONTENT_STEPS`] と `steps_left` で上限する。
+fn option_text(doc: &Document, option: NodeId, steps_left: &Cell<usize>) -> (String, bool) {
+    let mut buf = NameBuffer::new();
+    let mut steps = MAX_CONTENT_STEPS.min(steps_left.get());
+    let mut stack = vec![doc.children(option)];
+    while let Some(top) = stack.last_mut() {
+        let Some(node) = top.next() else {
+            stack.pop();
+            continue;
+        };
+        if steps == 0 {
+            buf.truncated = true;
+        }
+        if buf.truncated {
+            break;
+        }
+        steps -= 1;
+        steps_left.set(steps_left.get() - 1);
+        match doc.node_data(node) {
+            Some(NodeData::Text { contents }) => buf.push_str(contents),
+            Some(NodeData::Element { .. })
+                if !is_hidden_element(doc, node)
+                    && !SKIPPED_SUBTREES
+                        .iter()
+                        .any(|name| is_html_element_named(doc, node, name)) =>
+            {
+                stack.push(doc.children(node));
+            }
+            _ => {}
+        }
+    }
+    (buf.text, buf.truncated)
 }
 
 /// ラベルのない `checkbox`・`radio` の出力用 name を、直後の兄弟テキストから補う

@@ -35,9 +35,10 @@ use crate::retention::priority_candidates;
 use super::disambiguate::apply_disambiguation;
 use super::element_ref::{ElementRef, ElementSignature, RefAllocator, RefError};
 use super::name::{
-    MAX_TOTAL_CONTENT_STEPS, NameIndex, NameSource, SKIPPED_SUBTREES, compute_adjacent_text_name,
-    compute_data_leaf_value, compute_name_with_index, compute_residual_content_name,
-    compute_selected_options, is_hidden_element, normalized_input_type,
+    MAX_TOTAL_CONTENT_STEPS, NameIndex, NameSource, SKIPPED_SUBTREES, SelectedRule,
+    compute_adjacent_text_name, compute_data_leaf_value, compute_name_with_index,
+    compute_residual_content_name, compute_selected_options, is_hidden_element,
+    normalized_input_type,
 };
 use super::role::compute_role;
 use super::state::{compute_state, is_html_element_named};
@@ -715,7 +716,7 @@ fn is_collapsible(doc: &Document, id: NodeId, node: &Node) -> bool {
 ///
 /// ref の発行に失敗した場合 [`SnapshotError::Ref`]。
 pub fn build_snapshot(doc: &Document) -> Result<Snapshot, SnapshotError> {
-    build_snapshot_inner(doc, None, false)
+    build_snapshot_inner(doc, None, SelectedRule::HtmlInitial)
 }
 
 /// 操作モードの写しから [`build_snapshot`] と同じ構築を行う（`AISNAP-20`）。
@@ -723,7 +724,7 @@ pub fn build_snapshot(doc: &Document) -> Result<Snapshot, SnapshotError> {
 /// 違いは [`Node::selected_options`] だけで、`selected` 属性のある `option` だけを選択中とみなす
 /// （伏せた `select` で既定の先頭を選択中と誤って出さないため）。
 pub(crate) fn build_interactive_snapshot(doc: &Document) -> Result<Snapshot, SnapshotError> {
-    build_snapshot_inner(doc, None, true)
+    build_snapshot_inner(doc, None, SelectedRule::ExplicitOnly)
 }
 
 /// `Snapshot` が実際に ref を発行した要素 1 件分の記録（`AISNAP-10`・TASK-17.1）。
@@ -752,16 +753,16 @@ pub(crate) fn build_snapshot_with_holders(
     doc: &Document,
 ) -> Result<(Snapshot, Vec<RefHolder>), SnapshotError> {
     let mut holders = Vec::new();
-    let snapshot = build_snapshot_inner(doc, Some(&mut holders), false)?;
+    let snapshot = build_snapshot_inner(doc, Some(&mut holders), SelectedRule::HtmlInitial)?;
     Ok((snapshot, holders))
 }
 
 /// [`build_snapshot`] の本体。`sink` が `Some` のときだけ ref 発行要素を記録する。
-/// `interactive` は操作モードの写しか（[`build_interactive_snapshot`]）。
+/// `selected_rule` は選択中の `option` の決まり（操作モードの写しは [`build_interactive_snapshot`]）。
 fn build_snapshot_inner(
     doc: &Document,
     mut sink: Option<&mut Vec<RefHolder>>,
-    interactive: bool,
+    selected_rule: SelectedRule,
 ) -> Result<Snapshot, SnapshotError> {
     let index = NameIndex::build(doc).with_content_budget(MAX_TOTAL_CONTENT_STEPS);
     let mut refs = RefAllocator::new();
@@ -926,7 +927,7 @@ fn build_snapshot_inner(
             .with_name_source(out_source)
             .with_state(compute_state(doc, child));
         node.data_leaf = data_leaf;
-        let (selected, cut) = compute_selected_options(doc, &index, child, interactive);
+        let (selected, cut) = compute_selected_options(doc, &index, child, selected_rule);
         node.selected_options = selected;
         truncated |= cut;
         // 規則的な表・一覧は子孫を展開せず 1 ノードへ圧縮する（AISNAP-2・TASK-12.5）。
@@ -1597,6 +1598,7 @@ mod tests {
             "<select><option label='Label' selected>text</select>",
             "<select><option hidden selected>Choose</select>",
             "<select><option selected></option></select>",
+            "<select><option selected><b aria-label='No'>H</b>el<i>lo</i>\n <u> W</u><img alt='No'></select>",
             "<select autocomplete='billing cc-exp-month'><option selected>12</select>",
             "<table><tr><td>x</td><td><select><option>In table</select></td></tr></table></body>",
         ));
@@ -1608,6 +1610,7 @@ mod tests {
             vec!["Label"],
             vec!["Choose"],
             vec![""],
+            vec!["Hello W"],
             vec![],
             vec!["In table"],
         ];
@@ -1638,6 +1641,11 @@ mod tests {
         let long = "あ".repeat(MAX_NAME_CHARS + 1);
         let s = snap(&format!("<body><select><option>{long}</select></body>"));
         assert_eq!(selected(&s), vec![vec!["あ".repeat(MAX_NAME_CHARS)]]);
+        assert!(s.truncated);
+        // 子孫の走査も上限で打ち切る。
+        let nodes = "<b></b>".repeat(2000);
+        let s = snap(&format!("<body><select><option>a{nodes}b</select></body>"));
+        assert_eq!(selected(&s), vec![vec!["a"]]);
         assert!(s.truncated);
         for (n, cut) in [
             (MAX_SELECTED_OPTIONS, false),

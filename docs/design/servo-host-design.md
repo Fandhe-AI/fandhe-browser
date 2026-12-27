@@ -510,6 +510,7 @@ AGENTS.md の変更はレビュー基準の変更として AI レビューで P0
 - 現在値: `input` の `value`・`checked`、`option` の `selected`、`textarea` の内容は、DOM の属性ではなく現在値を書く。伏せる対象（`type=password`、`autocomplete` が `current-password`・`new-password`・`one-time-code`・`cc-*` で始まる値）の値は書かない（第 1 層）。本体は保存の前に同じ条件で値を消す（第 2 層。TASK-125・2026-11-19 のオーナー判断。`input` の `value`・`checked`、`textarea` の中身、`select` 配下の `option` の `selected`。`autocomplete` の区切りは JS の `/\s+/` と同じく ASCII 以外の空白も認める。`autocomplete` が 1024 バイトを超えて判定できないときは、すべての `input`・`textarea`・`select` の値を消す。保存する文書と HTML の両方から消すため、要約・CDP の `DOM.*`・要素の指定は同じ結果を見る）
 - 選択中の文字（#2074。`AISNAP-1`・`AISNAP-20`）: 要約は `select` のノードに、選択中の `option` の表示文字を `selected_options`（文字列の配列、文書順）で出す。静的モードにも出す
   - 名前と形: DOM の `selectedOptions` と同じ意味にする。`value` は `select` 操作の `values`（`option` の `value` 属性）と取り違えやすいので使わない。単一選択も配列にして、複数選択と読み方を分けない。選択が無いときは項目を省く
+  - 表示文字: `label` 属性、無ければ `option` の子孫テキストをそのままつなぐ（空白は畳む）。accessible name ではないので、子孫の `aria-label`・`alt` は見ず、要素の境目に空白を足さない
   - 行形式（トークン測定用）: `- combobox "言語" [e1] (selected: "日本語")`、複数は `(selected: "赤", "青")`。1 件ずつ引用し、文字の中の `,` と区別する
   - 操作モードは、写しの `selected` 属性のある `option` だけを採る。ホストは現在値を必ず `selected` に書き、値を伏せたときだけ外れるため、属性が無いときに HTML の既定（先頭の `option`）で補うと、選ばれていないものを選択中と伝えてしまう。静的モードは HTML の初期状態の決まり（既定の先頭を含む）で選ぶ
   - 伏せる対象の `select`（上の「現在値」と同じ条件。`RENDER-11`）では項目を出さず、伏せたことも示さない。静的モードは欄ごとに判定し、`autocomplete` が長すぎて判定できない `select` だけを伏せる（利用者の入力を含まない文書のため、ほかの欄には広げない）
