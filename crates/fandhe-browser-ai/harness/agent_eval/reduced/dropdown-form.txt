@@ -1,6 +1,6 @@
 - document "Dropdown List"
   - heading "Dropdown List" [e21c0d868]
-  - combobox [eb9b697ed]
+  - combobox [eb9b697ed] (selected: "Please select an option")
     - generic "Please select an option" [e6cd3a232] (disabled) value=""
     - generic "Option 1" [e6cd3a232-2] value="1"
     - generic "Option 2" [e6cd3a232-3] value="2"

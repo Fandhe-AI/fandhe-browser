@@ -98,6 +98,17 @@ fn render_annotates_placeholder_name_source_only() {
     assert_eq!(render_snapshot(&label), "- textbox \"search\" [e1]");
 }
 
+/// AISNAP-1（#2074）: 選択中の文字は 1 件ずつ引用し、文字の中の `,` と件の区切りを区別する。
+#[test]
+fn render_quotes_each_selected_option() {
+    let mut node = Node::new("listbox", "色").with_ref("e1");
+    node.selected_options = vec!["赤, 朱".into(), "青".into()];
+    assert_eq!(
+        render_snapshot(&Snapshot::new(node)),
+        "- listbox \"色\" [e1] (selected: \"赤, 朱\", \"青\")"
+    );
+}
+
 #[test]
 fn render_omits_data_leaf_marker() {
     let plain = Snapshot::new(Node::new("cell", "x").with_ref("e1"));
@@ -188,7 +199,7 @@ fn fixtures_measured_with_concrete_values() {
     assert_eq!(by("example-minimal.html").snapshot_tokens, 32);
     assert_eq!(by("login-form.html").snapshot_tokens, 106);
     // TASK-23.6（#828）: row の name が残余へ縮み、large-table の name 打ち切りが出力から消えた。
-    assert_eq!(by("wiki-portal-nav.html").snapshot_tokens, 1705);
+    assert_eq!(by("wiki-portal-nav.html").snapshot_tokens, 1711);
     assert!(!by("large-table.html").snapshot_truncated);
     // TASK-23.7（#829）: 幅広表の葉セル行を畳み、large-table が 9,000 トークン以下になった。
     assert_eq!(by("large-table.html").snapshot_tokens, 7904);
@@ -197,12 +208,12 @@ fn fixtures_measured_with_concrete_values() {
 
     let s = summarize(&rows).expect("summary");
     assert_eq!(s.pages, 17);
-    // 実測値（小数 1 桁。#1221 の区別子 ` #n` 付与後）。row・cell の name の重複除去と無名 listitem の折り畳み（TASK-23.6・#828）後も
+    // 実測値（小数 1 桁。#1221 の区別子 ` #n`・#2074 の選択中の文字の付与後）。row・cell の name の重複除去と無名 listitem の折り畳み（TASK-23.6・#828）後も
     // 70% 目標（AISNAP-1。旧 85% から Issue #97・spec#38 で見直し）にも届かない。判定は #97。
-    assert!((s.mean_reduction_pct - 48.8).abs() < 0.05, "{s:?}");
+    assert!((s.mean_reduction_pct - 48.5).abs() < 0.05, "{s:?}");
     assert!((s.min_reduction_pct - 11.2).abs() < 0.05, "{s:?}");
     assert!((s.max_reduction_pct - 96.7).abs() < 0.05, "{s:?}");
-    approx(s.median_snapshot_tokens, 1785.0);
+    approx(s.median_snapshot_tokens, 1791.0);
 }
 
 #[test]

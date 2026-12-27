@@ -354,7 +354,12 @@ pub fn build_interactive_document_with(
 /// 該当値、または判定できない長さ）。`/ai/act` が、解決した時点で伏せる対象だった要素を操作したかを判定する
 /// （`AISNAP-17`・TASK-128）。
 pub fn is_redaction_target(doc: &InteractiveDocument, node: NodeId) -> bool {
-    let document = doc.document();
+    is_sensitive_field(doc.document(), node)
+}
+
+/// [`is_redaction_target`] と同じ判定を、モードを問わず文書に対して行う（要約の選択中の値を伏せる判定用。
+/// `AISNAP-20`・`RENDER-11`）。判定できない長さの `autocomplete` も伏せる側に倒す。
+pub fn is_sensitive_field(document: &Document, node: NodeId) -> bool {
     let name = match document.local_name(node) {
         Some("input") => "input",
         Some("textarea") => "textarea",

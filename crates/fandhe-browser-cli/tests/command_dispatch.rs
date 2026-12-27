@@ -592,10 +592,19 @@ fn render9_screenshot_clip_reaches_host_resolution() {
     assert!(!std::path::Path::new(&target).exists());
 }
 
-/// `RENDER-8`・TASK-133・MS-12: 大きさの指定を `hello` に載せない同じ版のホストには、既定の大きさで代わりに撮らず断る。
+/// 本文を `printf` の書式（8 進表記の長さ 4 バイト（リトルエンディアン）＋ `%s`）と引数にする。
 #[cfg(unix)]
-#[test]
-fn render8_screenshot_viewport_is_refused_by_old_host() {
+fn printf_frame(message: &serde_json::Value) -> String {
+    let body = message.to_string();
+    let len = u32::try_from(body.len()).expect("len").to_le_bytes();
+    let len: String = len.iter().map(|b| format!("\\{b:03o}")).collect();
+    format!("printf '{len}%s' '{body}'\n")
+}
+
+/// 大きさの指定（`set_viewport`）を `hello` に載せない同じ版の偽ホストを作る。`load`・`screenshot` の順の要求に成功を返す
+/// （応答は先に書いておく。`set_viewport` を送られると応答の種類が合わず失敗する）。
+#[cfg(unix)]
+fn host_without_viewport(dir: &OutDir) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let mut hello: serde_json::Value = serde_json::from_str(include_str!(
         "../../fandhe-browser-render/tests/fixtures/protocol/hello-ok.json"
@@ -605,22 +614,62 @@ fn render8_screenshot_viewport_is_refused_by_old_host() {
         .as_array_mut()
         .expect("capabilities")
         .retain(|c| c != "set_viewport");
-    let hello = hello["message"].to_string();
-    // フレームは 4 バイトの長さ（リトルエンディアン）と本文。`printf` の 8 進表記で書く。
-    let len = u32::try_from(hello.len()).expect("len").to_le_bytes();
-    let len: String = len.iter().map(|b| format!("\\{b:03o}")).collect();
-    let dir = OutDir::new("viewport-old-host");
+    let load = serde_json::json!({
+        "v": 1, "id": 1, "result": { "final_url": "https://a.example/", "status": 200 }
+    });
+    let shot = serde_json::json!({
+        "v": 1, "id": 2,
+        "result": { "format": "png", "width": 1280, "height": 800, "data_base64": "iVBORw0KGgo=" }
+    });
+    let frames: String = [&hello["message"], &load, &shot]
+        .into_iter()
+        .map(printf_frame)
+        .collect();
     let host = PathBuf::from(dir.file("fake-host"));
     std::fs::write(
         &host,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fandhe-browser-servo-host {}'; exit 0; fi\nprintf '{len}%s' '{hello}'\nexec cat >/dev/null\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fandhe-browser-servo-host {}'; exit 0; fi\n{frames}exec cat >/dev/null\n",
             env!("CARGO_PKG_VERSION")
         ),
     )
     .expect("fake host can be written");
     std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755))
         .expect("fake host can be made executable");
+    host
+}
+
+/// `RENDER-8`・TASK-133・MS-12: 大きさの指定に対応しない旧ホストでも、既定の大きさ（`--viewport` なし・既定と同じ値）の撮影は通る。
+#[cfg(unix)]
+#[test]
+fn render8_screenshot_default_viewport_works_with_old_host() {
+    let dir = OutDir::new("default-viewport-old-host");
+    let host = host_without_viewport(&dir);
+    for (i, options) in [&[][..], &["--viewport", "1280x800"]]
+        .into_iter()
+        .enumerate()
+    {
+        let target = dir.file(&format!("out{i}.png"));
+        let mut args = vec!["screenshot"];
+        args.extend(options);
+        args.extend(["https://a.example/", target.as_str()]);
+        let out = run_with_host_retrying_busy("shot-default-viewport-old-host", &args, &host);
+        assert_eq!(out.code, Some(0), "{options:?} stderr: {}", out.stderr);
+        assert!(
+            out.stdout.starts_with("width=1280 height=800 "),
+            "{options:?} {}",
+            out.stdout
+        );
+        assert!(std::path::Path::new(&target).exists());
+    }
+}
+
+/// `RENDER-8`・TASK-133・MS-12: 大きさの指定を `hello` に載せない同じ版のホストには、既定の大きさで代わりに撮らず断る。
+#[cfg(unix)]
+#[test]
+fn render8_screenshot_viewport_is_refused_by_old_host() {
+    let dir = OutDir::new("viewport-old-host");
+    let host = host_without_viewport(&dir);
     let target = dir.file("out.png");
     let out = run_with_host_retrying_busy(
         "shot-viewport-old-host",
