@@ -1,4 +1,4 @@
-"""shots.py の結合テスト（AISNAP-19・RENDER-9・TASK-134）。偽の HTTP の口（127.0.0.1:9399）と、途中で終わる MCP の代わりで main() を通す。"""
+"""shots.py の結合テスト（AISNAP-19・RENDER-9・TASK-134）。偽の HTTP の口（127.0.0.1 の空きポート）と、途中で終わる MCP の代わりで main() を通す。"""
 
 import base64
 import contextlib
@@ -25,6 +25,9 @@ URL_FULL = "http://example.test/full"
 FAKES = {
     "launch": "import time; time.sleep(60)",
     "mcp": "import sys; sys.stdin.readline()",
+    # dict でない JSON の行を先に出してから、1 つ目の rpc（id 1）に応答する
+    "mcp-noisy": "import sys; sys.stdin.readline(); "
+    "print('null', '[]', '1', '{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"ok\": true}}', sep='\\n')",
 }
 REAL_POPEN = subprocess.Popen
 
@@ -55,11 +58,25 @@ class Fake(BaseHTTPRequestHandler):
         self._send({"data": base64.b64encode(PNG).decode()} if self.path == "/ai/screenshot" else {})
 
 
+class McpTest(unittest.TestCase):
+    def test_rpc_skips_non_dict_lines(self):
+        """AISNAP-19・RENDER-9・TASK-134: dict でない行（`null` など）を終わりの番兵や応答と取り違えない。"""
+        with mock.patch.object(shots, "TIMEOUT", 5), mock.patch.object(shots.subprocess, "Popen", fake_popen):
+            mcp = shots.Mcp("mcp-noisy")
+            # 後片付けは逆順に走る（kill → wait → パイプを閉じる）
+            self.addCleanup(mcp.p.stdout.close)
+            self.addCleanup(mcp.p.stdin.close)
+            self.addCleanup(mcp.p.wait)
+            self.addCleanup(mcp.p.kill)
+            self.assertEqual(mcp.rpc("initialize", {}), {"ok": True})
+
+
 class MainTest(unittest.TestCase):
     def test_probes_navigate_first_and_mcp_exit_fails_fast(self):
         """AISNAP-19・RENDER-9・TASK-134: AI の口の拒否の確認は表示範囲の URL で撮り、MCP の終了で rpc がすぐ失敗する。"""
         Fake.calls = []
-        srv = ThreadingHTTPServer(("127.0.0.1", shots.PORT), Fake)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -67,7 +84,8 @@ class MainTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         argv = ["shots.py", "launch", "mcp", URL_PAGE, URL_FULL, str(tmp / "out")]
         # 番兵が無いと rpc は期限切れまで待つ。期限を縮めて、その場合も早く落とす
-        with mock.patch.object(shots, "TIMEOUT", 5), mock.patch.object(sys, "argv", argv), \
+        with mock.patch.object(shots, "PORT", port), mock.patch.object(shots, "ADDR", f"127.0.0.1:{port}"), \
+                mock.patch.object(shots, "TIMEOUT", 5), mock.patch.object(sys, "argv", argv), \
                 mock.patch.object(shots.subprocess, "Popen", fake_popen):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = shots.main()
