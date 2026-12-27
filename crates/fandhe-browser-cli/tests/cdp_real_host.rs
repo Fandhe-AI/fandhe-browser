@@ -58,6 +58,8 @@ fn main() -> ExitCode {
     rt.block_on(login::prof7_login_is_kept_until_cleared(&dir.join("login")));
     println!("case: RENDER-3 CLI screenshot of an allowed target");
     render3_cli_screenshot_reaches_allowed_target(&dir.join("shot"));
+    println!("case: RENDER-8 CLI screenshot at two viewport sizes");
+    render8_cli_screenshot_follows_viewport(&dir.join("viewport"));
     println!("case: CDP-8 launch with an allowed target");
     launch::cdp8_launch_captures_allowed_target(&dir.join("launch"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -93,6 +95,45 @@ fn render3_cli_screenshot_reaches_allowed_target(dir: &std::path::Path) {
     let png = std::fs::read(&output).expect("png");
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
     srv.assert_requests(false);
+}
+
+/// `CLI-1`・`RENDER-8`・TASK-133・MS-12: `screenshot --viewport` で、画像の大きさと折り返しが指定した幅になる。指定なしは 1280x800。
+/// 200x300 の箱 24 個は、幅 390 で 1 列（24 段）、幅 1280 で 6 列（4 段）に並ぶ。
+fn render8_cli_screenshot_follows_viewport(dir: &std::path::Path) {
+    let boxes = "<i></i>".repeat(24);
+    let html = format!(
+        "<!doctype html><title>wrap</title><style>body{{margin:0}}i{{float:left;width:200px;height:300px;background:teal}}\
+         #grid{{display:flow-root}}</style><div id=grid>{boxes}</div>"
+    );
+    let srv = fixture::start_fixture_server(vec![fixture::FixtureRoute::html("/", &html)]);
+    let url = srv.url("/");
+    std::fs::create_dir_all(dir).expect("dir");
+    let cases = [
+        ("", "width=1280 height=800 "),
+        ("--viewport 390x844", "width=390 height=844 "),
+        ("--viewport 1280x720", "width=1280 height=720 "),
+        ("--viewport 390x844 --full-page", "width=390 height=7200 "),
+        ("--viewport 1280x720 --full-page", "width=1280 height=1200 "),
+        (
+            "--viewport 390x844 --selector #grid",
+            "width=390 height=7200 ",
+        ),
+    ];
+    for (i, (options, expected)) in cases.into_iter().enumerate() {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fandhe-browser"))
+            .args(["screenshot", "--allowed-target", url.trim_end_matches('/')])
+            .args(options.split_whitespace())
+            .arg(&url)
+            .arg(dir.join(format!("{i}.png")))
+            .env_remove("FANDHE_BROWSER_CONFIG")
+            .output()
+            .expect("cli");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{options:?} {stderr}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with(expected), "{options:?} {stdout}");
+        println!("  {options:?}: {expected}");
+    }
 }
 
 struct TokioExecutor;

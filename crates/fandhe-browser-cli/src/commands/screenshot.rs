@@ -1,6 +1,6 @@
 //! スクリーンショット取得コマンド `screenshot`（TASK-47.5・`CLI-1`・MS-5）。
 //!
-//! `screenshot [--full-page | --selector <CSS> | --clip <X,Y,W,H>] [--timeout <SECONDS>] [--allowed-target <TARGET>]... [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
+//! `screenshot [--full-page | --selector <CSS> | --clip <X,Y,W,H>] [--viewport <WxH>] [--timeout <SECONDS>] [--allowed-target <TARGET>]... [--] <URL> <OUTPUT>` はプロセス内で描画ホスト（`render_host` が解決する
 //! `HostRenderer`）へ URL を 1 回読み込ませ、PNG を `OUTPUT` に書いて 1 行を stdout へ出し終了する（one-shot。理由は navigate.rs と同じで
 //! 実行中の `launch` や直前の `navigate` のページは参照できない）。取得は描画ホストが行うので `navigate::fetch_page` は使わない（`CLI-1`。`cfg(target_os)` 分岐は置かない）。
 //!
@@ -19,6 +19,9 @@
 //!   セレクタは untrusted で、長さ 1〜1024 バイトを解析時に確かめ、表示に含めない。ホストが `hello` で対応を示さなければ代わりに撮らず失敗する
 //! - `--clip X,Y,WIDTH,HEIGHT`（`RENDER-9`・TASK-134）: 文書の左上からの範囲だけを撮る（`--full-page`・`--selector` とは排他）。
 //!   全ページの画像の外は断る。ホストが `screenshot.page_clip` を載せなければ代わりに撮らず失敗する
+//! - `--viewport WIDTHxHEIGHT`（`RENDER-8`・`SEC-2`・TASK-133・MS-12）: 描く画面の大きさ（CSS px。既定 1280x800）。変えるのは
+//!   幅と高さだけで、倍率・タッチ・UA は変えない。撮る範囲のオプションと併用でき、範囲はその大きさで組んだページから取る。
+//!   ホストが `set_viewport` を載せなければ、ページを開く前に失敗する
 //! - `--allowed-target <TARGET>`（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）: 既定で断る内側の宛先のうち、開いてよいものを
 //!   1 件ずつ足す（[`take_allowed_target`]）。指定した起動では主フレームを一覧の中に限る。一覧はこの引数だけで決める
 //! - 未対応: `--timeout=<N>` 形式・上書きオプション・stdout への出力（`-`）・スケール・`screenshot --help`
@@ -34,7 +37,7 @@ use fandhe_browser_core::render::{
 };
 use fandhe_browser_core::{AllowedTarget, AllowedTargets, check_main_frame_url};
 use fandhe_browser_render::protocol::{
-    MAX_IMAGE_DIM, MAX_LOAD_TIMEOUT_MS, MAX_URL_BYTES, ScreenshotParams,
+    MAX_IMAGE_DIM, MAX_LOAD_TIMEOUT_MS, MAX_URL_BYTES, ScreenshotParams, ViewportParams,
 };
 
 use super::navigate::NavigateError;
@@ -68,6 +71,8 @@ pub(crate) struct ScreenshotCommandOptions {
     pub(crate) selector: Option<String>,
     /// 撮る範囲 `[x, y, 幅, 高さ]`（`--clip`。`RENDER-9`）。値は解析時に検証済み。`full_page`・`selector` とは排他。
     pub(crate) clip: Option<[u32; 4]>,
+    /// 描く画面の大きさ `(幅, 高さ)`（`--viewport`。`RENDER-8`）。値は解析時に検証済み。`None` は既定（1280x800）。
+    pub(crate) viewport: Option<(u32, u32)>,
     /// 開いてよい内側の宛先（`--allowed-target`。`RENDER-3`・`SEC-2`・TASK-134・MS-12）。空なら従来どおり断る。
     pub(crate) allowed_targets: Vec<AllowedTarget>,
 }
@@ -188,26 +193,49 @@ fn parse_clip(value: &str) -> Result<[u32; 4], UsageError> {
     Ok(rect)
 }
 
-/// `--clip <X,Y,WIDTH,HEIGHT>` を 1 つ消費する。該当しなければ `Ok(false)`。重複指定・値の欠落は拒否する。
-fn take_clip<'a>(
+/// 値を 1 つ取るオプション（`--clip`・`--viewport`）を 1 つ消費する。該当しなければ `Ok(false)`。重複指定・値の欠落は拒否する。
+fn take_value<'a, T>(
     arg: &str,
     iter: &mut impl Iterator<Item = &'a String>,
-    current: &mut Option<[u32; 4]>,
+    current: &mut Option<T>,
+    (option, value_name): (&str, &'static str),
+    parse: fn(&str) -> Result<T, UsageError>,
 ) -> Result<bool, UsageError> {
-    if arg != CLIP_OPTION {
+    if arg != option {
         return Ok(false);
     }
     if current.is_some() {
         return Err(UsageError::UnexpectedArgument(arg.to_string()));
     }
-    let value = iter
-        .next()
-        .ok_or(UsageError::MissingArgument(CLIP_VALUE_NAME))?;
+    let value = iter.next().ok_or(UsageError::MissingArgument(value_name))?;
     if value.starts_with('-') {
-        return Err(UsageError::MissingArgument(CLIP_VALUE_NAME));
+        return Err(UsageError::MissingArgument(value_name));
     }
-    *current = Some(parse_clip(value)?);
+    *current = Some(parse(value)?);
     Ok(true)
+}
+
+/// `--viewport` のオプション名。
+const VIEWPORT_OPTION: &str = "--viewport";
+/// `--viewport` の値の名前（欠落エラーの表示用）。
+const VIEWPORT_VALUE_NAME: &str = "WIDTHxHEIGHT";
+
+/// `--viewport` の値を `(幅, 高さ)` へ変換する（副作用なし・外部入力）。
+///
+/// - 書式: 小文字の `x` で区切った 2 つの 10 進整数（ASCII 数字だけ。先頭ゼロ・符号・空白は拒否）
+/// - 範囲: render の [`ViewportParams::new`] と同じ（1 辺 1〜16384、総画素数 33,554,432 以下）。丸めず拒否する
+fn parse_viewport(value: &str) -> Result<(u32, u32), UsageError> {
+    let side = |part: &str| {
+        let plain = part.bytes().all(|b| b.is_ascii_digit()) && !part.starts_with('0');
+        plain.then(|| part.parse::<u32>().ok()).flatten()
+    };
+    value
+        .split_once('x')
+        .and_then(|(width, height)| Some((side(width)?, side(height)?)))
+        .filter(|&(width, height)| ViewportParams::new(width, height).is_ok())
+        .ok_or(UsageError::InvalidOptionValue {
+            option: VIEWPORT_OPTION,
+        })
 }
 
 /// 撮る範囲のオプション（`--full-page`・`--selector`・`--clip`）は 1 つだけ。2 つ目は先に現れた方と並べて拒否する。
@@ -287,6 +315,7 @@ pub(crate) fn parse_screenshot_args(
     let mut full_page = false;
     let mut selector = None;
     let mut clip = None;
+    let mut viewport = None;
     let mut allowed_targets = Vec::new();
     // 先に指定された撮る範囲のオプション名。
     let mut area = None;
@@ -308,7 +337,12 @@ pub(crate) fn parse_screenshot_args(
             claim_area(&mut area, SELECTOR_OPTION)?;
             continue;
         }
-        if take_clip(arg, &mut iter, &mut clip)? {
+        let names = (VIEWPORT_OPTION, VIEWPORT_VALUE_NAME);
+        if take_value(arg, &mut iter, &mut viewport, names, parse_viewport)? {
+            continue;
+        }
+        let names = (CLIP_OPTION, CLIP_VALUE_NAME);
+        if take_value(arg, &mut iter, &mut clip, names, parse_clip)? {
             claim_area(&mut area, CLIP_OPTION)?;
             continue;
         }
@@ -339,6 +373,7 @@ pub(crate) fn parse_screenshot_args(
         full_page,
         selector,
         clip,
+        viewport,
         allowed_targets,
     })
 }
@@ -446,6 +481,8 @@ pub(crate) enum ScreenshotError {
     ClipUnsupported,
     /// `--clip` の範囲が全ページの画像の外にはみ出した（ホストの `invalid_params`。`RENDER-9`）。
     ClipOutsidePage,
+    /// `--viewport` を、大きさの指定を `hello` に載せないホスト（旧版）に求めた（`RENDER-8`）。既定の大きさで代わりに撮らない。
+    ViewportUnsupported,
     /// PNG 以外の形式が返った。
     UnsupportedFormat,
     /// ファイル書き込みの失敗。
@@ -476,6 +513,9 @@ const ELEMENT_UNSUPPORTED_MESSAGE: &str =
 /// 旧ホストに `--clip` を求めたときの表示（`RENDER-9`）。理由は [`FULL_PAGE_UNSUPPORTED_MESSAGE`] と同じ。
 const CLIP_UNSUPPORTED_MESSAGE: &str =
     "render host does not support clip screenshots; reinstall or rebuild the render host";
+/// 旧ホストに `--viewport` を求めたときの表示（`RENDER-8`）。理由は [`FULL_PAGE_UNSUPPORTED_MESSAGE`] と同じ。
+const VIEWPORT_UNSUPPORTED_MESSAGE: &str =
+    "render host does not support setting the viewport size; reinstall or rebuild the render host";
 /// `--clip` の範囲がページの外にはみ出したときの表示（`RENDER-9`）。
 const CLIP_OUTSIDE_PAGE_MESSAGE: &str = "the clip area is outside the page";
 
@@ -507,6 +547,7 @@ impl fmt::Display for ScreenshotError {
             Self::FullPageUnsupported => f.write_str(FULL_PAGE_UNSUPPORTED_MESSAGE),
             Self::ElementUnsupported => f.write_str(ELEMENT_UNSUPPORTED_MESSAGE),
             Self::ClipUnsupported => f.write_str(CLIP_UNSUPPORTED_MESSAGE),
+            Self::ViewportUnsupported => f.write_str(VIEWPORT_UNSUPPORTED_MESSAGE),
             Self::ClipOutsidePage => f.write_str(CLIP_OUTSIDE_PAGE_MESSAGE),
             Self::UnsupportedFormat => f.write_str("unsupported screenshot image format"),
             Self::Write(_) => f.write_str("failed to write screenshot file"),
@@ -527,6 +568,7 @@ impl std::error::Error for ScreenshotError {
             | Self::FullPageUnsupported
             | Self::ElementUnsupported
             | Self::ClipUnsupported
+            | Self::ViewportUnsupported
             | Self::ClipOutsidePage => None,
         }
     }
@@ -598,9 +640,21 @@ pub(crate) fn capture_with(
     options: &ScreenshotCommandOptions,
 ) -> Result<(Screenshot, String), ScreenshotError> {
     precheck_url(&options.url, &options.allowed_targets())?;
+    if let Some((width, height)) = options.viewport {
+        renderer
+            .set_viewport(width, height)
+            .map_err(ScreenshotError::Render)?;
+    }
     let load = renderer
         .load(&PageRef::new(options.url.clone()))
-        .map_err(ScreenshotError::Render)?;
+        .map_err(|e| match e {
+            // `load` が `Unsupported` になるのは、大きさの指定に対応しないホストを `load` の送信前に断ったときだけ
+            // （render の `with_require_viewport`）。
+            RenderError::Unsupported if options.viewport.is_some() => {
+                ScreenshotError::ViewportUnsupported
+            }
+            e => ScreenshotError::Render(e),
+        })?;
     let mut shot_options = ScreenshotOptions::new().with_full_page(options.full_page);
     if let Some(selector) = &options.selector {
         shot_options = shot_options.with_selector(selector.clone());
@@ -714,6 +768,7 @@ mod tests {
             full_page: false,
             selector: None,
             clip: None,
+            viewport: None,
             allowed_targets: Vec::new(),
         }
     }
@@ -729,6 +784,8 @@ mod tests {
         full_pages: Mutex<Vec<bool>>,
         selectors: Mutex<Vec<Option<String>>>,
         clips: Mutex<Vec<Option<[u32; 4]>>>,
+        /// `set_viewport` の値と、その時点の `load` の回数。
+        viewports: Mutex<Vec<(u32, u32, usize)>>,
     }
 
     impl Mock {
@@ -750,6 +807,7 @@ mod tests {
                 full_pages: Mutex::new(Vec::new()),
                 selectors: Mutex::new(Vec::new()),
                 clips: Mutex::new(Vec::new()),
+                viewports: Mutex::new(Vec::new()),
             }
         }
     }
@@ -764,6 +822,11 @@ mod tests {
             self.selectors.lock().unwrap().push(o.selector.clone());
             self.clips.lock().unwrap().push(o.clip);
             (self.shot_result)()
+        }
+        fn set_viewport(&self, width: u32, height: u32) -> Result<(), RenderError> {
+            let loads = self.loads.lock().unwrap().len();
+            self.viewports.lock().unwrap().push((width, height, loads));
+            Ok(())
         }
         fn element_visibility(&self, _: &ElementRef) -> Result<ElementVisibility, RenderError> {
             Err(RenderError::ElementNotFound)
@@ -805,6 +868,7 @@ mod tests {
             full_page: false,
             selector: None,
             clip: None,
+            viewport: None,
             allowed_targets: Vec::new(),
         };
         assert_eq!(
@@ -1241,6 +1305,89 @@ mod tests {
         capture_with(&mock, &o).unwrap();
         assert_eq!(*mock.full_pages.lock().unwrap(), vec![false]);
         assert_eq!(*mock.selectors.lock().unwrap(), vec![Some("#a".to_owned())]);
+    }
+
+    fn viewport_of(v: &[&str]) -> Result<Option<(u32, u32)>, UsageError> {
+        parse_screenshot_args(&args(v)).map(|o| o.viewport)
+    }
+
+    /// `CLI-1`・`RENDER-8`: `--viewport` は境界（1 辺 16384・総画素数 33,554,432）を含み、撮る範囲のオプションと併用できる。
+    #[test]
+    fn render8_screenshot_parse_viewport_accepts_valid_values() {
+        assert_eq!(viewport_of(&["u", "o"]), Ok(None));
+        assert_eq!(viewport_of(&["--", "--viewport", "o"]), Ok(None));
+        for (argv, expected) in [
+            ("--viewport 1x1 u o", (1, 1)),
+            ("--viewport 16384x2048 u o", (16384, 2048)),
+            ("--full-page u --viewport 2048x16384 o", (2048, 16384)),
+            ("--viewport 390x844 --selector #a u o", (390, 844)),
+            ("--clip 0,0,1,1 --viewport 390x844 u o", (390, 844)),
+        ] {
+            let argv: Vec<&str> = argv.split(' ').collect();
+            assert_eq!(viewport_of(&argv), Ok(Some(expected)), "{argv:?}");
+        }
+    }
+
+    /// `CLI-1`・`RENDER-8`: 書式違反・0・上限超え・桁あふれは丸めず `InvalidOptionValue`。値の欠落・重複・`=` 形式も拒否する。
+    #[test]
+    fn render8_screenshot_parse_viewport_rejects_invalid_values() {
+        let option = "--viewport";
+        let bad = "|x|390|390x|x844|1x1x1|1X1|1,1|1 x1|+1x1|1x-1|01x1|1.5x1|\u{661}x1|0x844|390x0|16385x1|1x16385|\
+            16384x2049|4294967296x1";
+        for bad in bad.split('|') {
+            let got = viewport_of(&[option, bad, "u", "o"]);
+            assert_eq!(
+                got,
+                Err(UsageError::InvalidOptionValue { option }),
+                "{bad:?}"
+            );
+        }
+        let missing = Err(UsageError::MissingArgument("WIDTHxHEIGHT"));
+        assert_eq!(viewport_of(&["u", "o", option]), missing);
+        assert_eq!(viewport_of(&[option, "--full-page", "u", "o"]), missing);
+        assert_eq!(
+            viewport_of(&[option, "1x1", option, "1x1", "u", "o"]),
+            Err(UsageError::UnexpectedArgument(option.into()))
+        );
+        assert_eq!(
+            viewport_of(&["--viewport=1x1", "u", "o"]),
+            Err(UsageError::UnknownOption("--viewport=1x1".into()))
+        );
+    }
+
+    /// `CLI-1`・`RENDER-8`: 大きさは `load` の前に 1 回だけ渡す。指定なしなら触らない。
+    #[test]
+    fn render8_screenshot_capture_with_sets_viewport_before_load() {
+        let mock = Mock::ok();
+        capture_with(&mock, &opts("https://a.example/")).unwrap();
+        assert_eq!(*mock.viewports.lock().unwrap(), vec![]);
+
+        let mock = Mock::ok();
+        let o = ScreenshotCommandOptions {
+            viewport: Some((390, 844)),
+            ..opts("https://a.example/")
+        };
+        capture_with(&mock, &o).unwrap();
+        assert_eq!(*mock.viewports.lock().unwrap(), vec![(390, 844, 0)]);
+        assert_eq!(mock.loads.lock().unwrap().len(), 1);
+    }
+
+    /// `RENDER-8`: 旧ホストの拒否（`load` の `Unsupported`）は、大きさを指定したときだけ専用の文言にし、撮影へ進まない。
+    #[test]
+    fn render8_screenshot_viewport_unsupported_has_fixed_message() {
+        for (viewport, expected) in [
+            (Some((390, 844)), VIEWPORT_UNSUPPORTED_MESSAGE),
+            (None, "rendering failed"),
+        ] {
+            let mock = Mock::with(|| Err(RenderError::Unsupported));
+            let o = ScreenshotCommandOptions {
+                viewport,
+                ..opts("https://a.example/")
+            };
+            let err = capture_with(&mock, &o).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(*mock.full_pages.lock().unwrap(), Vec::<bool>::new());
+        }
     }
 
     /// `CLI-1`・`RENDER-9`: `--clip` はホストへ範囲だけを求める（全ページ・要素は求めない）。撮れた画像の大きさをそのまま返す。
