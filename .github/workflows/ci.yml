@@ -14,9 +14,10 @@ name: CI
 #   rust-features-ubuntu-{engines,boa}    rust 時（PR でも実行）。ubuntu の feature 構成別の残りの組を並列に分割
 #   rust-features-windows-{default,engines,boa}  rust 時。Windows の feature 構成別を 3 並列に分割
 #   harness-{ubuntu,macos,windows}        rust または harness 時。分離検証・ハーネス・サイズ検査
-#   servo-host-ubuntu            servo 時（PR でも実行）。Servo ホストの fmt・clippy・test・分離検証・release（main/dispatch のみ）
-#   servo-host-{macos,windows}   servo 時（main・dispatch のみ）。ホストの --locked ビルド・--selftest・test・release ビルド
+#   servo-host-ubuntu            servo 時（PR でも実行）。Servo ホストの fmt・clippy・test・分離検証
+#   servo-host-{macos,windows}   servo 時（main・dispatch のみ）。ホストの --locked ビルド・--selftest・test
 #                                （Windows は Servo の Windows ビルド前提の検証を含む）
+#   servo-host-release-{ubuntu,macos,windows}  servo 時（main・dispatch のみ）。ホストの release ビルドとサイズ記録
 #   cross-target-check           rust 時。Linux 上で macOS・Windows 向けに型検査（PR でも実行）
 #
 # 3 OS の実行時機（オーナー判断 2026-10-10・2026-12-08。.claude/rules/ci.md「3 OS CI」）:
@@ -58,7 +59,7 @@ name: CI
 #   保存は rust-features-ubuntu だけ（容量の上限 10GB に近いため 1 個に保つ）
 # - cache は ubuntu のジョブだけ。macOS・Windows のジョブは cache なし（#2031。1 世代が 10GB を超え、
 #   毎回どれかが追い出されていたため。macOS・Windows は PR で走らず、main の所要時間は
-#   servo-host-windows が決めるので、cache を外しても PR・main とも延びない）
+#   servo-host-windows が決めるので、cache を外しても PR・main とも延びない。release を別ジョブへ分ける前の判断）
 # - servohost は main では restore-keys を使わない（部分復元から保存すると古い版の成果物が溜まり
 #   5GB を超えるため）。古い servohost は main の CI の後に servohost-cache-prune.yml が消す
 
@@ -1176,7 +1177,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # --------------------------------------------------
-  # servo-host-ubuntu（Servo ホストの fmt・clippy・test・分離検証・release。servo 時。PR でも実行）
+  # servo-host-ubuntu（Servo ホストの fmt・clippy・test・分離検証。servo 時。PR でも実行）
   # --------------------------------------------------
   # TASK-38（#995・MS-4・RENDER-1）: Servo ホスト（servo-host/。別 workspace・別 Cargo.lock）は
   # 本体の `cargo fmt/clippy/test --workspace` に入らない（exclude）ため、専用ジョブで検査する。
@@ -1186,9 +1187,8 @@ jobs:
   #   判定は scripts/ci-changes.sh）。イベントでは絞らず PR・main・workflow_dispatch で走る
   # - ホストの cargo deny は新しい check-run を増やさないよう rust-lint のステップに置く
   # - 分離検証 A〜E は scripts/check-render-isolation.sh（C〜E がホスト側。harness-* の重複ステップは本ジョブへ集約）
-  # - release ビルドは main・workflow_dispatch のみ。成果物は RUNNER_TEMP に出し cache しない
-  #   （[static-link] と同じ方式）。cache は ubuntu のみ（設計 §6.3）で、key 種別は servohost
-  #   release の前に dev の servo-host/target を削除し、前後の df -h / を記録する（小さい runner のディスク枯渇対策。#1525）
+  # - release ビルドは servo-host-release-ubuntu（main・workflow_dispatch のみ）。成果物は RUNNER_TEMP に出し
+  #   cache しない（[static-link] と同じ方式）。cache は ubuntu のみ（設計 §6.3）で、key 種別は servohost
   # - 出る check-run は required にする前提（ruleset の更新はオーナーが行う）
   servo-host-ubuntu:
     needs: changes
@@ -1197,13 +1197,14 @@ jobs:
     # 確定値（#1029）。cache なし・main（release あり）の 49 分 10 秒（run 38779636655）× 約 1.5 ≒ 74 分から 75 分にした。
     # key が変わる（servo-host/Cargo.lock・rustc・-vN）と main は cache なしの所要時間になるため、cache なしの値を基準にする。
     # 参考: cache なし・PR 29 分 53 秒（38748905100）、cache あり・PR 約 2.5 分（38803361812 など）、
-    #   cache あり・main 22 分 18 秒（38805174165。[render-real-host] を含む。release ビルドは毎回コールドで約 15 分）
+    #   cache あり・main 22 分 18 秒（38805174165。[render-real-host] を含む。うち当時このジョブにあった
+    #   release ビルドが約 15 分。release は servo-host-release-ubuntu へ分けた）
     timeout-minutes: 75
     # 古い servohost の cache は main の CI の後に servohost-cache-prune.yml が消す（#2031）。
     # PR のコードも動くこのジョブには actions: write を付けない
     permissions:
       contents: read
-    env:
+    env: &servo-ubuntu-env
       CARGO_INCREMENTAL: "0"
       # cache サイズ削減: servo-host/Cargo.toml には `[profile.dev.package."*"]` が無いため、
       # この env が依存を含む全体の debuginfo を行番号のみにする（CI 限定。release には影響しない）
@@ -1212,15 +1213,18 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - &servo-checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
-      - id: toolchain
+      - &servo-ubuntu-toolchain
+        id: toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: "Servo ホストの system 依存の確認・導入"
+      - &servo-ubuntu-deps
+        name: "Servo ホストの system 依存の確認・導入"
         run: |
           df -h /
           sudo apt-get update -qq
@@ -1264,7 +1268,7 @@ jobs:
             ${{ hashFiles('servo-host/Cargo.lock') }}"
           # main では restore-keys を使わない（#2031）。部分復元した target を新しい key で保存し直すと、
           # cargo は古い版の成果物を消さないため溜まり続ける（5.14GB まで育った。run 48717794890）。
-          # main で key が変わった回はコールドビルドになるが、律速は servo-host-windows のため main は延びない
+          # main で key が変わった回はこのジョブがコールドビルドになる（release は servo-host-release-ubuntu が別に行う）
           # yamllint disable-line rule:line-length
           restore-keys: ${{ github.ref != 'refs/heads/main' && format('rust-{0}-servohost-v2-{1}-', runner.os, steps.toolchain.outputs.cachekey) || '' }}
       - name: "[servo-host] cargo fmt --check"
@@ -1319,8 +1323,6 @@ jobs:
       - name: "[render-isolation] 分離検証 A〜E（C〜E がホスト側）"
         if: ${{ !cancelled() }}
         run: bash scripts/check-render-isolation.sh
-      # 保存は release ビルドより前に置く。最長の release の途中でジョブが失敗・取り消し（タイムアウト・
-      # 手動の取り消し）になっても dev の成果物の保存を失わないため
       - name: "cache 保存前に servo-host の成果物を prune"
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
         run: bash scripts/ci-prune-target.sh --workspace-root servo-host
@@ -1334,51 +1336,6 @@ jobs:
             ~/.cargo/git/db
             servo-host/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
-      # 小さい runner（72G・空き 19G。run 42005501697）で release ビルドがディスク枯渇するため（#1525）、
-      # dev の target を消して空きを戻す。cache の保存より後に置き、以降のステップはこの target を使わない。
-      # 条件は release と同じにする（prune・save の cache-hit 条件に揃えると exact hit 時に削除が走らない）
-      - name: "[servo-host-release] dev の servo-host/target の削除（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        run: |
-          df -h /
-          rm -rf servo-host/target
-          df -h /
-      - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        env:
-          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
-        run: |
-          cargo build --manifest-path servo-host/Cargo.toml --locked --release \
-            --target-dir "$SERVO_HOST_RELEASE_TARGET_DIR"
-      # ビルドが失敗しても記録する。削除直後の df との差が release の必要容量の実測値になる（#1525）
-      - name: "[servo-host-release] release ビルド後のディスク空きの記録（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        run: df -h /
-      # 記録のみ。閾値で fail させない: ホストのバイナリに SSOT 上の閾値は無い
-      # （RENDER-2・BINARY_SIZE_LIMIT_BYTES は既定ビルドの cli 向け）。ゲート化はオーナー判断
-      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        env:
-          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
-        run: |
-          bin="$SERVO_HOST_RELEASE_TARGET_DIR/release/fandhe-browser-servo-host"
-          if [ ! -f "$bin" ]; then
-            echo "error: release binary not found: $bin" >&2
-            exit 1
-          fi
-          size="$(wc -c < "$bin" | tr -d ' ')"
-          if [ "$size" -le 0 ]; then
-            echo "error: release binary is empty" >&2
-            exit 1
-          fi
-          echo "servo-host release binary: ${size} bytes"
-          {
-            echo "### servo-host release binary size"
-            echo
-            echo "| host | bin | bytes |"
-            echo "| ---- | --- | ----- |"
-            echo "| ubuntu | fandhe-browser-servo-host | ${size} |"
-          } >> "$GITHUB_STEP_SUMMARY"
 
   # --------------------------------------------------
   # servo-host-macos / servo-host-windows（Servo ホストの macOS・Windows ネイティブ検証。#999・TASK-38・RENDER-1）
@@ -1388,7 +1345,7 @@ jobs:
   # （servohost の cache は ubuntu のみ。1 世代の合計を 10GB 以内に保つ設計 §6.3 の v1 方針）。
   # 意図的に含めないもの（OS 非依存または別の関心事）: fmt・分離検証 C〜E（servo-host-ubuntu で実行済み）、
   # clippy（check 成果物が build と共有されず依存を再コンパイルするため）、real_host 結合テスト。
-  # release ビルドとサイズ記録（実行はしない）は末尾の [servo-host-release] で行う（#1279・親 #293・XOS-4）。
+  # release ビルドとサイズ記録（実行はしない）は servo-host-release-{macos,windows} で行う（#1279・親 #293・XOS-4）。
   # release は lto・strip・panic=abort・opt-level=z で dev と別のリンク時失敗が起き得るため、macOS・Windows でも確認する。
   # 特定 OS だけ skip したり continue-on-error で通したりしない。失敗は原因を報告しオーナーが判断する（#1000）。
   servo-host-macos:
@@ -1396,26 +1353,30 @@ jobs:
     if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.servo == 'true' }}
     runs-on: macos-latest
     # cache なしのコールドビルド。dev は workflow_dispatch の実測（最大 12.5 分。run 38842938258・38847207875）。
-    # release を足したジョブ全体の workflow_dispatch 実測 35.3 分（dev ビルド 10.8 分・release 23.9 分。run 40396545036）× 約 1.5（#1279）
+    # release を含んでいた頃のジョブ全体の workflow_dispatch 実測 35.3 分（dev ビルド 10.8 分・release 23.9 分。run 40396545036）× 約 1.5（#1279）
     # 2026-11-03 の main push 実測（attempt 1）: 37・26・29・48・41・40・41・41 分。
     # run 41711653563 は 55 分で timeout（release ビルドの遅延。再実行は 36 分で成功）。成功の最大 48 分 × 約 1.5 ≒ 72 → 75 分（オーナー承認 2026-11-04）
+    # 上の値は release を servo-host-release-macos へ分ける前のもの。値は据え置く
     timeout-minutes: 75
     permissions:
       contents: read
-    env:
+    env: &servo-macos-env
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - &servo-macos-checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - &servo-macos-toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
-      - name: "Servo ホストの system 依存の確認"
+      - &servo-macos-deps
+        name: "Servo ホストの system 依存の確認"
         run: |
           df -h /
           # mozjs_sys の configure（LLVM_OBJDUMP）は llvm-objdump を要求する。macos-latest には Homebrew の
@@ -1468,37 +1429,6 @@ jobs:
           esac
       - name: "[servo-host] cargo test（dev・--locked）"
         run: cargo test --manifest-path servo-host/Cargo.toml --locked
-      - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        env:
-          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
-        run: |
-          cargo build --manifest-path servo-host/Cargo.toml --locked --release \
-            --target-dir "$SERVO_HOST_RELEASE_TARGET_DIR"
-      # 記録のみ。閾値で fail させない（ゲート化はオーナー判断。servo-host-ubuntu と同じ）
-      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch のみ）"
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        env:
-          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
-        run: |
-          bin="$SERVO_HOST_RELEASE_TARGET_DIR/release/fandhe-browser-servo-host"
-          if [ ! -f "$bin" ]; then
-            echo "error: release binary not found: $bin" >&2
-            exit 1
-          fi
-          size="$(wc -c < "$bin" | tr -d ' ')"
-          if [ "$size" -le 0 ]; then
-            echo "error: release binary is empty" >&2
-            exit 1
-          fi
-          echo "servo-host release binary: ${size} bytes"
-          {
-            echo "### servo-host release binary size"
-            echo
-            echo "| host | bin | bytes |"
-            echo "| ---- | --- | ----- |"
-            echo "| macos | fandhe-browser-servo-host | ${size} |"
-          } >> "$GITHUB_STEP_SUMMARY"
 
   # Windows 版。Servo 組込 Windows ビルドの前提検証（TASK-56.1・#195・XOS-6・MS-3）を内包する。
   # Windows SDK 10.0.19041.0 以上・MSVC v143 ツールセット・C++ ATL（v143 向け）・Python と uv が
@@ -1518,14 +1448,15 @@ jobs:
     if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.servo == 'true' }}
     runs-on: windows-latest
     # cache なしのコールドビルド。dev は workflow_dispatch の実測（34 分。ANGLE のビルドを含む。run 38847207875）。
-    # release を足したジョブ全体の workflow_dispatch 実測 57.6 分（dev ビルド 21.1 分・release 27.9 分。run 40396545036）× 約 1.5（#1279）
+    # release を含んでいた頃のジョブ全体の workflow_dispatch 実測 57.6 分（dev ビルド 21.1 分・release 27.9 分。run 40396545036）× 約 1.5（#1279）。
+    # release を servo-host-release-windows へ分けた後も値は据え置く
     timeout-minutes: 90
     permissions:
       contents: read
     defaults:
       run:
         shell: pwsh
-    env:
+    env: &servo-windows-env
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # ルート .cargo/config.toml の +crt-static（本体向け。#917）を Servo ホストでは打ち消す。
@@ -1551,17 +1482,21 @@ jobs:
       MOZTOOLS_URL: https://github.com/servo/servo-build-deps/releases/download/msvc-deps/moztools-4.0.zip
       MOZTOOLS_ZIP_SHA256: cceb354767ef3dad8813e63cb95ed081814225bf5fa15bfa083aa8b31a339153
     steps:
-      - name: "長パスの有効化と空き容量の記録"
+      - &servo-win-longpaths
+        name: "長パスの有効化と空き容量の記録"
         run: |
           git config --global core.longpaths true
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - &servo-win-checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - &servo-win-toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
           toolchain: stable
-      - name: Windows SDK の検証
+      - &servo-win-sdk
+        name: Windows SDK の検証
         run: |
           $min = [version]$env:MIN_WINDOWS_SDK
           $root = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
@@ -1577,7 +1512,8 @@ jobs:
             exit 1
           }
           Write-Host "Windows SDK: $($found[0])"
-      - name: VS と MSVC v143 ツールセットの検証
+      - &servo-win-v143
+        name: VS と MSVC v143 ツールセットの検証
         run: |
           $vsInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
           $vswhere = Join-Path $vsInstaller 'vswhere.exe'
@@ -1608,7 +1544,8 @@ jobs:
           Write-Host "MSVC v143 toolset: $($v143[0].Name)"
           "VS_INSTALL_PATH=$installPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "MSVC_V143_DIR=$($v143[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: v143 向け C++ ATL の検証（無ければ導入）
+      - &servo-win-atl
+        name: v143 向け C++ ATL の検証（無ければ導入）
         run: |
           $header = Join-Path $env:MSVC_V143_DIR 'atlmfc\include\atlbase.h'
           if (-not (Test-Path $header)) {
@@ -1628,7 +1565,8 @@ jobs:
             exit 1
           }
           Write-Host "C++ ATL for v143: $header"
-      - name: Python の検証
+      - &servo-win-python
+        name: Python の検証
         run: |
           $out = python --version
           if ($LASTEXITCODE -ne 0 -or $out -notmatch '^Python 3\.') {
@@ -1636,7 +1574,8 @@ jobs:
             exit 1
           }
           Write-Host $out
-      - name: uv の導入（バージョン・ハッシュ固定）
+      - &servo-win-uv
+        name: uv の導入（バージョン・ハッシュ固定）
         run: |
           # 導入済みの uv があっても sha256 検証を必ず通すため、まず wheel を
           # 明示取得（--require-hashes で検証）し、その wheel を強制再導入する
@@ -1667,7 +1606,8 @@ jobs:
             exit 1
           }
           Write-Host $ver
-      - name: "MSVC v143 環境の選択（vcvarsall -vcvars_ver）"
+      - &servo-win-vcvars
+        name: "MSVC v143 環境の選択（vcvarsall -vcvars_ver）"
         run: |
           $vcvars = Join-Path $env:VS_INSTALL_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
           if (-not (Test-Path $vcvars)) {
@@ -1695,7 +1635,8 @@ jobs:
             exit 1
           }
           Write-Host "VCToolsVersion: $tools"
-      - name: "libclang の検出（bindgen 用）"
+      - &servo-win-libclang
+        name: "libclang の検出（bindgen 用）"
         run: |
           $dirs = @("$env:ProgramFiles\LLVM\bin", "${env:ProgramFiles(x86)}\LLVM\bin")
           $found = $dirs | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
@@ -1709,7 +1650,8 @@ jobs:
           if (-not (Get-Command llvm-objdump -ErrorAction SilentlyContinue)) {
             "$found" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
-      - name: "MozTools の導入（バージョン・ハッシュ固定）"
+      - &servo-win-moztools
+        name: "MozTools の導入（バージョン・ハッシュ固定）"
         run: |
           # mozjs_sys の build.rs（find_moztools）は MOZTOOLS_PATH を最優先で使う。未設定だと
           # target dir の祖先から探して panic するため、zip を取得・sha256 照合・展開して指す
@@ -1782,6 +1724,146 @@ jobs:
           }
       - name: "[servo-host] cargo test（dev・--locked）"
         run: cargo test --manifest-path servo-host/Cargo.toml --locked --target-dir $env:SERVO_HOST_TARGET_DIR
+
+  # --------------------------------------------------
+  # servo-host-release-{ubuntu,macos,windows}（Servo ホストの release ビルドとサイズ記録。main・workflow_dispatch のみ）
+  # --------------------------------------------------
+  # servo-host-{ubuntu,macos,windows} が直列に実行していた [servo-host-release] を、main の所要時間を
+  # 縮めるため別ジョブに分けた（オーナー承認 2026-12-27）。release は専用の target-dir を使い dev の
+  # 成果物を共有しないので、dev ジョブへの needs は張らず並列に走らせる。PR では job の if で skipped
+  # （runner を使わない）。準備のステップ・env は dev ジョブの定義を YAML の anchor で参照する
+  # （片方だけ直して構成がずれないように。dev ジョブ側を直せばこちらにも効く）。
+  # cache は使わない: servohost の cache の大半は dev の servo-host/target で release は読まず、
+  # restore-keys・path が dev ジョブと同じでないと復元できないため、crate は毎回取得する。
+  servo-host-release-ubuntu:
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.servo == 'true' }}
+    runs-on: ubuntu-latest
+    # 分割前の release ビルドのステップは 951〜1345 秒（main の成功 8 件。2026-12-16〜27）。準備と crate の取得を
+    # 足した約 25 分の約 1.8 倍（取得の時間は未計測のため余裕を持たせる）
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env: *servo-ubuntu-env
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *servo-checkout
+      - *servo-ubuntu-toolchain
+      - *servo-ubuntu-deps
+      - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        env:
+          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
+        run: |
+          cargo build --manifest-path servo-host/Cargo.toml --locked --release \
+            --target-dir "$SERVO_HOST_RELEASE_TARGET_DIR"
+      # ビルドが失敗しても記録する。準備ステップ冒頭の df との差が release の必要容量の目安になる（#1525。分割前は
+      # dev の servo-host/target を消してから release した。別ジョブの新しい runner には dev の target が無い）
+      - name: "[servo-host-release] release ビルド後のディスク空きの記録（main・workflow_dispatch のみ）"
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        run: df -h /
+      # 記録のみ。閾値で fail させない: ホストのバイナリに SSOT 上の閾値は無い
+      # （RENDER-2・BINARY_SIZE_LIMIT_BYTES は既定ビルドの cli 向け）。ゲート化はオーナー判断
+      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch のみ）"
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        env:
+          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
+        run: |
+          bin="$SERVO_HOST_RELEASE_TARGET_DIR/release/fandhe-browser-servo-host"
+          if [ ! -f "$bin" ]; then
+            echo "error: release binary not found: $bin" >&2
+            exit 1
+          fi
+          size="$(wc -c < "$bin" | tr -d ' ')"
+          if [ "$size" -le 0 ]; then
+            echo "error: release binary is empty" >&2
+            exit 1
+          fi
+          echo "servo-host release binary: ${size} bytes"
+          {
+            echo "### servo-host release binary size"
+            echo
+            echo "| host | bin | bytes |"
+            echo "| ---- | --- | ----- |"
+            echo "| ubuntu | fandhe-browser-servo-host | ${size} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  servo-host-release-macos:
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.servo == 'true' }}
+    runs-on: macos-latest
+    # 分割前の release ビルドのステップは 1220〜1936 秒（main の成功 8 件。2026-12-16〜27）。最大の約 32 分の
+    # 約 1.7 倍（分割前に release の遅延で timeout した前例〔run 41711653563〕があるため余裕を持たせる）
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    env: *servo-macos-env
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *servo-macos-checkout
+      - *servo-macos-toolchain
+      - *servo-macos-deps
+      - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        env:
+          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
+        run: |
+          cargo build --manifest-path servo-host/Cargo.toml --locked --release \
+            --target-dir "$SERVO_HOST_RELEASE_TARGET_DIR"
+      # 記録のみ。閾値で fail させない（ゲート化はオーナー判断。servo-host-ubuntu と同じ）
+      - name: "[servo-host-release] リリースバイナリのサイズ記録（main・workflow_dispatch のみ）"
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        env:
+          SERVO_HOST_RELEASE_TARGET_DIR: ${{ runner.temp }}/servo-host-release
+        run: |
+          bin="$SERVO_HOST_RELEASE_TARGET_DIR/release/fandhe-browser-servo-host"
+          if [ ! -f "$bin" ]; then
+            echo "error: release binary not found: $bin" >&2
+            exit 1
+          fi
+          size="$(wc -c < "$bin" | tr -d ' ')"
+          if [ "$size" -le 0 ]; then
+            echo "error: release binary is empty" >&2
+            exit 1
+          fi
+          echo "servo-host release binary: ${size} bytes"
+          {
+            echo "### servo-host release binary size"
+            echo
+            echo "| host | bin | bytes |"
+            echo "| ---- | --- | ----- |"
+            echo "| macos | fandhe-browser-servo-host | ${size} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  servo-host-release-windows:
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.servo == 'true' }}
+    runs-on: windows-latest
+    # 分割前の準備（ATL の導入を含む）は 248〜379 秒、release ビルドのステップは 1372〜1871 秒（main の成功 8 件。
+    # 2026-12-16〜27）。2026-11-28 時点の最大（ATL 640 秒・release 1924 秒で約 43 分）の約 1.6 倍
+    timeout-minutes: 70
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env: *servo-windows-env
+    steps:
+      - *servo-win-longpaths
+      - *servo-win-checkout
+      - *servo-win-toolchain
+      - *servo-win-sdk
+      - *servo-win-v143
+      - *servo-win-atl
+      - *servo-win-python
+      - *servo-win-uv
+      - *servo-win-vcvars
+      - *servo-win-libclang
+      - *servo-win-moztools
       - name: "[servo-host-release] release ビルド（main・workflow_dispatch のみ）"
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         run: |
