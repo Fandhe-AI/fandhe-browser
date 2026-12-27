@@ -411,6 +411,9 @@ pub struct HostProcessConfig {
     pub isolation_probe: IsolationProbe,
     /// 操作モード（既定 false。[`HostProcessConfig::with_interactive`]）。
     pub interactive: bool,
+    /// 既定でない大きさを求めたのに `set_viewport` を載せない旧ホストなら断る（既定 false。
+    /// [`HostProcessConfig::with_require_viewport`]）。
+    pub require_viewport: bool,
     isolation_warning: IsolationWarning,
     /// テスト用: `isolation_probe` の代わりに使うサンドボックス（本番ビルドには現れない）。
     #[cfg(test)]
@@ -466,6 +469,7 @@ impl HostProcessConfig {
             allowed_targets: AllowedTargets::default(),
             isolation_probe: IsolationProbe::default(),
             interactive: false,
+            require_viewport: false,
             isolation_warning: IsolationWarning::default(),
             #[cfg(test)]
             injected_sandbox: None,
@@ -520,6 +524,13 @@ impl HostProcessConfig {
 
     pub fn with_isolation_probe(mut self, probe: IsolationProbe) -> Self {
         self.isolation_probe = probe;
+        self
+    }
+    /// `set_viewport` を載せない旧ホストの扱いを差し替える（RENDER-8・TASK-133・MS-12）。`true` なら、既定でない大きさを
+    /// 求めたときに `load` の前に [`HostProcessError::MethodUnsupported`] で断る（利用者が大きさを明示した撮影向け）。
+    /// `false`（既定）は既定の大きさのまま描く。
+    pub fn with_require_viewport(mut self, require: bool) -> Self {
+        self.require_viewport = require;
         self
     }
     /// 隔離まわりの警告（[`EgressIsolationWarning`]。`best-effort` で隔離なしに落ちた・tmpfs に上限を
@@ -804,7 +815,8 @@ impl HostProcess {
     /// 描画の大きさを覚える（RENDER-8・TASK-133・MS-12）。I/O はしない。起動するたびに `hello` の後・`load` の前に送り
     /// （[`Self::ensure_running`]）、一度描画した後に変わったら静的な描画の前にホストを止めて起動し直す（ホストは
     /// ページがある間の変更を断るため）。操作モードのページは起動し直さず [`HostProcessError::ViewportMismatch`]。
-    /// `hello` に `set_viewport` を載せない旧ホストには送らず、既定の大きさのまま描く。
+    /// `hello` に `set_viewport` を載せない旧ホストには送らず、既定の大きさのまま描く
+    /// （[`HostProcessConfig::with_require_viewport`] なら断る）。
     pub fn set_viewport(&mut self, viewport: ViewportParams) {
         self.viewport = viewport;
     }
@@ -1451,11 +1463,19 @@ impl HostProcess {
     }
 
     /// 起動したばかりのホストへ、`hello` の後・`load` の前に求める大きさを送る（クラッシュ後・操作モードとの切り替えを
-    /// 含む全ての起動が通る。RENDER-8・TASK-133）。既定の大きさ・`set_viewport` を載せない旧ホストには送らない。
+    /// 含む全ての起動が通る。RENDER-8・TASK-133）。既定の大きさ・`set_viewport` を載せない旧ホストには送らない
+    /// （後者は [`HostProcessConfig::with_require_viewport`] なら断る）。
     /// 失敗したらホストを破棄して返す（違う大きさで描かない）。
     fn apply_viewport(&mut self) -> Result<(), HostProcessError> {
-        if self.viewport == ViewportParams::DEFAULT || !self.advertises(Method::SetViewport) {
+        if self.viewport == ViewportParams::DEFAULT {
             return Ok(());
+        }
+        if !self.advertises(Method::SetViewport) {
+            if !self.config.require_viewport {
+                return Ok(());
+            }
+            let _ = self.teardown();
+            return Err(HostProcessError::MethodUnsupported);
         }
         let request = Request::SetViewport(self.viewport);
         let (wait, phase) = self.wait_for(&request);
