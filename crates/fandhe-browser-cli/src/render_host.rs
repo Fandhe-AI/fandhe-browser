@@ -62,7 +62,9 @@ pub(crate) fn renderer_from_process(
 /// - `load_timeout_ms`: 1〜`MAX_LOAD_TIMEOUT_MS` で、範囲は呼び出し側の引数解析が検証済み（範囲外は `load` 時に render 側が拒否する）。
 ///   `None` はホスト既定
 /// - `allowed_targets`: 起動引数 `--allowed-target` だけから作った一覧（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）
-/// - 画面の大きさ（`--viewport`）に対応しない旧ホストは、既定の大きさで代わりに撮らず断る（`RENDER-8`・TASK-133・MS-12）
+/// - 画面の大きさの変更に対応しない旧ホストは、`--viewport` で既定（1280x800）でない大きさを求めたときだけ、既定の大きさで
+///   代わりに撮らず断る。指定なし・既定と同じ大きさは旧ホストでも撮れるため、`--viewport` の有無を受け取らず常に有効にする
+///   （`RENDER-8`・TASK-133・MS-12）
 pub(crate) fn renderer_for_screenshot(
     configured: Option<&Path>,
     load_timeout_ms: Option<u32>,

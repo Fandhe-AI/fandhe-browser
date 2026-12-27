@@ -111,7 +111,7 @@ pub(crate) struct PressParams {
     selector: Option<String>,
     /// ref・selector を得た snapshot（または navigate）の generation。
     generation: u64,
-    /// キー名（Enter など）か 1 文字（32 バイトまで）。
+    /// キー名（Enter など）か 1 文字。1〜32 バイト。許すキー名の一覧はホストが検査する。
     key: String,
 }
 
@@ -341,7 +341,7 @@ impl FandheBrowserMcp {
 
     /// 操作モードのページの要素へキーを送る（PLUG-11・AISNAP-17・TASK-132）。キーは結果・エラーに出さない。
     #[tool(
-        description = "Press a key on an element of a page opened with navigate(interactive: true), for example Enter to submit a search field. Pass exactly one of ref (from snapshot) or selector, the generation from the same snapshot or navigate, and key (a key name such as Enter, or a single character). If navigated is true, call snapshot to read the new page.",
+        description = "Press a key on an element of a page opened with navigate(interactive: true), for example Enter to submit a search field. Pass exactly one of ref (from snapshot) or selector, the generation from the same snapshot or navigate, and key (1-32 bytes: a key name such as Enter, or a single character; the host checks the list of allowed key names). If navigated is true, call snapshot to read the new page.",
         input_schema = input_schema::<PressParams>()
     )]
     async fn press(&self, arguments: JsonObject) -> CallToolResult {
@@ -430,6 +430,7 @@ fn screenshot_result(outcome: ScreenshotOutcome) -> CallToolResult {
 
 /// 引数を自前で読むツール（select・press）の入力スキーマ。型 `T` はコンパイル時に決まり外部入力は通らないため、
 /// 失敗は実装の誤りとして panic する（rmcp の `#[tool]` が `Parameters<T>` に対して生成するコードと同じ）。
+/// 使う型すべてで生成が成功することは `plug11_self_parsed_tools_generate_input_schema` で固定する。
 fn input_schema<T: schemars::JsonSchema + std::any::Any>() -> std::sync::Arc<JsonObject> {
     schema_for_input::<T>().unwrap_or_else(|e| panic!("invalid input schema: {e}"))
 }
@@ -584,6 +585,13 @@ mod tests {
             .map(|o| o.keys().collect())
             .unwrap_or_default();
         assert_eq!(props, ["full_page"]);
+    }
+
+    /// PLUG-11 / AISNAP-17 / TASK-132: `input_schema` に渡す型はどれもスキーマを生成でき、panic の経路に入らない。
+    #[test]
+    fn plug11_self_parsed_tools_generate_input_schema() {
+        assert!(schema_for_input::<SelectParams>().is_ok());
+        assert!(schema_for_input::<PressParams>().is_ok());
     }
 
     /// AISNAP-19 / RENDER-9 / TASK-134: 撮れた結果は幅・高さの text と PNG の image。
