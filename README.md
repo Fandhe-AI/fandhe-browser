@@ -113,10 +113,10 @@ fandhe-browser screenshot https://example.com example.png
 
 - 追加: `screenshot --viewport WIDTHxHEIGHT` で画面の幅と高さを指定できます（例: `390x844`。指定しなければ 1280x800。`RENDER-8`・TASK-133・MS-12・#2071）
 - 追加: MCP に `select`（プルダウンの選択）と `press`（キー入力）のツールを足しました。操作モードのページで使えます（`PLUG-11`・`AISNAP-17`・TASK-132・MS-11・#2072）
+- 追加: 要約（`GET /ai/snapshot`・MCP の `snapshot`）のプルダウンに、選択中の文字を `selected_options` で出します（`AISNAP-1`・`AISNAP-20`・#2074）
 - 変更: MCP の `screenshot` は、知らない引数を無視せず `invalid_params` のエラーで断ります（`PLUG-11`・#2054）
 - 更新: 描画ホストの Servo を 0.9.0 に上げました。上流のセキュリティの修正を含みます。`<link rel="icon">` の無いページの撮影では、同じサイトの `/favicon.ico` も取りに行きます（#2057）
 - 更新: 描画ホストのルート証明書の一覧（`webpki-root-certs`）を 1.0.12 に上げました（RUSTSEC-2026-0383 の修正版。#2029）
-- 既知の制限: MCP の `select` で選べますが、選んだ結果は続く要約（`snapshot`）にまだ出ません（#2074）
 
 CLI と描画ホストは、両方を 0.2.2 に入れ直してください。
 
