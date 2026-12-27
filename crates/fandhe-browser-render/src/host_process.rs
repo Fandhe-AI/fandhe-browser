@@ -821,9 +821,10 @@ impl HostProcess {
         self.viewport = viewport;
     }
 
-    /// 動いているホストの大きさが求める大きさと違うか（`set_viewport` を載せないホストは比べない）。
+    /// 動いているホストの大きさが求める大きさと違うか。`set_viewport` を載せないホストは、
+    /// [`HostProcessConfig::with_require_viewport`] のときだけ比べる（起動し直しの後に断るため）。
     fn viewport_stale(&self) -> bool {
-        self.advertises(Method::SetViewport)
+        (self.config.require_viewport || self.advertises(Method::SetViewport))
             && self
                 .running
                 .as_ref()

@@ -1163,6 +1163,22 @@ fn t_viewport_required_refuses_old_host_before_load() {
     h.set_viewport(ViewportParams::DEFAULT);
     h.load(&page(), 2).expect("load default");
     assert_eq!(shot_size(h.call_on_page(&page(), 2, shot())), (1280, 800));
+    // 既定の大きさで動いている旧ホストを使い回さない（撮影だけの再読み込みでも断る）。
+    h.set_viewport(vp(390, 844));
+    let got = h.call_on_page(&page(), 2, shot());
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    h.set_viewport(ViewportParams::DEFAULT);
+    h.load(&page(), 3).expect("load default again");
+    h.set_viewport(vp(390, 844));
+    let got = h.load(&page(), 4);
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    assert_eq!(h.pid(), None, "running host must not be reused");
     h.shutdown();
 }
 
