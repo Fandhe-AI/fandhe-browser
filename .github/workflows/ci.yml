@@ -58,8 +58,10 @@ name: CI
 # - ubuntu の features の cache（features-v4）は rust-features-ubuntu{,-engines,-boa} の 3 ジョブで共有し、
 #   保存は rust-features-ubuntu だけ（容量の上限 10GB に近いため 1 個に保つ）
 # - cache は ubuntu のジョブだけ。macOS・Windows のジョブは cache なし（#2031。1 世代が 10GB を超え、
-#   毎回どれかが追い出されていたため。macOS・Windows は PR で走らず、main の所要時間は
-#   servo-host-windows が決めるので、cache を外しても PR・main とも延びない。release を別ジョブへ分ける前の判断）
+#   毎回どれかが追い出されていたため。macOS・Windows は PR で走らず、当時の main の所要時間は
+#   servo-host-windows が決めていたので、cache を外しても PR・main とも延びない、という release を
+#   別ジョブへ分ける前の判断。分けた後の 1 回だけの計測（run 52075007825）で最長のジョブは
+#   servo-host-release-windows）
 # - servohost は main では restore-keys を使わない（部分復元から保存すると古い版の成果物が溜まり
 #   5GB を超えるため）。古い servohost は main の CI の後に servohost-cache-prune.yml が消す
 
