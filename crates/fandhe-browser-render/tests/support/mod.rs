@@ -196,8 +196,8 @@ pub fn fake_host() -> ! {
     if scenario == "bad-protocol-range" {
         hello["data"]["protocol"] = json!({"min": 2, "max": 2});
     }
-    // `no-viewport` は `set_viewport` を載せない旧ホストを装う（RENDER-8・TASK-133）。
-    if scenario == "no-viewport"
+    // `no-viewport` は `set_viewport` を載せない旧ホストを装う（RENDER-8・TASK-133）。`-small` は既定が 1024x768。
+    if matches!(scenario, "no-viewport" | "no-viewport-small")
         && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
     {
         caps.retain(|c| c != "set_viewport");
@@ -214,8 +214,8 @@ pub fn fake_host() -> ! {
     {
         caps.retain(|c| c != "screenshot.element");
     }
-    // `clip` は `load` のページの範囲の撮影を載せるホストを装う（RENDER-9・TASK-134）。
-    if scenario == "clip"
+    // `clip`・`no-viewport-small` は `load` のページの範囲の撮影を載せるホストを装う（RENDER-9・TASK-134）。
+    if matches!(scenario, "clip" | "no-viewport-small")
         && let Some(caps) = hello["data"]["capabilities"].as_array_mut()
     {
         caps.push(json!("screenshot.page_clip"));
@@ -291,7 +291,10 @@ pub fn fake_host() -> ! {
     let mut stdin = std::io::stdin().lock();
     let mut requests = 0u32;
     // 実ホストと同じく、ページがある間は違う大きさを断る。撮影の寸法は今の大きさ（RENDER-8・TASK-133）。
-    let mut viewport = (1280u64, 800u64);
+    let mut viewport = match scenario {
+        "no-viewport-small" => (1024u64, 768u64),
+        _ => (1280, 800),
+    };
     let mut has_page = false;
     // 写しのページの `doc_seq`（実ホストと同じく、撮影の後と、他の要求の処理の前に閉じる）。
     let mut frozen: Option<u64> = None;
