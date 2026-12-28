@@ -597,14 +597,16 @@ fn render9_screenshot_clip_reaches_host_resolution() {
 fn printf_frame(message: &serde_json::Value) -> String {
     let body = message.to_string();
     let len = u32::try_from(body.len()).expect("len").to_le_bytes();
+    // 単一引用符の中に `'` は書けないため、いったん閉じて `\'` を挟む（長さは置き換える前の本文で数える）。
+    let body = body.replace('\'', r"'\''");
     let len: String = len.iter().map(|b| format!("\\{b:03o}")).collect();
     format!("printf '{len}%s' '{body}'\n")
 }
 
 /// 大きさの指定（`set_viewport`）を `hello` に載せない同じ版の偽ホストを作る。`load`・`screenshot` の順の要求に成功を返す
-/// （応答は先に書いておく。`set_viewport` を送られると応答の種類が合わず失敗する）。
+/// （応答は先に書いておく。`set_viewport` を送られると応答の種類が合わず失敗する）。画像の大きさは `(width, height)` で返す。
 #[cfg(unix)]
-fn host_without_viewport(dir: &OutDir) -> PathBuf {
+fn host_without_viewport(dir: &OutDir, (width, height): (u32, u32)) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let mut hello: serde_json::Value = serde_json::from_str(include_str!(
         "../../fandhe-browser-render/tests/fixtures/protocol/hello-ok.json"
@@ -619,7 +621,7 @@ fn host_without_viewport(dir: &OutDir) -> PathBuf {
     });
     let shot = serde_json::json!({
         "v": 1, "id": 2,
-        "result": { "format": "png", "width": 1280, "height": 800, "data_base64": "iVBORw0KGgo=" }
+        "result": { "format": "png", "width": width, "height": height, "data_base64": "iVBORw0KGgo=" }
     });
     let frames: String = [&hello["message"], &load, &shot]
         .into_iter()
@@ -644,7 +646,7 @@ fn host_without_viewport(dir: &OutDir) -> PathBuf {
 #[test]
 fn render8_screenshot_default_viewport_works_with_old_host() {
     let dir = OutDir::new("default-viewport-old-host");
-    let host = host_without_viewport(&dir);
+    let host = host_without_viewport(&dir, (1280, 800));
     for (i, options) in [&[][..], &["--viewport", "1280x800"]]
         .into_iter()
         .enumerate()
@@ -664,12 +666,63 @@ fn render8_screenshot_default_viewport_works_with_old_host() {
     }
 }
 
+/// `RENDER-8`・TASK-133・MS-12: 旧ホストが既定と違う大きさで撮ったら、成功にせず失敗する（ファイルも作らない）。
+/// 全ページの撮影は大きさを比べない。
+#[cfg(unix)]
+#[test]
+fn render8_screenshot_default_viewport_fails_when_old_host_size_differs() {
+    let dir = OutDir::new("default-viewport-other-size");
+    let host = host_without_viewport(&dir, (1024, 768));
+    for (i, options) in [&[][..], &["--viewport", "1280x800"], &["--full-page"]]
+        .into_iter()
+        .enumerate()
+    {
+        let target = dir.file(&format!("out{i}.png"));
+        let mut args = vec!["screenshot"];
+        args.extend(options);
+        args.extend(["https://a.example/", target.as_str()]);
+        let out = run_with_host_retrying_busy("shot-default-viewport-other-size", &args, &host);
+        let exists = std::path::Path::new(&target).exists();
+        if options.contains(&"--full-page") {
+            assert_eq!(out.code, Some(0), "{options:?} stderr: {}", out.stderr);
+            assert!(exists);
+            continue;
+        }
+        assert_eq!(out.code, Some(1), "{options:?} stdout: {}", out.stdout);
+        assert_eq!(
+            out.stderr.lines().last().unwrap_or_default(),
+            "error: render host does not support setting the viewport size; reinstall or rebuild the render host"
+        );
+        assert!(out.stdout.is_empty());
+        assert!(!exists);
+    }
+}
+
+/// 偽ホストの応答の本文に `'` が入っても、`sh` の `printf` がそのままのフレームを書く。
+#[cfg(unix)]
+#[test]
+fn printf_frame_escapes_single_quotes() {
+    let message = serde_json::json!({ "title": "it's 'quoted'" });
+    let out = std::process::Command::new("sh")
+        .args(["-c", &printf_frame(&message)])
+        .output()
+        .expect("sh");
+    assert!(out.status.success());
+    let body = message.to_string();
+    let mut frame = u32::try_from(body.len())
+        .expect("len")
+        .to_le_bytes()
+        .to_vec();
+    frame.extend(body.as_bytes());
+    assert_eq!(out.stdout, frame);
+}
+
 /// `RENDER-8`・TASK-133・MS-12: 大きさの指定を `hello` に載せない同じ版のホストには、既定の大きさで代わりに撮らず断る。
 #[cfg(unix)]
 #[test]
 fn render8_screenshot_viewport_is_refused_by_old_host() {
     let dir = OutDir::new("viewport-old-host");
-    let host = host_without_viewport(&dir);
+    let host = host_without_viewport(&dir, (1280, 800));
     let target = dir.file("out.png");
     let out = run_with_host_retrying_busy(
         "shot-viewport-old-host",

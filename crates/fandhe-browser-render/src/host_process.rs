@@ -195,7 +195,8 @@ pub enum HostProcessError {
     SessionLost,
     /// ホストが `hello` の `capabilities` に載せないメソッド、または `wait` を、操作モードのページへ送ろうとした（送らない。
     /// ホストは保つ。TASK-129・MS-11）。静的・操作モードとも、`screenshot.full_page` を載せないホストへの
-    /// 全ページの撮影も同じ（RENDER-9・TASK-134）。
+    /// 全ページの撮影も同じ（RENDER-9・TASK-134）。[`HostProcessConfig::with_require_viewport`] では、`set_viewport` を
+    /// 載せないホストが求めた大きさと違う大きさで撮った応答も、これで断る（RENDER-8・TASK-133）。
     MethodUnsupported,
     /// 操作モードのページがある間に、違う描画の大きさで要求した（送らない。ホストもページも保つ。RENDER-8・TASK-133）。
     ViewportMismatch,
@@ -528,7 +529,8 @@ impl HostProcessConfig {
     }
     /// `set_viewport` を載せない旧ホストの扱いを差し替える（RENDER-8・TASK-133・MS-12）。`true` なら、既定でない大きさを
     /// 求めたときに `load` の前に [`HostProcessError::MethodUnsupported`] で断る（利用者が大きさを明示した撮影向け）。
-    /// `false`（既定）は既定の大きさのまま描く。
+    /// 既定の大きさを求めたときは旧ホストでも描くが、静的モードのビューポートの撮影の応答が求めた大きさと違えば、同じ
+    /// エラーにする（全ページ・要素・範囲の撮影は比べない）。`false`（既定）は旧ホストの大きさのまま描き、比べない。
     pub fn with_require_viewport(mut self, require: bool) -> Self {
         self.require_viewport = require;
         self
@@ -955,7 +957,25 @@ impl HostProcess {
             }
         }
         let (wait, phase) = self.wait_for(&request);
-        self.exchange(&request, wait, phase)
+        let result = self.exchange(&request, wait, phase)?;
+        if self.old_host_size_differs(&request, &result) {
+            return Err(HostProcessError::MethodUnsupported);
+        }
+        Ok(result)
+    }
+
+    /// `set_viewport` を載せない旧ホストが、ビューポートの撮影を求める大きさと違う大きさで返したか（RENDER-8・TASK-133・MS-12）。
+    /// 旧ホストの既定の大きさは `hello` から分からないため、応答で確かめる。[`HostProcessConfig::with_require_viewport`] の
+    /// ときだけ見る。全ページ・要素・範囲の撮影は、画像の大きさが描画の大きさと一致しないため比べない。
+    fn old_host_size_differs(&self, request: &Request, result: &MethodResult) -> bool {
+        let (Request::Screenshot(params), MethodResult::Screenshot(shot)) = (request, result)
+        else {
+            return false;
+        };
+        self.config.require_viewport
+            && !self.advertises(Method::SetViewport)
+            && *params == ScreenshotParams::new(false)
+            && (shot.width(), shot.height()) != (self.viewport.width(), self.viewport.height())
     }
 
     /// 本体の写しをスクリプトなしで描いて撮る（静的モード。TASK-135・`CDP-8`。設計

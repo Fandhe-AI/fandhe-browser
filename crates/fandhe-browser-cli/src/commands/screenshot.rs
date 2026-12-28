@@ -21,7 +21,8 @@
 //!   全ページの画像の外は断る。ホストが `screenshot.page_clip` を載せなければ代わりに撮らず失敗する
 //! - `--viewport WIDTHxHEIGHT`（`RENDER-8`・`SEC-2`・TASK-133・MS-12）: 描く画面の大きさ（CSS px。既定 1280x800）。変えるのは
 //!   幅と高さだけで、倍率・タッチ・UA は変えない。撮る範囲のオプションと併用でき、範囲はその大きさで組んだページから取る。
-//!   ホストが `set_viewport` を載せなければ、ページを開く前に失敗する
+//!   ホストが `set_viewport` を載せなければ、既定でない大きさはページを開く前に失敗し、既定の大きさは撮った画像の
+//!   大きさが違えば失敗する（後者は `--viewport` なしでも同じ。全ページ・要素・範囲の撮影は比べない）
 //! - `--allowed-target <TARGET>`（`CLI-1`・`RENDER-3`・`SEC-2`・TASK-134・MS-12）: 既定で断る内側の宛先のうち、開いてよいものを
 //!   1 件ずつ足す（[`take_allowed_target`]）。指定した起動では主フレームを一覧の中に限る。一覧はこの引数だけで決める
 //! - 未対応: `--timeout=<N>` 形式・上書きオプション・stdout への出力（`-`）・スケール・`screenshot --help`
@@ -482,6 +483,7 @@ pub(crate) enum ScreenshotError {
     /// `--clip` の範囲が全ページの画像の外にはみ出した（ホストの `invalid_params`。`RENDER-9`）。
     ClipOutsidePage,
     /// `--viewport` を、大きさの指定を `hello` に載せないホスト（旧版）に求めた（`RENDER-8`）。既定の大きさで代わりに撮らない。
+    /// 既定の大きさを求めたのに、そのホストが違う大きさで撮ったときも同じ。
     ViewportUnsupported,
     /// PNG 以外の形式が返った。
     UnsupportedFormat,
@@ -666,12 +668,14 @@ pub(crate) fn capture_with(
         .capture_screenshot(&shot_options)
         .map_err(|e| match e {
             // 静的モードの撮影で `Unsupported` になるのは、`hello` に全ページ・要素・範囲の撮影を載せないホストへ送らずに
-            // 断ったときだけ（render の `MethodUnsupported`）。
+            // 断ったときと、`set_viewport` を載せないホストが求めた大きさと違う大きさでビューポートを撮ったときだけ
+            // （render の `MethodUnsupported`・`with_require_viewport`）。
             RenderError::Unsupported if options.full_page => ScreenshotError::FullPageUnsupported,
             RenderError::Unsupported if options.selector.is_some() => {
                 ScreenshotError::ElementUnsupported
             }
             RenderError::Unsupported if options.clip.is_some() => ScreenshotError::ClipUnsupported,
+            RenderError::Unsupported => ScreenshotError::ViewportUnsupported,
             // 範囲の値は解析時に検証済みで、範囲だけを求めるので、ここの `InvalidParams` はページの外へのはみ出し。
             RenderError::InvalidParams if options.clip.is_some() => {
                 ScreenshotError::ClipOutsidePage
@@ -1416,7 +1420,7 @@ mod tests {
     }
 
     /// `RENDER-9`: 撮影の失敗の表示。旧ホストへの `--full-page` は代わりに撮らず版の案内を出し、
-    /// 上限超過は切り詰めないことを示す。`--full-page` なしの `Unsupported` は従来どおり汎用の文言。
+    /// 上限超過は切り詰めないことを示す。範囲の指定なしの `Unsupported`（旧ホストの大きさ違い。`RENDER-8`）も版の案内を出す。
     #[test]
     fn render9_screenshot_capture_failures_have_fixed_messages() {
         let full = ScreenshotCommandOptions {
@@ -1464,7 +1468,7 @@ mod tests {
                 too_large,
                 "screenshot exceeds the size limit (the image is not truncated)",
             ),
-            (&viewport, unsupported, "rendering failed"),
+            (&viewport, unsupported, VIEWPORT_UNSUPPORTED_MESSAGE),
             (
                 &full,
                 too_large,

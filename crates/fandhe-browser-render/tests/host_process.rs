@@ -1182,6 +1182,41 @@ fn t_viewport_required_refuses_old_host_before_load() {
     h.shutdown();
 }
 
+/// RENDER-8・TASK-133・MS-12: `with_require_viewport` なら、旧ホストが求めた大きさと違う大きさで撮ったビューポートの
+/// 画像を成功にしない。全ページ・要素・範囲の撮影と、`with_require_viewport` なしでは比べない。
+#[cfg(unix)]
+fn t_viewport_required_checks_old_host_shot_size() {
+    let root = Root::new("vp-size", "no-viewport-small");
+    let mut h = HostProcess::new(root.config(base_timeouts()).with_require_viewport(true));
+    h.load(&page(), 1).expect("load");
+    let got = h.call_on_page(&page(), 1, shot());
+    assert!(
+        matches!(got, Err(HostProcessError::MethodUnsupported)),
+        "{got:?}"
+    );
+    for (params, size) in [
+        (ScreenshotParams::new(true), (1024, 2400)),
+        (
+            ScreenshotParams::element("#a").expect("selector"),
+            (120, 18),
+        ),
+        (
+            ScreenshotParams::page_clip([1, 2, 30, 40]).expect("clip"),
+            (30, 40),
+        ),
+    ] {
+        let got = h.call_on_page(&page(), 1, Request::Screenshot(params));
+        assert_eq!(shot_size(got), size);
+    }
+    h.shutdown();
+
+    let root = Root::new("vp-size-off", "no-viewport-small");
+    let mut h = root.host(base_timeouts());
+    h.load(&page(), 1).expect("load");
+    assert_eq!(shot_size(h.call_on_page(&page(), 1, shot())), (1024, 768));
+    h.shutdown();
+}
+
 /// RENDER-9・TASK-134・MS-12: `hello` に `screenshot.full_page` を載せない旧ホストへは全ページの撮影を送らず
 /// `MethodUnsupported`（ホストは保ち、ビューポートの撮影は続けて使える）。載せるホストへは `full_page: true` を送る。
 #[cfg(unix)]
@@ -2264,6 +2299,10 @@ fn main() {
         tests.push((
             "viewport_required_refuses_old_host_before_load",
             t_viewport_required_refuses_old_host_before_load,
+        ));
+        tests.push((
+            "viewport_required_checks_old_host_shot_size",
+            t_viewport_required_checks_old_host_shot_size,
         ));
         tests.push((
             "viewport_rejected_discards_host",
